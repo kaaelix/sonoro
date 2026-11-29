@@ -289,7 +289,8 @@ pub fn append_node_flattened(
     }
 }
 
-fn parse_tid_tip_key(owner_id: i32, data: &Value) -> Option<u64> {
+/// Parses the `(hi, lo)` prefix/sequence pair from a node's `TidTip`.
+fn parse_tid_tip_parts(data: &Value) -> Option<(u32, u32)> {
     let tid = data.as_object()?.get("TidTip")?.as_str()?;
     let last_us = tid.rfind('_')?;
     let lo = tid[last_us + 1..].parse::<u32>().ok()?;
@@ -297,16 +298,33 @@ fn parse_tid_tip_key(owner_id: i32, data: &Value) -> Option<u64> {
         .rfind('_')
         .and_then(|prev| tid[prev + 1..last_us].parse::<u32>().ok())
         .unwrap_or(0);
-    if owner_id >= 1_000_000 {
-        let owner_prefix = (owner_id / 1_000_000) as u32;
-        if hi != 0 && hi != owner_prefix {
-            return None;
-        }
-    }
-    Some((u64::from(hi) << 32) | u64::from(lo))
+    Some((hi, lo))
 }
 
-fn find_teleport_dungeon_target(val: &Value) -> Option<i32> {
+fn push_unique_i32(out: &mut Vec<i32>, v: i32) {
+    if v > 0 && !out.contains(&v) {
+        out.push(v);
+    }
+}
+
+fn collect_param_entity_ids(params: &serde_json::Map<String, Value>, out: &mut Vec<i32>) {
+    if let Some(eid) = params
+        .get("EntityId")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+    {
+        push_unique_i32(out, eid);
+    }
+    if let Some(eids) = params.get("EntityIds").and_then(Value::as_array) {
+        for ev in eids {
+            if let Some(eid) = ev.as_i64().and_then(|v| i32::try_from(v).ok()) {
+                push_unique_i32(out, eid);
+            }
+        }
+    }
+}
+
+fn find_teleport_dungeon_target(val: &Value, out: &mut Vec<i32>) {
     match val {
         Value::Object(obj) => {
             if obj.get("Name").and_then(Value::as_str) == Some("TeleportDungeon")
@@ -319,24 +337,25 @@ fn find_teleport_dungeon_target(val: &Value) -> Option<i32> {
                 && did > 0
                 && did != 8
             {
-                return Some(did);
+                push_unique_i32(out, did);
             }
             for (k, v) in obj {
                 if k == "Children" || k == "Slots" {
                     continue;
                 }
-                if let Some(did) = find_teleport_dungeon_target(v) {
-                    return Some(did);
-                }
+                find_teleport_dungeon_target(v, out);
             }
-            None
         }
-        Value::Array(arr) => arr.iter().find_map(find_teleport_dungeon_target),
-        _ => None,
+        Value::Array(arr) => {
+            for item in arr {
+                find_teleport_dungeon_target(item, out);
+            }
+        }
+        _ => {}
     }
 }
 
-fn parse_dungeon_id(data: &Value) -> i32 {
+fn parse_node_dungeon_id(data: &Value) -> i32 {
     let Some(did) = data
         .as_object()
         .and_then(|o| o.get("DungeonId"))
@@ -348,23 +367,116 @@ fn parse_dungeon_id(data: &Value) -> i32 {
     if did > 0 && did != 8 { did } else { 0 }
 }
 
-fn has_teleport_dungeon_finish_action(data: &Value) -> bool {
-    let Some(arr) = data
-        .as_object()
-        .and_then(|o| o.get("FinishActions"))
-        .and_then(Value::as_array)
-    else {
-        return false;
+fn collect_condition_semantics(cond: &Value, sem: &mut SlotSemantics) {
+    let Some(obj) = cond.as_object() else {
+        return;
     };
-    arr.iter().any(|act| {
-        act.as_object()
-            .and_then(|o| o.get("Name"))
-            .and_then(Value::as_str)
-            == Some("TeleportDungeon")
-    })
+    match obj.get("Type").and_then(Value::as_str) {
+        Some("EnterDungeon") => {
+            if let Some(did) = obj
+                .get("EnterType")
+                .and_then(Value::as_object)
+                .and_then(|et| et.get("DungeonId"))
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                && did != 8
+            {
+                push_unique_i32(&mut sem.cond_dungeons, did);
+            }
+        }
+        Some("FinishDungeon") => {
+            if let Some(did) = obj
+                .get("Condition")
+                .and_then(Value::as_object)
+                .and_then(|c| c.get("DungeonId"))
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                && did != 8
+            {
+                push_unique_i32(&mut sem.cond_dungeons, did);
+            }
+        }
+        Some("CheckLevelPlay") => {
+            if let Some(lps) = obj.get("LevelPlayIds").and_then(Value::as_array) {
+                for lv in lps {
+                    if let Some(lp) = lv.as_i64().and_then(|v| i32::try_from(v).ok()) {
+                        push_unique_i32(&mut sem.check_lps, lp);
+                    }
+                }
+            }
+        }
+        Some("DoInteract") => {
+            if let Some(opts) = obj.get("AddOptions").and_then(Value::as_array) {
+                for opt in opts {
+                    if let Some(eid) = opt
+                        .as_object()
+                        .and_then(|o| o.get("EntityId"))
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                    {
+                        push_unique_i32(&mut sem.interact_entities, eid);
+                    }
+                }
+            }
+            if let Some(eid) = obj
+                .get("AddOption")
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("EntityId"))
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+            {
+                push_unique_i32(&mut sem.interact_entities, eid);
+            }
+            if let Some(eid) = obj
+                .get("EntityId")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+            {
+                push_unique_i32(&mut sem.interact_entities, eid);
+            }
+        }
+        Some("CompareVar") => {
+            if let Some(subs) = obj.get("Conditions").and_then(Value::as_array) {
+                for sub in subs {
+                    let Some(sobj) = sub.as_object() else {
+                        continue;
+                    };
+                    let cmp_op = sobj
+                        .get("Compare")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Eq");
+                    if cmp_op != "Eq" {
+                        continue;
+                    }
+                    let Some(v1) = sobj.get("Var1").and_then(Value::as_object) else {
+                        continue;
+                    };
+                    let Some(v2) = sobj.get("Var2").and_then(Value::as_object) else {
+                        continue;
+                    };
+                    if v1.get("Source").and_then(Value::as_str) == Some("Self")
+                        && v2.get("Source").and_then(Value::as_str) == Some("Constant")
+                        && let Some(vname) = v1.get("Name").and_then(Value::as_str)
+                        && let Some(val) = v2.get("Value")
+                    {
+                        let pair = (vname.to_string(), val.to_string());
+                        if !sem.cmp_self_vars.contains(&pair) {
+                            sem.cmp_self_vars.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(subs) = obj.get("Conditions").and_then(Value::as_array) {
+        for sub in subs {
+            collect_condition_semantics(sub, sem);
+        }
+    }
 }
 
-fn collect_awake_entities_from_actions(out: &mut Vec<i32>, acts_opt: Option<&Value>) {
+fn collect_actions_semantics(acts_opt: Option<&Value>, is_finish: bool, sem: &mut SlotSemantics) {
     let Some(arr) = acts_opt.and_then(Value::as_array) else {
         return;
     };
@@ -372,28 +484,54 @@ fn collect_awake_entities_from_actions(out: &mut Vec<i32>, acts_opt: Option<&Val
         let Some(aobj) = act.as_object() else {
             continue;
         };
-        if aobj.get("Name").and_then(Value::as_str) != Some("AwakeEntity") {
+        let Some(name) = aobj.get("Name").and_then(Value::as_str) else {
             continue;
-        }
+        };
         let Some(p) = aobj.get("Params").and_then(Value::as_object) else {
             continue;
         };
-        if let Some(eid) = p
-            .get("EntityId")
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok())
-            && eid > 0
-        {
-            out.push(eid);
-        }
-        if let Some(eids) = p.get("EntityIds").and_then(Value::as_array) {
-            for ev in eids {
-                if let Some(eid) = ev.as_i64().and_then(|v| i32::try_from(v).ok())
-                    && eid > 0
-                {
-                    out.push(eid);
+        match name {
+            "AwakeEntity" => {
+                let target = if is_finish {
+                    &mut sem.awake_finish_entities
+                } else {
+                    &mut sem.awake_entities
+                };
+                collect_param_entity_ids(p, target);
+            }
+            "UnlockEntity" => collect_param_entity_ids(p, &mut sem.unlock_entities),
+            "EnableLevelPlay" => {
+                if let Some(cfgs) = p.get("Configs").and_then(Value::as_array) {
+                    for cfg in cfgs {
+                        let Some(cobj) = cfg.as_object() else {
+                            continue;
+                        };
+                        if cobj.get("Enable").and_then(Value::as_bool) != Some(false)
+                            && let Some(lp) = cobj
+                                .get("LevelPlayId")
+                                .and_then(Value::as_i64)
+                                .and_then(|v| i32::try_from(v).ok())
+                        {
+                            push_unique_i32(&mut sem.enable_lps, lp);
+                        }
+                    }
                 }
             }
+            "SetVar" => {
+                if let Some(vl) = p.get("VarLeft").and_then(Value::as_object)
+                    && let Some(vr) = p.get("VarRight").and_then(Value::as_object)
+                    && vl.get("Source").and_then(Value::as_str) == Some("Self")
+                    && vr.get("Source").and_then(Value::as_str) == Some("Constant")
+                    && let Some(vname) = vl.get("Name").and_then(Value::as_str)
+                    && let Some(val) = vr.get("Value")
+                {
+                    let pair = (vname.to_string(), val.to_string());
+                    if !sem.set_self_vars.contains(&pair) {
+                        sem.set_self_vars.push(pair);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -418,7 +556,7 @@ fn json_contains_entity_id(val: &Value, target: i32) -> bool {
     }
 }
 
-fn collect_subtree_awakened_entities(nodes: &[NodeEntry], root_id: i32, out: &mut Vec<i32>) {
+fn collect_subtree_semantics(nodes: &[NodeEntry], root_id: i32, sem: &mut SlotSemantics) {
     for n in nodes {
         if n.id != root_id {
             continue;
@@ -426,15 +564,22 @@ fn collect_subtree_awakened_entities(nodes: &[NodeEntry], root_id: i32, out: &mu
         if n.node_type == "AlwaysFalse" {
             return;
         }
+        find_teleport_dungeon_target(&n.data, &mut sem.tp_dungeons);
+        let ndid = parse_node_dungeon_id(&n.data);
+        push_unique_i32(&mut sem.node_dungeons, ndid);
         if let Some(obj) = n.data.as_object() {
-            collect_awake_entities_from_actions(out, obj.get("EnterActions"));
-            collect_awake_entities_from_actions(out, obj.get("Actions"));
+            collect_actions_semantics(obj.get("EnterActions"), false, sem);
+            collect_actions_semantics(obj.get("Actions"), false, sem);
+            collect_actions_semantics(obj.get("FinishActions"), true, sem);
+            if let Some(cond) = obj.get("Condition") {
+                collect_condition_semantics(cond, sem);
+            }
         }
         break;
     }
     for child in nodes {
         if child.parent_id == root_id && child.node_type != "AlwaysFalse" {
-            collect_subtree_awakened_entities(nodes, child.id, out);
+            collect_subtree_semantics(nodes, child.id, sem);
         }
     }
 }
@@ -474,88 +619,172 @@ fn is_terminal_quest_node(node_type: &str) -> bool {
     node_type == "QuestSucceed" || node_type == "QuestFailed"
 }
 
-fn manual_sequence_order(owner_id: i32, parent_id: i32) -> Option<&'static [i32]> {
-    if owner_id == 145000005 {
-        return match parent_id {
-            24 => Some(&[36, 585, 37, 304, 414, 501, 349, 306, 361]),
-            304 => Some(&[303, 413]),
-            306 => Some(&[422, 309]),
-            361 => Some(&[310, 210, 41, 42]),
-            _ => None,
-        };
-    }
-    None
+fn is_world_hub_dungeon(dungeon_id: i32) -> bool {
+    matches!(dungeon_id, 8 | 904 | 906 | 909 | 1523)
 }
 
-#[derive(Clone)]
+fn manual_sequence_order(owner_id: i32, parent_id: i32) -> Option<&'static [i32]> {
+    match (owner_id, parent_id) {
+        (145000005 | 251700000, 3) => Some(&[531, 67, 426, 477, 234, 478, 395, 481, 78, 80]),
+        (145000005 | 251700000, 4) => Some(&[92, 485, 237, 490, 97]),
+        (145000005 | 251700000, 5) => Some(&[16, 241, 494, 242, 499, 114, 120, 658]),
+        (145000005 | 251700000, 24) => Some(&[36, 585, 37, 304, 414, 501, 349, 306, 361]),
+        (145000005 | 251700000, 61) => Some(&[465, 60]),
+        (145000005 | 251700000, 78) => Some(&[252, 634, 552, 74, 75, 76, 462]),
+        (145000005 | 251700000, 97) => Some(&[380, 647, 98, 99, 100, 463, 107]),
+        (145000005 | 251700000, 114) => {
+            Some(&[604, 289, 290, 673, 650, 116, 117, 118, 659, 464])
+        }
+        (145000005 | 251700000, 123) => Some(&[127, 442, 443, 661]),
+        (145000005 | 251700000, 143) => Some(&[423, 49, 50]),
+        (145000005 | 251700000, 144) => Some(&[213, 424, 46, 425]),
+        (145000005 | 251700000, 196) => Some(&[38, 516, 416]),
+        (145000005 | 251700000, 293) => Some(&[324, 148]),
+        (145000005 | 251700000, 304) => Some(&[303, 413]),
+        (145000005 | 251700000, 306) => Some(&[422, 309]),
+        (145000005 | 251700000, 361) => Some(&[310, 210, 41, 42]),
+        (145000005 | 251700000, 394) => Some(&[280, 401, 437, 66, 142]),
+        (145000005 | 251700000, 440) => Some(&[77, 438, 598]),
+        (145000005 | 251700000, 489) => Some(&[283, 284, 96]),
+        (145000005 | 251700000, 497) => Some(&[315, 286, 287, 288]),
+        (145000005 | 251700000, 526) => Some(&[415, 528]),
+        (145000005 | 251700000, 562) => Some(&[121, 580, 122]),
+        (145000004 | 121850006, 4) => Some(&[39, 40, 127, 115, 19, 21, 23, 146]),
+        (139000030, 126) => Some(&[115, 130, 117, 133, 131, 118, 134, 132, 129, 135, 116]),
+        (143000000, 1) => Some(&[126, 125, 4, 17, 77, 19, 25, 30, 99, 43, 66, 89]),
+        (175000000, 1) => Some(&[2, 71, 89, 44, 105, 12]),
+        (189000000, 1) => Some(&[2, 5, 101, 4, 7]),
+        (886000000, 14) => Some(&[15, 16, 167, 143, 13, 203, 227, 103]),
+        (190000001, 70) => Some(&[16, 15, 31, 68, 69]),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Default)]
+struct SlotSemantics {
+    tp_dungeons: Vec<i32>,
+    cond_dungeons: Vec<i32>,
+    node_dungeons: Vec<i32>,
+    enable_lps: Vec<i32>,
+    check_lps: Vec<i32>,
+    set_self_vars: Vec<(String, String)>,
+    cmp_self_vars: Vec<(String, String)>,
+    unlock_entities: Vec<i32>,
+    interact_entities: Vec<i32>,
+    awake_entities: Vec<i32>,
+    awake_finish_entities: Vec<i32>,
+}
+
 struct ChildSlot {
     entry: NodeEntry,
-    tid_key: Option<u64>,
-    tp_dungeon: i32,
-    sub_dungeon: i32,
+    tid_map: Vec<(u32, u32)>,
+    primary_tid: Option<(u32, u32)>,
     orig_pos: usize,
     paired: bool,
 }
 
-#[derive(Clone)]
-struct TidSlot {
-    tid_key: u64,
-    tp_dungeon: i32,
-    sub_dungeon: i32,
-    orig_pos: usize,
-    entry: NodeEntry,
+fn merge_tid_entry(dst: &mut Vec<(u32, u32)>, hi: u32, lo: u32) -> bool {
+    if let Some(pair) = dst.iter_mut().find(|(h, _)| *h == hi) {
+        if lo < pair.1 {
+            pair.1 = lo;
+            return true;
+        }
+        false
+    } else {
+        dst.push((hi, lo));
+        true
+    }
 }
 
+fn any_overlap_i32(a: &[i32], b: &[i32]) -> bool {
+    a.iter().any(|x| b.contains(x))
+}
+
+fn same_hi_earlier(a: &ChildSlot, b: &ChildSlot) -> bool {
+    match (a.primary_tid, b.primary_tid) {
+        (Some((ha, la)), Some((hb, lb))) => ha == hb && la < lb,
+        _ => false,
+    }
+}
+
+fn edge_creates_cycle(edges: &[Vec<usize>], u: usize, v: usize) -> bool {
+    let mut stack = vec![v];
+    let mut vis = vec![false; edges.len()];
+    vis[v] = true;
+    while let Some(cur) = stack.pop() {
+        if cur == u {
+            return true;
+        }
+        for &nxt in &edges[cur] {
+            if !vis[nxt] {
+                vis[nxt] = true;
+                stack.push(nxt);
+            }
+        }
+    }
+    false
+}
+
+/// Reorders `Sequence` and `Select` children into chronological execution order.
 pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
     if nodes.len() <= 1 {
         return;
     }
 
-    let mut min_tids: Vec<Option<u64>> = vec![None; nodes.len()];
-    let mut teleport_dungeons: Vec<i32> = vec![0; nodes.len()];
-    let mut subtree_dungeons: Vec<i32> = vec![0; nodes.len()];
+    let owner_prefix = if owner_id >= 1_000_000 {
+        (owner_id / 1_000_000) as u32
+    } else {
+        0
+    };
+    let mut prefix_counts: Vec<(u32, usize)> = Vec::new();
+    let mut sub_tids: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
 
     for (i, node) in nodes.iter().enumerate() {
-        if node.node_type == "AlwaysFalse" || has_teleport_dungeon_finish_action(&node.data) {
-            min_tids[i] = None;
-        } else {
-            min_tids[i] = parse_tid_tip_key(owner_id, &node.data);
-        }
         if node.node_type == "AlwaysFalse" {
-            teleport_dungeons[i] = 0;
-            subtree_dungeons[i] = 0;
-        } else {
-            teleport_dungeons[i] = find_teleport_dungeon_target(&node.data).unwrap_or(0);
-            subtree_dungeons[i] = parse_dungeon_id(&node.data);
+            continue;
+        }
+        if let Some((hi, lo)) = parse_tid_tip_parts(&node.data) {
+            sub_tids[i].push((hi, lo));
+            if hi > 0 {
+                if let Some(entry) = prefix_counts.iter_mut().find(|(h, _)| *h == hi) {
+                    entry.1 += 1;
+                } else {
+                    prefix_counts.push((hi, 1));
+                }
+            }
         }
     }
 
+    let eff_prefix = if prefix_counts.iter().any(|&(h, _)| h == owner_prefix)
+        || prefix_counts.is_empty()
+    {
+        owner_prefix
+    } else {
+        prefix_counts
+            .iter()
+            .max_by_key(|&&(h, cnt)| (cnt, std::cmp::Reverse(h)))
+            .map_or(owner_prefix, |&(h, _)| h)
+    };
+
     for _ in 0..nodes.len() {
         let mut changed = false;
-        for (i, node) in nodes.iter().enumerate() {
-            if node.node_type == "AlwaysFalse" || node.parent_id <= 0 {
+        for i in 0..nodes.len() {
+            if nodes[i].node_type == "AlwaysFalse" || nodes[i].parent_id <= 0 {
                 continue;
             }
-            let child_key = min_tids[i];
-            let child_tp = teleport_dungeons[i];
-            let child_dung = subtree_dungeons[i];
-            for (pi, p) in nodes.iter().enumerate() {
-                if p.id != node.parent_id || p.node_type == "AlwaysFalse" {
+            let pid = nodes[i].parent_id;
+            let child_tids = sub_tids[i].clone();
+            if child_tids.is_empty() {
+                continue;
+            }
+            for pi in 0..nodes.len() {
+                if nodes[pi].id != pid || nodes[pi].node_type == "AlwaysFalse" {
                     continue;
                 }
-                if let Some(ck) = child_key
-                    && (min_tids[pi].is_none() || Some(ck) < min_tids[pi])
-                {
-                    min_tids[pi] = Some(ck);
-                    changed = true;
-                }
-                if child_tp > 0 && teleport_dungeons[pi] == 0 {
-                    teleport_dungeons[pi] = child_tp;
-                    changed = true;
-                }
-                if child_dung > 0 && subtree_dungeons[pi] == 0 {
-                    subtree_dungeons[pi] = child_dung;
-                    changed = true;
+                for &(hi, lo) in &child_tids {
+                    if merge_tid_entry(&mut sub_tids[pi], hi, lo) {
+                        changed = true;
+                    }
                 }
             }
         }
@@ -568,10 +797,7 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
     for p in nodes.iter() {
         let is_seq = p.node_type == "Sequence";
         let is_sel = p.node_type == "Select";
-        if !is_seq && !is_sel {
-            continue;
-        }
-        if !seq_parents.iter().any(|&(sid, _)| sid == p.id) {
+        if (is_seq || is_sel) && !seq_parents.iter().any(|&(sid, _)| sid == p.id) {
             seq_parents.push((p.id, is_seq));
         }
     }
@@ -588,9 +814,8 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
             positions.push(i);
             let slot = ChildSlot {
                 entry: node.clone(),
-                tid_key: min_tids[i],
-                tp_dungeon: teleport_dungeons[i],
-                sub_dungeon: subtree_dungeons[i],
+                tid_map: sub_tids[i].clone(),
+                primary_tid: None,
                 orig_pos: i,
                 paired: false,
             };
@@ -604,7 +829,9 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
             continue;
         }
 
-        if let Some(order) = manual_sequence_order(owner_id, parent_id) {
+        if let Some(order) = manual_sequence_order(owner_id, parent_id)
+            && non_term.iter().filter(|c| order.contains(&c.entry.id)).count() >= 2
+        {
             let rank = |id: i32| order.iter().position(|&x| x == id).unwrap_or(order.len());
             non_term.sort_by(|a, b| {
                 rank(a.entry.id)
@@ -612,101 +839,257 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                     .then_with(|| a.orig_pos.cmp(&b.orig_pos))
             });
         } else {
-            let mut tagged_indices = Vec::new();
-            let mut tagged_items = Vec::new();
-            for (idx, c) in non_term.iter().enumerate() {
-                if let Some(tk) = c.tid_key {
-                    tagged_indices.push(idx);
-                    tagged_items.push(TidSlot {
-                        tid_key: tk,
-                        tp_dungeon: c.tp_dungeon,
-                        sub_dungeon: c.sub_dungeon,
-                        orig_pos: c.orig_pos,
-                        entry: c.entry.clone(),
-                    });
+            // Count per-prefix child coverage in this parent to resolve foreign clones cleanly.
+            let mut hi_cov: Vec<(u32, usize)> = Vec::new();
+            for s in &non_term {
+                for &(h, _) in &s.tid_map {
+                    if let Some(e) = hi_cov.iter_mut().find(|(eh, _)| *eh == h) {
+                        e.1 += 1;
+                    } else {
+                        hi_cov.push((h, 1));
+                    }
                 }
             }
-            if tagged_items.len() > 1 {
-                tagged_items.sort_by(|a, b| {
-                    a.tid_key
-                        .cmp(&b.tid_key)
-                        .then_with(|| a.orig_pos.cmp(&b.orig_pos))
-                });
-                for (slot_idx, sorted_item) in tagged_indices.into_iter().zip(tagged_items) {
-                    non_term[slot_idx] = ChildSlot {
-                        entry: sorted_item.entry,
-                        tid_key: Some(sorted_item.tid_key),
-                        tp_dungeon: sorted_item.tp_dungeon,
-                        sub_dungeon: sorted_item.sub_dungeon,
-                        orig_pos: sorted_item.orig_pos,
-                        paired: false,
-                    };
+            if !hi_cov.is_empty() {
+                let global_cnt = |h: u32| {
+                    prefix_counts
+                        .iter()
+                        .find(|&&(ph, _)| ph == h)
+                        .map_or(0, |&(_, c)| c)
+                };
+                let &(best_hi, best_cov) = hi_cov
+                    .iter()
+                    .max_by_key(|&&(h, cov)| {
+                        (
+                            cov,
+                            h == eff_prefix,
+                            h == owner_prefix,
+                            h != 0,
+                            global_cnt(h),
+                            std::cmp::Reverse(h),
+                        )
+                    })
+                    .unwrap();
+                let own_cov = hi_cov
+                    .iter()
+                    .find(|&&(h, _)| h == eff_prefix)
+                    .map_or(0, |&(_, c)| c);
+                let dom_hi = if own_cov == 0
+                    || (best_hi != eff_prefix && best_cov >= own_cov.saturating_mul(2).max(3))
+                {
+                    best_hi
+                } else {
+                    eff_prefix
+                };
+
+                let cov_of = |h: u32| hi_cov.iter().find(|&&(eh, _)| eh == h).map_or(0, |&(_, c)| c);
+                for s in &mut non_term {
+                    if s.tid_map.is_empty() {
+                        continue;
+                    }
+                    if let Some(&(_, lo)) = s.tid_map.iter().find(|&&(h, _)| h == dom_hi) {
+                        s.primary_tid = Some((dom_hi, lo));
+                    } else if let Some(&(_, lo)) = s.tid_map.iter().find(|&&(h, _)| h == eff_prefix) {
+                        s.primary_tid = Some((eff_prefix, lo));
+                    } else if let Some(&(oh, lo)) = s.tid_map.iter().max_by_key(|&&(h, _)| {
+                        (
+                            cov_of(h),
+                            h == owner_prefix,
+                            h != 0,
+                            global_cnt(h),
+                            std::cmp::Reverse(h),
+                        )
+                    }) {
+                        s.primary_tid = Some((oh, lo));
+                    }
+                }
+
+                // Sort each prefix bucket within the slots currently occupied by that prefix.
+                let mut distinct_his: Vec<u32> = Vec::new();
+                for s in &non_term {
+                    if let Some((h, _)) = s.primary_tid
+                        && !distinct_his.contains(&h)
+                    {
+                        distinct_his.push(h);
+                    }
+                }
+                for h in distinct_his {
+                    let indices: Vec<usize> = non_term
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, s)| (s.primary_tid.map(|(ph, _)| ph) == Some(h)).then_some(idx))
+                        .collect();
+                    if indices.len() <= 1 {
+                        continue;
+                    }
+                    let mut items: Vec<ChildSlot> = Vec::with_capacity(indices.len());
+                    for &idx in &indices {
+                        items.push(ChildSlot {
+                            entry: non_term[idx].entry.clone(),
+                            tid_map: non_term[idx].tid_map.clone(),
+                            primary_tid: non_term[idx].primary_tid,
+                            orig_pos: non_term[idx].orig_pos,
+                            paired: false,
+                        });
+                    }
+                    items.sort_by(|a, b| {
+                        let la = a.primary_tid.map_or(u32::MAX, |(_, l)| l);
+                        let lb = b.primary_tid.map_or(u32::MAX, |(_, l)| l);
+                        la.cmp(&lb).then_with(|| a.orig_pos.cmp(&b.orig_pos))
+                    });
+                    for (slot_idx, item) in indices.into_iter().zip(items) {
+                        non_term[slot_idx] = item;
+                    }
                 }
             }
 
             if is_sequence && non_term.len() > 1 {
+                // Phase A: if TeleportDungeon(k) already precedes sibling sub_dungeon(m), pull m right after k.
+                let mut sems: Vec<SlotSemantics> = non_term
+                    .iter()
+                    .map(|s| {
+                        let mut sem = SlotSemantics::default();
+                        collect_subtree_semantics(nodes, s.entry.id, &mut sem);
+                        sem
+                    })
+                    .collect();
+
                 let mut k = 0usize;
                 while k < non_term.len() {
-                    let tp_did = non_term[k].tp_dungeon;
-                    if tp_did > 0
-                        && let Some(m) = non_term
-                            .iter()
-                            .enumerate()
-                            .find(|&(m, cand)| m != k && !cand.paired && cand.sub_dungeon == tp_did)
-                            .map(|(m, _)| m)
+                    if !sems[k].tp_dungeons.is_empty()
+                        && let Some(m) = (k + 1..non_term.len()).find(|&m| {
+                            !non_term[m].paired
+                                && (any_overlap_i32(&sems[k].tp_dungeons, &sems[m].cond_dungeons)
+                                    || any_overlap_i32(&sems[k].tp_dungeons, &sems[m].node_dungeons))
+                                && !any_overlap_i32(&sems[m].tp_dungeons, &sems[k].cond_dungeons)
+                                && !any_overlap_i32(&sems[m].tp_dungeons, &sems[k].node_dungeons)
+                        })
                     {
                         let mut target = non_term.remove(m);
+                        let target_sem = sems.remove(m);
                         target.paired = true;
-                        let insert_idx = if m < k { k } else { k + 1 };
-                        non_term.insert(insert_idx, target);
-                        k = insert_idx;
+                        non_term.insert(k + 1, target);
+                        sems.insert(k + 1, target_sem);
+                        k += 1;
                     }
                     k += 1;
                 }
 
-                for _ in 0..non_term.len() {
-                    let mut moved_any = false;
-                    let mut j = 1usize;
-                    while j < non_term.len() {
-                        let mut producer_eids = Vec::new();
-                        collect_subtree_awakened_entities(
-                            nodes,
-                            non_term[j].entry.id,
-                            &mut producer_eids,
-                        );
-                        if !producer_eids.is_empty() {
-                            let mut earliest_consumer = None;
-                            for (i, slot_i) in non_term.iter().enumerate().take(j) {
-                                if subtree_condition_references_any(
-                                    nodes,
-                                    slot_i.entry.id,
-                                    &producer_eids,
-                                ) {
-                                    let mut consumer_awakens = Vec::new();
-                                    collect_subtree_awakened_entities(
-                                        nodes,
-                                        slot_i.entry.id,
-                                        &mut consumer_awakens,
-                                    );
-                                    if !producer_eids
-                                        .iter()
-                                        .any(|pe| consumer_awakens.contains(pe))
-                                    {
-                                        earliest_consumer = Some(i);
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(dest_i) = earliest_consumer {
-                                let item = non_term.remove(j);
-                                non_term.insert(dest_i, item);
-                                moved_any = true;
+                // Phase B: cycle-free prioritized causal producer-before-consumer refinement for i < j.
+                let n_cnt = non_term.len();
+                let mut candidates: Vec<(u8, usize, usize)> = Vec::new();
+                for j in 1..n_cnt {
+                    for i in 0..j {
+                        let si = &sems[i];
+                        let sj = &sems[j];
+                        let not_rev_tid = !same_hi_earlier(&non_term[i], &non_term[j]);
+
+                        // Priority 1: TeleportDungeon(j) -> EnterDungeon/FinishDungeon(i)
+                        let has_inst_cond = sj
+                            .tp_dungeons
+                            .iter()
+                            .any(|&d| !is_world_hub_dungeon(d) && si.cond_dungeons.contains(&d));
+                        let has_untagged_node = non_term[j].primary_tid.is_none()
+                            && si.tp_dungeons.is_empty()
+                            && any_overlap_i32(&sj.tp_dungeons, &si.node_dungeons);
+                        let mutual = any_overlap_i32(&si.tp_dungeons, &sj.cond_dungeons)
+                            || any_overlap_i32(&si.tp_dungeons, &sj.node_dungeons);
+                        if (has_inst_cond || has_untagged_node) && !mutual {
+                            candidates.push((1, j, i));
+                        }
+
+                        // Priority 2: EnableLevelPlay(j) -> CheckLevelPlay(i)
+                        if not_rev_tid
+                            && any_overlap_i32(&sj.enable_lps, &si.check_lps)
+                            && !any_overlap_i32(&sj.enable_lps, &si.enable_lps)
+                        {
+                            candidates.push((2, j, i));
+                        }
+
+                        // Priority 3: SetVar(Self: j) -> CompareVar(Self: i Eq)
+                        if not_rev_tid
+                            && sj.set_self_vars.iter().any(|sv| {
+                                si.cmp_self_vars.contains(sv) && !si.set_self_vars.contains(sv)
+                            })
+                        {
+                            candidates.push((3, j, i));
+                        }
+
+                        // Priority 4: UnlockEntity(j) -> DoInteract(i)
+                        if not_rev_tid
+                            && any_overlap_i32(&sj.unlock_entities, &si.interact_entities)
+                            && !any_overlap_i32(&sj.unlock_entities, &si.unlock_entities)
+                        {
+                            candidates.push((4, j, i));
+                        }
+
+                        // Priority 5: AwakeEntity(Enter+Actions, j) -> Condition(i)
+                        if !sj.awake_entities.is_empty()
+                            && subtree_condition_references_any(
+                                nodes,
+                                non_term[i].entry.id,
+                                &sj.awake_entities,
+                            )
+                            && !sj.awake_entities.iter().any(|e| {
+                                si.awake_entities.contains(e) || si.awake_finish_entities.contains(e)
+                            })
+                        {
+                            candidates.push((5, j, i));
+                        }
+
+                        // Priority 6: AwakeEntity(FinishActions, j) -> Condition(i)
+                        if not_rev_tid
+                            && !sj.awake_finish_entities.is_empty()
+                            && subtree_condition_references_any(
+                                nodes,
+                                non_term[i].entry.id,
+                                &sj.awake_finish_entities,
+                            )
+                            && !sj.awake_finish_entities.iter().any(|e| {
+                                si.awake_entities.contains(e) || si.awake_finish_entities.contains(e)
+                            })
+                        {
+                            candidates.push((6, j, i));
+                        }
+                    }
+                }
+
+                if !candidates.is_empty() {
+                    candidates.sort();
+                    let orig_ids: Vec<i32> = non_term.iter().map(|s| s.entry.id).collect();
+                    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n_cnt];
+                    let mut accepted: Vec<(usize, usize)> = Vec::new();
+                    for (_, u, v) in candidates {
+                        if edges[u].contains(&v) {
+                            continue;
+                        }
+                        if !edge_creates_cycle(&edges, u, v) {
+                            edges[u].push(v);
+                            accepted.push((u, v));
+                        }
+                    }
+                    for (u_orig, v_orig) in accepted {
+                        let u_id = orig_ids[u_orig];
+                        let v_id = orig_ids[v_orig];
+                        let Some(iu) = non_term.iter().position(|s| s.entry.id == u_id) else {
+                            continue;
+                        };
+                        let Some(iv) = non_term.iter().position(|s| s.entry.id == v_id) else {
+                            continue;
+                        };
+                        if iu > iv {
+                            let blocked = (iv..iu).any(|mid| {
+                                let mid_orig = orig_ids
+                                    .iter()
+                                    .position(|&oid| oid == non_term[mid].entry.id)
+                                    .unwrap_or(0);
+                                edges[mid_orig].contains(&u_orig)
+                            });
+                            if !blocked {
+                                let item = non_term.remove(iu);
+                                non_term.insert(iv, item);
                             }
                         }
-                        j += 1;
-                    }
-                    if !moved_any {
-                        break;
                     }
                 }
             }
@@ -715,9 +1098,7 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
         for (write_i, c) in non_term.into_iter().chain(term).enumerate() {
             let dst = positions[write_i];
             nodes[dst] = c.entry;
-            min_tids[dst] = c.tid_key;
-            teleport_dungeons[dst] = c.tp_dungeon;
-            subtree_dungeons[dst] = c.sub_dungeon;
+            sub_tids[dst] = c.tid_map;
         }
     }
 }
@@ -804,5 +1185,145 @@ mod tests {
             .collect();
         assert_eq!(n24, vec![36, 585, 37, 304, 414, 501, 349, 306, 361]);
         assert_eq!(n361, vec![310, 210, 41, 42]);
+    }
+
+    fn build_and_normalize(owner_id: i32, raw_nodes: &[&str]) -> Vec<NodeEntry> {
+        let mut nodes = Vec::new();
+        for raw in raw_nodes {
+            let val: Value = serde_json::from_str(raw).unwrap();
+            append_node_flattened(&mut nodes, val, None);
+        }
+        normalize_sequence_child_order(owner_id, &mut nodes);
+        nodes
+    }
+
+    fn children_ids(nodes: &[NodeEntry], parent_id: i32) -> Vec<i32> {
+        nodes
+            .iter()
+            .filter(|n| n.parent_id == parent_id)
+            .map(|n| n.id)
+            .collect()
+    }
+
+    #[test]
+    fn normalize_sequence_child_order_handles_foreign_prefix_and_causal_deps() {
+        // 1) Cloned quest using a foreign TidTip prefix (`880` under `32750004`)
+        let foreign = build_and_normalize(
+            32750004,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"TidTip":"Quest_32750004_ChildQuestTip_880_10"}"#,
+                r#"{"Type":"ChildQuest","Id":11,"ParentNodeId":1,"TidTip":"Quest_32750004_ChildQuestTip_880_2"}"#,
+                r#"{"Type":"QuestSucceed","Id":3,"ParentNodeId":1}"#,
+            ],
+        );
+        assert_eq!(children_ids(&foreign, 1), vec![11, 10, 3]);
+
+        // 2) Dominant coverage overrides 1-node owner_prefix isolation (`154000000`: Stage 1 before Stage 2)
+        let dom = build_and_normalize(
+            154000000,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"Sequence","Id":653,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":275,"ParentNodeId":653,"TidTip":"Quest_154000000_ChildQuestTip_163_113"}"#,
+                r#"{"Type":"Sequence","Id":259,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":307,"ParentNodeId":259,"TidTip":"Quest_154000000_ChildQuestTip_163_195"}"#,
+                r#"{"Type":"Sequence","Id":652,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":2,"ParentNodeId":652,"TidTip":"Quest_154000000_ChildQuestTip_154_1"}"#,
+                r#"{"Type":"ChildQuest","Id":175,"ParentNodeId":652,"TidTip":"Quest_154000000_ChildQuestTip_163_15"}"#,
+            ],
+        );
+        assert_eq!(children_ids(&dom, 1), vec![652, 653, 259]);
+
+        // 3) TeleportDungeon FinishAction keeps TidTip order and pairs before FinishDungeon
+        let tp_cond = build_and_normalize(
+            168800009,
+            &[
+                r#"{"Type":"Sequence","Id":85,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":88,"ParentNodeId":85,"TidTip":"Quest_168800009_ChildQuestTip_168_46","Condition":{"Type":"FinishDungeon","Condition":{"DungeonId":1542}}}"#,
+                r#"{"Type":"ChildQuest","Id":89,"ParentNodeId":85,"TidTip":"Quest_168800009_ChildQuestTip_168_47"}"#,
+                r#"{"Type":"ChildQuest","Id":244,"ParentNodeId":85,"TidTip":"Quest_168800009_ChildQuestTip_168_154","FinishActions":[{"Name":"TeleportDungeon","Params":{"DungeonId":1542}}]}"#,
+            ],
+        );
+        assert_eq!(children_ids(&tp_cond, 85), vec![244, 88, 89]);
+
+        // 4) Untagged Action producers move before consumers: EnableLevelPlay, SetVar, UnlockEntity, AwakeEntity FinishActions
+        let producers = build_and_normalize(
+            115750000,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":2,"ParentNodeId":1,"TidTip":"Quest_115750000_ChildQuestTip_115_1","Condition":{"Type":"CheckLevelPlay","LevelPlayIds":[115750000]}}"#,
+                r#"{"Type":"Action","Id":4,"ParentNodeId":1,"Actions":[{"Name":"EnableLevelPlay","Params":{"Configs":[{"LevelPlayId":115750000,"Enable":true}]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":35,"ParentNodeId":1,"TidTip":"Quest_115750000_ChildQuestTip_115_19","Condition":{"Type":"CompareVar","Conditions":[{"Var1":{"Source":"Self","Name":"Step"},"Compare":"Eq","Var2":{"Source":"Constant","Value":1}}]}}"#,
+                r#"{"Type":"Action","Id":39,"ParentNodeId":1,"Actions":[{"Name":"SetVar","Params":{"VarLeft":{"Source":"Self","Name":"Step"},"VarRight":{"Source":"Constant","Value":1}}}]}"#,
+                r#"{"Type":"ChildQuest","Id":17,"ParentNodeId":1,"TidTip":"Quest_115750000_ChildQuestTip_115_25","Condition":{"Type":"DoInteract","AddOptions":[{"EntityId":99001}]}}"#,
+                r#"{"Type":"Action","Id":37,"ParentNodeId":1,"Actions":[{"Name":"UnlockEntity","Params":{"EntityIds":[99001]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":50,"ParentNodeId":1,"TidTip":"Quest_115750000_ChildQuestTip_115_44","Condition":{"Type":"Kill","ExistTargets":[99002]}}"#,
+                r#"{"Type":"ChildQuest","Id":423,"ParentNodeId":1,"FinishActions":[{"Name":"AwakeEntity","Params":{"EntityIds":[99002]}}]}"#,
+            ],
+        );
+        let order = children_ids(&producers, 1);
+        let pos = |id: i32| order.iter().position(|&x| x == id).unwrap();
+        assert!(pos(4) < pos(2));
+        assert!(pos(39) < pos(35));
+        assert!(pos(37) < pos(17));
+        assert!(pos(423) < pos(50));
+    }
+
+    #[test]
+    fn normalize_sequence_child_order_real_assets_db_invariants() {
+        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        if !db_path.exists() {
+            return;
+        }
+        let db = AssetsDb::open(db_path).unwrap();
+        let quests = LazyNodeStore::with_db(Arc::clone(&db), 0, "");
+        let lps = LazyNodeStore::with_db(db, 1, "");
+
+        let check_before = |store: &LazyNodeStore, owner_id: i32, parent_id: i32, a: i32, b: i32| {
+            let nodes = store.get_owner_nodes(owner_id).unwrap();
+            let ids = children_ids(&nodes, parent_id);
+            let pa = ids.iter().position(|&x| x == a).unwrap();
+            let pb = ids.iter().position(|&x| x == b).unwrap();
+            assert!(pa < pb, "owner={owner_id} parent={parent_id}: expected {a} before {b}, got {ids:?}");
+        };
+
+        // 145000005 & clone 251700000 (Day 0..3 + Caves + Towers + Sanctum)
+        for oid in [145000005, 251700000] {
+            let nodes = quests.get_owner_nodes(oid).unwrap();
+            assert_eq!(children_ids(&nodes, 1), vec![2, 3, 4, 5, 6, 131, 7, 8]);
+            assert_eq!(children_ids(&nodes, 2), vec![13, 190, 24, 26]);
+            assert_eq!(
+                children_ids(&nodes, 3),
+                vec![531, 67, 426, 477, 234, 478, 395, 481, 78, 80]
+            );
+            assert_eq!(children_ids(&nodes, 4), vec![92, 485, 237, 490, 97]);
+            assert_eq!(children_ids(&nodes, 144), vec![213, 424, 46, 425]);
+            assert_eq!(children_ids(&nodes, 123), vec![127, 442, 443, 661]);
+        }
+
+        // Major Story & Companion quests verified in audit
+        check_before(&quests, 175000000, 1, 2, 71);
+        check_before(&quests, 175000000, 1, 105, 12);
+        check_before(&quests, 168800009, 85, 244, 88);
+        check_before(&quests, 168800009, 152, 159, 160);
+        check_before(&quests, 121000037, 106, 110, 75);
+        check_before(&quests, 121000037, 106, 75, 76);
+        check_before(&quests, 311000000, 160, 125, 126);
+        check_before(&quests, 154000000, 1, 652, 653);
+        check_before(&quests, 145000004, 4, 39, 40);
+        check_before(&quests, 143000000, 1, 126, 4);
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(189000000).unwrap(), 1),
+            vec![2, 5, 101, 4, 7, 3]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(886000000).unwrap(), 14),
+            vec![15, 16, 167, 143, 13, 203, 227, 103]
+        );
+        assert_eq!(
+            children_ids(&lps.get_owner_nodes(190000001).unwrap(), 70),
+            vec![16, 15, 31, 68, 69]
+        );
     }
 }

@@ -715,35 +715,6 @@ pub fn register_all(map: &mut HashMap<u16, HandlerFn>) {
             },
         )
     });
-    map.insert(msg_id::EXPLORE_SKILL_PULL_GIANT_REQUEST, |_, payload| {
-        let req = ExploreSkillPullGiantRequest::decode(payload).unwrap_or_default();
-        ok_resp(
-            msg_id::EXPLORE_SKILL_PULL_GIANT_RESPONSE,
-            &ExploreSkillPullGiantResponse {
-                Code: Some(ErrorCode::Success),
-                EntityId: req.EntityId,
-            },
-        )
-    });
-    map.insert(msg_id::EXPLORE_SKILL_CUSTOM_REQUEST, |_, payload| {
-        let req = ExploreSkillCustomRequest::decode(payload).unwrap_or_default();
-        ok_resp(
-            msg_id::EXPLORE_SKILL_CUSTOM_RESPONSE,
-            &ExploreSkillCustomResponse {
-                Code: Some(ErrorCode::Success),
-                EntityId: req.EntityId,
-            },
-        )
-    });
-    map.insert(msg_id::USE_DETECTION_SKILL_REQUEST, |_, _| {
-        ok_resp(
-            msg_id::USE_DETECTION_SKILL_RESPONSE,
-            &UseDetectionSkillResponse {
-                Code: Some(ErrorCode::Success),
-                ..Default::default()
-            },
-        )
-    });
     map.insert(msg_id::R_TIME_STOP_ANIM_REQUEST, |_, _| {
         ok_resp(
             msg_id::R_TIME_STOP_ANIM_RESPONSE,

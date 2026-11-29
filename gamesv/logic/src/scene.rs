@@ -327,6 +327,7 @@ pub struct Scene {
     pub last_server_rollback_ms: i64,
     pub summoned_entities: HashMap<String, Vec<i64>>,
     pub prefab_entities: HashMap<String, Vec<i64>>,
+    pub teleport_fall_immune_until_ms: i64,
 }
 
 impl Scene {
@@ -437,6 +438,7 @@ impl Scene {
             last_server_rollback_ms: 0,
             summoned_entities: HashMap::new(),
             prefab_entities: HashMap::new(),
+            teleport_fall_immune_until_ms: 0,
         }
     }
 
@@ -1422,6 +1424,17 @@ impl Scene {
         let id = self.next_action_inc_id;
         self.next_action_inc_id = if id == i32::MAX { 1 } else { id + 1 };
         id
+    }
+
+    pub fn arm_teleport_fall_immunity(&mut self, now_ms: i64, duration_ms: i64) {
+        let until = now_ms.saturating_add(duration_ms.max(0));
+        if until > self.teleport_fall_immune_until_ms {
+            self.teleport_fall_immune_until_ms = until;
+        }
+    }
+
+    pub fn is_teleport_fall_immune(&self, now_ms: i64) -> bool {
+        now_ms <= self.teleport_fall_immune_until_ms
     }
 
     pub fn set_entity_visibility(

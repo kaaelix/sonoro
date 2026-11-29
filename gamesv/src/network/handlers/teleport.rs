@@ -151,6 +151,9 @@ pub fn handle_teleport_finish_request(
     state: &mut State,
     _req: TeleportFinishRequest,
 ) -> Result<TeleportFinishResponse, String> {
+    if let Some(scene) = state.scene.as_mut() {
+        scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
+    }
     super::flow::clear_client_black_screen_if_idle(state);
     Ok(TeleportFinishResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -241,6 +244,7 @@ pub fn handle_teleport_transfer_request(
     );
     if cur_inst_id == target_inst_id {
         if let Some(scene) = state.scene.as_mut() {
+            scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
             if spawn.has_gravity_config {
                 scene.set_current_role_gravity(spawn.gravity);
             }
@@ -450,6 +454,7 @@ pub fn handle_teleport_to_target_request(
 
     if cur_inst_id == target_inst_id {
         if let Some(scene) = state.scene.as_mut() {
+            scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
             scene.force_battle_state(false);
             let mut battle_data = Vec::new();
             if scene.append_battle_state_notify(&mut battle_data) {

@@ -21,7 +21,7 @@ use sonoro_proto::enums::{
 use sonoro_proto::pb::{
     AfterJoinSceneNotify, CombatReceivePackNotify, ElevatorMoveNotify, EntityRemoveInfo,
     EntityRemoveNotify, ExploreSkillRoulette, ExploreSkillRouletteUpdateNotify,
-    ExploreToolAllNotify,
+    ExploreToolAllNotify, ExploreToolAuthorizationNotify,
     FightFormationNotifyInfo, FightRoleInfo, FightRoleInfos, FlowStartNotify, FormationAttr,
     FormationAttrNotify, FormationRoleInfo, GravityFlipUpdateTypeNotify, InfrOneRoad, InfrRoadPb,
     InfrRoadUpdateNotify, JoinSceneNotify, MovePackageNotify, MoveReplaySample,
@@ -522,8 +522,9 @@ fn apply_stored_world_entity_overrides(
         "stay_time",
         "max_speed",
         "acceleration",
+        "is_exact",
     ];
-    let mut target_values = [None; 7];
+    let mut target_values = [None; 8];
     for (i, field) in target_fields.iter().enumerate() {
         target_values[i] = stored_progress_float(
             info,
@@ -574,7 +575,8 @@ fn apply_stored_world_entity_overrides(
             Some(MoveToPointComponent {
                 target_pos: [tx, ty, tz],
                 move_type: 0,
-                is_exact: false,
+                is_exact: target_values[7]
+                    .map_or(target_values[3].unwrap_or(0.0) > 0.0, |v| v != 0.0),
                 move_time: target_values[3].unwrap_or(0.0),
                 stay_time: target_values[4].unwrap_or(0.0),
                 max_speed: target_values[5].unwrap_or(0.0),
@@ -1014,6 +1016,24 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
     buff_timers: &mut BuffTimerScheduler,
 ) -> io::Result<()> {
     explore_skill_notify(scene, sink);
+    let mut auth_items: Vec<i32> = assets
+        .tables
+        .explore_tools
+        .items
+        .iter()
+        .flat_map(|t| t.Authorization.values().copied())
+        .filter(|&id| id > 0)
+        .collect();
+    auth_items.sort_unstable();
+    auth_items.dedup();
+    if !auth_items.is_empty() {
+        sink.push(
+            ExploreToolAuthorizationNotify::MSG_ID,
+            &ExploreToolAuthorizationNotify {
+                AuthorizationItems: auth_items,
+            },
+        );
+    }
 
     let env_info = &quest_comp.info.env;
     let mut scene_info = SceneInformation {

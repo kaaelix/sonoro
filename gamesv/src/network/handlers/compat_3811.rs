@@ -378,6 +378,16 @@ pub fn handle_landing_damage_request(
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
 
+    if state
+        .scene
+        .as_ref()
+        .is_some_and(|s| s.is_teleport_fall_immune(sonoro_gamesv_logic::scene::now_millis()))
+    {
+        return Ok(LandingDamageResponse {
+            ErrorCode: Some(ErrorCode::Success),
+        });
+    }
+
     let speed = req.SpeedZ.abs();
     if (speed > 1200.0 || req.TimeExceeding > 0)
         && let Some(scene) = state.scene.as_mut()

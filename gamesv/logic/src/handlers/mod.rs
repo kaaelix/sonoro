@@ -480,6 +480,8 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                     rt.role_comp,
                     rt.activity_notify,
                 )?;
+                let mut qctx = rt.as_quest_ctx();
+                crate::helpers::quest_engine::triggers::evaluate_preload_range_triggers(&mut qctx, loc)?;
             }
         }
     }

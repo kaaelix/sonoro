@@ -3025,9 +3025,13 @@ pub fn deactivate_subtree<S: PushSink + ?Sized>(
 }
 
 pub fn finalize_progression<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io::Result<()> {
-    if FINALIZING_DEPTH.with(|d| d.get()) == 0 {
+    let is_top_level = FINALIZING_DEPTH.with(|d| d.get()) == 0;
+    if is_top_level {
         let _guard = FinalizingGuard::enter();
         let _ = step_pending_control_nodes(ctx);
+    }
+    if is_top_level {
+        let _ = super::triggers::reevaluate_in_range_triggers(ctx);
     }
     ensure_tracked_focus_valid(ctx);
     let tracked = ctx.quest_comp.info.tracked_quest_id;

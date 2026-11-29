@@ -65,7 +65,7 @@ pub struct AiAlertNotifyComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct AiGearStrategyComponent {
     #[serde(default)]
-    pub StrategyType: Option<crate::tables::EmptyObj>,
+    pub StrategyType: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -108,7 +108,7 @@ pub struct AnimalComponent {
     #[serde(default)]
     pub PlayDeathAnimOnDestroy: Option<bool>,
     #[serde(default)]
-    pub SpecialAnimalConfig: Option<crate::tables::EmptyObj>,
+    pub SpecialAnimalConfig: Option<serde_json::Value>,
     #[serde(default)]
     pub UseRangeComponentAsMoveRange: Option<bool>,
 }
@@ -117,9 +117,9 @@ pub struct AnimalComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct AttachTargetComponent {
     #[serde(default)]
-    pub AttachTarget: Option<crate::tables::EmptyObj>,
+    pub AttachTarget: Option<serde_json::Value>,
     #[serde(default)]
-    pub AttachTiming: Option<crate::tables::EmptyObj>,
+    pub AttachTiming: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
@@ -203,7 +203,7 @@ pub struct BubbleComponent {
     #[serde(default)]
     pub TimberId: Option<i64>,
     #[serde(default)]
-    pub TriggerCylinderConfig: Option<crate::tables::EmptyObj>,
+    pub TriggerCylinderConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -221,7 +221,7 @@ pub struct BuffConsumerComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct BuffProducerComponent {
     #[serde(default)]
-    pub AddBuffMode: Option<crate::tables::EmptyObj>,
+    pub AddBuffMode: Option<serde_json::Value>,
     #[serde(default)]
     pub BuffId: Option<i64>,
     #[serde(default)]
@@ -232,7 +232,7 @@ pub struct BuffProducerComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct CharacterConnectorComponent {
     #[serde(default)]
-    pub LogicType: Option<crate::tables::EmptyObj>,
+    pub LogicType: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -280,7 +280,7 @@ pub struct ConnectorComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub LogicType: Option<crate::tables::EmptyObj>,
+    pub LogicType: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -292,7 +292,7 @@ pub struct ConveyorBeltComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct CurveControlComponent {
     #[serde(default)]
-    pub CurveControlConfig: Option<crate::tables::EmptyObj>,
+    pub CurveControlConfig: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
 }
@@ -356,7 +356,7 @@ pub struct DynamicEntityRewardComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub RewardType: Option<crate::tables::EmptyObj>,
+    pub RewardType: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -365,7 +365,7 @@ pub struct DynamicPortalCreatorComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub Model: Option<crate::tables::EmptyObj>,
+    pub Model: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -395,7 +395,7 @@ pub struct EditCustomAoiComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct EffectAreaComponent {
     #[serde(default)]
-    pub Config: Option<crate::tables::EmptyObj>,
+    pub Config: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
 }
@@ -419,16 +419,16 @@ pub struct ElementalEffectComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub MatchConfig: Option<crate::tables::EmptyObj>,
+    pub MatchConfig: Option<serde_json::Value>,
     #[serde(default)]
-    pub Range: Option<crate::tables::EmptyObj>,
+    pub Range: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct ElementalHolderComponent {
     #[serde(default)]
-    pub AbilityConfig: Option<crate::tables::EmptyObj>,
+    pub AbilityConfig: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
 }
@@ -441,11 +441,11 @@ pub struct ElementalWellComponent {
     #[serde(default)]
     pub PrefabBindPointKey: Option<String>,
     #[serde(default)]
-    pub StreamWaitConfig: Option<crate::tables::EmptyObj>,
+    pub StreamWaitConfig: Option<serde_json::Value>,
     #[serde(default)]
     pub StreamingFinishedToState: Option<String>,
     #[serde(default)]
-    pub StreamingRenderConfig: Option<crate::tables::EmptyObj>,
+    pub StreamingRenderConfig: Option<serde_json::Value>,
     #[serde(default)]
     pub WellType: Option<String>,
 }
@@ -483,9 +483,9 @@ pub struct EntityBundleComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct EntityCustomAudioComponent {
     #[serde(default)]
-    pub AkEventType: Option<crate::tables::EmptyObj>,
+    pub AkEventType: Option<serde_json::Value>,
     #[serde(default)]
-    pub AudioControlType: Option<crate::tables::EmptyObj>,
+    pub AudioControlType: Option<serde_json::Value>,
     #[serde(default)]
     pub AudioRangeType: Option<String>,
     #[serde(default)]
@@ -518,14 +518,14 @@ pub struct EntityPackageComponent {
     #[serde(default)]
     pub BindTemplate: Option<bool>,
     #[serde(default)]
-    pub PackageData: Option<crate::tables::EmptyObj>,
+    pub PackageData: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct EntityStateAudioComponent {
     #[serde(default)]
-    pub AkEventType: Option<crate::tables::EmptyObj>,
+    pub AkEventType: Option<serde_json::Value>,
     #[serde(default)]
     pub AudioRangeType: Option<String>,
     #[serde(default)]
@@ -564,19 +564,19 @@ pub struct ExhibitComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct ExploreSkillInteractComponent {
     #[serde(default)]
-    pub Condition: Option<crate::tables::EmptyObj>,
+    pub Condition: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
     pub ExploreSkillUiResource: Option<String>,
     #[serde(default)]
-    pub IgnoresCollisionCfg: Option<crate::tables::EmptyObj>,
+    pub IgnoresCollisionCfg: Option<serde_json::Value>,
     #[serde(default)]
-    pub Option: Option<crate::tables::EmptyObj>,
+    pub Option: Option<serde_json::Value>,
     #[serde(default)]
     pub PlayerStateRestritionId: Option<i64>,
     #[serde(default)]
-    pub SearchTargetCfg: Option<crate::tables::EmptyObj>,
+    pub SearchTargetCfg: Option<serde_json::Value>,
     #[serde(default)]
     pub SelfInteractBlockDetectionKeys: Option<Vec<String>>,
 }
@@ -601,15 +601,15 @@ pub struct FanComponent {
     #[serde(default)]
     pub CirclePerRound: Option<i64>,
     #[serde(default)]
-    pub Condition: Option<crate::tables::EmptyObj>,
+    pub Condition: Option<serde_json::Value>,
     #[serde(default)]
-    pub EffectConfig: Option<crate::tables::EmptyObj>,
+    pub EffectConfig: Option<serde_json::Value>,
     #[serde(default)]
     pub GearType: Option<String>,
     #[serde(default)]
     pub InitCircle: Option<i64>,
     #[serde(default)]
-    pub InteractType: Option<crate::tables::EmptyObj>,
+    pub InteractType: Option<serde_json::Value>,
     #[serde(default)]
     pub OffsetActor: Option<String>,
     #[serde(default)]
@@ -622,9 +622,9 @@ pub struct FightInteractComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub LockControl: Option<crate::tables::EmptyObj>,
+    pub LockControl: Option<serde_json::Value>,
     #[serde(default)]
-    pub LockOffset: Option<crate::tables::EmptyObj>,
+    pub LockOffset: Option<serde_json::Value>,
     #[serde(default)]
     pub LockRange: Option<i64>,
 }
@@ -637,18 +637,18 @@ pub struct FlowerPollutionComponent {
     #[serde(default)]
     pub ObstacleEntityIds: Option<Vec<i64>>,
     #[serde(default)]
-    pub PointLightConfig: Option<crate::tables::EmptyObj>,
+    pub PointLightConfig: Option<serde_json::Value>,
     #[serde(default)]
     pub PollutionSourceEntityIds: Option<Vec<i64>>,
     #[serde(default)]
-    pub SplineConfigs: Option<crate::tables::EmptyObj>,
+    pub SplineConfigs: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct FollowDecorationComponent {
     #[serde(default)]
-    pub DecorationConfig: Option<crate::tables::EmptyObj>,
+    pub DecorationConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -675,14 +675,14 @@ pub struct FollowTrackComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct FurnitureSlotComponent {
     #[serde(default)]
-    pub FurnitureCamera: Option<crate::tables::EmptyObj>,
+    pub FurnitureCamera: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct GameplayDataPersistenceComponent {
     #[serde(default)]
-    pub DataPersistenceGameplay: Option<crate::tables::EmptyObj>,
+    pub DataPersistenceGameplay: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -706,7 +706,7 @@ pub struct GodKingFrequencyControllerComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct Graph3dComponent {
     #[serde(default)]
-    pub GraphConfig: Option<crate::tables::EmptyObj>,
+    pub GraphConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -715,7 +715,7 @@ pub struct Graph3dEffectComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub EffectType: Option<crate::tables::EmptyObj>,
+    pub EffectType: Option<serde_json::Value>,
     #[serde(default)]
     pub Graph3dEntityId: Option<i64>,
 }
@@ -724,7 +724,7 @@ pub struct Graph3dEffectComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct GridObjectComponent {
     #[serde(default)]
-    pub CellSize: Option<crate::tables::EmptyObj>,
+    pub CellSize: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -733,7 +733,7 @@ pub struct GroupAiComponent {
     #[serde(default)]
     pub Entities: Option<Vec<i64>>,
     #[serde(default)]
-    pub Option: Option<crate::tables::EmptyObj>,
+    pub Option: Option<serde_json::Value>,
     #[serde(default)]
     pub SyncTags: Option<Vec<String>>,
 }
@@ -742,9 +742,9 @@ pub struct GroupAiComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct GuideLineCreatorComponent {
     #[serde(default)]
-    pub ColorChangeOption: Option<crate::tables::EmptyObj>,
+    pub ColorChangeOption: Option<serde_json::Value>,
     #[serde(default)]
-    pub ScanOption: Option<crate::tables::EmptyObj>,
+    pub ScanOption: Option<serde_json::Value>,
     #[serde(default)]
     pub SplineEntityId: Option<i64>,
 }
@@ -766,26 +766,26 @@ pub struct HitComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub HitBullet: Option<crate::tables::EmptyObj>,
+    pub HitBullet: Option<serde_json::Value>,
     #[serde(default)]
-    pub VictimHitTimeScaleRatio: Option<crate::tables::EmptyObj>,
+    pub VictimHitTimeScaleRatio: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct HookLockPoint {
     #[serde(default)]
-    pub CameraGaze: Option<crate::tables::EmptyObj>,
+    pub CameraGaze: Option<serde_json::Value>,
     #[serde(default)]
     pub DisableAtCreateStage: Option<bool>,
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub GazeNextPointAfterInteract: Option<crate::tables::EmptyObj>,
+    pub GazeNextPointAfterInteract: Option<serde_json::Value>,
     #[serde(default)]
     pub GravityConfig: Option<crate::tables::entity_components::base_info::GravityConfigData>,
     #[serde(default)]
-    pub HookEnableCondition: Option<crate::tables::EmptyObj>,
+    pub HookEnableCondition: Option<serde_json::Value>,
     #[serde(default)]
     pub HookInteractConfig: Option<HookInteractConfig>,
     #[serde(default)]
@@ -801,7 +801,7 @@ pub struct HookLockPoint {
     #[serde(default)]
     pub IsHideSelf: Option<bool>,
     #[serde(default)]
-    pub MotorHookConfig: Option<crate::tables::EmptyObj>,
+    pub MotorHookConfig: Option<serde_json::Value>,
     #[serde(default)]
     pub NonInteractiveInnerRadius: Option<i64>,
     #[serde(default)]
@@ -809,9 +809,9 @@ pub struct HookLockPoint {
     #[serde(default)]
     pub PlayerStateRestritionId: Option<i64>,
     #[serde(default)]
-    pub Range: Option<crate::tables::EmptyObj>,
+    pub Range: Option<serde_json::Value>,
     #[serde(default)]
-    pub ScreenDetectType: Option<crate::tables::EmptyObj>,
+    pub ScreenDetectType: Option<serde_json::Value>,
     #[serde(default)]
     pub UseRangeComponent: Option<bool>,
 }
@@ -822,7 +822,7 @@ pub struct IndependentSystemRewardComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub RewardType: Option<crate::tables::EmptyObj>,
+    pub RewardType: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -849,7 +849,7 @@ pub struct InteractAudioComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub InteractEventConfig: Option<crate::tables::EmptyObj>,
+    pub InteractEventConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -915,7 +915,7 @@ pub struct LevelPrefabPerformComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub PrefabParams: Option<crate::tables::EmptyObj>,
+    pub PrefabParams: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -924,7 +924,7 @@ pub struct LevelQteComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub QteConfig: Option<crate::tables::EmptyObj>,
+    pub QteConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -971,7 +971,7 @@ pub struct LocationSafetyComponent {
     #[serde(default)]
     pub DetectionFrequency: Option<String>,
     #[serde(default)]
-    pub SafeLocation: Option<crate::tables::EmptyObj>,
+    pub SafeLocation: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1032,20 +1032,20 @@ pub struct NearbyTrackingComponent {
     #[serde(default)]
     pub IsEnbaleWhileHoming: Option<bool>,
     #[serde(default)]
-    pub TrackingType: Option<crate::tables::EmptyObj>,
+    pub TrackingType: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct NpcPerformComponent {
     #[serde(default)]
-    pub DeathInteract: Option<crate::tables::EmptyObj>,
+    pub DeathInteract: Option<serde_json::Value>,
     #[serde(default)]
     pub DefaultAbpState: Option<String>,
     #[serde(default)]
     pub DefaultFaceExpressionId: Option<i64>,
     #[serde(default)]
-    pub DefaultPerform: Option<crate::tables::EmptyObj>,
+    pub DefaultPerform: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
@@ -1055,23 +1055,23 @@ pub struct NpcPerformComponent {
     #[serde(default)]
     pub IsStare: Option<bool>,
     #[serde(default)]
-    pub NpcBumpShow: Option<crate::tables::EmptyObj>,
+    pub NpcBumpShow: Option<serde_json::Value>,
     #[serde(default)]
-    pub NpcHitShow: Option<crate::tables::EmptyObj>,
+    pub NpcHitShow: Option<serde_json::Value>,
     #[serde(default)]
-    pub NpcMonsterClosePerform: Option<crate::tables::EmptyObj>,
+    pub NpcMonsterClosePerform: Option<serde_json::Value>,
     #[serde(default)]
-    pub NpcPerformState: Option<crate::tables::EmptyObj>,
+    pub NpcPerformState: Option<serde_json::Value>,
     #[serde(default)]
-    pub ShowOnAwake: Option<crate::tables::EmptyObj>,
+    pub ShowOnAwake: Option<serde_json::Value>,
     #[serde(default)]
-    pub ShowOnInteract: Option<crate::tables::EmptyObj>,
+    pub ShowOnInteract: Option<serde_json::Value>,
     #[serde(default)]
-    pub ShowOnStandby: Option<crate::tables::EmptyObj>,
+    pub ShowOnStandby: Option<serde_json::Value>,
     #[serde(default)]
-    pub ShowOnUiInteract: Option<crate::tables::EmptyObj>,
+    pub ShowOnUiInteract: Option<serde_json::Value>,
     #[serde(default)]
-    pub SpecialNpcPerformConfig: Option<crate::tables::EmptyObj>,
+    pub SpecialNpcPerformConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1095,7 +1095,7 @@ pub struct PathDrivenActorSpawnerComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub SpawnRule: Option<crate::tables::EmptyObj>,
+    pub SpawnRule: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1109,16 +1109,16 @@ pub struct PhotoTargetComponent {
     #[serde(default)]
     pub RayCastIgnoreEntities: Option<Vec<i64>>,
     #[serde(default)]
-    pub TargetCapturePromptUi: Option<crate::tables::EmptyObj>,
+    pub TargetCapturePromptUi: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct PhysicsConstraintComponent {
     #[serde(default)]
-    pub AngularLimit: Option<crate::tables::EmptyObj>,
+    pub AngularLimit: Option<serde_json::Value>,
     #[serde(default)]
-    pub AttachTarget: Option<crate::tables::EmptyObj>,
+    pub AttachTarget: Option<serde_json::Value>,
     #[serde(default)]
     pub DampingCoefficient: Option<f64>,
     #[serde(default)]
@@ -1133,7 +1133,7 @@ pub struct PickInteractComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub PickInteractType: Option<crate::tables::EmptyObj>,
+    pub PickInteractType: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1154,11 +1154,11 @@ pub struct ProceduralVisualComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct ProgressBarControlComponent {
     #[serde(default)]
-    pub Control: Option<crate::tables::EmptyObj>,
+    pub Control: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub HitBullet: Option<crate::tables::EmptyObj>,
+    pub HitBullet: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1237,18 +1237,18 @@ pub struct ReboundComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub Option: Option<crate::tables::EmptyObj>,
+    pub Option: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RenderSpecifiedRangeComponent {
     #[serde(default)]
-    pub Condition: Option<crate::tables::EmptyObj>,
+    pub Condition: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub RenderConfig: Option<crate::tables::EmptyObj>,
+    pub RenderConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1259,7 +1259,7 @@ pub struct ResetEntitiesPosComponent {
     #[serde(default)]
     pub EntityIds: Option<Vec<i64>>,
     #[serde(default)]
-    pub Range: Option<crate::tables::EmptyObj>,
+    pub Range: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1281,22 +1281,22 @@ pub struct ResetSelfPosComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct ResurrectionComponent {
     #[serde(default)]
-    pub GravityConfig: Option<crate::tables::EmptyObj>,
+    pub GravityConfig: Option<serde_json::Value>,
     #[serde(default)]
     pub ReviveId: Option<i64>,
     #[serde(default)]
-    pub TeleportPos: Option<crate::tables::EmptyObj>,
+    pub TeleportPos: Option<serde_json::Value>,
     #[serde(default)]
-    pub TriggerShape: Option<crate::tables::EmptyObj>,
+    pub TriggerShape: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RoadNetworkNavigationComponent {
     #[serde(default)]
-    pub BasicConfig: Option<crate::tables::EmptyObj>,
+    pub BasicConfig: Option<serde_json::Value>,
     #[serde(default)]
-    pub ObstacleConfig: Option<crate::tables::EmptyObj>,
+    pub ObstacleConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1327,7 +1327,7 @@ pub struct SceneActorRefComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub LiftFloorSeqMarks: Option<crate::tables::EmptyObj>,
+    pub LiftFloorSeqMarks: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1343,7 +1343,7 @@ pub struct SceneBulletComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct SceneItemAiComponent {
     #[serde(default)]
-    pub AiConfig: Option<crate::tables::EmptyObj>,
+    pub AiConfig: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
 }
@@ -1374,9 +1374,9 @@ pub struct SceneTextComponent {
     #[serde(default)]
     pub DisplayState: Option<String>,
     #[serde(default)]
-    pub RelativeTransform: Option<crate::tables::EmptyObj>,
+    pub RelativeTransform: Option<serde_json::Value>,
     #[serde(default)]
-    pub TextConfig: Option<crate::tables::EmptyObj>,
+    pub TextConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1398,7 +1398,7 @@ pub struct SkyboxComponent {
     #[serde(default)]
     pub Priority: Option<i64>,
     #[serde(default)]
-    pub TriggerMode: Option<crate::tables::EmptyObj>,
+    pub TriggerMode: Option<serde_json::Value>,
     #[serde(default)]
     pub WeatherDataAsset: Option<String>,
 }
@@ -1409,7 +1409,7 @@ pub struct SlidePerformComponent {
     #[serde(default)]
     pub RailSplineEntityId: Option<i64>,
     #[serde(default)]
-    pub SlidePerformConfig: Option<crate::tables::EmptyObj>,
+    pub SlidePerformConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1451,13 +1451,13 @@ pub struct SpawnMonsterConfig {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct SpawnMonsterComponent {
     #[serde(default)]
-    pub ActiveType: Option<crate::tables::EmptyObj>,
+    pub ActiveType: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
     pub IssharedHatred: Option<bool>,
     #[serde(default)]
-    pub SpawnMonsterConstraintType: Option<crate::tables::EmptyObj>,
+    pub SpawnMonsterConstraintType: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "super::super::de_null_default")]
     pub SpawnMonsterConfigs: Vec<SpawnMonsterConfig>,
 }
@@ -1473,7 +1473,7 @@ pub struct StateHintComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct StreamingSourceTriggerPointComponent {
     #[serde(default)]
-    pub StreamingSource: Option<crate::tables::EmptyObj>,
+    pub StreamingSource: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1484,7 +1484,7 @@ pub struct SunSpiritCollectComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub PlayerBattleConfig: Option<crate::tables::EmptyObj>,
+    pub PlayerBattleConfig: Option<serde_json::Value>,
     #[serde(default)]
     pub SunSpiritScale: Option<f64>,
 }
@@ -1495,7 +1495,7 @@ pub struct SunSpiritGearComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub PerformConfig: Option<crate::tables::EmptyObj>,
+    pub PerformConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1513,7 +1513,7 @@ pub struct SunSpiritLauncherComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct SystemModuleDataSyncComponent {
     #[serde(default)]
-    pub SystemModuleData: Option<crate::tables::EmptyObj>,
+    pub SystemModuleData: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1526,19 +1526,19 @@ pub struct TargetGearComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
-    pub HitBullet: Option<crate::tables::EmptyObj>,
+    pub HitBullet: Option<serde_json::Value>,
     #[serde(default)]
     pub HitCd: Option<f64>,
     #[serde(default)]
-    pub HitLogicType: Option<crate::tables::EmptyObj>,
+    pub HitLogicType: Option<serde_json::Value>,
     #[serde(default)]
     pub IsCycle: Option<bool>,
     #[serde(default)]
-    pub Patrol: Option<crate::tables::EmptyObj>,
+    pub Patrol: Option<serde_json::Value>,
     #[serde(default)]
     pub Type: Option<String>,
     #[serde(default)]
-    pub VictimHitTimeScaleRatio: Option<crate::tables::EmptyObj>,
+    pub VictimHitTimeScaleRatio: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1554,11 +1554,11 @@ pub struct TargetGearGroupComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct TemplateEntitySpawnerComponent {
     #[serde(default)]
-    pub ClearConditions: Option<crate::tables::EmptyObj>,
+    pub ClearConditions: Option<serde_json::Value>,
     #[serde(default)]
-    pub SpawnConditions: Option<crate::tables::EmptyObj>,
+    pub SpawnConditions: Option<serde_json::Value>,
     #[serde(default)]
-    pub SpawnConfig: Option<crate::tables::EmptyObj>,
+    pub SpawnConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1576,7 +1576,7 @@ pub struct TimeStopComponent {
     #[serde(default)]
     pub StopTime: Option<i64>,
     #[serde(default)]
-    pub Target: Option<crate::tables::EmptyObj>,
+    pub Target: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1652,7 +1652,7 @@ pub struct TrampleComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct TurntableControlComponent {
     #[serde(default)]
-    pub Config: Option<crate::tables::EmptyObj>,
+    pub Config: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
 }
@@ -1671,13 +1671,13 @@ pub struct VehicleComponent {
     #[serde(default)]
     pub SeatCount: Option<i64>,
     #[serde(default)]
-    pub TeleportPlayersWhenDestroyed: Option<crate::tables::EmptyObj>,
+    pub TeleportPlayersWhenDestroyed: Option<serde_json::Value>,
     #[serde(default)]
     pub VehicleBornTag: Option<Vec<i64>>,
     #[serde(default)]
     pub VehicleRiddenTag: Option<Vec<i64>>,
     #[serde(default)]
-    pub VehicleTypedConfig: Option<crate::tables::EmptyObj>,
+    pub VehicleTypedConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1693,7 +1693,7 @@ pub struct VisionComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct VisionDisplayComponent {
     #[serde(default)]
-    pub Condition: Option<crate::tables::EmptyObj>,
+    pub Condition: Option<serde_json::Value>,
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
@@ -1721,13 +1721,13 @@ pub struct WalkingPatternComponent {
     #[serde(default)]
     pub ReplaySpineEffect: Option<String>,
     #[serde(default)]
-    pub ScoreVar: Option<crate::tables::EmptyObj>,
+    pub ScoreVar: Option<serde_json::Value>,
     #[serde(default)]
     pub SpineEffectExistDuration: Option<i64>,
     #[serde(default)]
     pub SplineEntityId: Option<i64>,
     #[serde(default)]
-    pub StayAwayFailConfig: Option<crate::tables::EmptyObj>,
+    pub StayAwayFailConfig: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1741,7 +1741,7 @@ pub struct WeaponComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct WindSourceComponent {
     #[serde(default)]
-    pub WindSource: Option<crate::tables::EmptyObj>,
+    pub WindSource: Option<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1750,7 +1750,7 @@ pub struct WuWaGoComponent {
     #[serde(default)]
     pub OpenAddClientTags: Option<Vec<i64>>,
     #[serde(default)]
-    pub WuWaGoEntity: Option<crate::tables::EmptyObj>,
+    pub WuWaGoEntity: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

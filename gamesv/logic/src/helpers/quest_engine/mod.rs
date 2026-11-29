@@ -442,6 +442,13 @@ pub fn on_scene_loading_finish<S: PushSink + ?Sized>(
     tree::ensure_active_quest_timers_scheduled(ctx)?;
     triggers::ensure_tracked_focus_valid(ctx);
     triggers::sync_scene_current_node(ctx);
+    if let Some(pos) = ctx
+        .scene
+        .as_deref()
+        .and_then(|s| s.instance.players.first().map(|p| p.location))
+    {
+        triggers::evaluate_preload_range_triggers(ctx, pos)?;
+    }
     ctx.sink.push(
         TraceQuestNotify::MSG_ID,
         &TraceQuestNotify {

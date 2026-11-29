@@ -9,8 +9,9 @@ use sonoro_gamesv_fs::special_item_incr::TRIAL_INCR_MIN;
 use sonoro_gamesv_fs::weapon_item::WeaponItem;
 use sonoro_proto::enums::{EAttributeType, ESceneRolesGroup, LivingStatus};
 use sonoro_proto::pb::{
-    EntityAddNotify, EntityRemoveInfo, EntityRemoveNotify, FightRoleInfo, FightRoleInfos,
-    GroupFormation, PbGetRoleListNotify, SwitchSceneGroupNotify, UpdateGroupFormationNotify,
+    EntityAddNotify, EntityPreloadNotify, EntityRemoveInfo, EntityRemoveNotify, FightRoleInfo,
+    FightRoleInfos, GroupFormation, PbGetRoleListNotify, SwitchSceneGroupNotify,
+    UpdateGroupFormationNotify,
 };
 use sonoro_proto::wire::PbEnum;
 
@@ -1003,11 +1004,39 @@ fn remove_role_entities(
     remove_infos
 }
 
-/// ChangePhantomFormation (server action). The client action only waits until its scene team
-/// is the Phantom group (LevelEventChangePhantomFormation: SceneTeamModel.IsPhantomTeam, set in
-/// SceneTeamModel.SwitchGroupInternal from UpdateSceneGroupDataNotify / SwitchSceneGroupNotify).
+fn clear_battle_phantom_role_links(scene: &mut Scene) {
+    let battle_ids: Vec<i64> = scene
+        .formation_info
+        .formations
+        .get(scene.formation_info.cur_formation as usize)
+        .map(|f| f.roles.iter().flatten().map(|s| s.entity_id).collect())
+        .unwrap_or_default();
+    for eid in battle_ids {
+        if let Some(c) = scene.entity_mut(eid).and_then(|s| s.concomitant.as_mut()) {
+            c.phantom_role_id = 0;
+        }
+    }
+}
+
+fn attach_battle_phantom_role_links(scene: &mut Scene, phantom_eid: i64) {
+    if phantom_eid <= 0 {
+        return;
+    }
+    let battle_ids: Vec<i64> = scene
+        .formation_info
+        .formations
+        .get(scene.formation_info.cur_formation as usize)
+        .map(|f| f.roles.iter().flatten().map(|s| s.entity_id).collect())
+        .unwrap_or_default();
+    for eid in battle_ids {
+        if let Some(c) = scene.entity_mut(eid).and_then(|s| s.concomitant.as_mut()) {
+            c.phantom_role_id = phantom_eid;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn change_phantom_formation<S: PushSink + ?Sized>(
+fn setup_phantom_formation_group<S: PushSink + ?Sized>(
     scene: &mut Scene,
     fs: &FileSystem,
     assets: &Assets,
@@ -1018,10 +1047,8 @@ pub fn change_phantom_formation<S: PushSink + ?Sized>(
     echo_comp: &mut PlayerEchoComponent,
     formation_id: i32,
     append_buff_ids: &[i64],
+    switch_to_phantom: bool,
 ) -> Result<(), &'static str> {
-    if !scene.phantom_role_entity_ids.is_empty() {
-        return Ok(());
-    }
     let role_ids: Vec<i32> = phantom_formation_roles(assets, formation_id)
         .into_iter()
         .filter(|&rid| materialize_trial_role(assets, role_comp, weapon_comp, echo_comp, rid))
@@ -1029,13 +1056,25 @@ pub fn change_phantom_formation<S: PushSink + ?Sized>(
     let Some(&cur_role) = role_ids.first() else {
         return Ok(());
     };
+    if !scene.phantom_role_entity_ids.is_empty() {
+        let same_roles = role_ids
+            .iter()
+            .all(|&rid| scene.phantom_role_entity_id(rid).is_some())
+            && scene.phantom_role_entity_ids.len() == role_ids.len();
+        if same_roles {
+            return Ok(());
+        }
+        if scene.phantom_cur_role != 0 {
+            return Ok(());
+        }
+        unload_phantom_formation(scene, fs, sink, role_comp, weapon_comp, echo_comp, &[]);
+    }
     let instance_dungeon = assets
         .tables
         .instance_dungeon
         .get_data_by_id(&scene.instance_id)
         .or_else(|| assets.tables.instance_dungeon.get_data_by_id(&8))
         .ok_or("InstanceDungeonNotFound")?;
-    push_trial_role_list(sink, assets, role_comp, weapon_comp, echo_comp, &role_ids)?;
 
     let now_ms = now_millis();
     let mut entity_ids = Vec::new();
@@ -1057,7 +1096,7 @@ pub fn change_phantom_formation<S: PushSink + ?Sized>(
             )?;
             entity_ids.push(entity.net_id);
             if let Some(s) = scene.entity_mut(entity.net_id) {
-                s.visible = rid == cur_role;
+                s.visible = switch_to_phantom && rid == cur_role;
             }
             add_role_pbs.push(entity_proto::build_optional(
                 assets,
@@ -1068,7 +1107,7 @@ pub fn change_phantom_formation<S: PushSink + ?Sized>(
             )?);
             for cid in concomitant_ids(scene, entity.net_id) {
                 if let Some(s) = scene.entity_mut(cid) {
-                    s.visible = rid == cur_role;
+                    s.visible = switch_to_phantom && rid == cur_role;
                 }
                 add_concom_pbs.push(entity_proto::build_optional(assets, scene, None, cid, now_ms)?);
             }
@@ -1104,6 +1143,9 @@ pub fn change_phantom_formation<S: PushSink + ?Sized>(
             });
         }
     }
+    let cur_phantom_eid = entity_ids.first().copied().unwrap_or(0);
+    let preloaded_entity_ids = entity_ids.clone();
+    attach_battle_phantom_role_links(scene, cur_phantom_eid);
     scene.phantom_role_entity_ids = entity_ids;
 
     sink.push(
@@ -1122,19 +1164,29 @@ pub fn change_phantom_formation<S: PushSink + ?Sized>(
             },
         );
     }
+    if !switch_to_phantom {
+        sink.push(
+            EntityPreloadNotify::MSG_ID,
+            &EntityPreloadNotify {
+                PreloadEntityIds: preloaded_entity_ids,
+            },
+        );
+        return Ok(());
+    }
     let phantom = ESceneRolesGroup::Phantom.to_i32();
+    let phantom_group = FightRoleInfos {
+        GroupType: phantom,
+        FightRoleInfos: fight_role_infos,
+        CurRole: cur_role,
+        LivingStatus: Some(LivingStatus::Alive),
+        IsFixedLocation: false,
+    };
     sink.push(
         UpdateGroupFormationNotify::MSG_ID,
         &UpdateGroupFormationNotify {
             GroupFormation: vec![GroupFormation {
                 PlayerId: scene.player_id,
-                FightRoleInfos: vec![FightRoleInfos {
-                    GroupType: phantom,
-                    FightRoleInfos: fight_role_infos,
-                    CurRole: cur_role,
-                    LivingStatus: Some(LivingStatus::Alive),
-                    IsFixedLocation: false,
-                }],
+                FightRoleInfos: vec![phantom_group],
                 CurrentGroupType: phantom,
             }],
         },
@@ -1149,9 +1201,71 @@ pub fn change_phantom_formation<S: PushSink + ?Sized>(
     Ok(())
 }
 
-/// RestorePhantomFormation (server action): switches back to the Battle group, then removes
-/// the Echo role entities and cleans up trial role data not owned by `keep_trial_ids`.
-pub fn restore_phantom_formation<S: PushSink + ?Sized>(
+/// ChangePhantomFormation (server action). The client action only waits until its scene team
+/// is the Phantom group (LevelEventChangePhantomFormation: SceneTeamModel.IsPhantomTeam, set in
+/// SceneTeamModel.SwitchGroupInternal from UpdateSceneGroupDataNotify / SwitchSceneGroupNotify).
+#[allow(clippy::too_many_arguments)]
+pub fn change_phantom_formation<S: PushSink + ?Sized>(
+    scene: &mut Scene,
+    fs: &FileSystem,
+    assets: &Assets,
+    sink: &mut S,
+    events: &mut EventQueue,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
+    echo_comp: &mut PlayerEchoComponent,
+    formation_id: i32,
+    append_buff_ids: &[i64],
+) -> Result<(), &'static str> {
+    if !scene.phantom_role_entity_ids.is_empty() {
+        return Ok(());
+    }
+    setup_phantom_formation_group(
+        scene,
+        fs,
+        assets,
+        sink,
+        events,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        formation_id,
+        append_buff_ids,
+        true,
+    )
+}
+
+/// Preloads a `PhantomFormation` (`PreloadPhantomCharacterForSkill`) as hidden role entities
+/// in `ESceneRolesGroup::Phantom` while keeping `CurrentGroupType` on `Battle` so the client's
+/// `PreloadRole` and explore transform skills (e.g. RagDoll `200004` / `5017001`) find the entity.
+#[allow(clippy::too_many_arguments)]
+pub fn preload_phantom_formation<S: PushSink + ?Sized>(
+    scene: &mut Scene,
+    fs: &FileSystem,
+    assets: &Assets,
+    sink: &mut S,
+    events: &mut EventQueue,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
+    echo_comp: &mut PlayerEchoComponent,
+    formation_id: i32,
+) -> Result<(), &'static str> {
+    setup_phantom_formation_group(
+        scene,
+        fs,
+        assets,
+        sink,
+        events,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        formation_id,
+        &[],
+        false,
+    )
+}
+
+fn cleanup_phantom_role_entities<S: PushSink + ?Sized>(
     scene: &mut Scene,
     fs: &FileSystem,
     sink: &mut S,
@@ -1159,24 +1273,28 @@ pub fn restore_phantom_formation<S: PushSink + ?Sized>(
     weapon_comp: &mut PlayerWeaponComponent,
     echo_comp: &mut PlayerEchoComponent,
     keep_trial_ids: &[i32],
+    switch_to_battle: bool,
 ) {
     let entity_ids = std::mem::take(&mut scene.phantom_role_entity_ids);
     if entity_ids.is_empty() {
         return;
     }
+    clear_battle_phantom_role_links(scene);
     if std::mem::take(&mut scene.phantom_cur_role) > 0 {
         let battle_eid = scene.current_role_entity_id();
         if let Some(s) = scene.entity_mut(battle_eid) {
             s.visible = true;
         }
     }
-    sink.push(
-        SwitchSceneGroupNotify::MSG_ID,
-        &SwitchSceneGroupNotify {
-            PlayerId: scene.player_id,
-            Group: ESceneRolesGroup::Battle.to_i32(),
-        },
-    );
+    if switch_to_battle {
+        sink.push(
+            SwitchSceneGroupNotify::MSG_ID,
+            &SwitchSceneGroupNotify {
+                PlayerId: scene.player_id,
+                Group: ESceneRolesGroup::Battle.to_i32(),
+            },
+        );
+    }
     let role_ids: Vec<i32> = entity_ids
         .iter()
         .filter_map(|&eid| scene.entity(eid).map(|s| s.config.config_id))
@@ -1193,4 +1311,51 @@ pub fn restore_phantom_formation<S: PushSink + ?Sized>(
         );
     }
     cleanup_removed_trial_roles(role_comp, weapon_comp, echo_comp, &role_ids);
+}
+
+pub fn unload_phantom_formation<S: PushSink + ?Sized>(
+    scene: &mut Scene,
+    fs: &FileSystem,
+    sink: &mut S,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
+    echo_comp: &mut PlayerEchoComponent,
+    keep_trial_ids: &[i32],
+) {
+    if scene.phantom_cur_role != 0 {
+        return;
+    }
+    cleanup_phantom_role_entities(
+        scene,
+        fs,
+        sink,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        keep_trial_ids,
+        false,
+    );
+}
+
+/// RestorePhantomFormation (server action): switches back to the Battle group, then removes
+/// the Echo role entities and cleans up trial role data not owned by `keep_trial_ids`.
+pub fn restore_phantom_formation<S: PushSink + ?Sized>(
+    scene: &mut Scene,
+    fs: &FileSystem,
+    sink: &mut S,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
+    echo_comp: &mut PlayerEchoComponent,
+    keep_trial_ids: &[i32],
+) {
+    cleanup_phantom_role_entities(
+        scene,
+        fs,
+        sink,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        keep_trial_ids,
+        true,
+    );
 }

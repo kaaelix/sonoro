@@ -260,6 +260,7 @@ pub fn handle_scene_loading_finish_request(
 ) -> Result<SceneLoadingFinishResponse, String> {
     if let Some(scene) = state.scene.as_mut() {
         scene.scene_loading_finished = true;
+        scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
         let run_deferred = scene.deferred_join_sync_pending;
         scene.deferred_join_sync_pending = false;
         let already_login_synced = std::mem::take(&mut scene.login_world_synced);

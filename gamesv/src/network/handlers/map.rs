@@ -905,6 +905,15 @@ fn track_range_area(
         }
         out_results.insert(0, ErrorCode::Success);
         if trigger_events {
+            if is_enter
+                && quest_engine::triggers::trigger_has_preload_action(trig)
+                && let Some(sc) = state.scene.as_mut()
+                && let Some(st) = sc.player_range_states.get_mut(&range_entity_id)
+            {
+                // Client sends PlayerAccessRange after the entity finishes spawning; re-emit
+                // Preload even if position-based sweep previously set enter_fired pre-load.
+                st.enter_fired = false;
+            }
             let mut qctx = state.quest_context(events);
             if quest_engine::triggers::handle_entity_range_trigger(
                 &mut qctx,

@@ -1356,6 +1356,27 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
             | sonoro_gamesv_data::tables::blueprint_config::EntityType::DropItem
     ) {
         storage.world_item.drop_present = true;
+        let reward_id = components_data
+            .RewardComponent
+            .as_ref()
+            .and_then(|rc| rc.RewardId)
+            .filter(|&id| id > 0)
+            .or_else(|| {
+                template_config
+                    .ComponentsData
+                    .RewardComponent
+                    .as_ref()
+                    .and_then(|rc| rc.RewardId)
+                    .filter(|&id| id > 0)
+            });
+        if let Some(rid) = reward_id
+            && let Some(first) = crate::helpers::reward::preview_drop_items(assets, rid)
+                .into_iter()
+                .find(|item| item.item_id > 0)
+        {
+            storage.world_item.drop_item_id = first.item_id;
+            storage.world_item.drop_item_count = first.count.max(1);
+        }
     }
     if spawn_base.entity_type == EntityType::Npc {
         storage.world_item.sub_entity_type = crate::component::entity::resolve_npc_sub_entity_type(

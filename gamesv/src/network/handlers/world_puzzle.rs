@@ -63,7 +63,10 @@ use sonoro_proto::pb::{
     EntityRemoveNotify, EntitySendEventRequest, EntitySendEventResponse,
     EntitySimplyMoveInfoPackagePush, EntityTimeFlowPush, EntityWalkingPatternFinishRequest,
     EntityWalkingPatternFinishResponse, EntrustInfo, ExitGamePush,
-    ExploreActivityTaskRewardRequest, ExploreActivityTaskRewardResponse, FastReturnDungeonRequest,
+    ExploreActivityTaskRewardRequest, ExploreActivityTaskRewardResponse, ExploreSkillActionCtxPb,
+    ExploreSkillCustomCtxPb, ExploreSkillCustomRequest, ExploreSkillCustomResponse,
+    ExploreSkillPullGiantCtxPb, ExploreSkillPullGiantRequest, ExploreSkillPullGiantResponse,
+    FastReturnDungeonRequest,
     FastReturnDungeonResponse, FlowTeleportToPlotPosRequest, FlowTeleportToPlotPosResponse,
     FollowerChairPresentationPush, FoodProcessRequest, FoodProcessResponse,
     FurnitureDiySaveRequest, FurnitureDiySaveResponse, GameCtxPb, GameCtxPbCtxInfoOneof,
@@ -97,7 +100,8 @@ use sonoro_proto::pb::{
     PlayerCreatePsnSessionResponse, PlayerEnterPollutionRequest, PlayerEnterPollutionResponse,
     PlayerNetStateBackServerPush, PlayerPsnInfoGetRequest, PlayerPsnInfoGetResponse,
     PlayerReviveNotify, PlayerSceneGroupData, PlayerSceneGroupDataList, PlayerXboxInfoGetRequest,
-    PlayerXboxInfoGetResponse, ProgressBarFinishRequest, ProgressBarFinishResponse,
+    PlayerXboxInfoGetResponse, PortalReplaceNotify, ProgressBarFinishRequest,
+    ProgressBarFinishResponse,
     PsnSettingUpdateRequest, PsnSettingUpdateResponse, QuestFastReturnPosRequest,
     QuestFastReturnPosResponse, QuestNpcMoveOverRequest, QuestNpcMoveOverResponse,
     QuestReadyForGiveUpRequest, QuestReadyForGiveUpResponse, ReadDisplayInfoRequest,
@@ -1919,11 +1923,12 @@ pub fn handle_scene_item_move_target_request(
             ErrorCode: Some(ErrorCode::ErrSceneItemOperate),
         });
     }
+    let is_exact = mi.MoveTime > 0.0;
     if let Some(scene) = state.scene.as_mut() {
         scene.entities[index].world_item.move_to_point = Some(MoveToPointComponent {
             target_pos,
             move_type: 0,
-            is_exact: false,
+            is_exact,
             move_time: mi.MoveTime,
             stay_time: mi.StayTime,
             max_speed: mi.MaxSpeed,
@@ -1939,6 +1944,7 @@ pub fn handle_scene_item_move_target_request(
         ("stay_time", mi.StayTime),
         ("max_speed", mi.MaxSpeed),
         ("acceleration", mi.Acceleration),
+        ("is_exact", if is_exact { 1.0 } else { 0.0 }),
     ];
     for (field, value) in fields {
         info.set_key_int(
@@ -5718,6 +5724,76 @@ pub fn handle_pass_portal_request(
     })
 }
 
+fn resolve_dynamic_portal_creator_model(
+    state: &State,
+    map_id: i32,
+    cfg_id: i64,
+) -> Option<(bool, serde_json::Map<String, Value>)> {
+    let level_cfg = state.assets.find_level_entity(map_id, cfg_id)?;
+    let mut disabled = false;
+    let mut merged = serde_json::Map::new();
+    let tpl_cfg = state.assets.find_template_config(&level_cfg.BlueprintType);
+    if let Some(tpl) = tpl_cfg.as_ref() {
+        for entry in &tpl.ComponentsData.extra {
+            if let ExtraEntry::DynamicPortalCreatorComponent(dpc) = entry {
+                if let Some(d) = dpc.Disabled {
+                    disabled = d;
+                }
+                if let Some(Value::Object(obj)) = &dpc.Model {
+                    for (k, v) in obj {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut found_level = false;
+    for entry in &level_cfg.ComponentsData.extra {
+        if let ExtraEntry::DynamicPortalCreatorComponent(dpc) = entry {
+            found_level = true;
+            if let Some(d) = dpc.Disabled {
+                disabled = d;
+            }
+            if let Some(Value::Object(obj)) = &dpc.Model {
+                for (k, v) in obj {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    if !found_level && tpl_cfg.is_none() {
+        return None;
+    }
+    Some((disabled, merged))
+}
+
+fn resolve_dynamic_portal_slot(
+    model: Option<&serde_json::Map<String, Value>>,
+    bullet_id: i32,
+) -> Option<String> {
+    if let Some(m) = model {
+        for (slot_key, label) in [("TypeA", "A"), ("TypeB", "B")] {
+            if let Some(obj) = m.get(slot_key).and_then(Value::as_object)
+                && obj.get("BulletId").and_then(Value::as_i64) == Some(i64::from(bullet_id))
+                && bullet_id != 0
+            {
+                let portal_model = obj
+                    .get("PortalModel")
+                    .and_then(Value::as_str)
+                    .unwrap_or(label);
+                return Some(portal_model.to_string());
+            }
+        }
+        if bullet_id == 0
+            && let Some(init_slot) = m.get("InitOpenPortal").and_then(Value::as_str)
+            && !init_slot.is_empty()
+        {
+            return Some(init_slot.to_string());
+        }
+    }
+    (bullet_id != 0).then(|| format!("bullet:{bullet_id}"))
+}
+
 pub fn handle_awake_dynamic_portal_request(
     state: &mut State,
     req: AwakeDynamicPortalRequest,
@@ -5729,14 +5805,90 @@ pub fn handle_awake_dynamic_portal_request(
         i64::from(req.IsAwake),
     )
     .map_err(|e| e.to_string())?;
+    if req.BulletId != 0 {
+        state.player_components.progress.info.set_key_int(
+            &format!("dyn_portal:bullet:{}", req.EntityId),
+            i64::from(req.BulletId),
+        );
+    }
+
+    let (map_id, nid_opt, cfg_id_opt) = match state.scene.as_ref() {
+        Some(scene) => {
+            let nid = if scene.net_id_map.contains_key(&req.EntityId) {
+                Some(req.EntityId)
+            } else {
+                i32::try_from(req.EntityId)
+                    .ok()
+                    .and_then(|cid| scene.find_entity_net_id_by_config_id(cid))
+            };
+            let cfg_id = nid
+                .and_then(|id| scene.find_config_id_by_net_id(id).map(i64::from))
+                .or(Some(req.EntityId));
+            (scene.instance_id, nid, cfg_id)
+        }
+        None => (8, None, Some(req.EntityId)),
+    };
+    let creator_id = nid_opt.unwrap_or(req.EntityId);
+    let model_info = cfg_id_opt
+        .and_then(|cid| resolve_dynamic_portal_creator_model(state, map_id, cid));
+    if model_info.as_ref().is_some_and(|(disabled, _)| *disabled) {
+        return Ok(AwakeDynamicPortalResponse {
+            ErrorCode: Some(ErrorCode::Success),
+        });
+    }
+    let portal_slot = resolve_dynamic_portal_slot(
+        model_info.as_ref().map(|(_, m)| m),
+        req.BulletId,
+    );
+
+    let mut replaced_prev: Option<i64> = None;
+    if let Some(slot) = portal_slot {
+        let slot_key = format!("dyn_portal:slot:{map_id}:{slot}");
+        let prev_creator = state.player_components.progress.info.get_key_int(&slot_key);
+        if req.IsAwake {
+            state
+                .player_components
+                .progress
+                .info
+                .set_key_int(&slot_key, creator_id);
+            if prev_creator > 0 && prev_creator != creator_id {
+                state
+                    .player_components
+                    .progress
+                    .info
+                    .set_key_int(&format!("dyn_portal:awake:{prev_creator}"), 0);
+                replaced_prev = Some(prev_creator);
+            }
+        } else if prev_creator == creator_id {
+            state
+                .player_components
+                .progress
+                .info
+                .set_key_int(&slot_key, 0);
+        }
+    }
+    state
+        .player_components
+        .progress
+        .save(&state.fs)
+        .map_err(|e| e.to_string())?;
+
     if let Some(scene) = state.scene.as_mut() {
-        let nid_opt = if scene.net_id_map.contains_key(&req.EntityId) {
-            Some(req.EntityId)
-        } else {
-            i32::try_from(req.EntityId)
-                .ok()
-                .and_then(|cid| scene.find_entity_net_id_by_config_id(cid))
-        };
+        if let Some(prev_id) = replaced_prev
+            && let Some(upd) = scene.update_entity_state_tag(
+                &state.assets.tables.gameplay_tag_remap,
+                prev_id,
+                "关卡.Common.状态.常态",
+            )
+        {
+            quest_actions::emit_entity_state_tag_update_checked(
+                scene,
+                Some(&state.assets),
+                &mut state.conn,
+                prev_id,
+                upd,
+            );
+        }
         if let Some(nid) = nid_opt {
             let state_name = if req.IsAwake {
                 "关卡.Common.状态.激活"
@@ -5757,6 +5909,15 @@ pub fn handle_awake_dynamic_portal_request(
                 );
             }
         }
+    }
+    if let Some(prev_id) = replaced_prev {
+        let _ = state.conn.push_msg(
+            PortalReplaceNotify::MSG_ID,
+            &PortalReplaceNotify {
+                NewCreatorId: creator_id,
+                EntityId: prev_id,
+            },
+        );
     }
     flush_quest_condition_changed(state);
     Ok(AwakeDynamicPortalResponse {
@@ -6524,7 +6685,8 @@ pub fn handle_update_scene_group_data_request(
     state: &mut State,
     req: UpdateSceneGroupDataRequest,
 ) -> Result<UpdateSceneGroupDataResponse, String> {
-    let grp = req.TargetGroup.map(|g| i64::from(g.to_i32())).unwrap_or(0);
+    let target_enum = req.TargetGroup.unwrap_or_default();
+    let grp = i64::from(target_enum.to_i32());
     let info = &mut state.player_components.progress.info;
     info.set_key_int("scene_group:active", grp);
     for (idx, &eid) in req.EntityIds.iter().enumerate() {
@@ -6535,6 +6697,72 @@ pub fn handle_update_scene_group_data_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+
+    if let Some(scene) = state.scene.as_mut() {
+        if target_enum == sonoro_proto::enums::ESceneRolesGroup::Phantom {
+            let target_eid = (req.CurEntId > 0
+                && scene.phantom_role_entity_ids.contains(&req.CurEntId))
+            .then_some(req.CurEntId)
+            .or_else(|| {
+                req.EntityIds
+                    .iter()
+                    .copied()
+                    .find(|eid| scene.phantom_role_entity_ids.contains(eid))
+            })
+            .or_else(|| scene.phantom_role_entity_ids.first().copied());
+            if let Some(phantom_eid) = target_eid
+                && let Some(phantom_rid) = scene.entity(phantom_eid).map(|s| s.config.config_id)
+            {
+                let cur_idx = scene.formation_info.cur_formation as usize;
+                let battle_eids: Vec<i64> = scene
+                    .formation_info
+                    .formations
+                    .get(cur_idx)
+                    .map(|f| f.roles.iter().flatten().map(|r| r.entity_id).collect())
+                    .unwrap_or_default();
+                for eid in battle_eids {
+                    if let Some(s) = scene.entity_mut(eid) {
+                        s.visible = false;
+                    }
+                }
+                for eid in scene.phantom_role_entity_ids.clone() {
+                    if let Some(s) = scene.entity_mut(eid) {
+                        s.visible = eid == phantom_eid;
+                    }
+                }
+                scene.phantom_cur_role = phantom_rid;
+                let _ = state.conn.push_msg(
+                    sonoro_proto::pb::SwitchSceneGroupNotify::MSG_ID,
+                    &sonoro_proto::pb::SwitchSceneGroupNotify {
+                        PlayerId: state.player_id,
+                        Group: sonoro_proto::enums::ESceneRolesGroup::Phantom.to_i32(),
+                    },
+                );
+            }
+        } else if target_enum == sonoro_proto::enums::ESceneRolesGroup::Battle
+            && scene.phantom_cur_role != 0
+        {
+            scene.phantom_cur_role = 0;
+            for eid in scene.phantom_role_entity_ids.clone() {
+                if let Some(s) = scene.entity_mut(eid) {
+                    s.visible = false;
+                }
+            }
+            let battle_eid = scene.current_role_entity_id();
+            if battle_eid > 0
+                && let Some(s) = scene.entity_mut(battle_eid)
+            {
+                s.visible = true;
+            }
+            let _ = state.conn.push_msg(
+                sonoro_proto::pb::SwitchSceneGroupNotify::MSG_ID,
+                &sonoro_proto::pb::SwitchSceneGroupNotify {
+                    PlayerId: state.player_id,
+                    Group: sonoro_proto::enums::ESceneRolesGroup::Battle.to_i32(),
+                },
+            );
+        }
+    }
     Ok(UpdateSceneGroupDataResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -6826,17 +7054,27 @@ pub fn handle_navigation_find_path_request(
     })
 }
 
-fn save_and_push_treasure_slots(state: &mut State, slots: &[i64]) -> Result<(), String> {
-    let str_buf: String = slots
+pub(crate) const MAX_TREASURE_BOX_SLOTS: usize = 3;
+
+pub(crate) fn save_and_push_treasure_slots(
+    state: &mut State,
+    slots: &[i64],
+) -> Result<(), String> {
+    let trimmed: Vec<i64> = if slots.len() > MAX_TREASURE_BOX_SLOTS {
+        slots[slots.len() - MAX_TREASURE_BOX_SLOTS..].to_vec()
+    } else {
+        slots.to_vec()
+    };
+    let str_buf: String = trimmed
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let pb_slots: Vec<TreasureBoxSlotInfo> = slots
+    let pb_slots: Vec<TreasureBoxSlotInfo> = trimmed
         .iter()
         .map(|&id| TreasureBoxSlotInfo {
             DetectionSlotId: id,
-            MarkId: 0,
+            MarkId: 1,
         })
         .collect();
     state
@@ -6858,7 +7096,7 @@ fn save_and_push_treasure_slots(state: &mut State, slots: &[i64]) -> Result<(), 
     Ok(())
 }
 
-fn read_treasure_slots(state: &State, skip_id: Option<i64>) -> Vec<i64> {
+pub(crate) fn read_treasure_slots(state: &State, skip_id: Option<i64>) -> Vec<i64> {
     let raw = state
         .player_components
         .progress
@@ -6873,10 +7111,7 @@ fn read_treasure_slots(state: &State, skip_id: Option<i64>) -> Vec<i64> {
         .collect()
 }
 
-pub fn handle_add_treasure_box_slot_request(
-    state: &mut State,
-    _req: AddTreasureBoxSlotRequest,
-) -> Result<AddTreasureBoxSlotResponse, String> {
+pub(crate) fn alloc_treasure_box_slot(state: &mut State) -> Result<i64, String> {
     let mut slots = read_treasure_slots(state, None);
     let slot_id = state
         .player_components
@@ -6884,12 +7119,23 @@ pub fn handle_add_treasure_box_slot_request(
         .info
         .add_key_int("treasure_slot:next", 1);
     slots.push(slot_id);
+    if slots.len() > MAX_TREASURE_BOX_SLOTS {
+        slots.drain(0..(slots.len() - MAX_TREASURE_BOX_SLOTS));
+    }
     save_and_push_treasure_slots(state, &slots)?;
+    Ok(slot_id)
+}
+
+pub fn handle_add_treasure_box_slot_request(
+    state: &mut State,
+    _req: AddTreasureBoxSlotRequest,
+) -> Result<AddTreasureBoxSlotResponse, String> {
+    let slot_id = alloc_treasure_box_slot(state)?;
     Ok(AddTreasureBoxSlotResponse {
         Code: Some(ErrorCode::Success),
         TreasureBoxSlotInfo: Some(TreasureBoxSlotInfo {
             DetectionSlotId: slot_id,
-            MarkId: 0,
+            MarkId: 1,
         }),
     })
 }
@@ -7754,5 +8000,202 @@ pub fn handle_scene_item_set_pos_sender_request(
     }
     Ok(SceneItemSetPosSenderResponse {
         ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+fn resolve_explore_skill_interact(
+    state: &State,
+    map_id: i32,
+    cfg_id: i64,
+) -> Option<(bool, Option<Value>, Option<Value>)> {
+    let level_cfg = state.assets.find_level_entity(map_id, cfg_id)?;
+    let tpl_cfg = state.assets.find_template_config(&level_cfg.BlueprintType);
+    let mut disabled = false;
+    let mut condition: Option<Value> = None;
+    let mut option_obj = serde_json::Map::new();
+    let mut found = false;
+
+    for extra_slice in [
+        tpl_cfg
+            .as_ref()
+            .map(|t| t.ComponentsData.extra.as_slice())
+            .unwrap_or(&[]),
+        level_cfg.ComponentsData.extra.as_slice(),
+    ] {
+        for entry in extra_slice {
+            if let ExtraEntry::ExploreSkillInteractComponent(es) = entry {
+                found = true;
+                if let Some(d) = es.Disabled {
+                    disabled = d;
+                }
+                if let Some(cond) = &es.Condition {
+                    condition = Some(cond.clone());
+                }
+                if let Some(Value::Object(obj)) = &es.Option {
+                    for (k, v) in obj {
+                        if !v.is_null() {
+                            option_obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.then(|| (disabled, condition, Some(Value::Object(option_obj))))
+}
+
+fn collect_explore_skill_actions(opt: Option<&Value>) -> Vec<Value> {
+    let Some(Value::Object(obj)) = opt else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for field in ["Actions", "FinishedActions"] {
+        if let Some(Value::Array(arr)) = obj.get(field) {
+            out.extend(arr.iter().cloned());
+        }
+    }
+    out
+}
+
+pub(super) fn execute_explore_skill_interact(
+    state: &mut State,
+    entity_id: i64,
+    ctx_type: GameCtxType,
+    prog_prefix: &str,
+) -> Result<(), String> {
+    let _ = state
+        .player_components
+        .progress
+        .info
+        .add_key_int(&format!("{prog_prefix}:{entity_id}"), 1);
+    state
+        .player_components
+        .progress
+        .save(&state.fs)
+        .map_err(|e| e.to_string())?;
+
+    let (map_id, net_id, cfg_id, player_id) = match state.scene.as_ref() {
+        Some(scene) => {
+            let nid = if scene.net_id_map.contains_key(&entity_id) {
+                entity_id
+            } else {
+                i32::try_from(entity_id)
+                    .ok()
+                    .and_then(|cid| scene.find_entity_net_id_by_config_id(cid))
+                    .unwrap_or(entity_id)
+            };
+            let cid = scene
+                .find_config_id_by_net_id(nid)
+                .or_else(|| i32::try_from(entity_id).ok())
+                .unwrap_or(0);
+            (scene.instance_id, nid, cid, scene.player_id)
+        }
+        None => (8, entity_id, i32::try_from(entity_id).unwrap_or(0), state.player_id),
+    };
+
+    if cfg_id > 0
+        && let Some((disabled, cond_opt, opt_val)) =
+            resolve_explore_skill_interact(state, map_id, i64::from(cfg_id))
+        && !disabled
+    {
+        if let Some(cond) = cond_opt.as_ref()
+            && cond.is_object()
+        {
+            let mut eval_ctx = state.eval_context();
+            eval_ctx.self_entity_config_id = cfg_id;
+            if !condition::eval_inline_condition_block(&eval_ctx, cond) {
+                flush_quest_condition_changed(state);
+                return Ok(());
+            }
+        }
+        let actions = collect_explore_skill_actions(opt_val.as_ref());
+        if !actions.is_empty() {
+            let mut events = EventQueue::new();
+            {
+                let mut qctx = state.quest_context(&mut events);
+                quest_engine::triggers::execute_entity_actions(&mut qctx, net_id, cfg_id, &actions)
+                    .map_err(|e| e.to_string())?;
+            }
+            drain_event_queue_best_effort(&mut events, state);
+            let entity_ctx = Some(EntityCtxPb {
+                ConfigId: cfg_id,
+                IncId: net_id,
+            });
+            let ctx_info = match ctx_type {
+                GameCtxType::ExploreSkillPullGiantAction => {
+                    Some(GameCtxPbCtxInfoOneof::ExploreSkillPullGiantAction(
+                        ExploreSkillPullGiantCtxPb {
+                            EntityCtx: entity_ctx,
+                        },
+                    ))
+                }
+                GameCtxType::ExploreSkillCustomAction => {
+                    Some(GameCtxPbCtxInfoOneof::ExploreSkillCustomAction(
+                        ExploreSkillCustomCtxPb {
+                            EntityCtx: entity_ctx,
+                        },
+                    ))
+                }
+                _ => Some(GameCtxPbCtxInfoOneof::ExploreSkillAction(
+                    ExploreSkillActionCtxPb {
+                        EntityCtx: entity_ctx,
+                    },
+                )),
+            };
+            let inc_id = state
+                .scene
+                .as_mut()
+                .map(|s| s.alloc_action_inc_id())
+                .unwrap_or(0);
+            let _ = state.conn.push_msg(
+                ActionNotify::MSG_ID,
+                &ActionNotify {
+                    GameCtx: Some(GameCtxPb {
+                        CtxType: Some(ctx_type),
+                        CtxInfo: ctx_info,
+                    }),
+                    TotalCount: actions.len() as i32,
+                    PlayerId: player_id,
+                    StartIndex: 0,
+                    EndIndex: (actions.len() - 1) as i32,
+                    NeedFinishReq: false,
+                    IncId: inc_id,
+                },
+            );
+        }
+    }
+    flush_quest_condition_changed(state);
+    Ok(())
+}
+
+pub fn handle_explore_skill_pull_giant_request(
+    state: &mut State,
+    req: ExploreSkillPullGiantRequest,
+) -> Result<ExploreSkillPullGiantResponse, String> {
+    execute_explore_skill_interact(
+        state,
+        req.EntityId,
+        GameCtxType::ExploreSkillPullGiantAction,
+        "explore:pull_giant",
+    )?;
+    Ok(ExploreSkillPullGiantResponse {
+        Code: Some(ErrorCode::Success),
+        EntityId: req.EntityId,
+    })
+}
+
+pub fn handle_explore_skill_custom_request(
+    state: &mut State,
+    req: ExploreSkillCustomRequest,
+) -> Result<ExploreSkillCustomResponse, String> {
+    execute_explore_skill_interact(
+        state,
+        req.EntityId,
+        GameCtxType::ExploreSkillCustomAction,
+        "explore:skill_custom",
+    )?;
+    Ok(ExploreSkillCustomResponse {
+        EntityId: req.EntityId,
+        Code: Some(ErrorCode::Success),
     })
 }

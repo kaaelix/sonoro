@@ -340,7 +340,9 @@ impl MergeFields for super::var::VarComponent {
 impl MergeFields for super::trigger::TriggerComponent {
     fn merge_fields_from(&mut self, template: &Self) {
         if self.Disabled.is_none() { self.Disabled = template.Disabled.clone(); }
-        if self.MaxTriggerTimes.is_none() { self.MaxTriggerTimes = template.MaxTriggerTimes.clone(); }
+        if self.MaxTriggerTimes.is_none() && !self.max_trigger_times_explicit_null {
+            self.MaxTriggerTimes = template.MaxTriggerTimes.clone();
+        }
         if self.ChangeRoleTrigger.is_none() { self.ChangeRoleTrigger = template.ChangeRoleTrigger.clone(); }
     }
 }

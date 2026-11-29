@@ -59,6 +59,7 @@ thread_local! {
     static REEVALUATING_RANGE_TRIGGERS: Cell<bool> = const { Cell::new(false) };
     static EVALUATING_CONDITION_LISTENERS: Cell<bool> = const { Cell::new(false) };
     static CHECKING_AUTO_INTERACTS: Cell<bool> = const { Cell::new(false) };
+    static EVALUATING_PRELOAD_RANGE_TRIGGERS: Cell<bool> = const { Cell::new(false) };
 }
 
 struct BoolResetGuard(&'static std::thread::LocalKey<Cell<bool>>);
@@ -138,10 +139,15 @@ pub fn handle_entity_range_trigger<S: PushSink + ?Sized>(
     let state = scene.player_range_states.entry(entity_id).or_default();
 
     let mut progress_dirty = false;
+    let is_preload = trigger_has_preload_action(trig);
     if is_enter {
         state.in_range = true;
         if !state.enter_fired {
-            let max_times = trig.MaxTriggerTimes.unwrap_or(0);
+            let max_times = if is_preload {
+                0
+            } else {
+                trig.MaxTriggerTimes.unwrap_or(0)
+            };
             let mut can_fire = true;
             let mut cnt_key = String::new();
             let mut cur_cnt = 0i64;
@@ -156,6 +162,11 @@ pub fn handle_entity_range_trigger<S: PushSink + ?Sized>(
                 }
             }
             if can_fire {
+                let server_ok = if is_preload {
+                    execute_trigger_actions(ctx, entity_id, cfg_id, &trig.Condition, &trig.Actions)?
+                } else {
+                    false
+                };
                 if let Value::Array(items) = &trig.Actions
                     && !items.is_empty()
                     && (!trig.Condition.is_object() || {
@@ -166,27 +177,24 @@ pub fn handle_entity_range_trigger<S: PushSink + ?Sized>(
                 {
                     push_trigger_level_events(ctx, entity_id, cfg_id, true, items);
                 }
-            }
-            if can_fire
-                && execute_trigger_actions(
-                    ctx,
-                    entity_id,
-                    cfg_id,
-                    &trig.Condition,
-                    &trig.Actions,
-                )?
-            {
-                if let Some(scene) = ctx.scene.as_deref_mut()
-                    && let Some(st) = scene.player_range_states.get_mut(&entity_id)
-                {
-                    st.enter_fired = true;
-                }
-                if max_times > 0
-                    && cfg_id > 0
-                    && let Some(pc) = ctx.progress_comp.as_deref_mut()
-                {
-                    pc.info.set_key_int(&cnt_key, cur_cnt + 1);
-                    progress_dirty = true;
+                let executed = if is_preload {
+                    server_ok
+                } else {
+                    execute_trigger_actions(ctx, entity_id, cfg_id, &trig.Condition, &trig.Actions)?
+                };
+                if executed {
+                    if let Some(scene) = ctx.scene.as_deref_mut()
+                        && let Some(st) = scene.player_range_states.get_mut(&entity_id)
+                    {
+                        st.enter_fired = true;
+                    }
+                    if max_times > 0
+                        && cfg_id > 0
+                        && let Some(pc) = ctx.progress_comp.as_deref_mut()
+                    {
+                        pc.info.set_key_int(&cnt_key, cur_cnt + 1);
+                        progress_dirty = true;
+                    }
                 }
             }
         }
@@ -635,6 +643,109 @@ pub fn check_auto_interact_triggers<S: PushSink + ?Sized>(
                 break;
             }
         }
+    }
+    Ok(())
+}
+
+fn action_list_has_preload(val: &Value) -> bool {
+    let Value::Array(items) = val else {
+        return false;
+    };
+    items.iter().any(|act| {
+        matches!(
+            json_str(act.get("Name")),
+            Some("Preload" | "RemovePreloadResource")
+        )
+    })
+}
+
+pub fn trigger_has_preload_action(trig: &TriggerComponent) -> bool {
+    if action_list_has_preload(&trig.Actions) {
+        return true;
+    }
+    if let Value::Object(exit_obj) = &trig.ExitConfig
+        && let Some(exit_acts) = exit_obj.get("Actions")
+    {
+        return action_list_has_preload(exit_acts);
+    }
+    false
+}
+
+/// Evaluates `TriggerComponent` + `RangeComponent` entities whose actions handle `Preload` or
+/// `RemovePreloadResource`. Clients skip `PlayerAccessRangeRequest` when `bReqServer` is false
+/// (e.g. `Gameplay104` `PreloadPhantomCharacterForSkill`), so the server drives enter/leave notifies
+/// from player position.
+pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    pos: [f32; 3],
+) -> io::Result<()> {
+    let Some(_guard) = BoolResetGuard::acquire(&EVALUATING_PRELOAD_RANGE_TRIGGERS) else {
+        return Ok(());
+    };
+    let (instance_id, snaps): (i32, Vec<(i64, i32, [f32; 3], [f32; 3], bool)>) =
+        match ctx.scene.as_deref() {
+            Some(scene) if !scene.entities.is_empty() => (
+                scene.instance_id,
+                scene
+                    .entities
+                    .iter()
+                    .filter_map(|s| {
+                        if s.config.config_id <= 0
+                            || !s.world_item.trigger_present
+                            || !s.world_item.range_present
+                        {
+                            return None;
+                        }
+                        s.position.map(|p| {
+                            (
+                                s.net_id,
+                                s.config.config_id,
+                                p.location,
+                                p.rotation,
+                                s.visible,
+                            )
+                        })
+                    })
+                    .collect(),
+            ),
+            _ => return Ok(()),
+        };
+
+    let mut dirty = false;
+    for (net_id, cfg_id, ent_pos, ent_rot, visible) in snaps {
+        let Some(lcfg) = ctx.assets.find_level_entity(instance_id, i64::from(cfg_id)) else {
+            continue;
+        };
+        let mut components = lcfg.ComponentsData.clone();
+        if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
+            tpl.ComponentsData.merge_into(&mut components);
+        }
+        let Some(trig) = components.TriggerComponent.as_ref() else {
+            continue;
+        };
+        if trig.Disabled.unwrap_or(false) || !trigger_has_preload_action(trig) {
+            continue;
+        }
+        let inside = visible
+            && components
+                .RangeComponent
+                .as_ref()
+                .and_then(|rc| rc.Shape.as_ref())
+                .is_some_and(|sh| {
+                    condition::is_pos_inside_range_shape(pos, ent_pos, ent_rot, sh, 0.0, 0.0)
+                });
+        let was_in_range = ctx
+            .scene
+            .as_deref()
+            .and_then(|sc| sc.player_range_states.get(&net_id))
+            .is_some_and(|st| st.in_range);
+        if inside != was_in_range && handle_entity_range_trigger(ctx, net_id, cfg_id, trig, inside)?
+        {
+            dirty = true;
+        }
+    }
+    if dirty && let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        pc.save(ctx.fs)?;
     }
     Ok(())
 }
@@ -2021,6 +2132,7 @@ const CLIENT_EXECUTABLE_BT_ACTIONS: &[&str] = &[
     "Prompt",
     "PromptQuestChapterUI",
     "RemoveNpcGroupPerform",
+    "RemovePreloadResource",
     "ResetPlayerCameraFocus",
     "RestoreAiBehaviorTree",
     "RestorePhantomFormation",
@@ -4142,8 +4254,7 @@ pub(super) fn should_auto_complete_child_quest_for_bt<S: PushSink + ?Sized>(
 
     if matches!(
         ctype,
-        "ReachArea"
-            | "PlayFlow"
+        "PlayFlow"
             | "DoInteract"
             | "HandInItems"
             | "UseSkill"
@@ -4185,6 +4296,14 @@ pub(super) fn should_auto_complete_child_quest_for_bt<S: PushSink + ?Sized>(
     }
 
     match ctype {
+        "ReachArea" => ctx.scene.as_deref().is_some_and(|scene| {
+            let Some(p) = scene.instance.players.first() else {
+                return false;
+            };
+            let loc = p.location;
+            (loc[0] != 0.0 || loc[1] != 0.0 || loc[2] != 0.0)
+                && matches_reach_area(ctx, quest_id, &node.data, cond, loc)
+        }),
         "ScheduleTime" => is_schedule_time_satisfied(ctx, cond),
         "EnterDungeon" => {
             let target = nested_dungeon_id(cond, "EnterType");

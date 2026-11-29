@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::tables::blueprint_config::EntityLogic;
 use sonoro_gamesv_data::tables::buff::buff_list_from_ids;
@@ -9,19 +11,22 @@ use sonoro_gamesv_logic::component::entity::{
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::helpers::{entity_proto, phantom_projector, quest_engine};
 use sonoro_gamesv_logic::sink::PushSink;
-use sonoro_gamesv_logic::templates::role_entity_templates;
-use sonoro_proto::enums::{ESummonType, ErrorCode, RouletteType};
+use sonoro_gamesv_logic::templates::{player_entity_templates, role_entity_templates};
+use sonoro_proto::enums::{EPlayerFollower, ESummonType, ErrorCode, FollowerType, RouletteType};
 use sonoro_proto::pb::{
-    EnterAreaRequest, EnterAreaResponse, EntityAccessCasketRequest, EntityAccessCasketResponse,
-    EntityAddNotify, EntityRemoveInfo, EntityRemoveNotify, ExploreEntityTraceRequest,
-    ExploreEntityTraceResponse, ExploreSkillRoulette, ExploreSkillRouletteSetRequest,
-    ExploreSkillRouletteSetResponse, ExploreSkillRouletteUpdateNotify, MoralePosRequest,
-    MoralePosResponse, MoraleTreasureBoxTraceRequest, MoraleTreasureBoxTraceResponse,
-    PlayerAccessCasketRequest, PlayerAccessCasketResponse, RemoveSummonEntityRequest,
-    RemoveSummonEntityResponse, Summon3Request, Summon3Response, SummonRequest,
-    SummonRequestInfo, SummonResponse, VisionExploreSkillSetRequest, VisionExploreSkillSetResponse,
-    VisionSkillChangeNotify,
+    DetectionEntityPosInfo, EnterAreaRequest, EnterAreaResponse, EntityAccessCasketRequest,
+    EntityAccessCasketResponse, EntityAddNotify, EntityRemoveInfo, EntityRemoveNotify,
+    ExploreEntityTraceRequest, ExploreEntityTraceResponse, ExploreSkillRoulette,
+    ExploreSkillRouletteSetRequest, ExploreSkillRouletteSetResponse,
+    ExploreSkillRouletteUpdateNotify, MoralePosRequest, MoralePosResponse,
+    MoraleTreasureBoxTraceRequest, MoraleTreasureBoxTraceResponse, PlayerAccessCasketRequest,
+    PlayerAccessCasketResponse, PlayerFollowerNotify, PlayerFollowerPb,
+    RemoveSummonEntityRequest, RemoveSummonEntityResponse, Summon3Request, Summon3Response,
+    SummonRequest, SummonRequestInfo, SummonResponse, UseDetectionSkillRequest,
+    UseDetectionSkillResponse, Vector, VisionExploreSkillSetRequest,
+    VisionExploreSkillSetResponse, VisionSkillChangeNotify,
 };
+use sonoro_proto::wire::PbEnum;
 
 use super::State;
 
@@ -223,6 +228,53 @@ pub fn handle_explore_skill_roulette_set_request(
     })
 }
 
+fn classify_summon_type(blueprint_type: &str) -> ESummonType {
+    if blueprint_type.contains("PhantomRole") {
+        ESummonType::ConcomitantPhantomRole
+    } else if blueprint_type.starts_with("Vision") {
+        ESummonType::ConcomitantVision
+    } else {
+        ESummonType::ConcomitantCustom
+    }
+}
+
+fn follower_kind_for_summon(blueprint_type: &str) -> Option<FollowerType> {
+    if blueprint_type.starts_with("Floater_") || blueprint_type.contains("Auxiliary") {
+        Some(FollowerType::EPlayerFollowerAuxiliary)
+    } else if blueprint_type.contains("ExploreSkill") {
+        Some(FollowerType::EPlayerFollowerExploreSkill)
+    } else if blueprint_type.contains("SpecialItem") {
+        Some(FollowerType::EPlayerFollowerSpecialItem)
+    } else {
+        None
+    }
+}
+
+fn push_player_follower_notify(
+    conn: &mut crate::network::connection::Connection,
+    scene: &sonoro_gamesv_logic::scene::Scene,
+    player_scene_handle: sonoro_gamesv_logic::events::EntityHandle,
+) {
+    let Some(follower) = scene.entities[player_scene_handle.index].follower.as_ref() else {
+        return;
+    };
+    let list: Vec<PlayerFollowerPb> = follower
+        .list
+        .iter()
+        .map(|entry| PlayerFollowerPb {
+            Type: Some(EPlayerFollower::from_i32_or_default(entry.kind)),
+            EntityId: entry.entity_id,
+        })
+        .collect();
+    conn.push(
+        PlayerFollowerNotify::MSG_ID,
+        &PlayerFollowerNotify {
+            PlayerId: scene.player_id,
+            ListPlayerFollowerPb: list,
+        },
+    );
+}
+
 fn summon_entity_type_from_blueprint(assets: &Assets, blueprint_type: &str) -> EntityType {
     let Some(bp) = assets.find_blueprint_config(blueprint_type) else {
         return EntityType::Monster;
@@ -309,11 +361,13 @@ pub(crate) fn spawn_custom_summon_entity(
     });
     storage.actor_visible = info.IsVisible;
     storage.attribute = Some(attr_comp);
+    let summon_type = classify_summon_type(&summon_cfg.BlueprintType);
+    let follower_kind = follower_kind_for_summon(&summon_cfg.BlueprintType);
     storage.summoner = Some(SummonerComponent {
         player_id: scene.player_id,
         summon_cfg_id: summon_cfg.Id,
         summon_skill_id: info.SkillId,
-        summon_type: ESummonType::ConcomitantCustom,
+        summon_type,
         summoner_id,
     });
     storage.logic_state = Some(LogicStateComponent::default());
@@ -351,6 +405,29 @@ pub(crate) fn spawn_custom_summon_entity(
         Err(err) => return Err(err.to_string()),
     };
 
+    if let Some(concom) = scene
+        .entity_mut(summoner_id)
+        .and_then(|s| s.concomitant.as_mut())
+    {
+        match summon_type {
+            ESummonType::ConcomitantPhantomRole => concom.phantom_role_id = entity.net_id,
+            _ if summon_cfg.BlueprintType.contains("BossRush") => {
+                concom.boss_rush_id = entity.net_id;
+            }
+            _ => {}
+        }
+    }
+
+    let updated_follower_owner = follower_kind.and_then(|fk| {
+        let player_ent = player_entity_templates::find_player_scene_entity(scene, scene.player_id)?;
+        let kind_i32 = fk.to_i32();
+        let follower = scene.entities[player_ent.index].follower.as_mut()?;
+        if let Some(entry) = follower.list.iter_mut().find(|e| e.kind == kind_i32) {
+            entry.entity_id = entity.net_id;
+        }
+        Some(player_ent)
+    });
+
     let pb = entity_proto::build(assets, scene, buff_timers, entity.net_id, now_ms)
         .map_err(|e| e.to_string())?;
     conn.push(
@@ -360,6 +437,9 @@ pub(crate) fn spawn_custom_summon_entity(
             EntityPbs: vec![pb],
         },
     );
+    if let Some(player_ent) = updated_follower_owner {
+        push_player_follower_notify(conn, scene, player_ent);
+    }
     Ok(ErrorCode::Success)
 }
 
@@ -522,8 +602,20 @@ pub fn handle_remove_summon_entity_request(
     }
 
     let mut remove_infos = Vec::with_capacity(to_remove.len());
+    let mut cleared_follower = false;
     for entity_id in to_remove {
         scene.remove(fs, entity_id).map_err(|e| e.to_string())?;
+        if let Some(player_ent) =
+            player_entity_templates::find_player_scene_entity(scene, scene.player_id)
+            && let Some(follower) = scene.entities[player_ent.index].follower.as_mut()
+        {
+            for entry in &mut follower.list {
+                if entry.entity_id == entity_id {
+                    entry.entity_id = 0;
+                    cleared_follower = true;
+                }
+            }
+        }
         remove_infos.push(EntityRemoveInfo {
             EntityId: entity_id,
             Type: None,
@@ -538,6 +630,12 @@ pub fn handle_remove_summon_entity_request(
                 RemoveInfos: remove_infos,
             },
         );
+        if cleared_follower
+            && let Some(player_ent) =
+                player_entity_templates::find_player_scene_entity(scene, scene.player_id)
+        {
+            push_player_follower_notify(conn, scene, player_ent);
+        }
     }
 
     Ok(RemoveSummonEntityResponse {
@@ -727,5 +825,152 @@ pub fn handle_morale_treasure_box_trace_request(
         ErrorCode: Some(ErrorCode::Success),
         AreaPos: req.AreaPos,
         EntityIds: eids,
+    })
+}
+
+fn is_explore_detect_target(
+    cfg: &sonoro_gamesv_data::tables::level_entity_config::LevelEntityConfig,
+    caskets: bool,
+) -> bool {
+    if caskets {
+        cfg.BlueprintType == "Gameplay7" || cfg.BlueprintType.contains("SoundBox")
+    } else {
+        cfg.BlueprintType.contains("Treasure") || cfg.ComponentsData.TreasureBoxComponent.is_some()
+    }
+}
+
+pub(crate) fn find_nearby_explore_entities(
+    state: &State,
+    req_pos: Option<Vector>,
+    caskets: bool,
+    radius: f32,
+    limit: usize,
+) -> Vec<DetectionEntityPosInfo> {
+    let Some(scene) = state.scene.as_ref() else {
+        return Vec::new();
+    };
+    let origin = req_pos
+        .filter(|p| p.X != 0.0 || p.Y != 0.0 || p.Z != 0.0)
+        .map(|p| [p.X, p.Y, p.Z])
+        .or_else(|| {
+            let role_eid = scene.current_role_entity_id();
+            (role_eid != 0)
+                .then(|| scene.entity(role_eid).and_then(|e| e.position).map(|p| p.location))
+                .flatten()
+        })
+        .or_else(|| scene.instance.players.first().map(|p| p.location));
+
+    let map_id = state.assets.resolve_map_config_id(scene.instance_id);
+    let now_ms = quest_engine::tree::now_ms_pub();
+    let max_dist_sq = f64::from(radius) * f64::from(radius);
+
+    let mut hidden_cfgs = HashSet::new();
+    let mut visible_live_pos: HashMap<i32, [f32; 3]> = HashMap::new();
+    for storage in &scene.entities {
+        let cfg_id = storage.config.config_id;
+        if cfg_id <= 0 || storage.config.entity_type == EntityType::Player {
+            continue;
+        }
+        if storage.visible {
+            if let Some(pos) = storage.position {
+                visible_live_pos.insert(cfg_id, pos.location);
+            }
+        } else {
+            hidden_cfgs.insert(cfg_id);
+        }
+    }
+
+    let mut candidates: HashMap<i32, [f32; 3]> = if let Some(rows) = state
+        .assets
+        .tables
+        .assets_db()
+        .and_then(|db| db.query_explore_detect_candidates(map_id, caskets).ok())
+    {
+        rows.into_iter().collect()
+    } else {
+        state
+            .assets
+            .tables
+            .level_entity_config
+            .items
+            .iter()
+            .filter(|lcfg| lcfg.MapId == map_id && is_explore_detect_target(lcfg, caskets))
+            .filter_map(|lcfg| {
+                sonoro_gamesv_data::asset_indexes::entity_world_pos(lcfg)
+                    .map(|pos| (lcfg.Id, pos))
+            })
+            .collect()
+    };
+
+    for (&cfg_id, &pos) in &visible_live_pos {
+        if let Some(lcfg) = state.assets.find_level_entity(map_id, i64::from(cfg_id))
+            && is_explore_detect_target(&lcfg, caskets)
+        {
+            candidates.entry(cfg_id).or_insert(pos);
+        }
+    }
+
+    let mut scored: Vec<(f64, i32, [f32; 3])> = candidates
+        .into_iter()
+        .filter(|&(cfg_id, _)| {
+            !state.player_components.quest.info.has_opened_chest(cfg_id)
+                && !scene.instance.is_on_respawn_cooldown(cfg_id, now_ms)
+                && !(hidden_cfgs.contains(&cfg_id) && !visible_live_pos.contains_key(&cfg_id))
+        })
+        .filter_map(|(cfg_id, raw_pos)| {
+            let pos = visible_live_pos.get(&cfg_id).copied().unwrap_or(raw_pos);
+            let dist_sq = match origin {
+                Some(rp) => {
+                    let dx = f64::from(pos[0]) - f64::from(rp[0]);
+                    let dy = f64::from(pos[1]) - f64::from(rp[1]);
+                    let dz = f64::from(pos[2]) - f64::from(rp[2]);
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 > max_dist_sq {
+                        return None;
+                    }
+                    d2
+                }
+                None => 0.0,
+            };
+            Some((dist_sq, cfg_id, pos))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, cfg_id, pos)| DetectionEntityPosInfo {
+            Pos: Some(Vector {
+                X: pos[0],
+                Y: pos[1],
+                Z: pos[2],
+            }),
+            ConfigId: cfg_id,
+        })
+        .collect()
+}
+
+pub fn handle_use_detection_skill_request(
+    state: &mut State,
+    req: UseDetectionSkillRequest,
+) -> Result<UseDetectionSkillResponse, String> {
+    let detected = find_nearby_explore_entities(state, req.Pos, false, 30_000.0, 16);
+    if detected.is_empty() {
+        return Ok(UseDetectionSkillResponse {
+            Code: Some(ErrorCode::ErrLegalAreaNoTreasureBox),
+            DetectionSlotId: 0,
+            DetectionEntityPosInfo: Vec::new(),
+        });
+    }
+    let slot_id = if req.ConfirmUseDetectionSkill {
+        super::world_puzzle::alloc_treasure_box_slot(state)?
+    } else {
+        0
+    };
+    Ok(UseDetectionSkillResponse {
+        Code: Some(ErrorCode::Success),
+        DetectionSlotId: slot_id,
+        DetectionEntityPosInfo: detected,
     })
 }

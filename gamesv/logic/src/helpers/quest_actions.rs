@@ -39,7 +39,8 @@ use sonoro_proto::pb::{
     SceneTimeInfo, ShortMessageInfo, ShortMessageUpdateNotify, StateChangeActionCtxPb,
     SummonEntityNotify,
     SyncSceneTimeNotify, TeleportNotify, TeleportUpdateNotify, TemporaryTeleportAllInfoNotify,
-    TimeLockInfoNotify, TimerInfoPb, TrialRoleItem, UpdateTimerInfoNotify, VarDefinePb,
+    TimeLockInfoNotify, TimerInfoPb, TreasureBoxSlotAllInfoNotify, TreasureBoxSlotInfo,
+    TrialRoleItem, UpdateTimerInfoNotify, VarDefinePb,
     VarDefinePbValueOneof, Vector, VehicleUpdateEntityNotify, VehicleUpdateNotify, WeatherNotify,
 };
 use sonoro_proto::wire::PbEnum;
@@ -671,6 +672,8 @@ pub fn execute_action<S: PushSink + ?Sized>(
             record_progress_int(ctx, "phantom:formation_id", 0, false)?;
             apply_restore_phantom_formation(ctx);
         }
+        "Preload" => apply_preload_action(ctx, params),
+        "RemovePreloadResource" => apply_remove_preload_action(ctx, params),
         "SetReviveRegion" => {
             if let Some(rid) = json_int(params.get("ReviveId")) {
                 record_progress_int(ctx, "region:revive_id", i64::from(rid), false)?;
@@ -2057,6 +2060,16 @@ pub fn resolve_teleport_dungeon_action<S: PushSink + ?Sized>(
     transition_to_scene(ctx, did, opt_pos, opt_rot)
 }
 
+fn push_teleport_notify<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    notify: &TeleportNotify,
+) {
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        scene.arm_teleport_fall_immunity(crate::scene::now_millis(), 6_000);
+    }
+    ctx.sink.push(TeleportNotify::MSG_ID, notify);
+}
+
 pub fn transition_to_scene<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     target_dungeon_id: i32,
@@ -2080,8 +2093,8 @@ pub fn transition_to_scene<S: PushSink + ?Sized>(
         if let Some(pos) = opt_pos {
             let rot = opt_rot.unwrap_or([0.0, 0.0, 0.0]);
             update_player_scene_state(ctx, pos, Some(rot))?;
-            ctx.sink.push(
-                TeleportNotify::MSG_ID,
+            push_teleport_notify(
+                ctx,
                 &TeleportNotify {
                     MapId: ctx.assets.resolve_map_config_id(target_dungeon_id),
                     Pos: Some(Vector {
@@ -2230,36 +2243,17 @@ pub fn leave_current_dungeon<S: PushSink + ?Sized>(
     transition_to_scene(ctx, target_map_id, opt_pos, None)
 }
 
-pub fn send_quest_entity_visibility<S: PushSink + ?Sized>(
+pub fn push_quest_entity_visibility_updates<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     entity_ids: &[i32],
     visible: bool,
-) -> io::Result<()> {
-    if ctx.scene.is_none() || entity_ids.is_empty() {
-        return Ok(());
+) {
+    let Some(scene) = ctx.scene.as_deref_mut() else {
+        return;
+    };
+    if entity_ids.is_empty() {
+        return;
     }
-
-    if visible {
-        for &eid in entity_ids {
-            if eid <= 0 {
-                continue;
-            }
-            // Update visibility flags before spawning so previously hidden entities aren't skipped.
-            append_unique_int(&mut ctx.quest_comp.info.world.shown_entities, eid);
-            remove_int_value(&mut ctx.quest_comp.info.world.hidden_entities, eid);
-            ensure_quest_entity_spawned(ctx, eid);
-        }
-    } else {
-        for &eid in entity_ids {
-            if eid <= 0 {
-                continue;
-            }
-            append_unique_int(&mut ctx.quest_comp.info.world.hidden_entities, eid);
-            remove_int_value(&mut ctx.quest_comp.info.world.shown_entities, eid);
-        }
-    }
-
-    let scene = ctx.scene.as_deref_mut().expect("checked");
     let mut combat_pack = Vec::new();
     let mut flow_ids = Vec::with_capacity(entity_ids.len());
     for &target_cfg in entity_ids {
@@ -2290,6 +2284,38 @@ pub fn send_quest_entity_visibility<S: PushSink + ?Sized>(
             },
         );
     }
+}
+
+pub fn send_quest_entity_visibility<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    entity_ids: &[i32],
+    visible: bool,
+) -> io::Result<()> {
+    if ctx.scene.is_none() || entity_ids.is_empty() {
+        return Ok(());
+    }
+
+    if visible {
+        for &eid in entity_ids {
+            if eid <= 0 {
+                continue;
+            }
+            // Update visibility flags before spawning so previously hidden entities aren't skipped.
+            append_unique_int(&mut ctx.quest_comp.info.world.shown_entities, eid);
+            remove_int_value(&mut ctx.quest_comp.info.world.hidden_entities, eid);
+            ensure_quest_entity_spawned(ctx, eid);
+        }
+    } else {
+        for &eid in entity_ids {
+            if eid <= 0 {
+                continue;
+            }
+            append_unique_int(&mut ctx.quest_comp.info.world.hidden_entities, eid);
+            remove_int_value(&mut ctx.quest_comp.info.world.shown_entities, eid);
+        }
+    }
+
+    push_quest_entity_visibility_updates(ctx, entity_ids, visible);
     Ok(())
 }
 
@@ -2764,6 +2790,34 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
             },
         );
     }
+    if let Some(pc) = ctx.progress_comp.as_deref() {
+        let raw_slots = pc.info.get_key_str("treasure_slots");
+        if !raw_slots.is_empty() {
+            let mut slot_ids: Vec<i64> = raw_slots
+                .split(',')
+                .filter_map(|tok| tok.parse::<i64>().ok())
+                .filter(|&id| id > 0)
+                .collect();
+            if slot_ids.len() > 3 {
+                slot_ids.drain(0..(slot_ids.len() - 3));
+            }
+            if !slot_ids.is_empty() {
+                let pb_slots = slot_ids
+                    .into_iter()
+                    .map(|id| TreasureBoxSlotInfo {
+                        DetectionSlotId: id,
+                        MarkId: 1,
+                    })
+                    .collect();
+                ctx.sink.push(
+                    TreasureBoxSlotAllInfoNotify::MSG_ID,
+                    &TreasureBoxSlotAllInfoNotify {
+                        AllTreasureBoxSlotInfo: pb_slots,
+                    },
+                );
+            }
+        }
+    }
     crate::helpers::alert::sync_alert_areas_on_join(ctx);
     Ok(())
 }
@@ -3128,17 +3182,60 @@ fn collect_config_ids_in_range_entity<S: PushSink + ?Sized>(
         });
 
     for storage in &scene.entities {
-        if only_monsters_and_chests
-            && !matches!(
-                storage.config.entity_type,
-                EntityType::Monster | EntityType::SceneItem
-            )
-        {
-            continue;
-        }
         let cid = storage.config.config_id;
         if cid <= 0 {
             continue;
+        }
+        if only_monsters_and_chests {
+            if !matches!(
+                storage.config.entity_type,
+                EntityType::Monster | EntityType::SceneItem
+            ) {
+                continue;
+            }
+            // WorldMonsterAndMonsterTreasure only hides open-world (non-InSleep) monsters and
+            // monster-camp chests; never hide quest/flow-awakened or InSleep quest entities.
+            if !storage.visible || ctx.quest_comp.info.world.shown_entities.contains(&cid) {
+                continue;
+            }
+            if let Some(ent_cfg) = ctx
+                .assets
+                .find_level_entity(scene.instance_id, i64::from(cid))
+            {
+                if ent_cfg.InSleep || ent_cfg.IsHidden {
+                    continue;
+                }
+                let tpl_opt = ctx.assets.find_template_config(&ent_cfg.BlueprintType);
+                let not_allowed = ent_cfg
+                    .ComponentsData
+                    .BaseInfoComponent
+                    .as_ref()
+                    .and_then(|bi| bi.NotAllowHidedByTargetRange)
+                    .or_else(|| {
+                        tpl_opt.as_ref().and_then(|tpl| {
+                            tpl.ComponentsData
+                                .BaseInfoComponent
+                                .as_ref()
+                                .and_then(|bi| bi.NotAllowHidedByTargetRange)
+                        })
+                    })
+                    .unwrap_or(false);
+                if not_allowed {
+                    continue;
+                }
+                if storage.config.entity_type == EntityType::SceneItem {
+                    let is_treasure = ent_cfg.BlueprintType.contains("Treasure")
+                        || ent_cfg.ComponentsData.TreasureBoxComponent.is_some()
+                        || tpl_opt.as_ref().is_some_and(|tpl| {
+                            tpl.ComponentsData.TreasureBoxComponent.is_some()
+                        });
+                    if !is_treasure {
+                        continue;
+                    }
+                }
+            } else if storage.config.entity_type == EntityType::SceneItem {
+                continue;
+            }
         }
         let Some(pos) = storage.position.map(|p| p.location) else {
             continue;
@@ -3272,8 +3369,8 @@ fn apply_reset_player_pos_presentation<S: PushSink + ?Sized>(
     };
     let rot = asset_indexes::entity_world_rot(&cfg);
     update_player_scene_state(ctx, pos, Some(rot))?;
-    ctx.sink.push(
-        TeleportNotify::MSG_ID,
+    push_teleport_notify(
+        ctx,
         &TeleportNotify {
             MapId: inst_id,
             Pos: Some(Vector {
@@ -3487,6 +3584,69 @@ fn apply_restore_phantom_formation<S: PushSink + ?Sized>(ctx: &mut QuestContext<
         return;
     };
     crate::helpers::trial_roles::restore_phantom_formation(
+        scene,
+        ctx.fs,
+        ctx.sink,
+        role_comp,
+        ctx.weapon_comp,
+        ctx.echo_comp,
+        &ctx.quest_comp.info.env.trial_roles,
+    );
+}
+
+fn apply_preload_action<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    params: &Map<String, Value>,
+) {
+    let Some(obj) = params.get("PreloadObjectType").and_then(Value::as_object) else {
+        return;
+    };
+    if json_str(obj.get("Type")) != Some("PreloadPhantomCharacterForSkill") {
+        return;
+    }
+    let Some(formation_id) = json_int(obj.get("Id")) else {
+        return;
+    };
+    if formation_id <= 0 {
+        return;
+    }
+    let (Some(scene), Some(role_comp)) = (ctx.scene.as_deref_mut(), ctx.role_comp.as_deref_mut())
+    else {
+        return;
+    };
+    if let Err(err) = crate::helpers::trial_roles::preload_phantom_formation(
+        scene,
+        ctx.fs,
+        ctx.assets,
+        ctx.sink,
+        ctx.events,
+        role_comp,
+        ctx.weapon_comp,
+        ctx.echo_comp,
+        formation_id,
+    ) {
+        tracing::warn!("PreloadPhantomCharacterForSkill {formation_id}: {err}");
+    }
+}
+
+fn apply_remove_preload_action<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    params: &Map<String, Value>,
+) {
+    let Some(obj) = params
+        .get("RemovePreloadResourceObjectType")
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    if json_str(obj.get("Type")) != Some("RemovePreloadResourcePhantomCharacter") {
+        return;
+    }
+    let (Some(scene), Some(role_comp)) = (ctx.scene.as_deref_mut(), ctx.role_comp.as_deref_mut())
+    else {
+        return;
+    };
+    crate::helpers::trial_roles::unload_phantom_formation(
         scene,
         ctx.fs,
         ctx.sink,
@@ -4044,7 +4204,7 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
             })),
         });
     }
-    ctx.sink.push(TeleportNotify::MSG_ID, &notify);
+    push_teleport_notify(ctx, &notify);
 }
 
 fn emit_var_changed<S: PushSink + ?Sized>(
@@ -4495,6 +4655,12 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
     {
         return;
     }
+    let is_shown = ctx
+        .quest_comp
+        .info
+        .world
+        .shown_entities
+        .contains(&entity_config_id);
     {
         let scene = ctx.scene.as_deref().expect("checked");
         if let Some(entity_cfg) = ctx
@@ -4509,11 +4675,14 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
         {
             return;
         }
-        if scene
+        if let Some(existing) = scene
             .entities
             .iter()
-            .any(|s| s.config.config_id == entity_config_id)
+            .find(|s| s.config.config_id == entity_config_id)
         {
+            if is_shown && !existing.visible {
+                push_quest_entity_visibility_updates(ctx, &[entity_config_id], true);
+            }
             return;
         }
     }
@@ -4529,6 +4698,16 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
             ctx.basic_comp,
             i64::from(entity_config_id),
         );
+    }
+
+    if is_shown
+        && ctx
+            .scene
+            .as_deref()
+            .and_then(|s| s.entities.iter().find(|e| e.config.config_id == entity_config_id))
+            .is_some_and(|e| !e.visible)
+    {
+        push_quest_entity_visibility_updates(ctx, &[entity_config_id], true);
     }
 
     let nid_opt = ctx
@@ -5001,8 +5180,8 @@ fn apply_reset_point_action<S: PushSink + ?Sized>(
     }
     if let Some(pos) = target_pos {
         update_player_scene_state(ctx, pos, None)?;
-        ctx.sink.push(
-            TeleportNotify::MSG_ID,
+        push_teleport_notify(
+            ctx,
             &TeleportNotify {
                 MapId: inst_id,
                 Pos: Some(Vector {
@@ -7063,8 +7242,8 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
                 parse_vector_pos(params.get("Pos")).or_else(|| parse_vector_pos(params.get("TargetPos")))
             {
                 update_player_scene_state(ctx, pos, None)?;
-                ctx.sink.push(
-                    TeleportNotify::MSG_ID,
+                push_teleport_notify(
+                    ctx,
                     &TeleportNotify {
                         MapId: inst_id,
                         Pos: Some(Vector {
@@ -7224,8 +7403,8 @@ fn apply_vehicle_enter_for_player<S: PushSink + ?Sized>(
     if let Some((inst_id, veh_nid, tp_pos)) = found {
         if let Some(vp) = tp_pos {
             update_player_scene_state(ctx, vp.location, Some(vp.rotation))?;
-            ctx.sink.push(
-                TeleportNotify::MSG_ID,
+            push_teleport_notify(
+                ctx,
                 &TeleportNotify {
                     MapId: inst_id,
                     Pos: Some(Vector {
@@ -7369,8 +7548,8 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                             && let Some(inst_id) = ctx.scene.as_deref().map(|s| s.instance_id)
                         {
                             update_player_scene_state(ctx, vp.location, Some(vp.rotation))?;
-                            ctx.sink.push(
-                                TeleportNotify::MSG_ID,
+                            push_teleport_notify(
+                                ctx,
                                 &TeleportNotify {
                                     MapId: inst_id,
                                     Pos: Some(Vector {
@@ -7493,8 +7672,8 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                     push_entity_moved(ctx.sink, net_id, pos, None);
                 }
                 let inst_id = ctx.scene.as_deref().expect("checked").instance_id;
-                ctx.sink.push(
-                    TeleportNotify::MSG_ID,
+                push_teleport_notify(
+                    ctx,
                     &TeleportNotify {
                         MapId: inst_id,
                         Pos: Some(Vector {

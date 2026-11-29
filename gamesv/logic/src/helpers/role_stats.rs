@@ -116,15 +116,14 @@ pub fn refresh_attribute_component(
             ri.current_hp = Some(0);
         }
     } else if prev_max > 0 && prev_hp < prev_max {
-        let scaled = (((i64::from(prev_hp) * i64::from(new_max)) / i64::from(prev_max)) as i32)
-            .clamp(1, new_max);
+        let preserved = prev_hp.clamp(1, new_max);
         attr_comp.attributes[life_idx] = Attribute {
-            base: scaled,
+            base: preserved,
             increment: 0,
-            current: scaled,
+            current: preserved,
         };
         if let Some(ri) = role_info {
-            ri.current_hp = Some(scaled);
+            ri.current_hp = Some(preserved);
         }
     } else {
         attr_comp.attributes[life_idx] = Attribute {

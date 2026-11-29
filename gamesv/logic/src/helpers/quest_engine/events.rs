@@ -661,6 +661,7 @@ pub fn on_player_move<S: PushSink + ?Sized>(
     }
 
     super::triggers::check_auto_interact_triggers(ctx, pos)?;
+    super::triggers::evaluate_preload_range_triggers(ctx, pos)?;
 
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
         level_play::on_player_move(&mut lp_ctx, x, y, z)?;

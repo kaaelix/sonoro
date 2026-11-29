@@ -442,6 +442,48 @@ impl AssetsDb {
         Ok(out)
     }
 
+    pub fn query_explore_detect_candidates(
+        &self,
+        map_id: i32,
+        caskets: bool,
+    ) -> Result<Vec<(i32, [f32; 3])>, SqliteError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sql = if caskets {
+            "SELECT entity_id, \
+             COALESCE(CAST(json_extract(data, '$.Transform[0].X') AS REAL), 0.0), \
+             COALESCE(CAST(json_extract(data, '$.Transform[0].Y') AS REAL), 0.0), \
+             COALESCE(CAST(json_extract(data, '$.Transform[0].Z') AS REAL), 0.0) \
+             FROM level_entities WHERE map_id = ?1 \
+             AND blueprint_type NOT LIKE '%Teleport%' \
+             AND (blueprint_type = 'Gameplay7' OR blueprint_type LIKE '%SoundBox%' \
+                  OR COALESCE(json_extract(data, '$.Name'), '') LIKE '%声匣%')"
+        } else {
+            "SELECT entity_id, \
+             COALESCE(CAST(json_extract(data, '$.Transform[0].X') AS REAL), 0.0), \
+             COALESCE(CAST(json_extract(data, '$.Transform[0].Y') AS REAL), 0.0), \
+             COALESCE(CAST(json_extract(data, '$.Transform[0].Z') AS REAL), 0.0) \
+             FROM level_entities WHERE map_id = ?1 \
+             AND (blueprint_type LIKE '%Treasure%' OR data LIKE '%TreasureBoxComponent%')"
+        };
+        let mut stmt = guard.conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(params![map_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let eid: i64 = row.get(0)?;
+            if eid <= 0 || eid > i64::from(i32::MAX) {
+                continue;
+            }
+            let x = (row.get::<_, f64>(1)? / 100.0) as f32;
+            let y = (row.get::<_, f64>(2)? / 100.0) as f32;
+            let z = (row.get::<_, f64>(3)? / 100.0) as f32;
+            out.push((eid as i32, [x, y, z]));
+        }
+        Ok(out)
+    }
+
     pub fn query_sun_spirit_entities(&self) -> Result<Vec<SunSpiritRow>, SqliteError> {
         let guard = self
             .inner

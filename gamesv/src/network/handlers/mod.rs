@@ -367,12 +367,16 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
     };
     let payload = &message.payload;
 
-    // 1. Universal primary: delegate requests to AkiLogicService (excluding heartbeat, time check, 16076, 29312)
+    // 1. Universal primary: delegate requests to AkiLogicService (excluding heartbeat, time check, 16076, 29312,
+    // and world explore-skill interact RPCs handled natively by gamesv)
     if matches!(message.header, Header::Request(_))
         && msg_id != 29312
         && msg_id != HEARTBEAT_REQUEST
         && msg_id != TIME_CHECK_REQUEST
         && msg_id != 16076
+        && msg_id != pb::ExploreSkillPullGiantRequest::MSG_ID
+        && msg_id != pb::ExploreSkillCustomRequest::MSG_ID
+        && msg_id != pb::UseDetectionSkillRequest::MSG_ID
         && let Ok(resp) = aki_logic_bridge::call_player(state.player_id, 0, msg_id, payload)
         && resp.msg_id != 0
     {
@@ -3924,6 +3928,24 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::ExploreSkillActionResponse,
             combat_sync::handle_explore_skill_action_request
         ),
+        pb::ExploreSkillPullGiantRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::ExploreSkillPullGiantRequest,
+            pb::ExploreSkillPullGiantResponse,
+            world_puzzle::handle_explore_skill_pull_giant_request
+        ),
+        pb::ExploreSkillCustomRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::ExploreSkillCustomRequest,
+            pb::ExploreSkillCustomResponse,
+            world_puzzle::handle_explore_skill_custom_request
+        ),
         pb::EntityBuffProducerRequest::MSG_ID => req_noev!(
             state,
             rpc_id,
@@ -3968,6 +3990,15 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::UseSoundBoxSkillRequest,
             pb::UseSoundBoxSkillResponse,
             combat_sync::handle_use_sound_box_skill_request
+        ),
+        pb::UseDetectionSkillRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::UseDetectionSkillRequest,
+            pb::UseDetectionSkillResponse,
+            explore::handle_use_detection_skill_request
         ),
         pb::GmEntityFsmGroupInfoRequest::MSG_ID => req_noev!(
             state,

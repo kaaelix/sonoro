@@ -32,7 +32,7 @@ use sonoro_proto::pb::{
     CombatReceiveDataMessageOneof, CombatReceivePackNotify, CombatRequestDataMessageOneof,
     CombatResponseDataMessageOneof, CreateBulletPush, CreateBulletRequest, CreateBulletResponse,
     DErrorResult, DamageExecuteRequest, DamageExecuteResponse, DeadeyeShootHitRequest,
-    DeadeyeShootHitResponse, DestroyBulletPush, DetectionEntityPosInfo, DodgeInfoPush,
+    DeadeyeShootHitResponse, DestroyBulletPush, DodgeInfoPush,
     DrownEndTeleportPush, DrownPush, EndSkillPush, EnterViewDirectionPush,
     EntityBuffProducerOperateRequest, EntityBuffProducerOperateResponse,
     EntityBuffProducerRequest, EntityBuffProducerResponse, EntityIsVisiblePush,
@@ -65,7 +65,7 @@ use sonoro_proto::pb::{
     ThrowDamageNotify, ThrowDamageRequest, ThrowDamageResponse, ToughCalcExtraRatioChangePush,
     TriggerExitSkillPush, TsAnimNotifyStateAbsoluteTimeStopPush, UseSkillFailPush,
     UseSkillRequest, UseSkillResponse, UseSoundBoxSkillRequest, UseSoundBoxSkillResponse,
-    VarDefinePbValueOneof, Vector, VisionTriggerPush,
+    VarDefinePbValueOneof, VisionTriggerPush,
 };
 use sonoro_proto::wire::PbEnum;
 
@@ -1749,16 +1749,12 @@ pub fn handle_explore_skill_action_request(
     state: &mut State,
     req: ExploreSkillActionRequest,
 ) -> Result<ExploreSkillActionResponse, String> {
-    let _ = state
-        .player_components
-        .progress
-        .info
-        .add_key_int(&format!("explore:skill_act:{}", req.EntityId), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    super::world_puzzle::execute_explore_skill_interact(
+        state,
+        req.EntityId,
+        sonoro_proto::enums::GameCtxType::ExploreSkillAction,
+        "explore:skill_act",
+    )?;
     Ok(ExploreSkillActionResponse {
         EntityId: req.EntityId,
         Code: Some(ErrorCode::Success),
@@ -2004,59 +2000,12 @@ pub fn handle_quick_hack_skill_request(
     })
 }
 
-fn find_nearest_detectable_entity(
-    scene: &sonoro_gamesv_logic::scene::Scene,
-) -> Option<DetectionEntityPosInfo> {
-    let role_eid = scene.current_role_entity_id();
-    let role_pos = (role_eid != 0)
-        .then(|| scene.entity(role_eid).and_then(|e| e.position).map(|p| p.location))
-        .flatten();
-    let mut best_dist_sq = f64::INFINITY;
-    let mut best = None;
-    for storage in &scene.entities {
-        if storage.config.entity_type == EntityType::Player || !storage.visible {
-            continue;
-        }
-        let Some(pos) = storage.position else {
-            continue;
-        };
-        let Some(rp) = role_pos else {
-            return Some(DetectionEntityPosInfo {
-                Pos: Some(Vector {
-                    X: pos.location[0],
-                    Y: pos.location[1],
-                    Z: pos.location[2],
-                }),
-                ConfigId: storage.config.config_id,
-            });
-        };
-        let dx = f64::from(pos.location[0]) - f64::from(rp[0]);
-        let dy = f64::from(pos.location[1]) - f64::from(rp[1]);
-        let dz = f64::from(pos.location[2]) - f64::from(rp[2]);
-        let dist_sq = dx * dx + dy * dy + dz * dz;
-        if dist_sq < best_dist_sq {
-            best_dist_sq = dist_sq;
-            best = Some(DetectionEntityPosInfo {
-                Pos: Some(Vector {
-                    X: pos.location[0],
-                    Y: pos.location[1],
-                    Z: pos.location[2],
-                }),
-                ConfigId: storage.config.config_id,
-            });
-        }
-    }
-    best
-}
-
 pub fn handle_check_use_sound_box_skill_request(
     state: &mut State,
     _req: CheckUseSoundBoxSkillRequest,
 ) -> Result<CheckUseSoundBoxSkillResponse, String> {
-    let has_target = state
-        .scene
-        .as_ref()
-        .is_none_or(|scene| find_nearest_detectable_entity(scene).is_some());
+    let has_target = !super::explore::find_nearby_explore_entities(state, None, true, 300_000.0, 1)
+        .is_empty();
     Ok(CheckUseSoundBoxSkillResponse {
         Code: Some(if has_target {
             ErrorCode::Success
@@ -2070,12 +2019,15 @@ pub fn handle_use_sound_box_skill_request(
     state: &mut State,
     _req: UseSoundBoxSkillRequest,
 ) -> Result<UseSoundBoxSkillResponse, String> {
-    let detected = state
-        .scene
-        .as_ref()
-        .and_then(find_nearest_detectable_entity);
+    let detected = super::explore::find_nearby_explore_entities(state, None, true, 300_000.0, 1)
+        .into_iter()
+        .next();
     Ok(UseSoundBoxSkillResponse {
-        Code: Some(ErrorCode::Success),
+        Code: Some(if detected.is_some() {
+            ErrorCode::Success
+        } else {
+            ErrorCode::ErrNoSoundBox
+        }),
         DetectionEntityPosInfo: detected,
     })
 }
