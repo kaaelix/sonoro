@@ -2068,12 +2068,62 @@ fn evict_distant_ambient_entities<S: PushSink + ?Sized>(
         let dx = pos.location[0] - player_loc[0];
         let dy = pos.location[1] - player_loc[1];
         let dz = pos.location[2] - player_loc[2];
+        if s.config.config_id > 0
+            && let Some(raw_cfg) =
+                assets.find_level_entity(scene.instance_id, i64::from(s.config.config_id))
+            && is_large_aoi_barrier_or_scene_ref(assets, &raw_cfg)
+        {
+            let (aoi_xy, aoi_z) = client_aoi_radii(assets, &raw_cfg);
+            if dx * dx + dy * dy <= aoi_xy * aoi_xy && within_client_aoi_z(aoi_z, dz) {
+                continue;
+            }
+        }
         if dx * dx + dy * dy + dz * dz <= evict_r2 {
             continue;
         }
         victim_ids.push(s.net_id);
     }
     remove_evicted_entities(scene, fs, sink, victim_ids);
+}
+
+fn is_large_aoi_barrier_or_scene_ref(assets: &Assets, cfg: &LevelEntityConfig) -> bool {
+    let tpl_opt = assets.find_template_config(&cfg.BlueprintType);
+    let has_ref_or_wall = cfg
+        .ComponentsData
+        .has_extra(ExtraKind::SceneActorRefComponent)
+        || cfg
+            .ComponentsData
+            .has_extra(ExtraKind::AirWallSpawnerComponent)
+        || assets
+            .indexes
+            .find_blueprint_config(&assets.tables, &cfg.BlueprintType)
+            .is_some_and(|bp| {
+                matches!(
+                    bp.EntityType,
+                    BpEntityType::SceneAura | BpEntityType::AirWallEffectTrigger
+                )
+            })
+        || tpl_opt.as_deref().is_some_and(|t| {
+            t.ComponentsData
+                .has_extra(ExtraKind::SceneActorRefComponent)
+                || t.ComponentsData
+                    .has_extra(ExtraKind::AirWallSpawnerComponent)
+        });
+    has_ref_or_wall && client_aoi_radii(assets, cfg).0 > 20000.0
+}
+
+fn has_active_saved_barrier_state(
+    quest_info: &QuestInfo,
+    instance_id: i32,
+    cfg_id32: i32,
+    multi_map: bool,
+) -> bool {
+    cfg_id32 > 0
+        && quest_info
+            .get_entity_state_in_map(instance_id, i64::from(cfg_id32), multi_map)
+            .is_some_and(|st| {
+                !st.contains("休眠") && !st.contains("未激活") && !st.contains("隐藏")
+            })
 }
 
 /// Entities that eviction never removes: players, followers, vehicles, summons, battle and quest
@@ -2559,6 +2609,7 @@ fn consider_spawn_candidates(
     now_ms: i64,
     player_loc: [f32; 3],
     r2: f32,
+    use_client_aoi: bool,
     indices: &[u32],
     npc_buf: &mut Vec<SpawnCandidate>,
     priority_buf: &mut Vec<SpawnCandidate>,
@@ -2571,7 +2622,13 @@ fn consider_spawn_candidates(
             let is_quest_target = cfg_id32 > 0 && active_quest_targets.contains(&cfg_id32);
             let multi_map = cfg_id32 > 0 && quest_actions::is_multi_map_entity(assets, meta.entity_id);
             let explicitly_shown = cfg_id32 > 0
-                && quest_info.is_entity_shown_in_map(scene.instance_id, cfg_id32, multi_map);
+                && (quest_info.is_entity_shown_in_map(scene.instance_id, cfg_id32, multi_map)
+                    || has_active_saved_barrier_state(
+                        quest_info,
+                        scene.instance_id,
+                        cfg_id32,
+                        multi_map,
+                    ));
             if (meta.in_sleep || meta.is_hidden) && !explicitly_shown && !is_quest_target {
                 continue;
             }
@@ -2609,14 +2666,25 @@ fn consider_spawn_candidates(
         let dy = pos[1] - player_loc[1];
         let dz = pos[2] - player_loc[2];
         let dist2 = dx * dx + dy * dy + dz * dz;
-        if dist2 > r2 {
+        if use_client_aoi {
+            let (aoi_xy, aoi_z) = client_aoi_radii(assets, &cfg);
+            if dx * dx + dy * dy > aoi_xy * aoi_xy || !within_client_aoi_z(aoi_z, dz) {
+                continue;
+            }
+        } else if dist2 > r2 {
             continue;
         }
         let cfg_id32 = i32::try_from(cfg.EntityId).unwrap_or(0);
         let is_quest_target = cfg_id32 > 0 && active_quest_targets.contains(&cfg_id32);
         let multi_map = cfg_id32 > 0 && quest_actions::is_multi_map_entity(assets, cfg.EntityId);
         let explicitly_shown = cfg_id32 > 0
-            && quest_info.is_entity_shown_in_map(scene.instance_id, cfg_id32, multi_map);
+            && (quest_info.is_entity_shown_in_map(scene.instance_id, cfg_id32, multi_map)
+                || has_active_saved_barrier_state(
+                    quest_info,
+                    scene.instance_id,
+                    cfg_id32,
+                    multi_map,
+                ));
         let is_npc = is_npc_world_entity(assets, &cfg);
         let is_priority = is_quest_target || is_npc || is_priority_world_entity(assets, &cfg);
         if !is_priority
@@ -2675,7 +2743,13 @@ fn consider_spawn_candidates(
         if (cfg.InSleep || cfg.IsHidden) && !explicitly_shown && !is_quest_target {
             continue;
         }
-        if quest_engine::should_hide_world_entity(quest_info, active_quest_targets, cfg_id32) {
+        if quest_engine::should_hide_world_entity_in_map(
+            assets,
+            scene.instance_id,
+            quest_info,
+            active_quest_targets,
+            cfg_id32,
+        ) {
             continue;
         }
 
@@ -2997,6 +3071,17 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
     let mut best_buf = Vec::new();
     let r2 = radius * radius;
     let map_id = assets.resolve_map_config_id(scene.instance_id);
+    if scene.large_aoi_world_indices.is_none() {
+        let mut large = Vec::new();
+        for &cfg_idx in assets.indexes.spawnable_indices_for_map(map_id) {
+            if let Some(cfg) = assets.get_level_entity_by_idx(cfg_idx)
+                && is_large_aoi_barrier_or_scene_ref(assets, &cfg)
+            {
+                large.push(cfg_idx);
+            }
+        }
+        scene.large_aoi_world_indices = Some(large);
+    }
 
     let nearby_passerby_spawners = {
         let mut eval_ctx =
@@ -3029,6 +3114,7 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                         now_ms,
                         player_loc,
                         r2,
+                        false,
                         cell_indices,
                         &mut npc_buf,
                         &mut priority_buf,
@@ -3036,6 +3122,27 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                         cap,
                     );
                 }
+            }
+            if radius >= 20000.0
+                && let Some(large_indices) = scene.large_aoi_world_indices.as_deref()
+                && !large_indices.is_empty()
+            {
+                consider_spawn_candidates(
+                    assets,
+                    scene,
+                    &quest_comp.info,
+                    &eval_ctx,
+                    &active_quest_targets,
+                    now_ms,
+                    player_loc,
+                    r2,
+                    true,
+                    large_indices,
+                    &mut npc_buf,
+                    &mut priority_buf,
+                    &mut best_buf,
+                    cap,
+                );
             }
         } else {
             consider_spawn_candidates(
@@ -3047,6 +3154,7 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                 now_ms,
                 player_loc,
                 r2,
+                false,
                 assets.indexes.spawnable_indices_for_map(map_id),
                 &mut npc_buf,
                 &mut priority_buf,

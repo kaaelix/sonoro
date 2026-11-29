@@ -345,6 +345,9 @@ impl MergeFields for super::trigger::TriggerComponent {
             self.MaxTriggerTimes = template.MaxTriggerTimes.clone();
         }
         if self.ChangeRoleTrigger.is_none() { self.ChangeRoleTrigger = template.ChangeRoleTrigger.clone(); }
+        if !self.Disabled.unwrap_or(false) && self.ExitConfig.is_null() && !template.ExitConfig.is_null() {
+            self.ExitConfig = template.ExitConfig.clone();
+        }
     }
 }
 

@@ -293,6 +293,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
         "ShowAllHidedGroupInFlow" => restore_all_hidden_groups(ctx)?,
         "LockEntity" => apply_lock_entities(ctx, params.get("EntityIds"), true),
         "UnlockEntity" => apply_lock_entities(ctx, params.get("EntityIds"), false),
+        "ToggleAirWall" => apply_toggle_air_wall(ctx, callbacks, params)?,
         "SwitchDataLayers" => {
             let load_layers = parse_int_list(params.get("LoadDataLayers"));
             let unload_layers = parse_int_list(params.get("UnloadDataLayers"));
@@ -2458,6 +2459,39 @@ pub fn apply_entity_state_change_transient<S: PushSink + ?Sized>(
     apply_entity_state_change_with_persist(ctx, callbacks, entity_cfg_id, state_str, false)
 }
 
+fn is_scene_ref_or_air_wall(assets: &Assets, cfg: &sonoro_gamesv_data::tables::level_entity_config::LevelEntityConfig) -> bool {
+    use sonoro_gamesv_data::tables::entity_components::extra::ExtraKind;
+    cfg.ComponentsData.has_extra(ExtraKind::SceneActorRefComponent)
+        || cfg.ComponentsData.has_extra(ExtraKind::AirWallSpawnerComponent)
+        || assets.find_template_config(&cfg.BlueprintType).is_some_and(|t| {
+            t.ComponentsData.has_extra(ExtraKind::SceneActorRefComponent)
+                || t.ComponentsData.has_extra(ExtraKind::AirWallSpawnerComponent)
+        })
+}
+
+fn apply_toggle_air_wall<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    callbacks: &ActionCallbacks<'_, S>,
+    params: &Map<String, Value>,
+) -> io::Result<()> {
+    let Some(target_eid) = json_int(params.get("EntityId")).or_else(|| {
+        (callbacks.self_entity_config_id > 0).then_some(callbacks.self_entity_config_id)
+    }) else {
+        return Ok(());
+    };
+    let toggle_ty = params
+        .get("Option")
+        .and_then(|o| json_str(o.get("Type")))
+        .or_else(|| json_str(params.get("Type")))
+        .unwrap_or("Open");
+    let state_str = if toggle_ty == "Close" {
+        "关卡.Common.状态.常态"
+    } else {
+        "关卡.Common.状态.激活"
+    };
+    apply_entity_state_change_with_persist(ctx, callbacks, target_eid, state_str, true)
+}
+
 fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     callbacks: &ActionCallbacks<'_, S>,
@@ -2469,9 +2503,9 @@ fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
         return Ok(());
     }
     let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let multi_map = is_multi_map_entity(ctx.assets, i64::from(entity_cfg_id));
     if persist_world_state {
         let cfg64 = i64::from(entity_cfg_id);
-        let multi_map = is_multi_map_entity(ctx.assets, cfg64);
         ctx.quest_comp
             .info
             .set_entity_state_in_map(map_id, cfg64, state_str, multi_map);
@@ -2479,6 +2513,17 @@ fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
 
     let is_sleep = state_str.contains("休眠") || state_str.contains("未激活");
     let is_visible = !is_sleep && !state_str.contains("隐藏");
+    if is_visible
+        && !is_sleep
+        && let Some(cfg) = ctx
+            .assets
+            .find_level_entity(map_id, i64::from(entity_cfg_id))
+        && is_scene_ref_or_air_wall(ctx.assets, &cfg)
+    {
+        ctx.quest_comp
+            .info
+            .set_entity_shown_in_map(map_id, entity_cfg_id, multi_map);
+    }
     if !is_sleep {
         ensure_quest_entity_spawned(ctx, entity_cfg_id);
     }
@@ -3669,7 +3714,6 @@ fn is_tracked_or_client_action(name: &str) -> bool {
             | "ClientSetPlayerOperationRestriction"
             | "ClientSetPlayerPos"
             | "ClientSetSeasonState"
-            | "ToggleAirWall"
             | "ClientVehicleTeleport"
             | "CloseWalkingOverlayMontage"
             | "DisableEntityLookAt"
@@ -8288,6 +8332,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
             if let Some(vid) = json_int(params.get("VehicleEntityId"))
                 .or_else(|| json_int(params.get("TargetVehicle")))
                 .or(vt_vid)
+                .or_else(fallback_self_cfg_id)
             {
                 ensure_quest_entity_spawned(ctx, vid);
                 if vid > 0 {

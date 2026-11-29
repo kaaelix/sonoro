@@ -834,6 +834,39 @@ pub fn advance_quest_tree<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn actions_have_transition_or_teleport(acts: Option<&Value>) -> bool {
+    let is_deferred_name = |name: Option<&str>| {
+        matches!(
+            name,
+            Some(
+                "SetPlayerPos"
+                    | "ServerSetPlayerPos"
+                    | "TeleportDungeon"
+                    | "TeleportDungeonPos"
+                    | "PlayerMoveToPoint"
+                    | "VehicleTeleport"
+                    | "SwitchDataLayers"
+                    | "SwitchSubLevels"
+                    | "EnableLevelPlay"
+            )
+        )
+    };
+    match acts {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .any(|act| is_deferred_name(act.get("Name").and_then(Value::as_str))),
+        Some(Value::Object(obj)) => is_deferred_name(obj.get("Name").and_then(Value::as_str)),
+        _ => false,
+    }
+}
+
+fn node_has_transition_or_teleport(node: &NodeEntry) -> bool {
+    actions_have_transition_or_teleport(node.data.get("EnterActions"))
+        || actions_have_transition_or_teleport(node.data.get("Actions"))
+        || actions_have_transition_or_teleport(node.data.get("FinishActions"))
+        || actions_have_transition_or_teleport(node.data.get("Action"))
+}
+
 pub fn step_node<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     quest_id: i32,
@@ -841,6 +874,27 @@ pub fn step_node<S: PushSink + ?Sized>(
     node: &NodeEntry,
     push_updates: bool,
     steps: &mut usize,
+) -> io::Result<StepResult> {
+    let mut defer_next_reach = false;
+    step_node_inner(
+        ctx,
+        quest_id,
+        nodes,
+        node,
+        push_updates,
+        steps,
+        &mut defer_next_reach,
+    )
+}
+
+fn step_node_inner<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    quest_id: i32,
+    nodes: &[NodeEntry],
+    node: &NodeEntry,
+    push_updates: bool,
+    steps: &mut usize,
+    defer_next_reach: &mut bool,
 ) -> io::Result<StepResult> {
     let Some(aq) = ctx.quest_comp.info.find_active_quest(quest_id) else {
         return Ok(StepResult::QuestEnded);
@@ -871,12 +925,23 @@ pub fn step_node<S: PushSink + ?Sized>(
                     .info
                     .find_active_quest(quest_id)
                     .is_some_and(|aq| aq.is_node_finished(child.id));
-                let child_res = step_node(ctx, quest_id, nodes, child, push_updates, steps)?;
+                let child_res = step_node_inner(
+                    ctx,
+                    quest_id,
+                    nodes,
+                    child,
+                    push_updates,
+                    steps,
+                    defer_next_reach,
+                )?;
                 match child_res {
                     StepResult::Running | StepResult::Failed | StepResult::QuestEnded => {
                         return Ok(child_res);
                     }
                     StepResult::Completed => {
+                        if !was_finished && node_has_transition_or_teleport(child) {
+                            *defer_next_reach = true;
+                        }
                         if !was_finished && has_pending_wait_for_quest(ctx, quest_id) {
                             return Ok(StepResult::Running);
                         }
@@ -894,7 +959,15 @@ pub fn step_node<S: PushSink + ?Sized>(
                     continue;
                 }
                 any_child = true;
-                let child_res = step_node(ctx, quest_id, nodes, child, push_updates, steps)?;
+                let child_res = step_node_inner(
+                    ctx,
+                    quest_id,
+                    nodes,
+                    child,
+                    push_updates,
+                    steps,
+                    defer_next_reach,
+                )?;
                 match child_res {
                     StepResult::QuestEnded | StepResult::Running => return Ok(child_res),
                     StepResult::Completed => {
@@ -943,7 +1016,15 @@ pub fn step_node<S: PushSink + ?Sized>(
                     }
                     continue;
                 }
-                let child_res = step_node(ctx, quest_id, nodes, child, push_updates, steps)?;
+                let child_res = step_node_inner(
+                    ctx,
+                    quest_id,
+                    nodes,
+                    child,
+                    push_updates,
+                    steps,
+                    defer_next_reach,
+                )?;
                 match child_res {
                     StepResult::QuestEnded => {
                         any_ended = true;
@@ -999,7 +1080,15 @@ pub fn step_node<S: PushSink + ?Sized>(
                 if child.parent_id != node.id {
                     continue;
                 }
-                if step_node(ctx, quest_id, nodes, child, push_updates, steps)?
+                if step_node_inner(
+                    ctx,
+                    quest_id,
+                    nodes,
+                    child,
+                    push_updates,
+                    steps,
+                    defer_next_reach,
+                )?
                     == StepResult::QuestEnded
                 {
                     return Ok(StepResult::QuestEnded);
@@ -1012,7 +1101,15 @@ pub fn step_node<S: PushSink + ?Sized>(
                 if child.parent_id != node.id {
                     continue;
                 }
-                let res = step_node(ctx, quest_id, nodes, child, push_updates, steps)?;
+                let res = step_node_inner(
+                    ctx,
+                    quest_id,
+                    nodes,
+                    child,
+                    push_updates,
+                    steps,
+                    defer_next_reach,
+                )?;
                 if res == StepResult::QuestEnded || res == StepResult::Running {
                     return Ok(res);
                 }
@@ -1202,7 +1299,15 @@ pub fn step_node<S: PushSink + ?Sized>(
                 if let Some(cid) = existing_active
                     && let Some(cnode) = find_node_by_id(nodes, cid)
                 {
-                    let res = step_node(ctx, quest_id, nodes, cnode, push_updates, steps)?;
+                    let res = step_node_inner(
+                        ctx,
+                        quest_id,
+                        nodes,
+                        cnode,
+                        push_updates,
+                        steps,
+                        defer_next_reach,
+                    )?;
                     match res {
                         StepResult::Completed => {
                             deactivate_other_selector_slots(
@@ -1257,7 +1362,15 @@ pub fn step_node<S: PushSink + ?Sized>(
                     let Some(cnode) = find_node_by_id(nodes, cid) else {
                         continue;
                     };
-                    let res = step_node(ctx, quest_id, nodes, cnode, push_updates, steps)?;
+                    let res = step_node_inner(
+                        ctx,
+                        quest_id,
+                        nodes,
+                        cnode,
+                        push_updates,
+                        steps,
+                        defer_next_reach,
+                    )?;
                     match res {
                         StepResult::Completed => {
                             deactivate_other_selector_slots(
@@ -1349,7 +1462,15 @@ pub fn step_node<S: PushSink + ?Sized>(
                         continue;
                     }
                     any_child = true;
-                    let res = step_node(ctx, quest_id, nodes, child, push_updates, steps)?;
+                    let res = step_node_inner(
+                        ctx,
+                        quest_id,
+                        nodes,
+                        child,
+                        push_updates,
+                        steps,
+                        defer_next_reach,
+                    )?;
                     if res == StepResult::QuestEnded {
                         return Ok(StepResult::QuestEnded);
                     }
@@ -1400,7 +1521,7 @@ pub fn step_node<S: PushSink + ?Sized>(
             }
             Ok(StepResult::Running)
         }
-        "ChildQuest" => step_child_quest(ctx, quest_id, nodes, node, push_updates),
+        "ChildQuest" => step_child_quest(ctx, quest_id, nodes, node, push_updates, defer_next_reach),
         _ => {
             finish_non_child_node(ctx, quest_id, node, push_updates)?;
             Ok(StepResult::Completed)
@@ -1414,6 +1535,7 @@ fn step_child_quest<S: PushSink + ?Sized>(
     nodes: &[NodeEntry],
     node: &NodeEntry,
     push_updates: bool,
+    defer_next_reach: &mut bool,
 ) -> io::Result<StepResult> {
     let Some(aq_ptr) = ctx.quest_comp.info.find_active_quest_mut(quest_id) else {
         return Ok(StepResult::QuestEnded);
@@ -1421,6 +1543,7 @@ fn step_child_quest<S: PushSink + ?Sized>(
     let newly_entered = aq_ptr.mark_node_active(node.id);
 
     if newly_entered {
+        let prev_deferred_reach = std::mem::take(defer_next_reach);
         if push_updates {
             push_ancestor_activations(ctx, quest_id, nodes, node.parent_id);
             push_node_status(
@@ -1433,21 +1556,7 @@ fn step_child_quest<S: PushSink + ?Sized>(
         }
         let mut defer_same_tick_reach = false;
         if let Some(Value::Array(acts)) = node.data.get("EnterActions") {
-            defer_same_tick_reach = acts.iter().any(|act| {
-                matches!(
-                    act.get("Name").and_then(Value::as_str),
-                    Some(
-                        "SetPlayerPos"
-                            | "TeleportDungeon"
-                            | "TeleportDungeonPos"
-                            | "PlayerMoveToPoint"
-                            | "VehicleTeleport"
-                            | "SwitchDataLayers"
-                            | "SwitchSubLevels"
-                            | "EnableLevelPlay"
-                    )
-                )
-            });
+            defer_same_tick_reach = actions_have_transition_or_teleport(node.data.get("EnterActions"));
             execute_actions(ctx, quest_id, node.id, acts)?;
         }
         on_enter_child_quest_special(ctx, quest_id, node, push_updates)?;
@@ -1458,7 +1567,7 @@ fn step_child_quest<S: PushSink + ?Sized>(
             s.pending_transition_instance_id.is_some()
                 || (is_reach_area && s.is_scene_loading_or_transitioning())
         });
-        if defer_same_tick_reach || scene_loading {
+        if defer_same_tick_reach || (is_reach_area && prev_deferred_reach) || scene_loading {
             return Ok(StepResult::Running);
         }
     }

@@ -211,11 +211,16 @@ pub fn parse_spline_waypoints(
     let base = entity_world_pos(lcfg.as_ref()).unwrap_or([0.0; 3]);
     let rot = entity_world_rot(lcfg.as_ref());
     let is_loop = opt.get("IsCircle").and_then(Value::as_bool).unwrap_or(false);
-    let global_speed = json_float(opt.get("MoveSpeed"))
-        .filter(|&s| s > 1.0)
-        .unwrap_or(DEFAULT_SPEED_CM_S);
+    let explicit_global_speed = json_float(opt.get("MoveSpeed")).filter(|&s| s > 1.0);
+    let global_speed = explicit_global_speed.unwrap_or(DEFAULT_SPEED_CM_S);
+    let total_time = opt
+        .get("EntireTimePathConfig")
+        .and_then(|c| json_float(c.get("TotalTime")))
+        .or_else(|| json_float(opt.get("TotalTime")))
+        .filter(|&t| t > 0.01);
 
     let mut out = Vec::with_capacity(pts.len());
+    let mut has_point_speed = Vec::with_capacity(pts.len());
     for pt in pts {
         let Some(pobj) = pt.as_object() else {
             continue;
@@ -230,14 +235,14 @@ pub fn parse_spline_waypoints(
             base[1] + world_off[1],
             base[2] + world_off[2],
         ];
-        let speed_cm_s = json_float(pobj.get("MoveSpeed"))
-            .filter(|&s| s > 1.0)
-            .unwrap_or(global_speed);
+        let pt_speed = json_float(pobj.get("MoveSpeed")).filter(|&s| s > 1.0);
+        let speed_cm_s = pt_speed.unwrap_or(global_speed);
         let actions = pobj
             .get("Actions")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        has_point_speed.push(pt_speed.is_some());
         out.push(SplineWaypoint {
             pos,
             rot,
@@ -247,6 +252,34 @@ pub fn parse_spline_waypoints(
     }
     if out.is_empty() {
         return None;
+    }
+    if explicit_global_speed.is_none()
+        && let Some(tt) = total_time
+        && out.len() >= 2
+    {
+        let mut total_len = 0.0f32;
+        for w in out.windows(2) {
+            let dx = w[1].pos[0] - w[0].pos[0];
+            let dy = w[1].pos[1] - w[0].pos[1];
+            let dz = w[1].pos[2] - w[0].pos[2];
+            total_len += (dx * dx + dy * dy + dz * dz).sqrt();
+        }
+        if is_loop {
+            let a = out.last().expect("non-empty").pos;
+            let b = out[0].pos;
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let dz = b[2] - a[2];
+            total_len += (dx * dx + dy * dy + dz * dz).sqrt();
+        }
+        if total_len > 1.0 {
+            let derived_speed = (total_len / tt).max(1.0);
+            for (wp, has_pt) in out.iter_mut().zip(has_point_speed) {
+                if !has_pt {
+                    wp.speed_cm_s = derived_speed;
+                }
+            }
+        }
     }
     for i in 0..out.len() {
         if i + 1 < out.len() {

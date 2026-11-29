@@ -581,6 +581,43 @@ fn collect_actions_semantics(acts_opt: Option<&Value>, is_finish: bool, sem: &mu
                     }
                 }
             }
+            "DestroyEntity" if is_finish => {
+                collect_param_entity_ids(p, &mut sem.destroy_finish_entities);
+            }
+            "HideGroup" => {
+                if let Some(gk) = p.get("GroupKey").and_then(Value::as_str)
+                    && !gk.is_empty()
+                    && !sem.hide_groups.iter().any(|g| g == gk)
+                {
+                    sem.hide_groups.push(gk.to_string());
+                }
+            }
+            "ShowHidedGroup" => {
+                if let Some(gk) = p.get("GroupKey").and_then(Value::as_str)
+                    && !gk.is_empty()
+                    && !sem.show_hided_groups.iter().any(|g| g == gk)
+                {
+                    sem.show_hided_groups.push(gk.to_string());
+                }
+            }
+            "HideTargetRange" => {
+                if let Some(rid) = p
+                    .get("RangeEntity")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                {
+                    push_unique_i32(&mut sem.hide_target_ranges, rid);
+                }
+            }
+            "ShowTargetRange" => {
+                if let Some(rids) = p.get("RangeEntities").and_then(Value::as_array) {
+                    for rv in rids {
+                        if let Some(rid) = rv.as_i64().and_then(|v| i32::try_from(v).ok()) {
+                            push_unique_i32(&mut sem.show_target_ranges, rid);
+                        }
+                    }
+                }
+            }
             "SetVar" => {
                 if let Some(vl) = p.get("VarLeft").and_then(Value::as_object)
                     && let Some(vr) = p.get("VarRight").and_then(Value::as_object)
@@ -716,7 +753,7 @@ fn manual_sequence_order(owner_id: i32, parent_id: i32) -> Option<&'static [i32]
         (145000005 | 251700000, 293) => Some(&[324, 148]),
         (145000005 | 251700000, 304) => Some(&[303, 413]),
         (145000005 | 251700000, 306) => Some(&[422, 309]),
-        (145000005 | 251700000, 361) => Some(&[310, 210, 41, 42]),
+        (145000005 | 251700000, 361) => Some(&[41, 210, 310, 42]),
         (145000005 | 251700000, 394) => Some(&[280, 401, 437, 66, 142]),
         (145000005 | 251700000, 440) => Some(&[77, 438, 598]),
         (145000005 | 251700000, 489) => Some(&[283, 284, 96]),
@@ -747,6 +784,11 @@ struct SlotSemantics {
     interact_entities: Vec<i32>,
     awake_entities: Vec<i32>,
     awake_finish_entities: Vec<i32>,
+    destroy_finish_entities: Vec<i32>,
+    hide_groups: Vec<String>,
+    show_hided_groups: Vec<String>,
+    hide_target_ranges: Vec<i32>,
+    show_target_ranges: Vec<i32>,
     set_entity_states: Vec<(i32, String)>,
     check_entity_states: Vec<(i32, String)>,
 }
@@ -1137,6 +1179,39 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                         {
                             candidates.push((7, j, i));
                         }
+
+                        // Priority 8: AwakeEntity/Interact/Condition referencing entity e (j)
+                        // must precede FinishActions DestroyEntity(e) (i).
+                        if not_rev_tid
+                            && si.destroy_finish_entities.iter().any(|&e| {
+                                !sj.destroy_finish_entities.contains(&e)
+                                    && (sj.awake_entities.contains(&e)
+                                        || sj.awake_finish_entities.contains(&e)
+                                        || sj.interact_entities.contains(&e)
+                                        || subtree_condition_references_any(
+                                            nodes,
+                                            non_term[j].entry.id,
+                                            &[e],
+                                        ))
+                            })
+                        {
+                            candidates.push((8, j, i));
+                        }
+
+                        // Priority 9: HideGroup(j) -> ShowHidedGroup(i) and
+                        // HideTargetRange(j) -> ShowTargetRange(i).
+                        let hides_group_before_show = sj.hide_groups.iter().any(|g| {
+                            si.show_hided_groups.contains(g) && !si.hide_groups.contains(g)
+                        }) || any_overlap_i32(
+                            &sj.hide_target_ranges,
+                            &si.show_target_ranges,
+                        ) && !any_overlap_i32(
+                            &sj.hide_target_ranges,
+                            &si.hide_target_ranges,
+                        );
+                        if not_rev_tid && hides_group_before_show {
+                            candidates.push((9, j, i));
+                        }
                     }
                 }
 
@@ -1270,7 +1345,25 @@ mod tests {
             .map(|n| n.id)
             .collect();
         assert_eq!(n24, vec![36, 585, 37, 304, 414, 501, 349, 306, 361]);
-        assert_eq!(n361, vec![310, 210, 41, 42]);
+        assert_eq!(n361, vec![41, 210, 310, 42]);
+    }
+
+    #[test]
+    fn normalize_sequence_child_order_orders_destroy_and_hide_groups_causally() {
+        let causal = build_and_normalize(
+            99900001,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"Condition":{"Type":"DoInteract","AddOptions":[{"EntityId":55001}]},"FinishActions":[{"Name":"DestroyEntity","Params":{"EntityIds":[55001]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":11,"ParentNodeId":1,"EnterActions":[{"Name":"AwakeEntity","Params":{"EntityIds":[55001]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":12,"ParentNodeId":1,"EnterActions":[{"Name":"ShowHidedGroup","Params":{"GroupKey":"grp_a"}}]}"#,
+                r#"{"Type":"ChildQuest","Id":13,"ParentNodeId":1,"EnterActions":[{"Name":"HideGroup","Params":{"GroupKey":"grp_a","HideConfig":{"Type":"SpecifyEntity","EntityIds":[55002]}}}]}"#,
+            ],
+        );
+        let order = children_ids(&causal, 1);
+        let pos = |id: i32| order.iter().position(|&x| x == id).unwrap();
+        assert!(pos(11) < pos(10), "expected AwakeEntity before DestroyEntity, got {order:?}");
+        assert!(pos(13) < pos(12), "expected HideGroup before ShowHidedGroup, got {order:?}");
     }
 
     fn build_and_normalize(owner_id: i32, raw_nodes: &[&str]) -> Vec<NodeEntry> {

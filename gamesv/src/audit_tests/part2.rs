@@ -15450,6 +15450,235 @@ fn audit_systemic_client_log_and_multimap_fixes() {
     }
 }
 
+#[test]
+fn trigger_component_merge_inherits_exit_config_when_enabled() {
+    let mut tpl_comp = Components::default();
+    tpl_comp.TriggerComponent = Some(
+        serde_json::from_value(serde_json::json!({
+            "Disabled": false,
+            "ExitConfig": { "Type": "Reset", "Actions": [{"Name": "ChangeEntityState"}] }
+        }))
+        .unwrap(),
+    );
+    let mut inst_comp = Components::default();
+    inst_comp.TriggerComponent = Some(
+        serde_json::from_value(serde_json::json!({ "Disabled": false })).unwrap(),
+    );
+    inst_comp.merge_from(&tpl_comp);
+    let merged = inst_comp.TriggerComponent.as_ref().unwrap();
+    assert!(
+        !merged.ExitConfig.is_null(),
+        "expected ExitConfig inherited from template"
+    );
+
+    let mut disabled_comp = Components::default();
+    disabled_comp.TriggerComponent = Some(
+        serde_json::from_value(serde_json::json!({ "Disabled": true })).unwrap(),
+    );
+    disabled_comp.merge_from(&tpl_comp);
+    assert!(
+        disabled_comp
+            .TriggerComponent
+            .as_ref()
+            .unwrap()
+            .ExitConfig
+            .is_null(),
+        "disabled override must not inherit template ExitConfig"
+    );
+}
+
+#[test]
+fn toggle_air_wall_updates_entity_state_and_shown_persistence() {
+    let mut h = TestHarness::new("audit_toggle_air_wall", Some(8));
+    let mut events = EventQueue::new();
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.instance.players.push(ScenePlayer {
+            id: 1,
+            group_type: 0,
+            location: [992_513.0, 859_469.0, -230_707.0],
+            rotation: [0.0, 0.0, 0.0],
+        });
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+    }
+    let mut cbs = ActionCallbacks {
+        self_entity_config_id: 145_000_202,
+        ..Default::default()
+    };
+    let open_act = serde_json::json!({
+        "Name": "ToggleAirWall",
+        "Params": { "Option": { "Type": "Open" } }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        execute_action(&mut qctx, &mut cbs, 0, 0, &open_act).expect("ToggleAirWall Open");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 145_000_202, false),
+        Some("关卡.Common.状态.激活")
+    );
+    if h.state.assets.find_level_entity(8, 145_000_202).is_some() {
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .is_entity_shown_in_map(8, 145_000_202, false)
+        );
+    }
+    let close_act = serde_json::json!({
+        "Name": "ToggleAirWall",
+        "Params": { "Option": { "Type": "Close" } }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        execute_action(&mut qctx, &mut cbs, 0, 0, &close_act).expect("ToggleAirWall Close");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 145_000_202, false),
+        Some("关卡.Common.状态.常态")
+    );
+}
+
+#[test]
+fn continues_variable_speed_spline_derives_speed_from_total_time() {
+    let h = TestHarness::new("audit_spline_total_time", Some(8));
+    if h.state.assets.find_level_entity(8, 106_900_806).is_none() {
+        return;
+    }
+    let (wps, _is_loop) =
+        sonoro_gamesv_logic::helpers::entity_motion::parse_spline_waypoints(
+            &h.state.assets,
+            8,
+            106_900_806,
+        )
+        .expect("spline 106900806 parsed");
+    assert!(wps.len() >= 2);
+    assert!(
+        (wps[0].speed_cm_s - 250.0).abs() > 1.0,
+        "ContinuesVariableSpeedMovement must derive speed from EntireTimePathConfig.TotalTime instead of 250.0 fallback, got {}",
+        wps[0].speed_cm_s
+    );
+}
+
+#[test]
+fn teleport_and_same_tick_reach_area_respect_loading_and_sibling_transitions() {
+    use sonoro_gamesv_data::lazy_node_store::NodeEntry;
+    let mut h = TestHarness::new("audit_tp_loading_reach", Some(8));
+    let initial_pos = [100.0f32, 200.0, 300.0];
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.instance.players.push(ScenePlayer {
+            id: 1,
+            group_type: 0,
+            location: initial_pos,
+            rotation: [0.0, 0.0, 0.0],
+        });
+        sc.pending_transition_instance_id = Some(904);
+    }
+    let mut events = EventQueue::new();
+    let tp_act = serde_json::json!({
+        "Name": "SetPlayerPos",
+        "Params": {
+            "TelePortConfig": {
+                "Type": 0,
+                "TargetPos": { "X": 9000.0, "Y": 9000.0, "Z": 500.0, "A": 0.0 }
+            }
+        }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        execute_action(&mut qctx, &mut cbs, 0, 0, &tp_act)
+            .expect("SetPlayerPos suppressed during pending scene transition");
+    }
+    assert_eq!(
+        h.state.scene.as_ref().unwrap().instance.players[0].location,
+        initial_pos,
+        "SetPlayerPos must not mutate player coords while scene transition is pending"
+    );
+
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.pending_transition_instance_id = None;
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+    }
+    let nodes = vec![
+        NodeEntry {
+            id: 1,
+            parent_id: 0,
+            node_type: "Sequence".to_string(),
+            count: 0,
+            reward_id: 0,
+            data: serde_json::json!({ "Type": "Sequence", "Id": 1 }),
+        },
+        NodeEntry {
+            id: 2,
+            parent_id: 1,
+            node_type: "Action".to_string(),
+            count: 0,
+            reward_id: 0,
+            data: serde_json::json!({
+                "Type": "Action",
+                "Id": 2,
+                "Actions": [tp_act]
+            }),
+        },
+        NodeEntry {
+            id: 3,
+            parent_id: 1,
+            node_type: "ChildQuest".to_string(),
+            count: 0,
+            reward_id: 0,
+            data: serde_json::json!({
+                "Type": "ChildQuest",
+                "Id": 3,
+                "Condition": {
+                    "Type": "ReachArea",
+                    "Center": { "X": 9000.0, "Y": 9000.0, "Z": 500.0 },
+                    "Radius": 5000.0
+                }
+            }),
+        },
+    ];
+    h.state.player_components.quest.info.active_quests.push(
+        sonoro_gamesv_fs::quest_info::ActiveQuest {
+            quest_id: 9_990_002,
+            ..Default::default()
+        },
+    );
+    let mut steps = 0usize;
+    let res = {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::step_node(&mut qctx, 9_990_002, &nodes, &nodes[0], false, &mut steps)
+            .expect("step sequence with SetPlayerPos before ReachArea")
+    };
+    assert_eq!(
+        res,
+        quest_engine::tree::StepResult::Running,
+        "sibling ReachArea must stay active for 1 tick after SetPlayerPos instead of auto-completing immediately"
+    );
+    let aq = h
+        .state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(9_990_002)
+        .unwrap();
+    assert!(aq.active_nodes.contains(&3));
+    assert!(!aq.finished_nodes.contains(&3));
+}
+
 
 
 

@@ -4385,6 +4385,11 @@ pub(super) fn should_auto_complete_child_quest_for_bt<S: PushSink + ?Sized>(
 
     match ctype {
         "ReachArea" => ctx.scene.as_deref().is_some_and(|scene| {
+            if scene.pending_transition_instance_id.is_some()
+                || scene.is_scene_loading_or_transitioning()
+            {
+                return false;
+            }
             let Some(p) = scene.instance.players.first() else {
                 return false;
             };
@@ -4395,11 +4400,18 @@ pub(super) fn should_auto_complete_child_quest_for_bt<S: PushSink + ?Sized>(
         "ScheduleTime" => is_schedule_time_satisfied(ctx, cond),
         "EnterDungeon" => {
             let target = nested_dungeon_id(cond, "EnterType");
-            ctx.scene
-                .as_deref()
-                .is_some_and(|s| target > 0 && s.instance_id == target)
+            ctx.scene.as_deref().is_some_and(|s| {
+                s.pending_transition_instance_id.is_none()
+                    && !s.is_scene_loading_or_transitioning()
+                    && target > 0
+                    && s.instance_id == target
+            })
         }
-        "LeaveDungeon" => ctx.scene.as_deref().is_none_or(|s| s.instance_id == 8),
+        "LeaveDungeon" => ctx.scene.as_deref().is_none_or(|s| {
+            s.pending_transition_instance_id.is_none()
+                && !s.is_scene_loading_or_transitioning()
+                && s.instance_id == 8
+        }),
         "Kill" | "MonsterCreator" => ctx
             .quest_comp
             .info
