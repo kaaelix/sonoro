@@ -152,7 +152,8 @@ fn discard_save_block_progress_on_login<S: PushSink + ?Sized>(
         forget_save_block_node_progress(ctx, quest_id, &nodes, &discard.blocks)?;
 
         ctx.quest_comp.login_restore.reenter_quests.push(quest_id);
-        if ctx.quest_comp.login_restore.pos_rollback.is_none() {
+        let is_tracked = ctx.quest_comp.info.tracked_quest_id == quest_id;
+        if is_tracked || ctx.quest_comp.login_restore.pos_rollback.is_none() {
             for &block_id in &discard.blocks {
                 if let Some(rollback) = save_block::pos_rollback_of(&nodes, block_id) {
                     ctx.quest_comp.login_restore.pos_rollback = Some(rollback);
@@ -240,27 +241,59 @@ fn reenter_save_blocks_after_login<S: PushSink + ?Sized>(
     Ok(())
 }
 
-pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io::Result<()> {
-    discard_save_block_progress_on_login(ctx)?;
-    ctx.quest_comp.info.unlock_system(10035);
-    if !ctx.quest_comp.info.has_finished_quest(PROLOGUE_QUEST_ID)
-        && !ctx.quest_comp.info.has_active_quest(PROLOGUE_QUEST_ID)
+pub(super) fn should_auto_start_play_flow_for_quest<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    quest_id: i32,
+) -> bool {
+    if quest_id <= 0 {
+        return false;
+    }
+    if quest_id == PROLOGUE_QUEST_ID
+        || quest_id == ctx.quest_comp.info.tracked_quest_id
+        || (ctx.quest_comp.info.focus_quest_id > 0
+            && quest_id == ctx.quest_comp.info.focus_quest_id)
     {
-        tree::activate_quest(ctx, PROLOGUE_QUEST_ID, false)?;
+        return true;
     }
+    ctx.scene.as_deref().is_some_and(|s| {
+        s.last_ended_flow_quest_id == quest_id
+            || (s.instance_id != 8
+                && ctx
+                    .assets
+                    .tables
+                    .quest_data
+                    .get_data_by_id(&quest_id)
+                    .is_some_and(|q| q.Data.DungeonId == s.instance_id))
+    })
+}
 
-    let _ = tree::refresh_daily_quests(ctx, false)?;
-    let _ = tree::refresh_available_quests(ctx, false)?;
-    let _ = tree::recheck_pending_conditions(ctx)?;
-    let _ = tree::step_pending_control_nodes(ctx)?;
-    let _ = reconcile_account_state(ctx, false)?;
-    let _ = cleanup_orphaned_quest_environment(ctx, false)?;
+pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io::Result<()> {
+    {
+        // Suppress incremental node/action/flow pushes until QuestListNotify and
+        // BehaviorTreeInfoNotify have registered the trees on the client.
+        let mut noop = crate::sink::NoopSink;
+        let mut pre_ctx = ctx.with_sink(&mut noop);
+        discard_save_block_progress_on_login(&mut pre_ctx)?;
+        pre_ctx.quest_comp.info.unlock_system(10035);
+        if !pre_ctx.quest_comp.info.has_finished_quest(PROLOGUE_QUEST_ID)
+            && !pre_ctx.quest_comp.info.has_active_quest(PROLOGUE_QUEST_ID)
+        {
+            tree::activate_quest(&mut pre_ctx, PROLOGUE_QUEST_ID, false)?;
+        }
 
-    triggers::ensure_tracked_focus_valid(ctx);
-    if let Some(scene) = ctx.scene.as_deref_mut() {
-        scene.current_quest_id = ctx.quest_comp.info.tracked_quest_id;
+        let _ = tree::refresh_daily_quests(&mut pre_ctx, false)?;
+        let _ = tree::refresh_available_quests(&mut pre_ctx, false)?;
+        let _ = tree::recheck_pending_conditions(&mut pre_ctx)?;
+        let _ = tree::step_pending_control_nodes(&mut pre_ctx)?;
+        let _ = reconcile_account_state(&mut pre_ctx, false)?;
+        let _ = cleanup_orphaned_quest_environment(&mut pre_ctx, false)?;
+
+        triggers::ensure_tracked_focus_valid(&mut pre_ctx);
+        if let Some(scene) = pre_ctx.scene.as_deref_mut() {
+            scene.current_quest_id = pre_ctx.quest_comp.info.tracked_quest_id;
+        }
+        triggers::sync_scene_current_node(&mut pre_ctx);
     }
-    triggers::sync_scene_current_node(ctx);
 
     triggers::push_quest_state_notifies_with_enter(ctx, false, true)?;
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
@@ -269,6 +302,7 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io:
     tree::ensure_active_quest_timers_scheduled(ctx)?;
     let _ = quest_actions::sync_world_state_on_join(ctx);
     ensure_active_quest_targets_spawned(ctx);
+    tree::reconcile_do_interact_doorway_visibility(ctx)?;
     if let Some(scene) = ctx.scene.as_deref_mut() {
         scene.login_world_synced = true;
         scene.synced_world_instance_id = Some(scene.instance_id);
@@ -437,6 +471,31 @@ pub fn on_scene_loading_finish<S: PushSink + ?Sized>(
         return Ok(());
     }
     reenter_save_blocks_after_login(ctx)?;
+    let empty_active_qids: Vec<i32> = ctx
+        .quest_comp
+        .info
+        .active_quests
+        .iter()
+        .filter_map(|aq| {
+            let qid = aq.quest_id;
+            if !aq.active_nodes.is_empty() || is_login_reentry_pending(ctx, qid) {
+                return None;
+            }
+            let busy = ctx.scene.as_deref().is_some_and(|s| {
+                s.has_any_action_node_progress_for_bt(BtType::BtTypeQuest, qid)
+                    || (s.active_flow_inc_id != 0
+                        && s.active_flow_bt_type == BtType::BtTypeQuest
+                        && s.active_flow_quest_id == qid)
+                    || s.pending_flows
+                        .iter()
+                        .any(|pf| pf.bt_type == BtType::BtTypeQuest && pf.quest_id == qid)
+            });
+            (!busy).then_some(qid)
+        })
+        .collect();
+    for qid in empty_active_qids {
+        tree::advance_quest_tree(ctx, qid, true)?;
+    }
     ensure_active_quest_targets_spawned(ctx);
     triggers::sync_active_dynamic_interact_options(ctx)?;
     tree::ensure_active_quest_timers_scheduled(ctx)?;
@@ -497,19 +556,7 @@ pub fn on_scene_loading_finish<S: PushSink + ?Sized>(
         return Ok(());
     }
 
-    let tracked = ctx.quest_comp.info.tracked_quest_id;
-    if events::try_start_pending_play_flow_for_quest(ctx, tracked)? {
-        return Ok(());
-    }
-    let active_snapshot = triggers::snapshot_active_quest_ids(ctx);
-    for qid in active_snapshot {
-        if qid == tracked {
-            continue;
-        }
-        if events::try_start_pending_play_flow_for_quest(ctx, qid)? {
-            return Ok(());
-        }
-    }
+    let _ = events::try_start_priority_pending_play_flows(ctx)?;
     Ok(())
 }
 

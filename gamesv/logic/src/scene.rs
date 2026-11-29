@@ -287,6 +287,7 @@ pub struct Scene {
     pub synced_world_instance_id: Option<i32>,
     pub deferred_spatial_spawns_at_ms: Option<i64>,
     pub deferred_join_flow: Option<DeferredJoinFlow>,
+    pub deferred_teleport_notify: Option<sonoro_proto::pb::TeleportNotify>,
     pub next_entity_id: i64,
     pub plot_added_rover_slot: Option<usize>,
     pub plot_saved_cur_role: i32,
@@ -308,6 +309,7 @@ pub struct Scene {
     pub repeater_counts: HashMap<i64, i32>,
     pub last_ready_quest_list: Option<Vec<i32>>,
     pub session_destroyed_quests: HashSet<i32>,
+    pub last_ended_flow_quest_id: i32,
     pub bt_timers: Vec<ActiveBtTimer>,
     pub bt_occupations: Vec<BtOccupation>,
     pub save_node_keys: Vec<u64>,
@@ -325,9 +327,16 @@ pub struct Scene {
     pub lp_killed_entities: HashSet<u64>,
     pub last_server_rollback_quest_id: i32,
     pub last_server_rollback_ms: i64,
+    pub last_lp_rollback: (i32, i32, i64),
+    pub pre_flow_player_pos: Option<([f32; 3], [f32; 3])>,
+    pub flow_teleported_player: bool,
+    pub last_void_respawn_ms: i64,
     pub summoned_entities: HashMap<String, Vec<i64>>,
     pub prefab_entities: HashMap<String, Vec<i64>>,
     pub teleport_fall_immune_until_ms: i64,
+    pub movement: crate::schedulers::MovementScheduler,
+    pub level_ai_active_states: HashMap<i32, i32>,
+    pub voxel_env: i32,
 }
 
 impl Scene {
@@ -400,6 +409,7 @@ impl Scene {
             synced_world_instance_id: None,
             deferred_spatial_spawns_at_ms: None,
             deferred_join_flow: None,
+            deferred_teleport_notify: None,
             next_entity_id: 1,
             plot_added_rover_slot: None,
             plot_saved_cur_role: 0,
@@ -419,6 +429,7 @@ impl Scene {
             repeater_counts: HashMap::new(),
             last_ready_quest_list: None,
             session_destroyed_quests: HashSet::new(),
+            last_ended_flow_quest_id: 0,
             bt_timers: Vec::new(),
             bt_occupations: Vec::new(),
             save_node_keys: Vec::new(),
@@ -436,9 +447,16 @@ impl Scene {
             lp_killed_entities: HashSet::new(),
             last_server_rollback_quest_id: 0,
             last_server_rollback_ms: 0,
+            last_lp_rollback: (0, 0, 0),
+            pre_flow_player_pos: None,
+            flow_teleported_player: false,
+            last_void_respawn_ms: 0,
             summoned_entities: HashMap::new(),
             prefab_entities: HashMap::new(),
             teleport_fall_immune_until_ms: 0,
+            movement: crate::schedulers::MovementScheduler::new(),
+            level_ai_active_states: HashMap::new(),
+            voxel_env: 0,
         }
     }
 
@@ -492,6 +510,15 @@ impl Scene {
         (storage.net_id == net_id).then_some(storage)
     }
 
+    /// Returns true while a scene transition (`LeaveScene` -> `InitialSceneJoin`)
+    /// or client scene load (`JoinSceneNotify` -> `SceneLoadingFinishRequest`) is in flight.
+    #[inline]
+    pub fn is_scene_loading_or_transitioning(&self) -> bool {
+        self.pending_transition_instance_id.is_some()
+            || self.deferred_join_sync_pending
+            || (self.join_scene_pushed && !self.scene_loading_finished)
+    }
+
     pub fn entity(&self, net_id: i64) -> Option<&EntityComponentStorage> {
         let &index = self.net_id_map.get(&net_id)?;
         let storage = self.entities.get(index)?;
@@ -530,7 +557,19 @@ impl Scene {
         state_id: i32,
     ) {
         let name = flow_list_name.to_string();
+        let saved_pre_flow = if self.active_flow_inc_id != 0 {
+            self.pre_flow_player_pos
+        } else {
+            self.instance.players.first().map(|p| (p.location, p.rotation))
+        };
+        let saved_teleported = if self.active_flow_inc_id != 0 {
+            self.flow_teleported_player
+        } else {
+            false
+        };
         self.clear_active_flow();
+        self.pre_flow_player_pos = saved_pre_flow;
+        self.flow_teleported_player = saved_teleported;
         self.active_flow_inc_id = inc_id;
         self.active_flow_bt_type = bt_type;
         self.active_flow_quest_id = quest_id;
@@ -567,6 +606,8 @@ impl Scene {
         self.active_flow_state_id = 0;
         self.active_flow_owner_entity_id = 0;
         self.flow_next_state_id = 0;
+        self.pre_flow_player_pos = None;
+        self.flow_teleported_player = false;
         self.executed_flow_action_ids.clear();
     }
 
@@ -1467,24 +1508,26 @@ impl Scene {
                 },
             )),
         });
-        combat_pack.push(CombatReceiveData {
-            Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
-                CombatNotifyData {
-                    CombatCommon: Some(CombatCommon {
-                        EntityId: net_id,
-                        MessageId: -1,
-                        PreMessageId: -1,
-                        ..Default::default()
-                    }),
-                    Message: Some(CombatNotifyDataMessageOneof::ActorVisibleNotify(
-                        ActorVisibleNotify {
-                            Id: net_id,
-                            IsActorVisible: visible,
-                        },
-                    )),
-                },
-            )),
-        });
+        if self.entities[idx].config.entity_type != EntityType::PlayerEntity {
+            combat_pack.push(CombatReceiveData {
+                Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
+                    CombatNotifyData {
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: net_id,
+                            MessageId: -1,
+                            PreMessageId: -1,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatNotifyDataMessageOneof::ActorVisibleNotify(
+                            ActorVisibleNotify {
+                                Id: net_id,
+                                IsActorVisible: visible,
+                            },
+                        )),
+                    },
+                )),
+            });
+        }
         true
     }
 
@@ -1685,6 +1728,10 @@ impl Scene {
         .into_iter()
         .flatten()
         .min()
+    }
+
+    pub fn next_movement_wake_delay_ms(&self, now_ms: i64) -> Option<i64> {
+        self.movement.next_wake_delay_ms(now_ms)
     }
 
     pub fn upsert_pending_state_change(

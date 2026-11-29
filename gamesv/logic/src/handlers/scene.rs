@@ -795,7 +795,24 @@ fn apply_save_block_pos_rollback(
         rollback.position_entity_id
     );
     scene.instance.players[0].location = target;
-    scene.instance.players[0].rotation = entity_world_rot(&position_cfg);
+    let target_rot = entity_world_rot(&position_cfg);
+    scene.instance.players[0].rotation = target_rot;
+    if rollback.gravity_flip {
+        let grav = crate::helpers::gravity::gravity_from_rotation(target_rot)
+            .unwrap_or([0.0, 0.0, 1.0]);
+        for entity in &mut scene.entities {
+            if entity.player_id.is_some()
+                && matches!(
+                    entity.config.entity_type,
+                    EntityType::Player | EntityType::PlayerEntity
+                )
+            {
+                entity.world_item.gravity = Some(crate::component::entity::small::GravityComponent {
+                    location: grav,
+                });
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1204,6 +1221,28 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
         IsFixedLocation: false,
     };
 
+    let player_gravity = crate::helpers::gravity::gravity_from_rotation(player_entry.rotation)
+        .map(|g| Vector {
+            X: g[0],
+            Y: g[1],
+            Z: g[2],
+        })
+        .unwrap_or_default();
+
+    let vehicle_player_data = {
+        let veh_cid = progress_comp.info.get_key_int("vehicle:cur");
+        let seat_id = i32::try_from(progress_comp.info.get_key_int("vehicle:seat")).unwrap_or(0);
+        let veh_net_id = i32::try_from(veh_cid)
+            .ok()
+            .filter(|&cid| cid > 0)
+            .and_then(|cid| scene.find_entity_net_id_by_config_id(cid))
+            .unwrap_or(0);
+        sonoro_proto::pb::VehiclePlayerData {
+            EntityId: veh_net_id,
+            Seat: if veh_net_id != 0 { seat_id.max(0) } else { 0 },
+        }
+    };
+
     scene_info.PlayerInfos.push(ScenePlayerInformation {
         PlayerId: player_id,
         PlayerName: basic_comp.info.attributes.name.as_bytes().to_vec(),
@@ -1221,10 +1260,10 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
         }),
         FightRoleInfos: vec![infos],
         CurRole: formation_snap.cur_role,
-        VehiclePlayerData: Some(Default::default()),
+        VehiclePlayerData: Some(vehicle_player_data),
         PlayerPrefix: 1,
         PlayerGEIncHandle: 0,
-        Gravity: Some(Vector::default()),
+        Gravity: Some(player_gravity),
         ..Default::default()
     });
 
@@ -1739,6 +1778,7 @@ pub fn after_scene_join<S: PushSink + ?Sized>(
         .as_deref()
         .map_or((0, 0), |s| (s.instance.map_time.hour, s.instance.map_time.minute));
     crate::helpers::world_controllers::tick_time_schedules(qctx, init_hour, init_min)?;
+    crate::helpers::level_ai::evaluate_spawned_level_ai_entities(qctx)?;
     Ok(())
 }
 
@@ -2605,6 +2645,10 @@ fn saved_spawn_state<'a>(
     entity_config_id: i64,
 ) -> Option<&'a str> {
     if let Some(saved) = quest_comp.info.get_entity_state(entity_config_id) {
+        if matches!(saved, "关卡.电梯.上升" | "关卡.电梯.下降") {
+            // Do not respawn an elevator stuck in a transient movement state from an interrupted run.
+            return Some("关卡.电梯.停靠");
+        }
         return (!saved.is_empty()).then_some(saved);
     }
     is_unlocked_teleporter_entity(assets, map_comp, map_id, entity_config_id)
@@ -2946,10 +2990,12 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     cfg_id,
                     net_id,
                 )?;
-                if lift_target_floor.is_some()
+                if let Some(target_loc) = lift_target_floor
                     && let Some(storage) = scene.entity_mut(net_id)
                 {
-                    storage.world_item.lift = Some(LiftComponent { location: 1 });
+                    storage.world_item.lift = Some(LiftComponent {
+                        location: target_loc,
+                    });
                 }
                 let mut state_tag_upd = None;
                 if let Some(state_name) =
@@ -3035,6 +3081,24 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
             );
         }
         if let (Some(cfg_id), Some(net_id)) = (item.cfg_id, item.net_id) {
+            if scene
+                .entity(net_id)
+                .and_then(|s| s.vehicle.as_ref())
+                .is_some()
+            {
+                crate::helpers::quest_actions::spawn_default_passengers_for_vehicle(
+                    events,
+                    scene,
+                    fs,
+                    assets,
+                    sink,
+                    basic_comp,
+                    &quest_comp.info,
+                    item.entity_id,
+                    net_id,
+                    Some(item.source_map_id),
+                );
+            }
             if item.is_lift
                 || assets.indexes.entity_groups_by_member.contains_key(
                     &sonoro_gamesv_data::asset_indexes::MapEntityKey {

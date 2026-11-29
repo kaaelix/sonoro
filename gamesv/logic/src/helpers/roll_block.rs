@@ -135,11 +135,19 @@ fn pb_vec(v: [f32; 3]) -> Vector {
 }
 
 fn axes_from_rot(rot: [f32; 3]) -> ([f32; 3], [f32; 3]) {
-    let yaw_rad = rot[2].to_radians();
-    let (sy, cy) = yaw_rad.sin_cos();
-    let forward = [sy, -cy, 0.0];
-    let right = [cy, sy, 0.0];
+    let q = crate::helpers::gravity::euler_to_quat_ue(rot);
+    let forward = crate::helpers::gravity::quat_rotate_vec(q, [0.0, -1.0, 0.0]);
+    let right = crate::helpers::gravity::quat_rotate_vec(q, [1.0, 0.0, 0.0]);
     (forward, right)
+}
+
+#[inline]
+fn up_from_axes(forward: [f32; 3], right: [f32; 3]) -> [f32; 3] {
+    [
+        forward[1] * right[2] - forward[2] * right[1],
+        forward[2] * right[0] - forward[0] * right[2],
+        forward[0] * right[1] - forward[1] * right[0],
+    ]
 }
 
 fn cell_world_pos(
@@ -155,10 +163,11 @@ fn cell_world_pos(
 ) -> [f32; 3] {
     let rx = (x as f32 - (w - 1) as f32 * 0.5) * cell_len;
     let fy = ((h - 1) as f32 * 0.5 - y as f32) * cell_len;
+    let up = up_from_axes(forward, right);
     [
-        center_pos[0] + right[0] * rx + forward[0] * fy,
-        center_pos[1] + right[1] * rx + forward[1] * fy,
-        center_pos[2] + z_add,
+        center_pos[0] + right[0] * rx + forward[0] * fy + up[0] * z_add,
+        center_pos[1] + right[1] * rx + forward[1] * fy + up[1] * z_add,
+        center_pos[2] + right[2] * rx + forward[2] * fy + up[2] * z_add,
     ]
 }
 
@@ -217,13 +226,18 @@ fn block_world_pose(
     let mid = [
         (p1[0] + p2[0]) * 0.5,
         (p1[1] + p2[1]) * 0.5,
-        session.cell_len * 0.5 + session.center_pos[2],
+        (p1[2] + p2[2]) * 0.5,
     ];
-    let rot = if y1 == y2 {
-        [session.center_rot[0], session.center_rot[1] + 90.0, session.center_rot[2]]
+    let q_board = crate::helpers::gravity::euler_to_quat_ue(session.center_rot);
+    let local_lay = if y1 == y2 {
+        [0.0, 90.0, 0.0]
     } else {
-        [session.center_rot[0] + 90.0, session.center_rot[1], session.center_rot[2]]
+        [90.0, 0.0, 0.0]
     };
+    let q_lay = crate::helpers::gravity::euler_to_quat_ue(local_lay);
+    let rot = crate::helpers::gravity::quat_to_euler_ue(crate::helpers::gravity::quat_mul(
+        q_board, q_lay,
+    ));
     (mid, rot)
 }
 
@@ -897,36 +911,38 @@ fn push_roll_block_actions<S: PushSink + ?Sized>(
     if acts.is_empty() {
         return Ok(());
     }
-    let inc_id = ctx
-        .scene
-        .as_deref_mut()
-        .map(Scene::alloc_action_inc_id)
-        .unwrap_or(1);
-    ctx.sink.push(
-        ActionNotify::MSG_ID,
-        &ActionNotify {
-            GameCtx: Some(GameCtxPb {
-                CtxType: Some(GameCtxType::RollBlockGamePlayActionCtx),
-                CtxInfo: Some(GameCtxPbCtxInfoOneof::RollBlockGamePlayAction(
-                    RollBlockGamePlayActionCtxPb {
-                        BehaviorTreeCtx: Some(BehaviorTreeCtxPb {
-                            IncId: crate::helpers::quest_types::bt_tree_inc_id(bt_type, owner_id),
-                            BtType: Some(bt_type),
-                            BtId: owner_id,
-                            NodeId: node_id,
-                        }),
-                        ParamType: Some(action_type),
-                    },
-                )),
-            }),
-            TotalCount: acts.len() as i32,
-            PlayerId: ctx.basic_comp.player_id,
-            StartIndex: 0,
-            EndIndex: (acts.len() - 1) as i32,
-            NeedFinishReq: false,
-            IncId: inc_id,
-        },
-    );
+    for (start_idx, end_idx) in crate::helpers::quest_actions::collect_client_action_ranges(acts) {
+        let inc_id = ctx
+            .scene
+            .as_deref_mut()
+            .map(Scene::alloc_action_inc_id)
+            .unwrap_or(1);
+        ctx.sink.push(
+            ActionNotify::MSG_ID,
+            &ActionNotify {
+                GameCtx: Some(GameCtxPb {
+                    CtxType: Some(GameCtxType::RollBlockGamePlayActionCtx),
+                    CtxInfo: Some(GameCtxPbCtxInfoOneof::RollBlockGamePlayAction(
+                        RollBlockGamePlayActionCtxPb {
+                            BehaviorTreeCtx: Some(BehaviorTreeCtxPb {
+                                IncId: crate::helpers::quest_types::bt_tree_inc_id(bt_type, owner_id),
+                                BtType: Some(bt_type),
+                                BtId: owner_id,
+                                NodeId: node_id,
+                            }),
+                            ParamType: Some(action_type),
+                        },
+                    )),
+                }),
+                TotalCount: acts.len() as i32,
+                PlayerId: ctx.basic_comp.player_id,
+                StartIndex: start_idx as i32,
+                EndIndex: end_idx as i32,
+                NeedFinishReq: false,
+                IncId: inc_id,
+            },
+        );
+    }
     let mut cb = quest_engine::action_callbacks();
     cb.bt_type = bt_type;
     quest_actions::execute_action_list(ctx, &mut cb, owner_id, node_id, acts)?;

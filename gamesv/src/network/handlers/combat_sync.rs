@@ -1647,11 +1647,16 @@ pub fn handle_throw_damage_request(
     }
 
     let dur_key = format!("durability:{cfg_id}");
-    let saved = state.player_components.progress.info.get_key_int(&dur_key);
-    let cur_dur = if saved > 0 && saved <= i64::from(i32::MAX) {
-        saved as i32
+    let empty_key = format!("durability_empty:{cfg_id}");
+    let cur_dur = if state.player_components.progress.info.has_claim(&empty_key) {
+        0
     } else {
-        max_dur
+        let saved = state.player_components.progress.info.get_key_int(&dur_key);
+        if saved > 0 && saved <= i64::from(i32::MAX) {
+            saved as i32
+        } else {
+            max_dur
+        }
     };
     let next_dur = destructible::after_hit(cur_dur, hit_damage);
     state
@@ -1659,6 +1664,9 @@ pub fn handle_throw_damage_request(
         .progress
         .info
         .set_key_int(&dur_key, i64::from(next_dur));
+    if next_dur <= 0 {
+        let _ = state.player_components.progress.info.mark_claim(&empty_key);
+    }
     if let Some(scene) = state.scene.as_mut()
         && let Some(storage) = scene.entity_mut(net_id)
     {

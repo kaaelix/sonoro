@@ -285,12 +285,25 @@ impl Kcp {
     }
 
     fn update_ack(&mut self, rtt: i32) {
-        let rtt = rtt.clamp(0, IKCP_RTO_MAX);
+        let mut rtt = rtt.clamp(0, IKCP_RTO_MAX);
+        if self.nodelay > 0 {
+            // Bound transient client loading-hitch ACK stalls so rx_rttval/rx_rto
+            // do not blow up to multi-second timeouts after a loading screen.
+            let sample_cap = if self.rx_srtt == 0 {
+                1_000
+            } else {
+                (i64::from(self.rx_srtt) * 3).clamp(400, 1_000) as i32
+            };
+            rtt = rtt.min(sample_cap);
+        }
         if self.rx_srtt == 0 {
             self.rx_srtt = rtt;
             self.rx_rttval = rtt / 2;
         } else {
-            let delta = i64::from(rtt).abs_diff(i64::from(self.rx_srtt)) as i64;
+            let mut delta = i64::from(rtt).abs_diff(i64::from(self.rx_srtt)) as i64;
+            if self.nodelay > 0 {
+                delta = delta.min(250);
+            }
             let rttval = (3_i64 * i64::from(self.rx_rttval).max(0) + delta) / 4;
             let srtt = ((7_i64 * i64::from(self.rx_srtt).clamp(0, i64::from(IKCP_RTO_MAX))
                 + i64::from(rtt))
@@ -303,7 +316,12 @@ impl Kcp {
         let interval_term = i64::from(self.interval).max(rttval_term);
         let rto = i64::from(self.rx_srtt).saturating_add(interval_term);
         let min_rto = i64::from(self.rx_minrto.min(IKCP_RTO_MAX));
-        self.rx_rto = rto.clamp(min_rto, i64::from(IKCP_RTO_MAX)) as i32;
+        let max_rto = if self.nodelay > 0 {
+            1_200_i64.min(i64::from(IKCP_RTO_MAX)).max(min_rto)
+        } else {
+            i64::from(IKCP_RTO_MAX)
+        };
+        self.rx_rto = rto.clamp(min_rto, max_rto) as i32;
     }
 
     fn shrink_buf(&mut self) {
@@ -822,5 +840,24 @@ mod tests {
         kcp.update_ack(i32::MAX);
         kcp.update_ack(i32::MIN);
         assert!(kcp.rx_rto >= kcp.rx_minrto && kcp.rx_rto <= IKCP_RTO_MAX);
+    }
+
+    #[test]
+    fn kcp_nodelay_clamps_transient_loading_rtt_spikes() {
+        let mut kcp = Kcp::new(1);
+        kcp.set_nodelay(2, 5, 1, true);
+        kcp.rx_minrto = 25;
+        for _ in 0..8 {
+            kcp.update_ack(60);
+        }
+        assert!(kcp.rx_rto < 250, "steady 60ms rtt should keep low rto, got {}", kcp.rx_rto);
+
+        // Simulate a 2500ms client loading freeze ACK delay.
+        kcp.update_ack(2_500);
+        assert!(
+            kcp.rx_rto <= 1_200,
+            "nodelay rx_rto must stay bounded against transient loading freezes, got {}",
+            kcp.rx_rto
+        );
     }
 }

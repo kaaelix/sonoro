@@ -436,11 +436,19 @@ pub fn on_interact_handled<S: PushSink + ?Sized>(
         return Ok(true);
     }
     let interact_comp = merged_interact_component(ctx, cfg_id);
-    let normal_opts_len = interact_comp
-        .as_ref()
-        .filter(|ic| !ic.Disabled.unwrap_or(false))
-        .map_or(0, |ic| ic.Options.len());
-    let prefer_normal_opt = option_index >= 0 && (option_index as usize) < normal_opts_len;
+    let prefer_normal_opt = option_index >= 0
+        && cfg_id > 0
+        && interact_comp.as_ref().is_some_and(|ic| {
+            !ic.Disabled.unwrap_or(false)
+                && ic.Options.get(option_index as usize).is_some_and(|opt| {
+                    opt.DoIntactType.as_deref() != Some("Disabled")
+                        && opt.Condition.as_ref().is_none_or(|opt_cond| {
+                            let mut eval_ctx = ctx.make_eval_context();
+                            eval_ctx.self_entity_config_id = cfg_id;
+                            condition::eval_inline_condition_block(&eval_ctx, opt_cond)
+                        })
+                })
+        });
 
     if !prefer_normal_opt
         && let Some(scene) = ctx.scene.as_deref()
@@ -603,6 +611,22 @@ pub fn on_interact_handled<S: PushSink + ?Sized>(
                     }
                 }
             } else if ot.Type == "Actions" {
+                let source_inst_id = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
+                let source_door_pos = ctx
+                    .scene
+                    .as_deref()
+                    .and_then(|s| s.entity_handle(entity_id))
+                    .and_then(|h| {
+                        ctx.scene
+                            .as_deref()
+                            .and_then(|s| s.entities[h.index].position.as_ref().map(|p| p.location))
+                    })
+                    .or_else(|| {
+                        ctx.assets
+                            .find_level_entity(source_inst_id, i64::from(cfg_id))
+                            .and_then(|c| sonoro_gamesv_data::asset_indexes::entity_world_pos(&c))
+                    });
+                let teleported_dungeon_id = extract_teleport_dungeon_id_from_interact(&ot.Actions);
                 execute_normal_interact_actions(
                     ctx,
                     entity_id,
@@ -611,6 +635,16 @@ pub fn on_interact_handled<S: PushSink + ?Sized>(
                     &ot.Actions,
                     no_active_flow,
                 )?;
+                if let Some(did) = teleported_dungeon_id
+                    && complete_nearby_do_interact_for_teleport_dungeon(
+                        ctx,
+                        source_inst_id,
+                        source_door_pos,
+                        did,
+                    )?
+                {
+                    finalize_progression(ctx)?;
+                }
                 return Ok(true);
             }
         }
@@ -625,7 +659,17 @@ pub fn on_player_move<S: PushSink + ?Sized>(
     y: f32,
     z: f32,
 ) -> io::Result<()> {
+    if ctx
+        .scene
+        .as_deref()
+        .is_some_and(|s| s.is_scene_loading_or_transitioning())
+    {
+        return Ok(());
+    }
     let pos = [x, y, z];
+    if check_avinoleum_void_respawn(ctx, pos)? {
+        return Ok(());
+    }
     let mut progressed = false;
 
     let active_snapshot = snapshot_active_quest_ids(ctx);
@@ -667,6 +711,301 @@ pub fn on_player_move<S: PushSink + ?Sized>(
         level_play::on_player_move(&mut lp_ctx, x, y, z)?;
     }
     Ok(())
+}
+
+fn check_avinoleum_void_respawn<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    pos: [f32; 3],
+) -> io::Result<bool> {
+    let now_ms = now_millis();
+    let (inst_id, active_flow, immune_until, last_void_ms, in_vehicle) = {
+        let Some(scene) = ctx.scene.as_deref() else {
+            return Ok(false);
+        };
+        let in_veh = scene
+            .entities
+            .iter()
+            .any(|s| s.player_id == Some(scene.player_id) && s.vehicle.is_some_and(|v| v.occupied));
+        (
+            scene.instance_id,
+            scene.active_flow_inc_id,
+            scene.teleport_fall_immune_until_ms,
+            scene.last_void_respawn_ms,
+            in_veh,
+        )
+    };
+    if inst_id != 903
+        || active_flow != 0
+        || in_vehicle
+        || now_ms < immune_until
+        || now_ms.saturating_sub(last_void_ms) < 3_000
+    {
+        return Ok(false);
+    }
+    if (-8_500.0..=130_000.0).contains(&pos[2]) {
+        return Ok(false);
+    }
+
+    let mut target: Option<([f32; 3], Option<[f32; 3]>, Option<[f32; 3]>)> = None;
+    for qid in snapshot_active_quest_ids(ctx) {
+        let Some(aq) = ctx.quest_comp.info.find_active_quest(qid) else {
+            continue;
+        };
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
+            continue;
+        };
+        for &nid in &aq.active_nodes {
+            if let Some(block_id) = crate::helpers::save_block::find_enclosing_save_node(&nodes, nid)
+                && let Some(rb) = crate::helpers::save_block::pos_rollback_of(&nodes, block_id)
+                && let Some(cfg) = ctx
+                    .assets
+                    .find_level_entity(inst_id, i64::from(rb.position_entity_id))
+                && let Some(tpos) = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg)
+            {
+                let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
+                let gres = crate::helpers::gravity::resolve_entity_gravity(&cfg, trot);
+                let tgrav = if gres.configured {
+                    Some(gres.dir)
+                } else if rb.gravity_flip {
+                    crate::helpers::gravity::gravity_from_rotation(trot)
+                        .or(Some([0.0, 0.0, 1.0]))
+                } else {
+                    Some([0.0, 0.0, -1.0])
+                };
+                target = Some((tpos, Some(trot), tgrav));
+                break;
+            }
+        }
+        if target.is_some() {
+            break;
+        }
+    }
+
+    if target.is_none() {
+        let fallback_eid = 109_000_000i64;
+        if let Some(cfg) = ctx.assets.find_level_entity(inst_id, fallback_eid)
+            && let Some(tpos) = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg)
+        {
+            let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
+            let gres = crate::helpers::gravity::resolve_entity_gravity(&cfg, trot);
+            target = Some((tpos, Some(trot), Some(gres.dir)));
+        }
+    }
+
+    let Some((tpos, trot, tgrav)) = target else {
+        return Ok(false);
+    };
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        scene.last_void_respawn_ms = now_ms;
+    }
+    quest_actions::apply_quest_rollback_teleport(ctx, tpos, trot, tgrav)?;
+    Ok(true)
+}
+
+fn json_mentions_any_cfg_id(v: &Value, ids: &[i32]) -> bool {
+    match v {
+        Value::Number(n) => n
+            .as_i64()
+            .and_then(|x| i32::try_from(x).ok())
+            .is_some_and(|x| ids.contains(&x)),
+        Value::Array(arr) => arr.iter().any(|x| json_mentions_any_cfg_id(x, ids)),
+        Value::Object(map) => map.values().any(|x| json_mentions_any_cfg_id(x, ids)),
+        _ => false,
+    }
+}
+
+pub fn on_non_player_entity_moves<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    moved_cfg_ids: &[i32],
+) -> io::Result<()> {
+    if moved_cfg_ids.is_empty()
+        || ctx
+            .scene
+            .as_deref()
+            .is_some_and(|s| s.is_scene_loading_or_transitioning())
+    {
+        return Ok(());
+    }
+    let player_pos = ctx
+        .scene
+        .as_deref()
+        .and_then(|s| {
+            s.instance
+                .players
+                .first()
+                .map(|p| p.location)
+                .or(Some(s.last_spatial_check_loc))
+        })
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let mut progressed = false;
+    let mut recheck_conditions = false;
+
+    let active_snapshot = snapshot_active_quest_ids(ctx);
+    for qid in active_snapshot {
+        let Some(aq) = ctx.quest_comp.info.find_active_quest(qid).cloned() else {
+            continue;
+        };
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
+            continue;
+        };
+        for &nid in &aq.active_nodes {
+            let Some(node) = find_node_by_id(&nodes, nid).cloned() else {
+                continue;
+            };
+            let Some(cond) = get_child_condition(&node.data) else {
+                continue;
+            };
+            match json_str(cond.get("Type")) {
+                Some("ReachArea") if json_mentions_any_cfg_id(&node.data, moved_cfg_ids) => {
+                    if matches_reach_area(ctx, qid, &node.data, cond, player_pos) {
+                        complete_child_quest(ctx, qid, &nodes, &node)?;
+                        progressed = true;
+                    }
+                }
+                Some("CheckConditionGroup" | "CompareVar")
+                    if json_mentions_any_cfg_id(&node.data, moved_cfg_ids) =>
+                {
+                    recheck_conditions = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if check_active_quest_failed_monitors(ctx, Some(player_pos))? {
+        progressed = true;
+    }
+    if progressed {
+        finalize_progression(ctx)?;
+    }
+    if recheck_conditions {
+        on_condition_state_changed(ctx)?;
+    }
+    Ok(())
+}
+
+fn extract_teleport_dungeon_id_from_interact(
+    actions: &[sonoro_gamesv_data::tables::entity_components::interact::Action],
+) -> Option<i32> {
+    for act in actions {
+        if act.Name == "TeleportDungeon" {
+            if let Some(did) = act
+                .Params
+                .as_ref()
+                .and_then(|p| p.DungeonId)
+                .filter(|&d| d > 0)
+            {
+                return Some(did);
+            }
+            if let Some(did) = act
+                .Raw
+                .as_ref()
+                .and_then(|r| r.get("Params"))
+                .and_then(|p| json_int(p.get("DungeonId")))
+                .filter(|&d| d > 0)
+            {
+                return Some(did);
+            }
+        }
+    }
+    None
+}
+
+fn extract_teleport_dungeon_id_from_json(actions: &[Value]) -> Option<i32> {
+    for act in actions {
+        if act.get("Name").and_then(Value::as_str) == Some("TeleportDungeon")
+            && let Some(did) = act
+                .get("Params")
+                .and_then(|p| json_int(p.get("DungeonId")))
+                .filter(|&d| d > 0)
+        {
+            return Some(did);
+        }
+    }
+    None
+}
+
+fn complete_nearby_do_interact_for_teleport_dungeon<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    source_inst_id: i32,
+    source_door_pos: Option<[f32; 3]>,
+    dungeon_id: i32,
+) -> io::Result<bool> {
+    if dungeon_id <= 0 {
+        return Ok(false);
+    }
+    let active_snapshot = snapshot_active_quest_ids(ctx);
+    let mut progressed = false;
+    for qid in active_snapshot {
+        let Some(aq) = ctx.quest_comp.info.find_active_quest(qid).cloned() else {
+            continue;
+        };
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
+            continue;
+        };
+        for &nid in &aq.active_nodes {
+            let Some(node) = find_node_by_id(&nodes, nid).cloned() else {
+                continue;
+            };
+            let Some(cond) = get_child_condition(&node.data).cloned() else {
+                continue;
+            };
+            if json_str(cond.get("Type")) != Some("DoInteract") {
+                continue;
+            }
+            let Some(Value::Array(opts)) = cond.get("AddOptions") else {
+                continue;
+            };
+            let mut matched_opt: Option<&Map<String, Value>> = None;
+            for opt in opts {
+                let Some(opt_obj) = opt.as_object() else {
+                    continue;
+                };
+                let Some(acts) = opt_obj
+                    .get("Option")
+                    .and_then(|o| o.get("Type"))
+                    .and_then(|t| t.get("Actions"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                if extract_teleport_dungeon_id_from_json(acts) != Some(dungeon_id) {
+                    continue;
+                }
+                let Some(opt_eid) = json_int(opt_obj.get("EntityId")).filter(|&e| e > 0) else {
+                    continue;
+                };
+                let near_door = match source_door_pos {
+                    Some(door_pos) => ctx
+                        .assets
+                        .find_level_entity(source_inst_id, i64::from(opt_eid))
+                        .and_then(|c| sonoro_gamesv_data::asset_indexes::entity_world_pos(&c))
+                        .is_some_and(|op| {
+                            let dx = op[0] - door_pos[0];
+                            let dy = op[1] - door_pos[1];
+                            let dz = op[2] - door_pos[2];
+                            dx * dx + dy * dy + dz * dz <= 2_500.0 * 2_500.0
+                        }),
+                    None => true,
+                };
+                if near_door {
+                    matched_opt = Some(opt_obj);
+                    break;
+                }
+            }
+            if let Some(opt_obj) = matched_opt {
+                if mark_and_check_do_interact_complete(ctx, qid, &node, &cond, 0, opt_obj)? {
+                    complete_child_quest(ctx, qid, &nodes, &node)?;
+                    progressed = true;
+                }
+                break;
+            }
+        }
+        if progressed {
+            break;
+        }
+    }
+    Ok(progressed)
 }
 
 #[cfg(test)]
@@ -1103,6 +1442,7 @@ pub fn on_entity_state_changed<S: PushSink + ?Sized>(
 
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
         level_play::on_entity_state_changed(&mut lp_ctx, entity_config_id, state_name)?;
+        reevaluate_condition_listeners(ctx)?;
     }
     if evaluate_entity_group_triggers_for_member(ctx, entity_config_id)? {
         finalize_progression(ctx)?;
@@ -2361,6 +2701,7 @@ pub fn execute_level_play_dynamic_interact<S: PushSink + ?Sized>(
             if let Ok(acts) = serde_json::from_str::<Vec<Value>>(&opt.actions_json)
                 && !acts.is_empty()
             {
+                super::triggers::push_dynamic_interact_client_actions(ctx, target_entity_id, &acts);
                 let prev_owner = if let Some(sc) = ctx.scene.as_deref_mut() {
                     let prev = sc.active_flow_owner_entity_id;
                     sc.active_flow_owner_entity_id = target_entity_id;
@@ -2562,6 +2903,7 @@ fn is_flow_replay_server_action(name: &str) -> bool {
             | "EnableFunction"
             | "UnlockSystemItem"
             | "GetItem"
+            | "FixGetItem"
             | "DestroyQuestItem"
             | "UnlockTeleportTrigger"
             | "EnableLevelPlay"
@@ -2919,6 +3261,50 @@ pub(super) fn try_start_pending_play_flow_for_quest<S: PushSink + ?Sized>(
     Ok(false)
 }
 
+pub(super) fn try_start_priority_pending_play_flows<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) -> io::Result<bool> {
+    let mut candidates = Vec::with_capacity(4);
+    let tracked = ctx.quest_comp.info.tracked_quest_id;
+    if tracked > 0 {
+        candidates.push(tracked);
+    }
+    let focus = ctx.quest_comp.info.focus_quest_id;
+    if focus > 0 && !candidates.contains(&focus) {
+        candidates.push(focus);
+    }
+    if !candidates.contains(&super::PROLOGUE_QUEST_ID) {
+        candidates.push(super::PROLOGUE_QUEST_ID);
+    }
+    if let Some(scene) = ctx.scene.as_deref() {
+        let ended_qid = scene.last_ended_flow_quest_id;
+        if ended_qid > 0 && !candidates.contains(&ended_qid) {
+            candidates.push(ended_qid);
+        }
+        let inst_id = scene.instance_id;
+        if inst_id != 8 {
+            for qid in snapshot_active_quest_ids(ctx) {
+                if !candidates.contains(&qid)
+                    && ctx
+                        .assets
+                        .tables
+                        .quest_data
+                        .get_data_by_id(&qid)
+                        .is_some_and(|q| q.Data.DungeonId == inst_id)
+                {
+                    candidates.push(qid);
+                }
+            }
+        }
+    }
+    for qid in candidates {
+        if try_start_pending_play_flow_for_quest(ctx, qid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn dispatch_post_flow_followups<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
 ) -> io::Result<()> {
@@ -2955,18 +3341,8 @@ fn dispatch_post_flow_followups<S: PushSink + ?Sized>(
         }
     }
 
-    let tracked = ctx.quest_comp.info.tracked_quest_id;
-    if try_start_pending_play_flow_for_quest(ctx, tracked)? {
+    if try_start_priority_pending_play_flows(ctx)? {
         return Ok(());
-    }
-    let active_snapshot = snapshot_active_quest_ids(ctx);
-    for qid in active_snapshot {
-        if qid == tracked {
-            continue;
-        }
-        if try_start_pending_play_flow_for_quest(ctx, qid)? {
-            return Ok(());
-        }
     }
 
     if ctx
@@ -3049,6 +3425,42 @@ fn finish_ended_flow_and_advance<S: PushSink + ?Sized>(
     is_skip: bool,
     replay: &FlowEndReplayOutcome,
 ) -> io::Result<()> {
+    let prev_ended_qid = ctx.scene.as_deref().map_or(0, |s| s.last_ended_flow_quest_id);
+    if matched_bt_type == BtType::BtTypeQuest
+        && matched_qid > 0
+        && let Some(scene) = ctx.scene.as_deref_mut()
+    {
+        scene.last_ended_flow_quest_id = matched_qid;
+    }
+    let res = finish_ended_flow_and_advance_inner(
+        ctx,
+        ended_inc_id,
+        matched_bt_type,
+        matched_qid,
+        matched_nid,
+        owner_entity_id,
+        is_async,
+        is_skip,
+        replay,
+    );
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        scene.last_ended_flow_quest_id = prev_ended_qid;
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_ended_flow_and_advance_inner<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    ended_inc_id: i64,
+    matched_bt_type: BtType,
+    matched_qid: i32,
+    matched_nid: i32,
+    owner_entity_id: i64,
+    is_async: bool,
+    is_skip: bool,
+    replay: &FlowEndReplayOutcome,
+) -> io::Result<()> {
     ctx.sink.push(
         FlowEndNotify::MSG_ID,
         &FlowEndNotify {
@@ -3093,39 +3505,11 @@ fn finish_ended_flow_and_advance<S: PushSink + ?Sized>(
         if matched_bt_type == BtType::BtTypeQuest {
             if ctx.quest_comp.info.has_active_quest(matched_qid)
                 && let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(matched_qid)
-                && ctx
-                    .quest_comp
-                    .info
-                    .find_active_quest(matched_qid)
-                    .is_some_and(|aq| aq.is_node_active(matched_nid))
+                && let Some(aq_snap) = ctx.quest_comp.info.find_active_quest(matched_qid).cloned()
+                && let Some(node) = find_node_by_id(&nodes, matched_nid).cloned()
             {
-                if let Some(node) = find_node_by_id(&nodes, matched_nid).cloned()
-                    && let Some(cond) = get_child_condition(&node.data)
-                    && json_str(cond.get("Type")) == Some("DoInteract")
-                {
-                    if !is_async || owner_entity_id != 0 || is_single_flow_do_interact_option(cond) {
-                        let cfg_id = resolve_config_id(ctx.scene.as_deref(), owner_entity_id);
-                        let mut ready_to_complete = true;
-                        if let Some(matched_opt) =
-                            match_do_interact(cond, owner_entity_id, cfg_id, 0).cloned()
-                        {
-                            ready_to_complete = mark_and_check_do_interact_complete(
-                                ctx,
-                                matched_qid,
-                                &node,
-                                cond,
-                                owner_entity_id,
-                                &matched_opt,
-                            )?;
-                        }
-                        if ready_to_complete {
-                            complete_child_quest(ctx, matched_qid, &nodes, &node)?;
-                        }
-                        finalize_progression(ctx)?;
-                        node_progressed = true;
-                    }
-                } else if let Some(node) = find_node_by_id(&nodes, matched_nid).cloned()
-                    && (node.node_type == "Action" || node.node_type == "ActionWithResult")
+                if (node.node_type == "Action" || node.node_type == "ActionWithResult")
+                    && !aq_snap.is_node_finished(matched_nid)
                 {
                     let total_actions = count_node_actions(&node);
                     let next_idx = ctx
@@ -3180,7 +3564,36 @@ fn finish_ended_flow_and_advance<S: PushSink + ?Sized>(
                     advance_quest_tree(ctx, matched_qid, true)?;
                     finalize_progression(ctx)?;
                     node_progressed = true;
-                } else if let Some(node) = find_node_by_id(&nodes, matched_nid).cloned() {
+                } else if aq_snap.is_node_active(matched_nid)
+                    && let Some(cond) = get_child_condition(&node.data)
+                    && json_str(cond.get("Type")) == Some("DoInteract")
+                {
+                    if !is_async || owner_entity_id != 0 || is_single_flow_do_interact_option(cond) {
+                        let cfg_id = resolve_config_id(ctx.scene.as_deref(), owner_entity_id);
+                        let mut ready_to_complete = true;
+                        if let Some(matched_opt) =
+                            match_do_interact(cond, owner_entity_id, cfg_id, 0).cloned()
+                        {
+                            ready_to_complete = mark_and_check_do_interact_complete(
+                                ctx,
+                                matched_qid,
+                                &node,
+                                cond,
+                                owner_entity_id,
+                                &matched_opt,
+                            )?;
+                        }
+                        if ready_to_complete {
+                            complete_child_quest(ctx, matched_qid, &nodes, &node)?;
+                        }
+                        finalize_progression(ctx)?;
+                        node_progressed = true;
+                    }
+                } else if aq_snap.is_node_active(matched_nid)
+                    && get_child_condition(&node.data)
+                        .and_then(|c| json_str(c.get("Type")))
+                        == Some("PlayFlow")
+                {
                     complete_child_quest(ctx, matched_qid, &nodes, &node)?;
                     finalize_progression(ctx)?;
                     node_progressed = true;
@@ -3253,6 +3666,7 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
     };
 
     if matched_inc != 0 && (matched_inc == flow_inc_id || flow_inc_id == 0) {
+        let saved_pre_flow = ctx.scene.as_deref().and_then(|s| s.pre_flow_player_pos);
         let replay = if !prev_flow_name.is_empty() && prev_flow_id > 0 && prev_state_id > 0 {
             replay_flow_state_on_end(
                 ctx,
@@ -3269,10 +3683,15 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
         } else {
             FlowEndReplayOutcome::default()
         };
+        let flow_teleported_before_clear = ctx
+            .scene
+            .as_deref()
+            .is_some_and(|s| s.flow_teleported_player);
 
         if let Some(scene) = ctx.scene.as_deref_mut() {
             scene.clear_active_flow();
             scene.prologue_flow_started = false;
+            scene.flow_teleported_player = flow_teleported_before_clear;
         }
 
         if replay.next_state_id > 0 && !prev_flow_name.is_empty() && prev_flow_id > 0 {
@@ -3289,6 +3708,7 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
             )?;
             if let Some(scene) = ctx.scene.as_deref_mut() {
                 scene.active_flow_owner_entity_id = owner_entity_id;
+                scene.pre_flow_player_pos = saved_pre_flow;
                 let new_inc = scene.active_flow_inc_id;
                 scene.rebind_post_flow_actions(matched_inc, new_inc);
             }
@@ -3296,7 +3716,7 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
         }
 
         super::triggers::restore_plot_main_role(ctx);
-        return finish_ended_flow_and_advance(
+        let res = finish_ended_flow_and_advance(
             ctx,
             matched_inc,
             matched_bt_type,
@@ -3307,6 +3727,37 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
             is_skip,
             &replay,
         );
+        if res.is_ok()
+            && let Some((pre_pos, pre_rot)) = saved_pre_flow
+            && let Some(scene) = ctx.scene.as_deref_mut()
+        {
+            let still_idle = scene.active_flow_inc_id == 0
+                && scene.pending_transition_instance_id.is_none();
+            let teleported = scene.flow_teleported_player;
+            let in_vehicle = scene.entities.iter().any(|s| {
+                s.player_id == Some(scene.player_id) && s.vehicle.is_some_and(|v| v.occupied)
+            });
+            let cur_pos = scene.instance.players.first().map(|p| p.location);
+            scene.flow_teleported_player = false;
+            if still_idle
+                && !teleported
+                && !in_vehicle
+                && let Some(cp) = cur_pos
+            {
+                let dx = cp[0] - pre_pos[0];
+                let dy = cp[1] - pre_pos[1];
+                let dz = cp[2] - pre_pos[2];
+                if dx * dx + dy * dy + dz * dz > 5_000.0 * 5_000.0 {
+                    let _ = quest_actions::apply_quest_rollback_teleport(
+                        ctx,
+                        pre_pos,
+                        Some(pre_rot),
+                        None,
+                    );
+                }
+            }
+        }
+        return res;
     }
 
     if flow_inc_id != 0
@@ -4047,6 +4498,7 @@ pub fn on_condition_state_changed<S: PushSink + ?Sized>(
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
         level_play::on_condition_state_changed(&mut lp_ctx)?;
     }
+    crate::helpers::level_ai::evaluate_spawned_level_ai_entities(ctx)?;
     Ok(())
 }
 

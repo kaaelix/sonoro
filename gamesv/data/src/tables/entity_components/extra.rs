@@ -907,6 +907,8 @@ pub struct LevelAiComponent {
     pub BtTreeAsset: Option<String>,
     #[serde(default)]
     pub Disabled: Option<bool>,
+    #[serde(default)]
+    pub States: Vec<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1659,9 +1661,20 @@ pub struct TurntableControlComponent {
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct DefaultPassengerConfig {
+    #[serde(default)]
+    pub PassengerNpc: Option<i64>,
+    #[serde(default)]
+    pub Seat: Option<i32>,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct VehicleComponent {
     #[serde(default)]
     pub Config: Option<String>,
+    #[serde(default)]
+    pub DefaultPassengers: Option<Vec<DefaultPassengerConfig>>,
     #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]

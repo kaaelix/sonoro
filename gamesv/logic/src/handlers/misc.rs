@@ -60,6 +60,8 @@ pub fn push_data<S: PushSink + ?Sized>(
         map_comp,
         quest_comp,
         Some(role_comp),
+        Some(progress_comp),
+        None,
     );
 
     if let Some(notify_fn) = activity_notify {

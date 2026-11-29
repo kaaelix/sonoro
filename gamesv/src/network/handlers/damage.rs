@@ -167,6 +167,10 @@ pub fn handle_damage_execute_request(
             if let Some(scene) = state.scene.as_ref() {
                 role_helper::maybe_push_party_wipe_notify(&mut state.conn, scene);
             }
+            let mut qctx = state.quest_context(events);
+            if let Err(err) = quest_engine::events::on_condition_state_changed(&mut qctx) {
+                tracing::warn!(target: "damage", "on_condition_state_changed failed: {err}");
+            }
         }
 
         if execute_data.KilledTarget && !target_is_player {
@@ -489,6 +493,10 @@ fn handle_drown_impl(
         });
         if let Some(scene) = state.scene.as_ref() {
             role_helper::maybe_push_party_wipe_notify(&mut state.conn, scene);
+        }
+        let mut qctx = state.quest_context(events);
+        if let Err(err) = quest_engine::events::on_condition_state_changed(&mut qctx) {
+            tracing::warn!(target: "damage", "on_condition_state_changed after drown failed: {err}");
         }
     }
 }

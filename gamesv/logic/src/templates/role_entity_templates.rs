@@ -179,6 +179,11 @@ pub fn create_concomitant_entity(
     );
     storage.player_id = Some(player_id);
     storage.position = Some(PositionComponent { location, rotation });
+    if let Some(dir) = crate::helpers::gravity::gravity_from_rotation(rotation) {
+        storage.world_item.gravity = Some(crate::component::entity::small::GravityComponent {
+            location: dir,
+        });
+    }
     storage.actor_visible = true;
     storage.buffs = Some(FightBuffComponent::default());
     storage.attribute = Some(AttributeComponent::create(&role_info.base_prop));
@@ -233,6 +238,11 @@ pub fn create_vision_entity(
     );
     storage.player_id = Some(player_id);
     storage.position = Some(PositionComponent { location, rotation });
+    if let Some(dir) = crate::helpers::gravity::gravity_from_rotation(rotation) {
+        storage.world_item.gravity = Some(crate::component::entity::small::GravityComponent {
+            location: dir,
+        });
+    }
     storage.actor_visible = true;
     storage.buffs = Some(FightBuffComponent::default());
     storage.attribute = Some(AttributeComponent::create(&role_info.base_prop));
@@ -488,6 +498,11 @@ pub fn create_role_entity(
     storage.tag = Some(TagComponent::default());
     storage.buffs = Some(FightBuffComponent::default());
     storage.position = Some(PositionComponent { location, rotation });
+    if let Some(dir) = crate::helpers::gravity::gravity_from_rotation(rotation) {
+        storage.world_item.gravity = Some(crate::component::entity::small::GravityComponent {
+            location: dir,
+        });
+    }
     storage.player_id = Some(player_id);
     storage.actor_visible = true;
     storage.direct_control = true;

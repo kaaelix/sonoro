@@ -268,14 +268,21 @@ pub fn append_node_flattened(
             .collect()
     });
 
-    nodes.push(NodeEntry {
+    let entry = NodeEntry {
         id,
         parent_id,
         node_type,
         count,
         reward_id,
         data: node_val,
-    });
+    };
+    if let Some(existing_idx) = nodes.iter().position(|n| n.id == id) {
+        if override_parent.is_some() || (nodes[existing_idx].parent_id == 0 && parent_id != 0) {
+            nodes[existing_idx] = entry;
+        }
+    } else {
+        nodes.push(entry);
+    }
 
     if let Some(children) = children_vals {
         for child_val in children {
@@ -630,6 +637,16 @@ fn manual_sequence_order(owner_id: i32, parent_id: i32) -> Option<&'static [i32]
         (145000005 | 251700000, 5) => Some(&[16, 241, 494, 242, 499, 114, 120, 658]),
         (145000005 | 251700000, 24) => Some(&[36, 585, 37, 304, 414, 501, 349, 306, 361]),
         (145000005 | 251700000, 61) => Some(&[465, 60]),
+        (145000005 | 251700000, 67) => Some(&[247, 445, 472]),
+        (145000005 | 251700000, 120) => Some(&[460, 563]),
+        (145000005 | 251700000, 382) => Some(&[545, 550, 314]),
+        (145000005 | 251700000, 447) => Some(&[326, 62, 611]),
+        (145000005 | 251700000, 478) => Some(&[367, 392]),
+        (145000005 | 251700000, 481) => Some(&[384, 480]),
+        (145000005 | 251700000, 494) => Some(&[495, 493]),
+        (145000005 | 251700000, 499) => Some(&[459, 498]),
+        (145000005 | 251700000, 537) => Some(&[538, 536]),
+        (145000005 | 251700000, 540) => Some(&[544, 541]),
         (145000005 | 251700000, 78) => Some(&[252, 634, 552, 74, 75, 76, 462]),
         (145000005 | 251700000, 97) => Some(&[380, 647, 98, 99, 100, 463, 107]),
         (145000005 | 251700000, 114) => {

@@ -584,7 +584,9 @@ pub fn add_buff_to_entity<S: PushSink + ?Sized>(
 
             if entry.notify_client {
                 append_stack_count_notify(&mut notify_data, &combat_common, &next_buff, disposition);
-                if was_active != next_buff.IsActive {
+                if was_active != next_buff.IsActive
+                    && scene.entities[handle.index].player_id != Some(player_id)
+                {
                     append_activate_buff_notify(
                         &mut notify_data,
                         &combat_common,

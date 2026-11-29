@@ -3,8 +3,10 @@ use std::io;
 
 use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_data::Assets;
+use sonoro_gamesv_data::asset_indexes::{entity_world_pos, entity_world_rot};
 use sonoro_gamesv_data::tables::skill_tree::SkillTree;
 use sonoro_gamesv_fs::formation_info::Formation;
+use sonoro_gamesv_fs::map_info::MapInfo;
 use sonoro_gamesv_fs::role_info::{RoleInfo, SkillNode};
 use sonoro_gamesv_fs::special_item_incr;
 use sonoro_gamesv_fs::weapon_item::WeaponItem;
@@ -13,8 +15,9 @@ use sonoro_proto::pb::{
     CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof, CombatReceiveData,
     CombatReceiveDataMessageOneof, CombatReceivePackNotify, EntityAddNotify,
     EntityLivingStatusNotify, EntityRemoveInfo, EntityRemoveNotify, FightRoleInfo, FightRoleInfos,
-    GroupFormation, PlayerDeadNotify, RoleChangeUnlockNotify, RoleFavor, RoleFavorListNotify,
-    RoleMotion, RoleMotionListNotify, UpdateGroupFormationNotify, VehicleUpdateNotify,
+    GameplayAttributeData, GroupFormation, PlayerDeadNotify, PlayerReviveNotify,
+    ReviveRoleInformation, RoleChangeUnlockNotify, RoleFavor, RoleFavorListNotify, RoleMotion,
+    RoleMotionListNotify, Rotator, UpdateGroupFormationNotify, Vector, VehicleUpdateNotify,
 };
 use sonoro_proto::wire::PbEnum;
 
@@ -27,7 +30,7 @@ use crate::component::player::{
 use crate::event_queue::EventQueue;
 use crate::events::Event;
 use crate::fsm::types::wake_reason;
-use crate::helpers::{attributes, entity_proto};
+use crate::helpers::{attributes, entity_proto, gravity};
 use crate::scene::Scene;
 use crate::schedulers::BuffTimerScheduler;
 use crate::sink::PushSink;
@@ -1435,6 +1438,265 @@ pub fn dismount_active_vehicle<S: PushSink + ?Sized>(
             ClientPredicted: false,
         },
     );
+}
+
+pub fn is_cur_formation_wiped(scene: &Scene) -> bool {
+    usize::try_from(scene.formation_info.cur_formation)
+        .ok()
+        .and_then(|idx| scene.formation_info.formations.get(idx))
+        .is_some_and(|form| formation_living_status(scene, form) == LivingStatus::Dead)
+}
+
+fn resolve_teleporter_revive_point(
+    is_nexus: bool,
+    entity_cfg: &sonoro_gamesv_data::tables::level_entity_config::LevelEntityConfig,
+) -> Option<([f32; 3], [f32; 3], Option<[f32; 3]>)> {
+    let base_pos = entity_world_pos(entity_cfg)?;
+    let base_rot = entity_world_rot(entity_cfg);
+    let grav = gravity::resolve_entity_gravity(entity_cfg, base_rot);
+    let is_pillar_tp = is_nexus
+        || (entity_cfg.BlueprintType.contains("Teleport")
+            && !entity_cfg.BlueprintType.contains("TeleportPoint"));
+    let mut ox = 0.0f32;
+    let mut oy = if is_pillar_tp { 300.0 } else { 0.0 };
+    let mut oz = 0.0f32;
+    let mut yaw = base_rot[2];
+
+    let tc_opt = entity_cfg
+        .ComponentsData
+        .TeleportComponent
+        .as_ref()
+        .or(entity_cfg.ComponentsData.DynamicTeleportComponent.as_ref());
+    if let Some(tc) = tc_opt
+        && let Some(p) = tc.TeleportPos.as_ref()
+    {
+        let px = p.X.unwrap_or(0.0);
+        let py = p.Y.unwrap_or(0.0);
+        if !is_pillar_tp || (px * px + py * py >= 1.0) {
+            ox = px;
+            oy = py;
+        }
+        oz = p.Z.unwrap_or(0.0);
+        yaw = base_rot[2] + p.A.unwrap_or(0.0);
+    }
+
+    let rotated = gravity::rotate_local_offset_ue([ox, oy, oz], base_rot);
+    let cap_up = if grav.configured {
+        [-grav.dir[0] * 85.0, -grav.dir[1] * 85.0, -grav.dir[2] * 85.0]
+    } else {
+        gravity::rotate_local_offset_ue([0.0, 0.0, 85.0], base_rot)
+    };
+    let pos = [
+        base_pos[0] + rotated[0] + cap_up[0],
+        base_pos[1] + rotated[1] + cap_up[1],
+        base_pos[2] + rotated[2] + cap_up[2],
+    ];
+    let grav_opt = if grav.configured { Some(grav.dir) } else { None };
+    Some((pos, [base_rot[0], base_rot[1], yaw], grav_opt))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn push_revive_notify_and_heal<S: PushSink + ?Sized>(
+    sink: &mut S,
+    scene: &mut Scene,
+    assets: &Assets,
+    fs: &FileSystem,
+    role_comp: &mut PlayerRoleComponent,
+    map_info: Option<&MapInfo>,
+    events: &mut EventQueue,
+    revive_type: i32,
+    explicit_target: Option<([f32; 3], Option<[f32; 3]>, Option<[f32; 3]>)>,
+) -> ([f32; 3], [f32; 3]) {
+    revive_and_heal_formation(sink, scene, role_comp, events, fs);
+
+    let mut cur_pos = [0.0f32; 3];
+    let mut cur_rot = [0.0f32; 3];
+    if let Some(player) = scene.instance.players.iter().find(|p| p.id == scene.player_id) {
+        cur_pos = player.location;
+        cur_rot = player.rotation;
+    }
+    if cur_pos == [0.0, 0.0, 0.0] {
+        let cur_eid = scene.current_role_entity_id();
+        if cur_eid != 0
+            && let Some(e) = scene.entity(cur_eid)
+            && let Some(p) = e.position
+        {
+            cur_pos = p.location;
+            cur_rot = p.rotation;
+        }
+    }
+
+    let mut teleport_id = 0i32;
+    let mut loc = cur_pos;
+    let mut rot = cur_rot;
+    let mut grav_opt: Option<[f32; 3]> = None;
+
+    if let Some((ex_pos, ex_rot, ex_grav)) = explicit_target
+        && (ex_pos[0] != 0.0 || ex_pos[1] != 0.0 || ex_pos[2] != 0.0)
+    {
+        loc = ex_pos;
+        if let Some(r) = ex_rot {
+            rot = r;
+        }
+        grav_opt = ex_grav;
+    } else {
+        let cur_map_id = assets.resolve_map_config_id(scene.instance_id);
+        let mut best_tp: Option<(f32, i32, [f32; 3], [f32; 3], Option<[f32; 3]>)> = None;
+        let pick_nearest_tp = |only_unlocked: bool,
+                               best: &mut Option<(f32, i32, [f32; 3], [f32; 3], Option<[f32; 3]>)>| {
+            for tp in &assets.tables.teleporter.items {
+                if tp.MapId != cur_map_id {
+                    continue;
+                }
+                let unlocked = tp.Type == 3
+                    || map_info.is_some_and(|m| m.unlocked_teleporters.contains(&tp.Id));
+                if only_unlocked && !unlocked {
+                    continue;
+                }
+                let Some(cfg) = assets.find_level_entity(tp.MapId, tp.TeleportEntityConfigId)
+                else {
+                    continue;
+                };
+                let is_nexus = is_resonance_nexus_config(assets, tp.TeleportEntityConfigId);
+                let Some((tp_pos, tp_rot, tp_grav)) =
+                    resolve_teleporter_revive_point(is_nexus, &cfg)
+                else {
+                    continue;
+                };
+                if tp_pos == [0.0, 0.0, 0.0] {
+                    continue;
+                }
+                let d2 = if cur_pos == [0.0, 0.0, 0.0] {
+                    0.0
+                } else {
+                    let dx = tp_pos[0] - cur_pos[0];
+                    let dy = tp_pos[1] - cur_pos[1];
+                    let dz = tp_pos[2] - cur_pos[2];
+                    dx * dx + dy * dy + dz * dz
+                };
+                if best.is_none_or(|b| d2 < b.0) {
+                    *best = Some((d2, tp.Id, tp_pos, tp_rot, tp_grav));
+                }
+            }
+        };
+
+        if cur_map_id == 8 || revive_type == 1 {
+            pick_nearest_tp(true, &mut best_tp);
+        }
+        if let Some((_, tp_id, tp_pos, tp_rot, tp_grav)) = best_tp {
+            teleport_id = tp_id;
+            loc = tp_pos;
+            rot = tp_rot;
+            grav_opt = tp_grav;
+        } else if loc == [0.0, 0.0, 0.0] {
+            if let Some(inst_cfg) = assets.tables.instance_dungeon.get_data_by_id(&scene.instance_id)
+                && inst_cfg.BornPosition != [0, 0, 0]
+            {
+                loc = [
+                    inst_cfg.BornPosition[0] as f32,
+                    inst_cfg.BornPosition[1] as f32,
+                    inst_cfg.BornPosition[2] as f32,
+                ];
+            } else {
+                pick_nearest_tp(false, &mut best_tp);
+                if let Some((_, tp_id, tp_pos, tp_rot, tp_grav)) = best_tp {
+                    teleport_id = tp_id;
+                    loc = tp_pos;
+                    rot = tp_rot;
+                    grav_opt = tp_grav;
+                }
+            }
+        }
+    }
+
+    let need_loading = if cur_pos != [0.0, 0.0, 0.0] && loc != [0.0, 0.0, 0.0] {
+        let dx = loc[0] - cur_pos[0];
+        let dy = loc[1] - cur_pos[1];
+        let dz = loc[2] - cur_pos[2];
+        dx * dx + dy * dy + dz * dz > 25_000.0 * 25_000.0
+    } else {
+        false
+    };
+
+    if loc != [0.0, 0.0, 0.0] {
+        let player_id = scene.player_id;
+        for player in &mut scene.instance.players {
+            if player.id == player_id {
+                player.location = loc;
+                player.rotation = rot;
+                break;
+            }
+        }
+        scene.last_spatial_check_loc = loc;
+        let role_ids: Vec<i64> = scene
+            .entities
+            .iter()
+            .filter(|e| e.config.entity_type == EntityType::Player && e.direct_control)
+            .map(|e| e.net_id)
+            .collect();
+        for rid in role_ids {
+            let _ = scene.set_entity_position(rid, loc, Some(rot[2]));
+        }
+    }
+    scene.arm_teleport_fall_immunity(crate::scene::now_millis(), 6_000);
+    if let Some(g) = grav_opt {
+        scene.set_current_role_gravity(g);
+    }
+
+    let revive_role_infos: Vec<ReviveRoleInformation> = scene
+        .entities
+        .iter()
+        .filter(|e| {
+            e.config.entity_type == EntityType::Player && e.config.config_type == ConfigType::Character
+        })
+        .map(|e| {
+            let cur_hp = e
+                .attribute
+                .as_ref()
+                .map_or(1, |a| attributes::get_attr_value(a, EAttributeType::Life).max(1));
+            ReviveRoleInformation {
+                EntityId: e.net_id,
+                CurHpAttribute: Some(GameplayAttributeData {
+                    BaseValue: cur_hp,
+                    CurrentValue: cur_hp,
+                    AttributeType: Some(EAttributeType::Life),
+                }),
+            }
+        })
+        .collect();
+
+    sink.push(
+        PlayerReviveNotify::MSG_ID,
+        &PlayerReviveNotify {
+            Location: if loc != [0.0, 0.0, 0.0] {
+                Some(Vector {
+                    X: loc[0],
+                    Y: loc[1],
+                    Z: loc[2],
+                })
+            } else {
+                None
+            },
+            NeedLoading: need_loading,
+            ReviveRoleInfos: revive_role_infos,
+            PlayerId: scene.player_id,
+            Rotator: Some(Rotator {
+                Roll: rot[0],
+                Pitch: rot[1],
+                Yaw: rot[2],
+            }),
+            ReviveType: revive_type,
+            Gravity: grav_opt.map(|g| Vector {
+                X: g[0],
+                Y: g[1],
+                Z: g[2],
+            }),
+            TeleportId: teleport_id,
+            ..Default::default()
+        },
+    );
+
+    (loc, rot)
 }
 
 #[cfg(test)]

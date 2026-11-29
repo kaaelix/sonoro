@@ -499,17 +499,21 @@ fn apply_actor_visible(
         return;
     };
     scene.entities[handle.index].actor_visible = is_actor_visible;
-    push_combat_notify(
-        pack,
-        Some(CombatCommon {
-            EntityId: target_id,
-            ..Default::default()
-        }),
-        CombatNotifyDataMessageOneof::ActorVisibleNotify(ActorVisibleNotify {
-            Id: target_id,
-            IsActorVisible: is_actor_visible,
-        }),
-    );
+    if scene.entities[handle.index].config.entity_type
+        != sonoro_gamesv_logic::component::entity::small::EntityType::PlayerEntity
+    {
+        push_combat_notify(
+            pack,
+            Some(CombatCommon {
+                EntityId: target_id,
+                ..Default::default()
+            }),
+            CombatNotifyDataMessageOneof::ActorVisibleNotify(ActorVisibleNotify {
+                Id: target_id,
+                IsActorVisible: is_actor_visible,
+            }),
+        );
+    }
 }
 
 pub fn handle_actor_visible_push(

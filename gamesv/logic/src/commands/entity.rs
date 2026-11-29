@@ -114,6 +114,20 @@ fn spawn_base_from_logic(entity_logic: EntityLogic) -> Option<EntitySpawnBase> {
     }
 }
 
+fn has_enabled_vehicle_component(
+    entity_type: EntityType,
+    components_data: &sonoro_gamesv_data::tables::entity_components::components::Components,
+) -> bool {
+    if entity_type == EntityType::Vehicle {
+        return true;
+    }
+    components_data
+        .extra
+        .iter()
+        .chain(components_data.template_extra.iter())
+        .any(|entry| matches!(entry, ExtraEntry::VehicleComponent(vc) if !vc.Disabled.unwrap_or(false)))
+}
+
 fn build_monster_passive_ga_skill(assets: &Assets, model_id: i32) -> Option<PassiveGaSkillComponent> {
     if model_id <= 0 {
         return None;
@@ -742,9 +756,7 @@ pub fn spawn_synthetic_template_entity<S: PushSink + ?Sized>(
             storage.passive_ga_skill = build_monster_passive_ga_skill(assets, model_id);
         }
     }
-    if spawn_base.entity_type == EntityType::Vehicle
-        || components_data.has_extra(ExtraKind::VehicleComponent)
-    {
+    if has_enabled_vehicle_component(spawn_base.entity_type, &components_data) {
         storage.vehicle = Some(VehicleComponent {
             source: Some(VehicleSource::VehicleSourceNone),
             occupied: false,
@@ -763,6 +775,12 @@ pub fn spawn_synthetic_template_entity<S: PushSink + ?Sized>(
             storage.config.config_id,
         ));
     }
+    crate::component::entity::populate_extended_world_item_from_components(
+        &mut storage,
+        config_id,
+        &components_data,
+        None,
+    );
 
     let handle = scene.spawn(storage);
     let _ = scene.save_entity(fs, handle);
@@ -1296,7 +1314,17 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
         .map_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]), |p| {
             (p.location, p.rotation)
         });
-    let location = location_override.unwrap_or(default_loc);
+    let mut location = location_override.unwrap_or(default_loc);
+    if location_override.is_some() && spawn_base.entity_type == EntityType::Npc {
+        let half_h = if blueprint_config.HalfHeight > 0 {
+            blueprint_config.HalfHeight as f32
+        } else {
+            77.0
+        };
+        location[0] -= gravity[0] * half_h;
+        location[1] -= gravity[1] * half_h;
+        location[2] -= gravity[2] * half_h;
+    }
     let rotation = if location_override.is_some() {
         world_rot
     } else {
@@ -1323,9 +1351,7 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
         storage.character_attach = Some(CharacterAttachComponent::default());
     }
     storage.monster_ai = monster_ai_component;
-    if spawn_base.entity_type == EntityType::Vehicle
-        || components_data.has_extra(ExtraKind::VehicleComponent)
-    {
+    if has_enabled_vehicle_component(spawn_base.entity_type, &components_data) {
         storage.vehicle = Some(VehicleComponent {
             source: Some(VehicleSource::VehicleSourceNone),
             occupied: false,
@@ -1394,17 +1420,30 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     if let Some(dc) = &components_data.DestructibleItem
         && !dc.Disabled.unwrap_or(false)
     {
-        let saved_durability = progress_info
-            .map(|info| info.get_key_int(&format!("durability:{entity_id}")))
-            .unwrap_or(0);
-        storage.world_item.durability =
-            crate::helpers::destructible::initial_durability(dc.Durability, saved_durability);
+        let empty = progress_info
+            .is_some_and(|info| info.has_claim(&format!("durability_empty:{entity_id}")));
+        if empty {
+            storage.world_item.durability = 0;
+        } else {
+            let saved_durability = progress_info
+                .map(|info| info.get_key_int(&format!("durability:{entity_id}")))
+                .unwrap_or(0);
+            storage.world_item.durability =
+                crate::helpers::destructible::initial_durability(dc.Durability, saved_durability);
+        }
     }
     if let Some(lc) = &components_data.LiftComponent
         && !lc.Disabled.unwrap_or(false)
     {
+        let saved_floor = progress_info
+            .and_then(|info| {
+                let target = info.get_key_int(&format!("lift_target:{entity_id}"));
+                let elev = info.get_key_int(&format!("elevator:{entity_id}"));
+                let picked = if target > 0 { target } else { elev };
+                (picked > 0).then_some(picked as i32)
+            });
         storage.world_item.lift = Some(LiftComponent {
-            location: lc.InitialFloor.unwrap_or(1),
+            location: saved_floor.unwrap_or_else(|| lc.InitialFloor.unwrap_or(1)),
         });
     }
     if let Some(aic) = &components_data.AiComponent {
@@ -1673,6 +1712,12 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
             cfg_id,
         ));
     }
+    crate::component::entity::populate_extended_world_item_from_components(
+        &mut storage,
+        entity_id,
+        &components_data,
+        progress_info,
+    );
 
     let handle = scene.spawn(storage);
     let _ = scene.save_entity(fs, handle);

@@ -93,10 +93,14 @@ pub fn push_func_open_notify<S: PushSink + ?Sized>(
     map_comp: &PlayerMapComponent,
     quest_comp: &PlayerQuestComponent,
     role_comp: Option<&PlayerRoleComponent>,
+    progress_comp: Option<&PlayerProgressComponent>,
+    scene: Option<&Scene>,
 ) {
     let mut eval_ctx = EvalContext::new(basic_comp, echo_comp, inventory_comp, map_comp, quest_comp);
     eval_ctx.assets = Some(assets);
     eval_ctx.role_comp = role_comp;
+    eval_ctx.progress_comp = progress_comp;
+    eval_ctx.scene = scene;
 
     let mut funcs = Vec::with_capacity(assets.tables.function_condition.items.len());
     for config in &assets.tables.function_condition.items {
@@ -290,7 +294,7 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             let Some(fid) = get_param_int(lp, "FunctionId") else {
                 return false;
             };
-            ctx.quest_comp.info.has_unlocked_system(fid)
+            is_function_open(ctx, fid)
         }
         "CheckInstanceState" => {
             let Some(inst_id) = get_param_int(lp, "InstanceId") else {
@@ -2052,13 +2056,18 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
             let Some(cid) = json_int(obj.get("ChildQuestId")) else {
                 return false;
             };
-            ctx.quest_comp.info.has_finished_child_quest(qid, cid)
+            let finished = ctx.quest_comp.info.has_finished_quest(qid)
+                || ctx.quest_comp.info.has_finished_child_quest(qid, cid);
+            let cmp = obj.get("Compare").and_then(Value::as_str).unwrap_or("Eq");
+            if cmp != "Eq" { !finished } else { finished }
         }
         "CheckQuestFinished" => {
             let Some(qid) = json_int(obj.get("QuestId")) else {
                 return false;
             };
-            ctx.quest_comp.info.has_finished_quest(qid)
+            let finished = ctx.quest_comp.info.has_finished_quest(qid);
+            let cmp = obj.get("Compare").and_then(Value::as_str).unwrap_or("Eq");
+            if is_neg_compare(cmp) { !finished } else { finished }
         }
         "CheckItems" => {
             let cmp = obj.get("Compare").and_then(Value::as_str).unwrap_or("Ge");
@@ -2641,28 +2650,34 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
             }
             let want_seat = json_int(obj.get("Seat")).unwrap_or(999);
             let cur_vid = ctx.progress_comp.map_or(0, |pc| pc.info.get_key_int("vehicle:cur"));
+            let cur_seat = ctx
+                .progress_comp
+                .map_or(-1, |pc| pc.info.get_key_int("vehicle:seat"));
+            let seat_any = !(0..999).contains(&want_seat);
             let mut is_used = if target_vid > 0 {
                 cur_vid == target_vid
             } else {
                 cur_vid > 0
             };
-            if is_used
-                && (0..999).contains(&want_seat)
-                && let Some(pc) = ctx.progress_comp
-            {
-                let cur_seat = pc.info.get_key_int("vehicle:seat");
-                if cur_seat >= 0 && cur_seat != i64::from(want_seat) {
-                    is_used = false;
-                }
+            if is_used && !seat_any && cur_seat >= 0 && cur_seat != i64::from(want_seat) {
+                is_used = false;
             }
             if !is_used && let Some(sc) = ctx.scene {
                 for ent in &sc.entities {
                     if let Some(veh) = &ent.vehicle
                         && veh.occupied
                         && (target_vid <= 0 || i64::from(ent.config.config_id) == target_vid)
-                        && (want_seat < 0
-                            || want_seat == 999
-                            || cur_vid != i64::from(ent.config.config_id))
+                        && (seat_any || cur_seat < 0 || cur_seat == i64::from(want_seat))
+                    {
+                        is_used = true;
+                        break;
+                    }
+                    if let Some(nd) = &ent.npc_drive_vehicle
+                        && (seat_any || nd.seat == want_seat)
+                        && (target_vid <= 0
+                            || sc
+                                .entity(nd.vehicle_entity_id)
+                                .is_some_and(|v| i64::from(v.config.config_id) == target_vid))
                     {
                         is_used = true;
                         break;
@@ -2732,21 +2747,7 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
             };
             let cmp = obj.get("Compare").and_then(Value::as_str).unwrap_or("Eq");
             let is_ne = cmp == "Ne" || cmp == "NotEq";
-            let mut open = ctx.quest_comp.info.has_unlocked_system(sid);
-            if !open
-                && let Some(a) = ctx.assets
-                && let Some(fc) = a
-                    .tables
-                    .function_condition
-                    .items
-                    .iter()
-                    .find(|fc| fc.FunctionId == sid)
-            {
-                let action_gated = a.indexes.is_action_opened_function(fc.FunctionId);
-                open = fc.FunctionId == 10053
-                    || (fc.OpenConditionId == 0 && !action_gated)
-                    || (fc.OpenConditionId != 0 && eval_condition_group(ctx, fc.OpenConditionId));
-            }
+            let open = sid == 10053 || is_function_open(ctx, sid);
             if is_ne { !open } else { open }
         }
         "CompareWeather" | "Weather" => {
@@ -2960,11 +2961,11 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
             if required_count <= 0 {
                 return true;
             }
-            if required_count > 1 {
-                return false;
-            }
-            ctx.progress_comp
-                .is_some_and(|pc| pc.info.has_claim(&format!("fish:entrust_done:{entrust_id}")))
+            ctx.progress_comp.is_some_and(|pc| {
+                let cnt = pc.info.get_key_int(&format!("fish:entrust_cnt:{entrust_id}"));
+                let claimed = i64::from(pc.info.has_claim(&format!("fish:entrust_done:{entrust_id}")) as i32);
+                cnt.max(claimed) >= i64::from(required_count)
+            })
         }
         "CompareFishingBoatState" => {
             let want_in_port = match obj.get("IsStop") {
@@ -3256,25 +3257,19 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
             let Some(dir_val) = obj.get("Direction").and_then(Value::as_object) else {
                 return false;
             };
-            let target_yaw = if let Some(zv) = dir_val.get("Z") {
-                let Some(v) = json_float_val(Some(zv)) else {
-                    return false;
-                };
-                v
-            } else {
-                0.0
-            };
+            let target_rot = [
+                json_float_val(dir_val.get("X")).unwrap_or(0.0),
+                json_float_val(dir_val.get("Y")).unwrap_or(0.0),
+                json_float_val(dir_val.get("Z")).unwrap_or(0.0),
+            ];
             let interval = json_float_val(obj.get("AngleInterval")).unwrap_or(60.0);
             if interval <= 0.0 {
                 return false;
             }
-            if interval >= 180.0 {
-                return true;
-            }
             let Some(first_player) = scene.instance.players.first() else {
                 return false;
             };
-            let mut cur_yaw = first_player.rotation[2];
+            let mut cur_rot = first_player.rotation;
             if let Some(target_val) = obj.get("Target") {
                 let Some(net_id) = resolve_target_net_id(scene, Some(target_val)) else {
                     return false;
@@ -3283,11 +3278,20 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
                     return false;
                 };
                 if let Some(pos) = scene.entities.get(idx).and_then(|e| e.position) {
-                    cur_yaw = pos.rotation[2];
+                    cur_rot = pos.rotation;
                 }
             }
-            let diff = ((cur_yaw - target_yaw + 180.0).rem_euclid(360.0) - 180.0).abs();
-            diff <= interval
+            if interval >= 180.0 {
+                return true;
+            }
+            let fwd_target = crate::helpers::gravity::quat_forward_ue(target_rot);
+            let fwd_cur = crate::helpers::gravity::quat_forward_ue(cur_rot);
+            let dot = (fwd_target[0] * fwd_cur[0]
+                + fwd_target[1] * fwd_cur[1]
+                + fwd_target[2] * fwd_cur[2])
+                .clamp(-1.0, 1.0);
+            let ang_deg = dot.acos().to_degrees();
+            ang_deg < interval
         }
         "CompareCalabashLevel" => {
             let Some(a) = ctx.assets else {
@@ -3543,11 +3547,29 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
             let Some(center) = parse_json_vector_pos(range_val.get("Pos")) else {
                 return false;
             };
-            let radius = json_float_val(range_val.get("Radius")).unwrap_or(0.0);
-            let dx = ent_pos[0] - center[0];
-            let dy = ent_pos[1] - center[1];
-            let dz = ent_pos[2] - center[2];
-            let in_range = (dx * dx + dy * dy + dz * dz) <= (radius * radius);
+            let mut shape = ShapeConfig::default();
+            let rtype = range_val.get("Type").and_then(Value::as_str).unwrap_or("");
+            shape.Type = Some(match rtype {
+                "BoxRange" | "Box" => "Box".to_string(),
+                _ => "Sphere".to_string(),
+            });
+            shape.Radius = json_float_val(range_val.get("Radius"));
+            if let Some(sz) = parse_json_vector_pos(range_val.get("Size")) {
+                shape.Size = Some(sonoro_gamesv_data::tables::entity_components::range::Vec3 {
+                    X: Some(sz[0]),
+                    Y: Some(sz[1]),
+                    Z: Some(sz[2]),
+                });
+            }
+            if let Some(rot) = parse_json_vector_pos(range_val.get("Rotator")) {
+                shape.Rotator = Some(sonoro_gamesv_data::tables::entity_components::range::Vec3 {
+                    X: Some(rot[0]),
+                    Y: Some(rot[1]),
+                    Z: Some(rot[2]),
+                });
+            }
+            let in_range =
+                is_pos_inside_range_shape(ent_pos, center, [0.0; 3], &shape, 0.0, 0.0);
             let want_on = obj.get("IsOnRange").and_then(Value::as_bool).unwrap_or(true);
             in_range == want_on
         }
@@ -4412,6 +4434,7 @@ pub fn eval_player_motion_state(ctx: &EvalContext<'_>, motion: &str) -> Option<b
         "FallInAir" => ps == 2 && ms == 0,
         "Soaring" => ps == 2 && ms == 28,
         "Gongduola" => ps == 5 && ms == 31,
+        "Diving" => ms == 41,
         "SwitchSkill" | "UltimateDodge" | "UltimateSkill" => {
             let tag_name = match motion {
                 "SwitchSkill" => "角色.Common.技能通用标识.QTE",
@@ -4567,12 +4590,12 @@ fn is_pos_inside_range_shape_depth(
 
     let r = shape.Radius.unwrap_or(default_radius).max(min_sphere_radius);
     if stype == "Cone" {
-        let dist_sq = dx * dx + dy * dy + dz * dz;
-        let max_r = shape.Height.filter(|&h| h > 0.0).map_or(r, |h| r.max(h));
-        if dist_sq > max_r * max_r {
-            return false;
-        }
         if let Some(ang_deg) = shape.Angle {
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            let max_r = shape.Height.filter(|&h| h > 0.0).map_or(r, |h| r.max(h));
+            if dist_sq > max_r * max_r {
+                return false;
+            }
             let dist = dist_sq.sqrt();
             if dist > 0.001 {
                 let cos_half = ((ang_deg * 0.5).min(180.0) * (std::f32::consts::PI / 180.0)).cos();
@@ -4580,8 +4603,25 @@ fn is_pos_inside_range_shape_depth(
                     return false;
                 }
             }
+            return true;
         }
-        return true;
+        let h = shape.Height.filter(|&v| v > 0.0).unwrap_or(r);
+        if dz < 0.0 || dz > h {
+            return false;
+        }
+        let cone_r = if h > 0.001 { r * (dz / h) } else { r };
+        return (dx * dx + dy * dy) <= (cone_r * cone_r);
+    }
+    if stype == "Spotlight" {
+        let spot_rot = [0.0, shape.Pitch.unwrap_or(0.0), shape.Yaw.unwrap_or(0.0)];
+        let dir_local = rotate_inverse_euler([dx, dy, dz], spot_rot);
+        let h = shape.Height.filter(|&v| v > 0.0).unwrap_or(r);
+        if dir_local[0] < 0.0 || dir_local[0] > h {
+            return false;
+        }
+        let half_ang = shape.HalfAngle.unwrap_or(45.0).clamp(0.1, 89.0).to_radians();
+        let max_rad = dir_local[0] * half_ang.tan();
+        return (dir_local[1] * dir_local[1] + dir_local[2] * dir_local[2]) <= (max_rad * max_rad);
     }
 
     if stype == "Cylinder"
@@ -4639,11 +4679,17 @@ fn eval_check_in_range(ctx: &EvalContext<'_>, obj: &Map<String, Value>) -> bool 
         };
         let mut ent_pos: Option<[f32; 3]> = None;
         let mut ent_rot = [0.0f32; 3];
-        if let Some(ent) = scene.entities.iter().find(|e| e.config.config_id == eid)
-            && let Some(p) = ent.position
-        {
-            ent_pos = Some(p.location);
-            ent_rot = p.rotation;
+        let mut hidden_entity = false;
+        if let Some(ent) = scene.entities.iter().find(|e| e.config.config_id == eid) {
+            if !ent.actor_visible {
+                hidden_entity = true;
+            } else if let Some(p) = ent.position {
+                ent_pos = Some(p.location);
+                ent_rot = p.rotation;
+            }
+        }
+        if hidden_entity {
+            continue;
         }
         let mut shape = ShapeConfig::default();
         if let Some(a) = ctx.assets
@@ -6020,7 +6066,7 @@ fn resolve_entity_world_rot(ctx: &EvalContext<'_>, cfg_id_raw: i64) -> [f32; 3] 
 }
 
 fn eval_check_scene_item_direction(ctx: &EvalContext<'_>, obj: &Map<String, Value>) -> bool {
-    let Some(target_dir) = parse_json_vector_pos(obj.get("Direction")) else {
+    let Some(local_rot) = parse_json_vector_pos(obj.get("Direction")) else {
         return false;
     };
     let tol = json_float_val(obj.get("AngleInterval")).unwrap_or(30.0);
@@ -6029,21 +6075,21 @@ fn eval_check_scene_item_direction(ctx: &EvalContext<'_>, obj: &Map<String, Valu
         .and_then(Value::as_object)
         .and_then(|tv| json_int(tv.get("EntityId")))
         .unwrap_or(ctx.self_entity_config_id);
-    let rot = resolve_entity_world_rot(ctx, i64::from(eid));
-    let yaw_rad = rot[2] * (std::f32::consts::PI / 180.0);
-    let cur_dir = [yaw_rad.cos(), yaw_rad.sin(), 0.0];
-    let tlen = (target_dir[0] * target_dir[0]
-        + target_dir[1] * target_dir[1]
-        + target_dir[2] * target_dir[2])
-        .sqrt();
-    if tlen < 0.0001 {
-        return true;
+    if resolve_entity_world_pos(ctx, i64::from(eid)).is_none() {
+        return false;
     }
-    let dot = ((cur_dir[0] * target_dir[0] + cur_dir[1] * target_dir[1] + cur_dir[2] * target_dir[2])
-        / tlen)
-        .clamp(-1.0, 1.0);
-    let ang_deg = dot.acos() * (180.0 / std::f32::consts::PI);
-    ang_deg <= tol
+    let actor_rot = resolve_entity_world_rot(ctx, i64::from(eid));
+    let owner_rot = ctx
+        .scene
+        .zip(ctx.assets)
+        .and_then(|(s, a)| a.find_level_entity(s.instance_id, i64::from(eid)))
+        .map(|cfg| asset_indexes::entity_world_rot(&cfg))
+        .unwrap_or(actor_rot);
+    let owner_q = crate::helpers::gravity::euler_to_quat_ue(owner_rot);
+    let local_q = crate::helpers::gravity::euler_to_quat_ue(local_rot);
+    let target_q = crate::helpers::gravity::quat_mul(owner_q, local_q);
+    let actor_q = crate::helpers::gravity::euler_to_quat_ue(actor_rot);
+    crate::helpers::gravity::quat_angular_distance_deg(actor_q, target_q) <= tol
 }
 
 fn eval_check_player_relative_angle(ctx: &EvalContext<'_>, obj: &Map<String, Value>) -> bool {
@@ -6054,7 +6100,7 @@ fn eval_check_player_relative_angle(ctx: &EvalContext<'_>, obj: &Map<String, Val
         .or_else(|| json_int(obj.get("EntityId")))
         .unwrap_or(ctx.self_entity_config_id);
     let Some(ent_pos) = resolve_entity_world_pos(ctx, i64::from(eid)) else {
-        return true;
+        return false;
     };
     let ent_rot = resolve_entity_world_rot(ctx, i64::from(eid));
     let rel_world = [
@@ -6070,12 +6116,12 @@ fn eval_check_player_relative_angle(ctx: &EvalContext<'_>, obj: &Map<String, Val
     };
     let rlen = (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]).sqrt();
     if rlen < 0.001 {
-        return true;
+        return false;
     }
     let bvec = parse_json_vector_pos(obj.get("BaseVector")).unwrap_or([1.0, 0.0, 0.0]);
     let blen = (bvec[0] * bvec[0] + bvec[1] * bvec[1] + bvec[2] * bvec[2]).sqrt();
     if blen < 0.001 {
-        return true;
+        return false;
     }
     let dot = ((rel[0] * bvec[0] + rel[1] * bvec[1] + rel[2] * bvec[2]) / (rlen * blen))
         .clamp(-1.0, 1.0);
@@ -6091,7 +6137,7 @@ fn eval_check_player_relative_angle(ctx: &EvalContext<'_>, obj: &Map<String, Val
             })
         });
     }
-    true
+    false
 }
 
 fn eval_player_skill_ready(ctx: &EvalContext<'_>, obj: &Map<String, Value>) -> bool {

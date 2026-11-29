@@ -1522,6 +1522,14 @@ pub fn handle_honami_story_activate_talent_request(
         &format!("honami:talent:{}", req.TalentId),
     )
     .map_err(|e| e.to_string())?;
+    let mut events = EventQueue::new();
+    {
+        let mut qctx = state.quest_context(&mut events);
+        let _ = sonoro_gamesv_logic::helpers::quest_engine::events::on_condition_state_changed(
+            &mut qctx,
+        );
+    }
+    drain_event_queue_best_effort(&mut events, state);
     Ok(HonamiStoryActivateTalentResponse {
         ErrorCode: Some(ErrorCode::Success),
         TalentId: req.TalentId,

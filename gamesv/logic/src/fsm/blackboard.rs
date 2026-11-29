@@ -165,23 +165,10 @@ pub fn append_reset_notify(
     output: &mut Vec<CombatReceiveData>,
 ) {
     let mut proto = to_proto(comp, now_ms);
-    let snapshot = collect_blackboard_snapshot_entries(comp);
+    let snapshot = collect_blackboard_entries(comp);
     proto.BlackBoard = snapshot.clone();
-    output.push(CombatReceiveData {
-        Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
-            CombatNotifyData {
-                CombatCommon: Some(CombatCommon {
-                    EntityId: entity_id,
-                    ..Default::default()
-                }),
-                Message: Some(CombatNotifyDataMessageOneof::FsmBlackboardNotify(
-                    FsmBlackboardNotify {
-                        FsmBlackBoards: snapshot,
-                    },
-                )),
-            },
-        )),
-    });
+    // Push FsmResetNotify before any FsmBlackboardNotify so the client's
+    // AiStateMachineGroup is initialized before handling blackboard updates.
     output.push(CombatReceiveData {
         Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
             CombatNotifyData {
@@ -197,6 +184,23 @@ pub fn append_reset_notify(
             },
         )),
     });
+    if !snapshot.is_empty() {
+        output.push(CombatReceiveData {
+            Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
+                CombatNotifyData {
+                    CombatCommon: Some(CombatCommon {
+                        EntityId: entity_id,
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatNotifyDataMessageOneof::FsmBlackboardNotify(
+                        FsmBlackboardNotify {
+                            FsmBlackBoards: snapshot,
+                        },
+                    )),
+                },
+            )),
+        });
+    }
     comp.dirty_blackboard_mask = 0;
 }
 

@@ -811,22 +811,25 @@ pub fn handle_fishing_entrust_hand_in_request(
     events: &mut EventQueue,
     req: FishingEntrustHandInRequest,
 ) -> Result<FishingEntrustHandInResponse, String> {
-    if state
-        .player_components
-        .progress
-        .info
-        .mark_claim(&format!("fish:entrust_done:{}", req.EntrustId))
-    {
+    let entrust_id = req.EntrustId;
+    if entrust_id > 0 {
         state
             .player_components
             .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+            .info
+            .add_key_int(&format!("fish:entrust_cnt:{entrust_id}"), 1);
+    }
+    let newly_done = state
+        .player_components
+        .progress
+        .info
+        .mark_claim(&format!("fish:entrust_done:{entrust_id}"));
+    if newly_done {
         let mut rctx = state.reward_context();
         reward::grant_table_reward(
             &mut rctx,
             "FishingEntrust",
-            i64::from(req.EntrustId),
+            i64::from(entrust_id),
             false,
             true,
             1,
@@ -834,6 +837,13 @@ pub fn handle_fishing_entrust_hand_in_request(
             None,
         )
         .map_err(|e| e.to_string())?;
+    }
+    if entrust_id > 0 || newly_done {
+        state
+            .player_components
+            .progress
+            .save(&state.fs)
+            .map_err(|e| e.to_string())?;
     }
     let mut qctx = state.quest_context(events);
     quest_engine::events::on_condition_state_changed(&mut qctx).map_err(|e| e.to_string())?;

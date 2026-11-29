@@ -412,6 +412,19 @@ fn drain_gameplay_deadlines(state: &mut State, now_ms: i64) -> bool {
             scheduled_changed = true;
         }
 
+        let motion_due = state
+            .scene
+            .as_ref()
+            .and_then(|s| s.next_movement_wake_delay_ms(now_ms))
+            .is_some_and(|d| d <= 0);
+        if motion_due && budget.can_start() {
+            let mut events = EventQueue::new();
+            events.enqueue(Event::EntityMotionDue { now_ms });
+            drain_event_queue_best_effort(&mut events, state);
+            budget.complete();
+            scheduled_changed = true;
+        }
+
         let pending_due = state
             .scene
             .as_ref()
@@ -467,7 +480,8 @@ fn next_gameplay_wake_delay_ms(state: Option<&State>, now_ms: i64) -> Option<i64
         s.dirty_saves.next_wake_delay_ms(now_ms),
     );
     let spatial = scene.and_then(|sc| sc.next_deferred_spatial_spawns_delay_ms(now_ms));
-    [base, spatial].into_iter().flatten().min()
+    let motion = scene.and_then(|sc| sc.next_movement_wake_delay_ms(now_ms));
+    [base, spatial, motion].into_iter().flatten().min()
 }
 
 pub fn gameplay_wake_delay_ms(

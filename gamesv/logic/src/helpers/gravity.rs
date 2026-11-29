@@ -24,6 +24,73 @@ pub fn rotate_local_offset_ue(local: [f32; 3], rot_deg: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Converts UE Euler `[Roll, Pitch, Yaw]` (degrees) into `[x, y, z, w]` unit quaternion
+/// matching `rotate_local_offset_ue`.
+pub fn euler_to_quat_ue(rot_deg: [f32; 3]) -> [f32; 4] {
+    let half_rad = std::f32::consts::PI / 360.0;
+    let (sr, cr) = (rot_deg[0] * half_rad).sin_cos();
+    let (sp, cp) = (rot_deg[1] * half_rad).sin_cos();
+    let (sy, cy) = (rot_deg[2] * half_rad).sin_cos();
+    let qx = [-sr, 0.0, 0.0, cr];
+    let qy = [0.0, -sp, 0.0, cp];
+    let qz = [0.0, 0.0, sy, cy];
+    quat_mul(qz, quat_mul(qy, qx))
+}
+
+#[inline]
+pub fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+#[inline]
+pub fn quat_rotate_vec(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+    let ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+    let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+    [
+        v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+        v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+        v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+    ]
+}
+
+#[inline]
+pub fn quat_forward_ue(rot_deg: [f32; 3]) -> [f32; 3] {
+    quat_rotate_vec(euler_to_quat_ue(rot_deg), [1.0, 0.0, 0.0])
+}
+
+pub fn quat_to_euler_ue(q: [f32; 4]) -> [f32; 3] {
+    let [qx, qy, qz, qw] = q;
+    let sp = 2.0 * (qw * qy - qz * qx);
+    if sp.abs() >= 0.999_999 {
+        let pitch = -(std::f32::consts::FRAC_PI_2.copysign(sp)).to_degrees();
+        let yaw = (2.0 * qz.atan2(qw)).to_degrees();
+        [0.0, pitch, yaw]
+    } else {
+        let pitch = (-sp.clamp(-1.0, 1.0)).asin().to_degrees();
+        let roll = (-2.0 * (qw * qx + qy * qz))
+            .atan2(1.0 - 2.0 * (qx * qx + qy * qy))
+            .to_degrees();
+        let yaw = (2.0 * (qw * qz + qx * qy))
+            .atan2(1.0 - 2.0 * (qy * qy + qz * qz))
+            .to_degrees();
+        [roll, pitch, yaw]
+    }
+}
+
+#[inline]
+pub fn quat_angular_distance_deg(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let dot = (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3])
+        .abs()
+        .clamp(0.0, 1.0);
+    2.0 * dot.acos().to_degrees()
+}
+
 pub fn resolve_direction(direction: &GravityDirection, base_rot: [f32; 3]) -> GravityResult {
     if let Some(v) = &direction.Direction {
         return GravityResult {
@@ -49,12 +116,8 @@ pub fn resolve_direction(direction: &GravityDirection, base_rot: [f32; 3]) -> Gr
         }
     }
     if direction.Type.as_deref() == Some("SelfRotation") {
-        let to_rad = std::f32::consts::PI / 180.0;
-        let (sr, cr) = (base_rot[0] * to_rad).sin_cos();
-        let (sp, cp) = (base_rot[1] * to_rad).sin_cos();
-        let (sy, cy) = (base_rot[2] * to_rad).sin_cos();
         return GravityResult {
-            dir: [cr * sp * cy + sr * sy, cr * sp * sy - cy * sr, -(cr * cp)],
+            dir: self_rotation_dir(base_rot),
             configured: true,
         };
     }
@@ -62,6 +125,26 @@ pub fn resolve_direction(direction: &GravityDirection, base_rot: [f32; 3]) -> Gr
         dir: [0.0, 0.0, -1.0],
         configured: false,
     }
+}
+
+/// Computes the world-space down gravity vector implied by a UE rotator `[roll, pitch, yaw]`.
+#[inline]
+pub fn self_rotation_dir(rot_deg: [f32; 3]) -> [f32; 3] {
+    let to_rad = std::f32::consts::PI / 180.0;
+    let (sr, cr) = (rot_deg[0] * to_rad).sin_cos();
+    let (sp, cp) = (rot_deg[1] * to_rad).sin_cos();
+    let (sy, cy) = (rot_deg[2] * to_rad).sin_cos();
+    [cr * sp * cy + sr * sy, cr * sp * sy - cy * sr, -(cr * cp)]
+}
+
+/// Returns `Some(dir)` when a player/entity rotation implies non-default (tilted/inverted)
+/// gravity such as Avinoleum upside-down spawns (`Roll = -180`).
+#[inline]
+pub fn gravity_from_rotation(rot_deg: [f32; 3]) -> Option<[f32; 3]> {
+    if rot_deg[0].abs() <= 1.0 && rot_deg[1].abs() <= 1.0 {
+        return None;
+    }
+    Some(self_rotation_dir(rot_deg))
 }
 
 pub fn resolve_entity_gravity(entity_cfg: &LevelEntityConfig, base_rot: [f32; 3]) -> GravityResult {

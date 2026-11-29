@@ -243,11 +243,22 @@ pub fn handle_teleport_transfer_request(
         state.player_id,
     );
     if cur_inst_id == target_inst_id {
+        let mut need_gravity_notify = spawn.has_gravity_config;
         if let Some(scene) = state.scene.as_mut() {
             scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
-            if spawn.has_gravity_config {
+            let prev_grav = scene
+                .entity(scene.current_role_entity_id())
+                .and_then(|e| e.world_item.gravity)
+                .map(|g| g.location)
+                .unwrap_or([0.0, 0.0, -1.0]);
+            let grav_changed = (prev_grav[0] - spawn.gravity[0]).abs() > 0.01
+                || (prev_grav[1] - spawn.gravity[1]).abs() > 0.01
+                || (prev_grav[2] - spawn.gravity[2]).abs() > 0.01;
+            if spawn.has_gravity_config || grav_changed {
                 scene.set_current_role_gravity(spawn.gravity);
+                need_gravity_notify = true;
             }
+            scene.flow_teleported_player = true;
             scene.force_battle_state(false);
             let mut battle_data = Vec::new();
             if scene.append_battle_state_notify(&mut battle_data) {
@@ -280,7 +291,7 @@ pub fn handle_teleport_transfer_request(
                     Y: 0.0,
                     Z: spawn.yaw,
                 }),
-                Gravity: spawn.has_gravity_config.then_some(Vector {
+                Gravity: need_gravity_notify.then_some(Vector {
                     X: spawn.gravity[0],
                     Y: spawn.gravity[1],
                     Z: spawn.gravity[2],

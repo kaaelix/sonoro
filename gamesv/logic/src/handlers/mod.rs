@@ -413,6 +413,10 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
             let mut qctx = rt.as_quest_ctx();
             phase::on_quest_timers_due(&mut qctx, now_ms)?;
         }
+        Event::EntityMotionDue { now_ms } => {
+            let mut qctx = rt.as_quest_ctx();
+            crate::helpers::entity_motion::step_due_motions(&mut qctx, now_ms)?;
+        }
         Event::ScenePendingUpdates => {
             if let Some(active_scene) = rt.scene.as_mut() {
                 scene::handle_scene_pending_updates(now_millis(), active_scene, rt.fs, rt.sink);

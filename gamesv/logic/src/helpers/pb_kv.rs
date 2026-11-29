@@ -11,6 +11,16 @@ use sonoro_proto::wire::PbMessage;
 
 use crate::component::player::PlayerProgressComponent;
 
+/// Encodes a protobuf sub-message as base64 in `PlayerProgressComponent` without saving to disk.
+pub fn set_msg<M: PbMessage>(
+    pc: &mut PlayerProgressComponent,
+    key: &str,
+    msg: &M,
+) {
+    let b64 = STANDARD.encode(msg.encode_to_vec());
+    pc.info.set_key_str(key, &b64);
+}
+
 /// Encodes a protobuf sub-message as base64 and persists it in `PlayerProgressComponent`.
 pub fn save_msg<M: PbMessage>(
     fs: &FileSystem,
@@ -18,8 +28,7 @@ pub fn save_msg<M: PbMessage>(
     key: &str,
     msg: &M,
 ) -> io::Result<()> {
-    let b64 = STANDARD.encode(msg.encode_to_vec());
-    pc.info.set_key_str(key, &b64);
+    set_msg(pc, key, msg);
     pc.save(fs)
 }
 

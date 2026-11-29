@@ -10,26 +10,39 @@ pub mod tag;
 use crate::component::comp_util;
 use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_data::Assets;
+use sonoro_gamesv_data::tables::entity_components::components::Components;
+use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
 use sonoro_gamesv_fs::file_util::load_zon;
-use sonoro_proto::enums::{BlackboardParamType, DirectionType, EAttributeType};
+use sonoro_gamesv_fs::progress_info::ProgressInfo;
+use sonoro_proto::enums::{
+    BlackboardParamType, DirectionType, EAttributeType, TemplateSpawnerType,
+};
 use sonoro_proto::pb::{
-    AttributesIdsComponentPb, BatchBulletCastComponentPb, BeControlledComponentPb,
-    BlackboardParam, BlackboardParamComponentPb, BlackboardParamValueOneof,
-    BoardGridDynamicConfig, BoardPb, BubbleComponentPb, BubbleInfo, BuffConsumerComponentPb,
-    BuffProducerComponentPb, ConnectorComponentPb, DollGrabMachineComponentPb,
-    DollGrabShowcaseComponentPb, DropComponentPb, ElementalHolderComponentPb, EntityComponentPb,
+    AnimalPerformComponentPb, AnimationStateComponentPb, AttributesIdsComponentPb,
+    BatchBulletCastComponentPb, BeControlledComponentPb, BlackboardParam,
+    BlackboardParamComponentPb, BlackboardParamValueOneof, BoardGridDynamicConfig, BoardPb,
+    BubbleComponentPb, BubbleInfo, BuffConsumerComponentPb, BuffProducerComponentPb,
+    BulletComponentPb, ClientDataComponentPb, ConnectorComponentPb, CrystalMonsterInfoPb,
+    CrystalMonsterSlotInfo, DollGrabMachineComponentPb, DollGrabShowcaseComponentPb,
+    DropComponentPb, DynAttachComponentPb, ElementalHolderComponentPb, EntityComponentPb,
     EntityComponentPbComponentPbOneof, EntityFoundationComponentPb,
     EntityFoundationComponentPbEgMOneof, EntityPb, EntityPbD3sOneof, EntityRewardItemPb,
-    ExhibitionComponentPb, FanComponentPb, FlowerPollutionComponentPb, FoundationCoreInfo,
-    FurnitureComponentPb, GrapplingHookPointComponentPb, GravityFlipComponent,
-    HackTargetComponentPb, HackingComponentPb, HoldHandComponentPb, MonsterWeaponComponentPb,
-    NearbyTrackingComponentPb, NpcPb, OccupiedBoardGridInfo, PatrolComponentPb,
-    PullingFoundationComponentPb, RangeComponentPb, RbBlockComponentPb, RbFloorComponentPb,
-    RbItemComponentPb, RoadNavMoveData, RoadNetworkComponentPb, RoadNetworkComponentPbMoveDataOneof,
-    SceneItemEventListenerComponentPb, ShieldComponentPb, ShieldInfoPb, SunSpiritGearComponentPb,
-    TimelineTrackComponentPb, TimelineTrackControlDataPb, TriggerComponentPb, Vector,
+    EntityVarComponentPb, ExhibitionComponentPb, FanComponentPb, FlowerPollutionComponentPb,
+    FoundationCoreInfo, FurnitureComponentPb, GrapplingHookPointComponentPb,
+    GravityFlipComponent, GridObjectComponentPb, GridPlacementPbInfo, HackTargetComponentPb,
+    HackingComponentPb, HoldHandComponentPb, JigsawBaseComponentPb, MonsterGachaDataPb,
+    MonsterWeaponComponentPb, NPCPerformGroupComponentPb, NearbyTrackingComponentPb, NpcPb,
+    OccupiedBoardGridInfo, PatrolComponentPb, PatrolInfoComponentPb, PatrolInfoPb,
+    PatrolInfoPbDataOneof, PlacementItemPb, PullingFoundationComponentPb, RangeComponentPb,
+    RbBlockComponentPb, RbFloorComponentPb, RbItemComponentPb, RoadNavMoveData,
+    RoadNetworkComponentPb, RoadNetworkComponentPbMoveDataOneof, RoleRecordComponentPb,
+    SceneItemEventListenerComponentPb, ShieldComponentPb, ShieldInfoPb, SimpleCombatComponentPb,
+    SmartObjectComponent, StateComponentPb, SunSpiritGearComponentPb, SysBuffComponentPb,
+    SysBuffInformation, TemplateEntitySpawnerComponentPb, TimelineTrackComponentPb,
+    TimelineTrackControlDataPb, TriggerComponentPb, VarDefinePb, VarDefinePbValueOneof, Vector,
 };
 use sonoro_proto::wire::PbEnum;
+use std::collections::BTreeMap;
 use std::io;
 
 pub use attribute::AttributeComponent;
@@ -145,6 +158,23 @@ pub struct WorldItemState {
     pub bubble_guids: Vec<String>,
     pub reward_count: Option<i32>,
     pub road_network: Option<(i32, i32, i32, i32)>,
+    pub entity_vars: Option<BTreeMap<Vec<u8>, VarDefinePb>>,
+    pub dyn_attach: Option<DynAttachComponentPb>,
+    pub npc_perform: Option<(String, String)>,
+    pub lifecycle_state_id: Option<i64>,
+    pub bullet_constate_id: Option<i64>,
+    pub scene_item_ai: Option<(bool, i32)>,
+    pub animal_part_ids: Option<Vec<i32>>,
+    pub placement_board_cfg_id: Option<i32>,
+    pub jigsaw_renju: Option<(i32, i32, i32)>,
+    pub template_spawner: Option<TemplateEntitySpawnerComponentPb>,
+    pub monster_gacha: Option<MonsterGachaDataPb>,
+    pub grid_object: Option<(i32, i32)>,
+    pub simple_combat_id: Option<i32>,
+    pub animation_state: Option<AnimationStateComponentPb>,
+    pub sys_buffs: Vec<SysBuffInformation>,
+    pub client_data: Option<(bool, i64, i32)>,
+    pub role_record_auto: Option<(bool, i64)>,
 }
 
 impl Default for WorldItemState {
@@ -215,7 +245,241 @@ impl Default for WorldItemState {
             bubble_guids: Vec::new(),
             reward_count: None,
             road_network: None,
+            entity_vars: None,
+            dyn_attach: None,
+            npc_perform: None,
+            lifecycle_state_id: None,
+            bullet_constate_id: None,
+            scene_item_ai: None,
+            animal_part_ids: None,
+            placement_board_cfg_id: None,
+            jigsaw_renju: None,
+            template_spawner: None,
+            monster_gacha: None,
+            grid_object: None,
+            simple_combat_id: None,
+            animation_state: None,
+            sys_buffs: Vec::new(),
+            client_data: None,
+            role_record_auto: None,
         }
+    }
+}
+
+fn json_to_var_define(
+    var_type: &str,
+    val: &serde_json::Value,
+    progress_info: Option<&ProgressInfo>,
+    entity_id: i64,
+    var_name: &str,
+) -> Option<VarDefinePb> {
+    let ov_key = format!("ent_var:{entity_id}:{var_name}");
+    match var_type {
+        "Boolean" => {
+            let b = progress_info
+                .and_then(|pi| pi.dynamic.ints.iter().find(|e| e.key == ov_key).map(|e| e.val != 0))
+                .or_else(|| val.as_bool())
+                .unwrap_or(false);
+            Some(VarDefinePb {
+                VarType: 0,
+                Value: Some(VarDefinePbValueOneof::Boolean(b)),
+            })
+        }
+        "Int" => {
+            let iv = progress_info
+                .and_then(|pi| pi.dynamic.ints.iter().find(|e| e.key == ov_key).map(|e| e.val))
+                .or_else(|| val.as_i64())
+                .unwrap_or(0);
+            Some(VarDefinePb {
+                VarType: 1,
+                Value: Some(VarDefinePbValueOneof::Int(iv)),
+            })
+        }
+        "String" => {
+            let s = progress_info
+                .and_then(|pi| pi.dynamic.strs.iter().find(|e| e.key == ov_key).map(|e| e.val.clone()))
+                .or_else(|| val.as_str().map(str::to_string))
+                .unwrap_or_default();
+            Some(VarDefinePb {
+                VarType: 2,
+                Value: Some(VarDefinePbValueOneof::String(s.into_bytes())),
+            })
+        }
+        "Float" => {
+            let fv = val.as_f64().unwrap_or(0.0) as f32;
+            Some(VarDefinePb {
+                VarType: 3,
+                Value: Some(VarDefinePbValueOneof::Float(fv)),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Populates the 3D/world `EntityComponentPb`-backed fields in `storage.world_item` from merged
+/// `Components` (LevelEntity + Template) and optional player `ProgressInfo`.
+pub fn populate_extended_world_item_from_components(
+    storage: &mut EntityComponentStorage,
+    entity_id: i64,
+    components: &Components,
+    progress_info: Option<&ProgressInfo>,
+) {
+    let wi = &mut storage.world_item;
+
+    if let Some(vc) = &components.VarComponent
+        && !vc.Disabled.unwrap_or(false)
+        && !vc.Vars.is_empty()
+    {
+        let mut vars = BTreeMap::new();
+        for vdef in &vc.Vars {
+            if vdef.Name.is_empty() {
+                continue;
+            }
+            if let Some(pb_var) =
+                json_to_var_define(&vdef.Type, &vdef.Value, progress_info, entity_id, &vdef.Name)
+            {
+                vars.insert(vdef.Name.as_bytes().to_vec(), pb_var);
+            }
+        }
+        if !vars.is_empty() {
+            wi.entity_vars = Some(vars);
+        }
+    }
+
+    if let Some(lc) = &components.SceneItemLifeCycleComponent
+        && !lc.Disabled.unwrap_or(false)
+    {
+        wi.lifecycle_state_id = Some(entity_id);
+    }
+
+    let mut mg_entity_ids: Vec<i32> = Vec::new();
+    let mut mg_monster_type: Option<i32> = None;
+
+    for entry in components.extra.iter().chain(components.template_extra.iter()) {
+        match entry {
+            ExtraEntry::AttachTargetComponent(atc) if !atc.Disabled.unwrap_or(false) => {
+                if let Some(tgt) = atc.AttachTarget.as_ref().and_then(|v| v.as_object()) {
+                    let target_cfg = tgt
+                        .get("EntityId")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|v| i32::try_from(v).ok())
+                        .unwrap_or(0);
+                    let path_name = tgt
+                        .get("ActorRef")
+                        .and_then(|v| v.get("PathName"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if target_cfg > 0 || !path_name.is_empty() {
+                        wi.dyn_attach = Some(DynAttachComponentPb {
+                            PbDynAttachEntityConfigId: target_cfg,
+                            PbDynAttachEntityActorKey: path_name.as_bytes().to_vec(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            ExtraEntry::NpcPerformComponent(npc) if !npc.Disabled.unwrap_or(false) => {
+                if let Some(init_state) = npc
+                    .NpcPerformState
+                    .as_ref()
+                    .and_then(|v| v.get("InitState"))
+                    .and_then(|v| v.as_object())
+                {
+                    let ptype = init_state
+                        .get("Type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let state_name = init_state
+                        .get("State")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !state_name.is_empty() {
+                        wi.npc_perform = Some((ptype.to_string(), state_name.to_string()));
+                    }
+                }
+            }
+            ExtraEntry::SceneBulletComponent(sb) if !sb.Disabled.unwrap_or(false) => {
+                wi.bullet_constate_id = Some(entity_id);
+            }
+            ExtraEntry::SceneItemAiComponent(sai) => {
+                let last_idx = progress_info
+                    .map(|pi| pi.get_key_int(&format!("patrol:pt:{entity_id}")) as i32)
+                    .unwrap_or(0);
+                wi.scene_item_ai = Some((!sai.Disabled.unwrap_or(false), last_idx));
+            }
+            ExtraEntry::AnimalComponent(ac) if !ac.Disabled.unwrap_or(false) => {
+                wi.animal_part_ids.get_or_insert_with(Vec::new);
+            }
+            ExtraEntry::JigsawItem(ji) if !ji.Disabled.unwrap_or(false) => {
+                let loc_board = progress_info
+                    .map(|pi| pi.get_key_int(&format!("jigsaw:item_board:{entity_id}")) as i32)
+                    .unwrap_or(0);
+                wi.placement_board_cfg_id = Some(loc_board);
+            }
+            ExtraEntry::TemplateEntitySpawnerComponent(_) => {
+                wi.template_spawner = Some(TemplateEntitySpawnerComponentPb {
+                    SpawnerType: Some(TemplateSpawnerType::TemplateDefault),
+                    CreateEntityInfos: Vec::new(),
+                });
+            }
+            ExtraEntry::MonsterGachaBaseComponent(mgb) => {
+                if let Some(ids) = &mgb.MonsterEntityIds {
+                    for &id in ids {
+                        if let Ok(id32) = i32::try_from(id)
+                            && !mg_entity_ids.contains(&id32)
+                        {
+                            mg_entity_ids.push(id32);
+                        }
+                    }
+                }
+            }
+            ExtraEntry::MonsterGachaItemComponent(mgi) => {
+                if let Some(ids) = &mgi.MonsterEntityIds {
+                    for &id in ids {
+                        if let Ok(id32) = i32::try_from(id)
+                            && !mg_entity_ids.contains(&id32)
+                        {
+                            mg_entity_ids.push(id32);
+                        }
+                    }
+                }
+                if let Some(mt) = mgi.MonsterType.and_then(|v| i32::try_from(v).ok()) {
+                    mg_monster_type = Some(mt);
+                }
+            }
+            ExtraEntry::GridObjectComponent(gc) => {
+                let cx = gc
+                    .CellSize
+                    .as_ref()
+                    .and_then(|v| v.get("X"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32;
+                let cy = gc
+                    .CellSize
+                    .as_ref()
+                    .and_then(|v| v.get("Y"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32;
+                wi.grid_object = Some((cx, cy));
+            }
+            ExtraEntry::SimpleCombatComponent(sc) => {
+                if let Some(sub_id) = sc.Id.and_then(|v| i32::try_from(v).ok()) {
+                    wi.simple_combat_id = Some(sub_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !mg_entity_ids.is_empty() || mg_monster_type.is_some() {
+        wi.monster_gacha = Some(MonsterGachaDataPb {
+            MonsterCrystalInfoList: vec![CrystalMonsterInfoPb {
+                SlotInfoList: vec![CrystalMonsterSlotInfo {
+                    EntityIds: mg_entity_ids,
+                    MonsterType: mg_monster_type.unwrap_or(0),
+                }],
+            }],
+        });
     }
 }
 
@@ -858,6 +1122,158 @@ impl EntityComponentStorage {
                     HandType: wi.hold_hand_type,
                     IsFollow: true,
                     ..Default::default()
+                }),
+            );
+        }
+        if let Some(vars) = &wi.entity_vars {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::EntityVarComponentPb(EntityVarComponentPb {
+                    Vars: vars.clone(),
+                }),
+            );
+        }
+        if let Some(attach) = &wi.dyn_attach {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::DynAttachComponentPb(attach.clone()),
+            );
+        }
+        if let Some((ptype, state)) = &wi.npc_perform {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::NPCPerformGroupComponentPb(
+                    NPCPerformGroupComponentPb {
+                        Type: ptype.as_bytes().to_vec(),
+                        State: state.as_bytes().to_vec(),
+                    },
+                ),
+            );
+        }
+        if let Some(cid) = wi.lifecycle_state_id {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::StateComponentPb(StateComponentPb {
+                    ConstateId: cid,
+                }),
+            );
+        }
+        if let Some(cid) = wi.bullet_constate_id {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::BulletComponentPb(BulletComponentPb {
+                    ConstateId: cid,
+                }),
+            );
+        }
+        if let Some((enabled, last_idx)) = wi.scene_item_ai {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::PatrolInfoComponentPb(PatrolInfoComponentPb {
+                    SceneAiEnabled: enabled,
+                    PatrolInfo: Some(PatrolInfoPb {
+                        Data: Some(PatrolInfoPbDataOneof::SmartObjectComponent(
+                            SmartObjectComponent {
+                                LastPassIndex: last_idx,
+                            },
+                        )),
+                    }),
+                }),
+            );
+        }
+        if let Some(part_ids) = &wi.animal_part_ids {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::AnimalPerformComponentPb(
+                    AnimalPerformComponentPb {
+                        AnimalInitialPartIds: part_ids.clone(),
+                    },
+                ),
+            );
+        }
+        if let Some(board_cfg_id) = wi.placement_board_cfg_id {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::PlacementItemPb(PlacementItemPb {
+                    LocatedBoardEntityConfigId: board_cfg_id,
+                }),
+            );
+        }
+        if let Some((move_count, ent_id, winner)) = wi.jigsaw_renju {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::JigsawBaseComponentPb(JigsawBaseComponentPb {
+                    MoveCount: move_count,
+                    EntityId: ent_id,
+                    Winner: winner,
+                }),
+            );
+        }
+        if let Some(ts) = &wi.template_spawner {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::TemplateEntitySpawnerComponentPb(ts.clone()),
+            );
+        }
+        if let Some(mg) = &wi.monster_gacha {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::MonsterGachaDataPb(mg.clone()),
+            );
+        }
+        if let Some((x, y)) = wi.grid_object {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::GridObjectComponentPb(GridObjectComponentPb {
+                    InitGridPlacementPbInfo: Some(GridPlacementPbInfo {
+                        X: x,
+                        Y: y,
+                        ..Default::default()
+                    }),
+                }),
+            );
+        }
+        if let Some(sub_id) = wi.simple_combat_id {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::SimpleCombatComponentPb(
+                    SimpleCombatComponentPb {
+                        SubTypeId: sub_id,
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
+        if let Some(anim) = &wi.animation_state {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::AnimationStateComponent(anim.clone()),
+            );
+        }
+        if !wi.sys_buffs.is_empty() {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::SysBuffComponent(SysBuffComponentPb {
+                    SysBuffInfos: wi.sys_buffs.clone(),
+                }),
+            );
+        }
+        if let Some((is_static_init, owner_id, group_id)) = wi.client_data {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::ClientDataComponent(ClientDataComponentPb {
+                    IsStaticInit: is_static_init,
+                    OwnerId: owner_id,
+                    GroupId: group_id,
+                }),
+            );
+        }
+        if let Some((is_auto, cid)) = wi.role_record_auto {
+            push(
+                &mut entity.ComponentPbs,
+                EntityComponentPbComponentPbOneof::RoleRecordComponentPb(RoleRecordComponentPb {
+                    IsAutoRole: is_auto,
+                    ConstateId: cid,
                 }),
             );
         }

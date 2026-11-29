@@ -335,7 +335,7 @@ impl Session {
         kcp.stream = true;
         let _ = kcp.set_mtu(1000);
         kcp.dead_link = 60;
-        kcp.set_nodelay(1, 5, 1, true);
+        kcp.set_nodelay(2, 5, 1, true);
         kcp.rx_minrto = 25;
         kcp.set_wnd_size(512, 512);
         Self {

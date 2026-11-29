@@ -771,22 +771,25 @@ fn set_buff_active_impl(
         return;
     };
 
-    receive_data_pack.push(CombatReceiveData {
-        Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
-            CombatNotifyData {
-                CombatCommon: Some(CombatCommon {
-                    EntityId: entity.net_id,
-                    ..Default::default()
-                }),
-                Message: Some(CombatNotifyDataMessageOneof::ActivateBuffNotify(
-                    ActivateBuffNotify {
-                        Handle: handle,
-                        On: on,
-                    },
-                )),
-            },
-        )),
-    });
+    let owner_is_local = scene.entities[entity.index].player_id == Some(scene.player_id);
+    if !owner_is_local {
+        receive_data_pack.push(CombatReceiveData {
+            Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
+                CombatNotifyData {
+                    CombatCommon: Some(CombatCommon {
+                        EntityId: entity.net_id,
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatNotifyDataMessageOneof::ActivateBuffNotify(
+                        ActivateBuffNotify {
+                            Handle: handle,
+                            On: on,
+                        },
+                    )),
+                },
+            )),
+        });
+    }
     if let Some(buff_data) = state.assets.tables.buff.get_data_by_id(&buff_snap.BuffId) {
         buff_helper::sync_buff_shield(
             receive_data_pack,

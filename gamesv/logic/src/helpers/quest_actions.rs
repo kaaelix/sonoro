@@ -13,35 +13,36 @@ use sonoro_gamesv_fs::inventory_info::InventoryInfo;
 use sonoro_gamesv_fs::last_scene_info::LastSceneInfo;
 use sonoro_gamesv_fs::quest_info::{QuestInfo, append_unique_int, append_unique_str, remove_int_value, remove_str_value};
 use sonoro_proto::enums::{
-    BtType, ChangeReason, ERemoveEntityType, ExitVehicleType, GameCtxType, GravityFlipType,
-    IllustratedType, LiftMoveType, MoveStatus, SuspendType, TeleportReason, TimerSetType,
+    BtType, ChangeReason, ERemoveEntityType, EnableFunctionType, ExitVehicleType, GameCtxType,
+    GravityFlipType, IllustratedType, LiftMoveType, MoveStatus, SuspendType, TeleportReason,
+    TimerSetType,
 };
 use sonoro_proto::pb::{
     ActionResetPosPrePerformanceNotify, AddGuestNotify, AudioStatePb, AudioStateUpdateNotify,
     BehaviorTreeCtxPb, BtSuspendNotify, BtVarUpdateNotify, CommonTagData, ElevatorMoveNotify,
-    EnableNearbyTrackingNotify, EntityAddBubbleNotify, EntityAddDynamicInteractNotify,
-    EntityCommonTagNotify, EntityCtxPb,
+    EnableFBParam, EnableFunctionInfo, EnableNearbyTrackingNotify, EnableSystemFuncInfo,
+    EntityAddBubbleNotify, EntityAddDynamicInteractNotify, EntityCommonTagNotify, EntityCtxPb,
     EntityPosResetNotify, EntityRemoveBubbleNotify, EntityRemoveDynamicInteractNotify,
     EntityRemoveInfo, EntityRemoveNotify, EntityStateReadyNotify, FlowActionCtxPb,
-    FlowShowEntityNotify, GameCtxPb, GameCtxPbCtxInfoOneof, GameplayCueNotify,
-    GravityFlipUpdateTypeNotify, GuideCondDoneNotify, IllustratedEntry, IllustratedUnlockNotify, InstanceTimer,
-    InstanceTimerNotify, InstResultNotify, InstSettleNotify, LeaveSceneNotify,
-    LevelPlayStateNotify, LiftMoveTypeCustomSpeedPb, LiftMoveTypeDefaultPb, LiftMoveTypePb,
-    LiftMoveTypeTeleportPb, MailInfosNotify, MapMarkShowIdInfoUpdateNotify, ModifyEntityCampNotify,
-    MovePackageNotify, MoveReplaySample, MoveSplineConfig, MoveSplineConfigEndPointOneof,
+    FlowShowEntityNotify, FuncOpenUpdateNotify, Function, GameCtxPb, GameCtxPbCtxInfoOneof,
+    GameplayCueNotify, GravityFlipUpdateTypeNotify, GuideCondDoneNotify, IllustratedEntry,
+    IllustratedUnlockNotify, InstanceTimer, InstanceTimerNotify, InstResultNotify, InstSettleNotify,
+    LeaveSceneNotify, LevelPlayStateNotify, LiftMoveTypeCustomSpeedPb, LiftMoveTypeDefaultPb,
+    LiftMoveTypePb, LiftMoveTypeTeleportPb, MailInfosNotify, MapMarkShowIdInfoUpdateNotify,
+    ModifyEntityCampNotify, MovePackageNotify, MoveReplaySample, MoveSplineConfig,
+    MoveSplineConfigCircleOneof, MoveSplineConfigCycleOneof, MoveSplineConfigEndPointOneof,
     MoveSplineConfigLookDirOneof, MoveSplineConfigStartPointOneof, MoveSplineStatusNotify,
     MovingEntityData, NormalItem, NormalItemUpdateNotify, OccupationPbInfo,
-    OperationRestrictionNotify, PlayerReviveNotify, PlayerVarNotify, RemoveGuestNotify,
+    OperationRestrictionNotify, PlayerVarNotify, RemoveGuestNotify,
     RoleTrialCloseNotify, RoleTrialOpenNotify, Rotator, RoverRogueRoomInfoNotify, SceneAreaState,
     SceneAreaStateNotify, SceneChangeDataLayerNotify, SceneItemMoveTargetInfo,
     SceneItemMoveTargetNotify, SceneItemSplineRuntimeData, SceneItemStateChangeConditionAction,
-    SceneSubLevelsChangedNotify,
-    SceneTimeInfo, ShortMessageInfo, ShortMessageUpdateNotify, StateChangeActionCtxPb,
-    SummonEntityNotify,
-    SyncSceneTimeNotify, TeleportNotify, TeleportUpdateNotify, TemporaryTeleportAllInfoNotify,
-    TimeLockInfoNotify, TimerInfoPb, TreasureBoxSlotAllInfoNotify, TreasureBoxSlotInfo,
-    TrialRoleItem, UpdateTimerInfoNotify, VarDefinePb,
-    VarDefinePbValueOneof, Vector, VehicleUpdateEntityNotify, VehicleUpdateNotify, WeatherNotify,
+    SceneSubLevelsChangedNotify, SceneTimeInfo, ShortMessageInfo, ShortMessageUpdateNotify,
+    StateChangeActionCtxPb, SummonEntityNotify, SyncSceneTimeNotify, TeleportNotify,
+    TeleportUpdateNotify, TemporaryTeleportAllInfoNotify, TimeLockInfoNotify, TimerInfoPb,
+    TreasureBoxSlotAllInfoNotify, TreasureBoxSlotInfo, TrialRoleItem, UpdateEnableFunctionNotify,
+    UpdateEnableSystemNotify, UpdateTimerInfoNotify, VarDefinePb, VarDefinePbValueOneof, Vector,
+    VehicleUpdateEntityNotify, VehicleUpdateNotify, WeatherNotify,
 };
 use sonoro_proto::wire::PbEnum;
 
@@ -64,6 +65,52 @@ use crate::helpers::reward::{self, RewardItem};
 use crate::helpers::{gameplay_tags, gravity, map as map_helper, morale, prologue_quest, spline_state, trial_roles};
 use crate::scene::{DynamicInteractKind, Scene, StateTagUpdate, now_millis};
 use crate::sink::PushSink;
+
+pub fn is_server_only_entity_action(name: &str) -> bool {
+    matches!(
+        name,
+        "ChangeSelfEntityState"
+            | "ChangeEntityState"
+            | "AddBuffToPlayer"
+            | "MoveWithSpline"
+            | "NewMoveWithSpline"
+            | "StopNewMoveWithSpline"
+            | "DestroySelf"
+            | "LockEntity"
+            | "ModifySceneItemAttributeTag"
+    )
+}
+
+/// Splits an action list into contiguous `(start_idx, end_idx)` ranges safe for client `ActionNotify`
+/// execution, stripping server-only actions (and trailing/isolated `Wait` entries) that error in
+/// `EntityContext` or race server notifications.
+pub fn collect_client_action_ranges(actions: &[Value]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut last_non_wait: Option<usize> = None;
+    for (idx, val) in actions.iter().enumerate() {
+        let name = val.get("Name").and_then(Value::as_str).unwrap_or("");
+        if is_server_only_entity_action(name) {
+            if let (Some(s), Some(e)) = (run_start, last_non_wait) {
+                ranges.push((s, e));
+            }
+            run_start = None;
+            last_non_wait = None;
+            continue;
+        }
+        if name == "Wait" {
+            continue;
+        }
+        if run_start.is_none() {
+            run_start = Some(idx);
+        }
+        last_non_wait = Some(idx);
+    }
+    if let (Some(s), Some(e)) = (run_start, last_non_wait) {
+        ranges.push((s, e));
+    }
+    ranges
+}
 
 fn now_unix_secs() -> i64 {
     SystemTime::now()
@@ -345,7 +392,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
                 cb(ctx, target_qid)?;
             }
         }
-        "GetItem" => grant_action_items(ctx, callbacks, params.get("Items"))?,
+        "GetItem" | "FixGetItem" => grant_action_items(ctx, callbacks, params.get("Items"))?,
         "DestroyQuestItem" => destroy_quest_items(ctx, params)?,
         "UnlockTeleportTrigger" => {
             if let Some(tp_id) = json_int(params.get("TeleportId")) {
@@ -990,7 +1037,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
         | "VehicleTeleport"
         | "TeleportToAndEnterVehicle"
         | "VehicleMoveWithPathLine"
-        | "StopNewMoveWithSpline" => apply_vehicle_action(ctx, name, params)?,
+        | "StopNewMoveWithSpline" => apply_vehicle_action(ctx, name, params, callbacks.self_entity_config_id)?,
         "EnableHostility" | "EnableAI" | "OverrideAiBehaviorTree" => {
             apply_ai_control_action(ctx, name, params)?;
         }
@@ -1259,6 +1306,8 @@ pub fn push_func_open<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) {
         ctx.map_comp,
         ctx.quest_comp,
         ctx.role_comp.as_deref(),
+        ctx.progress_comp.as_deref(),
+        ctx.scene.as_deref(),
     );
     if let (Some(notify_fn), Some(prog)) = (ctx.activity_notify, ctx.progress_comp.as_deref()) {
         let player_id = ctx.basic_comp.player_id;
@@ -1491,12 +1540,20 @@ pub fn sync_persisted_vehicle_npc_links<S: PushSink + ?Sized>(
                 .get_key_int(&format!("vehicle:npc_seat:{npc_config_id}")),
         )
         .unwrap_or(0);
-        if let Some(v_storage) = scene.entity_mut(vehicle_net_id)
-            && let Some(veh) = v_storage.vehicle.as_mut()
+        if scene
+            .entity(vehicle_net_id)
+            .and_then(|v_storage| v_storage.vehicle.as_ref())
+            .is_none()
         {
-            veh.occupied = true;
-        } else {
             continue;
+        }
+        if let Some(n_storage) = scene.entity_mut(npc_net_id) {
+            n_storage.npc_drive_vehicle = Some(
+                crate::component::entity::small::NpcDriveVehicleComponent {
+                    vehicle_entity_id: vehicle_net_id,
+                    seat,
+                },
+            );
         }
         sink.push(
             VehicleUpdateEntityNotify::MSG_ID,
@@ -2065,6 +2122,10 @@ fn push_teleport_notify<S: PushSink + ?Sized>(
     notify: &TeleportNotify,
 ) {
     if let Some(scene) = ctx.scene.as_deref_mut() {
+        if scene.is_scene_loading_or_transitioning() {
+            scene.deferred_teleport_notify = Some(notify.clone());
+            return;
+        }
         scene.arm_teleport_fall_immunity(crate::scene::now_millis(), 6_000);
     }
     ctx.sink.push(TeleportNotify::MSG_ID, notify);
@@ -2700,8 +2761,12 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
                         && config_id > 0
                         && let Some(net_id) = scene.find_entity_net_id_by_config_id(config_id)
                         && let Ok(location) = i32::try_from(entry.val)
+                        && location > 0
                         && let Some(storage) = scene.entity_mut(net_id)
                     {
+                        if storage.world_item.lift.is_some_and(|l| l.location == location) {
+                            continue;
+                        }
                         storage.world_item.lift = Some(LiftComponent {
                             location,
                         });
@@ -3287,6 +3352,7 @@ fn apply_stop_scene_item_move<S: PushSink + ?Sized>(
         if let Some(scene) = ctx.scene.as_deref_mut()
             && let Some(net_id) = scene.find_entity_net_id_by_config_id(eid)
         {
+            scene.movement.cancel(net_id);
             if let Some(storage) = scene.entity_mut(net_id) {
                 storage.world_item.move_spline = None;
             }
@@ -4038,15 +4104,45 @@ fn apply_enable_system_action<S: PushSink + ?Sized>(
     };
     let enabled = json_bool(params.get("IsEnable")).unwrap_or(true);
     if enabled {
-        ctx.quest_comp.info.unlock_system(sys_id);
+        let newly_unlocked = ctx.quest_comp.info.unlock_system(sys_id);
         push_func_open(ctx);
+        if newly_unlocked {
+            ctx.sink.push(
+                FuncOpenUpdateNotify::MSG_ID,
+                &FuncOpenUpdateNotify {
+                    Silent: false,
+                    Func: vec![Function {
+                        Id: sys_id,
+                        Flag: 2,
+                    }],
+                },
+            );
+        }
+        ctx.sink.push(
+            UpdateEnableSystemNotify::MSG_ID,
+            &UpdateEnableSystemNotify {
+                FuncInfo: vec![EnableSystemFuncInfo {
+                    FuncId: sys_id,
+                    IsOpen: true,
+                }],
+            },
+        );
         return;
     }
     remove_int_value(&mut ctx.quest_comp.info.unlocked_systems, sys_id);
     ctx.sink.push(
+        UpdateEnableSystemNotify::MSG_ID,
+        &UpdateEnableSystemNotify {
+            FuncInfo: vec![EnableSystemFuncInfo {
+                FuncId: sys_id,
+                IsOpen: false,
+            }],
+        },
+    );
+    ctx.sink.push(
         sonoro_proto::pb::FuncOpenNotify::MSG_ID,
         &sonoro_proto::pb::FuncOpenNotify {
-            Func: vec![sonoro_proto::pb::Function {
+            Func: vec![Function {
                 Id: sys_id,
                 Flag: 0,
             }],
@@ -4065,6 +4161,16 @@ fn apply_enable_function_action<S: PushSink + ?Sized>(
         "InteractiveItems" => {
             let enable = json_bool(params.get("Enable")).unwrap_or(true);
             record_progress_int(ctx, "func:interactive_items", i64::from(enable), false)?;
+            ctx.sink.push(
+                UpdateEnableFunctionNotify::MSG_ID,
+                &UpdateEnableFunctionNotify {
+                    FuncInfo: vec![EnableFunctionInfo {
+                        Type: Some(EnableFunctionType::IinteractiveItems),
+                        IsEnable: enable,
+                        FBParamList: None,
+                    }],
+                },
+            );
         }
         "MotorRadioUI" => {
             let enable = if let Some(dm) = params.get("DisplayMode").and_then(|v| v.as_object()) {
@@ -4073,6 +4179,16 @@ fn apply_enable_function_action<S: PushSink + ?Sized>(
                 json_bool(params.get("Enable")).unwrap_or(true)
             };
             record_progress_int(ctx, "func:motor_radio_ui", i64::from(enable), false)?;
+            ctx.sink.push(
+                UpdateEnableFunctionNotify::MSG_ID,
+                &UpdateEnableFunctionNotify {
+                    FuncInfo: vec![EnableFunctionInfo {
+                        Type: Some(EnableFunctionType::MotorRadioUi),
+                        IsEnable: enable,
+                        FBParamList: None,
+                    }],
+                },
+            );
         }
         "TeleportDungeon" => {
             let enable = json_bool(params.get("Enable")).unwrap_or(true);
@@ -4080,10 +4196,22 @@ fn apply_enable_function_action<S: PushSink + ?Sized>(
             if dlist.is_empty() {
                 record_progress_int(ctx, "func:tp_dungeon_all", i64::from(enable), false)?;
             } else {
-                for did in dlist {
+                for &did in &dlist {
                     record_progress_int(ctx, &format!("func:tp_dungeon:{did}"), i64::from(enable), false)?;
                 }
             }
+            ctx.sink.push(
+                UpdateEnableFunctionNotify::MSG_ID,
+                &UpdateEnableFunctionNotify {
+                    FuncInfo: vec![EnableFunctionInfo {
+                        Type: Some(EnableFunctionType::TeleportDungeon),
+                        IsEnable: enable,
+                        FBParamList: (!dlist.is_empty()).then_some(EnableFBParam {
+                            ParamIntList: dlist,
+                        }),
+                    }],
+                },
+            );
         }
         _ => {
             if let Some(fid) = json_int(params.get("FunctionId")) {
@@ -4095,6 +4223,24 @@ fn apply_enable_function_action<S: PushSink + ?Sized>(
                 };
                 if changed {
                     push_func_open(ctx);
+                    if enable {
+                        ctx.sink.push(
+                            FuncOpenUpdateNotify::MSG_ID,
+                            &FuncOpenUpdateNotify {
+                                Silent: false,
+                                Func: vec![Function { Id: fid, Flag: 2 }],
+                            },
+                        );
+                    }
+                    ctx.sink.push(
+                        UpdateEnableSystemNotify::MSG_ID,
+                        &UpdateEnableSystemNotify {
+                            FuncInfo: vec![EnableSystemFuncInfo {
+                                FuncId: fid,
+                                IsOpen: enable,
+                            }],
+                        },
+                    );
                 }
             }
         }
@@ -4111,8 +4257,18 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
     let Some(inst_id) = ctx.scene.as_deref().map(|s| s.instance_id) else {
         return;
     };
+    if ctx
+        .scene
+        .as_deref()
+        .is_some_and(|s| s.pending_transition_instance_id.is_some())
+    {
+        // A scene transition (e.g. TeleportDungeon -> InitialSceneJoin) is already in flight;
+        // do not mutate the outgoing scene's player coords or push a colliding TeleportNotify.
+        return;
+    }
     let mut pos_xyz = None;
     let mut rot_xyz = [0.0f32; 3];
+    let mut resolved_gravity: Option<[f32; 3]> = None;
 
     if let Some(tp_cfg) = params.get("TelePortConfig") {
         let Some(tp_obj) = tp_cfg.as_object() else {
@@ -4143,15 +4299,16 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
             pos_xyz = asset_indexes::entity_world_pos(&cfg);
             rot_xyz = asset_indexes::entity_world_rot(&cfg);
             let gres = gravity::resolve_entity_gravity(&cfg, rot_xyz);
-            if gres.configured
-                && let Some(scene) = ctx.scene.as_deref_mut()
-            {
-                let role_nid = scene.current_role_entity_id();
-                if let Some(storage) = scene.entity_mut(role_nid) {
-                    storage.world_item.gravity =
-                        Some(crate::component::entity::small::GravityComponent {
-                            location: gres.dir,
-                        });
+            if gres.configured {
+                resolved_gravity = Some(gres.dir);
+                if let Some(scene) = ctx.scene.as_deref_mut() {
+                    let role_nid = scene.current_role_entity_id();
+                    if let Some(storage) = scene.entity_mut(role_nid) {
+                        storage.world_item.gravity =
+                            Some(crate::component::entity::small::GravityComponent {
+                                location: gres.dir,
+                            });
+                    }
                 }
             }
         }
@@ -4169,6 +4326,10 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
     let Some(pos) = pos_xyz else {
         return;
     };
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        scene.arm_teleport_fall_immunity(crate::scene::now_millis(), 6_000);
+        scene.flow_teleported_player = true;
+    }
     if update_player_scene_state(ctx, pos, Some(rot_xyz)).is_err() {
         return;
     }
@@ -4185,6 +4346,13 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
             Y: rot_xyz[1],
             Z: rot_xyz[2],
         }),
+        Gravity: resolved_gravity
+            .or_else(|| gravity::gravity_from_rotation(rot_xyz))
+            .map(|g| Vector {
+                X: g[0],
+                Y: g[1],
+                Z: g[2],
+            }),
         Reason: Some(TeleportReason::Action),
         ..Default::default()
     };
@@ -4205,6 +4373,48 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
         });
     }
     push_teleport_notify(ctx, &notify);
+}
+
+pub fn apply_quest_rollback_teleport<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    pos: [f32; 3],
+    rot_opt: Option<[f32; 3]>,
+    grav_opt: Option<[f32; 3]>,
+) -> io::Result<()> {
+    let inst_id = match ctx.scene.as_deref_mut() {
+        Some(scene) => {
+            scene.arm_teleport_fall_immunity(crate::scene::now_millis(), 6_000);
+            if let Some(g) = grav_opt {
+                scene.set_current_role_gravity(g);
+            }
+            scene.instance_id
+        }
+        None => return Ok(()),
+    };
+    let rot = rot_opt.unwrap_or([0.0, 0.0, 0.0]);
+    update_player_scene_state(ctx, pos, Some(rot))?;
+    let notify = TeleportNotify {
+        MapId: ctx.assets.resolve_map_config_id(inst_id),
+        Pos: Some(Vector {
+            X: pos[0],
+            Y: pos[1],
+            Z: pos[2],
+        }),
+        Rot: Some(Vector {
+            X: rot[0],
+            Y: rot[1],
+            Z: rot[2],
+        }),
+        Gravity: grav_opt.map(|g| Vector {
+            X: g[0],
+            Y: g[1],
+            Z: g[2],
+        }),
+        Reason: Some(TeleportReason::BtRollbackFailed),
+        ..Default::default()
+    };
+    push_teleport_notify(ctx, &notify);
+    Ok(())
 }
 
 fn emit_var_changed<S: PushSink + ?Sized>(
@@ -4632,6 +4842,9 @@ fn apply_awake_entity<S: PushSink + ?Sized>(
     }
     if !ids.is_empty() {
         send_quest_entity_visibility(ctx, &ids, true)?;
+        for &eid in &ids {
+            crate::helpers::level_ai::evaluate_entity_level_ai(ctx, eid)?;
+        }
     }
     Ok(())
 }
@@ -4775,6 +4988,136 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
                 cfg64,
             );
         }
+        if scene
+            .entity(nid)
+            .and_then(|s| s.vehicle.as_ref())
+            .is_some()
+        {
+            spawn_default_passengers_for_vehicle(
+                ctx.events,
+                scene,
+                ctx.fs,
+                ctx.assets,
+                ctx.sink,
+                ctx.basic_comp,
+                &ctx.quest_comp.info,
+                cfg64,
+                nid,
+                None,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_default_passengers_for_vehicle<S: PushSink + ?Sized>(
+    events: &mut crate::event_queue::EventQueue,
+    scene: &mut crate::scene::Scene,
+    fs: &sonoro_common::fs::FileSystem,
+    assets: &Assets,
+    sink: &mut S,
+    basic_comp: &crate::component::player::PlayerBasicComponent,
+    quest_info: &QuestInfo,
+    veh_cfg_id: i64,
+    veh_net_id: i64,
+    source_map_id: Option<i32>,
+) {
+    if scene
+        .entity(veh_net_id)
+        .and_then(|s| s.vehicle.as_ref())
+        .is_none()
+    {
+        return;
+    }
+    let map_hint = source_map_id.unwrap_or(scene.instance_id);
+    let Some(veh_cfg) = assets
+        .find_level_entity(map_hint, veh_cfg_id)
+        .or_else(|| assets.find_level_entity(scene.instance_id, veh_cfg_id))
+    else {
+        return;
+    };
+    let mut passengers: Vec<(i64, i32)> = Vec::new();
+    for entry in &veh_cfg.ComponentsData.extra {
+        if let sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry::VehicleComponent(vc) =
+            entry
+            && !vc.Disabled.unwrap_or(false)
+            && let Some(list) = &vc.DefaultPassengers
+        {
+            for p in list {
+                if let Some(npc_id) = p.PassengerNpc
+                    && npc_id > 0
+                {
+                    passengers.push((npc_id, p.Seat.unwrap_or(0)));
+                }
+            }
+        }
+    }
+    if passengers.is_empty()
+        && let Some(tpl) = assets.find_template_config(&veh_cfg.BlueprintType)
+    {
+        for entry in &tpl.ComponentsData.extra {
+            if let sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry::VehicleComponent(vc) =
+                entry
+                && !vc.Disabled.unwrap_or(false)
+                && let Some(list) = &vc.DefaultPassengers
+            {
+                for p in list {
+                    if let Some(npc_id) = p.PassengerNpc
+                        && npc_id > 0
+                    {
+                        passengers.push((npc_id, p.Seat.unwrap_or(0)));
+                    }
+                }
+            }
+        }
+    }
+
+    for (npc_id, seat) in passengers {
+        let Ok(npc_cid32) = i32::try_from(npc_id) else {
+            continue;
+        };
+        if quest_info.world.hidden_entities.contains(&npc_cid32) {
+            continue;
+        }
+        let npc_nid = if let Some(existing) = scene.find_entity_net_id_by_config_id(npc_cid32) {
+            existing
+        } else {
+            prologue_quest::spawn_quest_entity(
+                events,
+                scene,
+                fs,
+                assets,
+                sink,
+                basic_comp,
+                npc_id,
+            );
+            let Some(spawned) = scene.find_entity_net_id_by_config_id(npc_cid32) else {
+                continue;
+            };
+            spawned
+        };
+        if let Some(ns) = scene.entity_mut(npc_nid) {
+            if ns
+                .npc_drive_vehicle
+                .is_some_and(|nd| nd.vehicle_entity_id == veh_net_id && nd.seat == seat)
+            {
+                continue;
+            }
+            ns.npc_drive_vehicle = Some(crate::component::entity::small::NpcDriveVehicleComponent {
+                vehicle_entity_id: veh_net_id,
+                seat,
+            });
+        }
+        sink.push(
+            VehicleUpdateEntityNotify::MSG_ID,
+            &VehicleUpdateEntityNotify {
+                EntityId: npc_nid,
+                VehicleCreatureId: veh_net_id,
+                Seat: seat,
+                IsEntering: true,
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -5668,6 +6011,14 @@ fn move_spline_config_from_action(params: &Map<String, Value>) -> Option<MoveSpl
         config.LookDir = Some(MoveSplineConfigLookDirOneof::IsLookDir(enabled));
         has_config = true;
     }
+    if let Some(cycle) = json_int(params.get("CycleCount")).or_else(|| json_int(params.get("Cycle"))) {
+        config.Cycle = Some(MoveSplineConfigCycleOneof::CycleCount(cycle));
+        has_config = true;
+    }
+    if let Some(circle) = json_bool(params.get("IsCircle")).or_else(|| json_bool(params.get("Circle"))) {
+        config.Circle = Some(MoveSplineConfigCircleOneof::IsCircle(circle));
+        has_config = true;
+    }
     has_config.then_some(config)
 }
 
@@ -6047,17 +6398,22 @@ fn apply_exec_resurrection<S: PushSink + ?Sized>(
 ) -> io::Result<()> {
     let revive_id = json_int(params.get("ReviveId")).unwrap_or(1);
     record_progress_add(ctx, "combat:revive_cnt", 1)?;
-    if let Some(scene) = ctx.scene.as_deref() {
-        ctx.sink.push(
-            PlayerReviveNotify::MSG_ID,
-            &PlayerReviveNotify {
-                PlayerId: scene.player_id,
-                ReviveType: revive_id,
-                TeleportId: scene.instance_id,
-                ..Default::default()
-            },
-        );
-    }
+    let (Some(scene), Some(role_comp)) = (ctx.scene.as_deref_mut(), ctx.role_comp.as_deref_mut())
+    else {
+        return Ok(());
+    };
+    let (loc, rot) = crate::helpers::role::push_revive_notify_and_heal(
+        ctx.sink,
+        scene,
+        ctx.assets,
+        ctx.fs,
+        role_comp,
+        Some(&ctx.map_comp.info),
+        ctx.events,
+        revive_id,
+        None,
+    );
+    update_player_scene_state(ctx, loc, Some(rot))?;
     Ok(())
 }
 
@@ -7201,6 +7557,8 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
             }
             ensure_quest_entity_spawned(ctx, target);
             let move_spline_config = move_spline_config_from_action(params);
+            let now_ms = crate::scene::now_millis();
+            let assets = ctx.assets;
             let net_id_opt = ctx.scene.as_deref_mut().and_then(|scene| {
                 let net_id = scene.find_entity_net_id_by_config_id(target)?;
                 let storage = scene.entity_mut(net_id)?;
@@ -7210,6 +7568,16 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
                     runtime_data: None,
                     move_spline_config: move_spline_config.clone(),
                 });
+                let _ = crate::helpers::entity_motion::start_entity_spline_motion(
+                    scene,
+                    assets,
+                    net_id,
+                    target,
+                    spline_id,
+                    now_ms,
+                    crate::schedulers::MotionSource::QuestSpline,
+                    true,
+                );
                 Some(net_id)
             });
             if let Some(net_id) = net_id_opt {
@@ -7385,6 +7753,7 @@ fn apply_vehicle_enter_for_player<S: PushSink + ?Sized>(
 ) -> io::Result<()> {
     record_progress_int(ctx, "vehicle:cur", i64::from(veh_cid), false)?;
     record_progress_int(ctx, "vehicle:seat", i64::from(seat), false)?;
+    ensure_quest_entity_spawned(ctx, veh_cid);
     let player_id = ctx.basic_comp.player_id;
     let found = ctx.scene.as_deref_mut().and_then(|scene| {
         let inst_id = scene.instance_id;
@@ -7402,6 +7771,9 @@ fn apply_vehicle_enter_for_player<S: PushSink + ?Sized>(
     });
     if let Some((inst_id, veh_nid, tp_pos)) = found {
         if let Some(vp) = tp_pos {
+            if let Some(scene) = ctx.scene.as_deref_mut() {
+                scene.flow_teleported_player = true;
+            }
             update_player_scene_state(ctx, vp.location, Some(vp.rotation))?;
             push_teleport_notify(
                 ctx,
@@ -7439,7 +7811,19 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     name: &str,
     params: &Map<String, Value>,
+    self_entity_cfg_id: i32,
 ) -> io::Result<()> {
+    let fallback_self_cfg_id = || -> Option<i32> {
+        if self_entity_cfg_id > 0 {
+            return Some(self_entity_cfg_id);
+        }
+        ctx.scene.as_deref().and_then(|scene| {
+            (scene.active_flow_owner_entity_id != 0)
+                .then(|| scene.find_config_id_by_net_id(scene.active_flow_owner_entity_id))
+                .flatten()
+                .filter(|&id| id > 0)
+        })
+    };
     match name {
         "VehicleEnter" | "TeleportToAndEnterVehicle" => {
             let seat = json_int(params.get("Seat")).unwrap_or(0);
@@ -7451,7 +7835,11 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
 
             if let Some(et) = params.get("EnteringTarget").and_then(|v| v.as_object()) {
                 let target_ty = json_str(et.get("Type")).unwrap_or("Player");
-                if let Some(vid) = json_int(et.get("TargetVehicle")).or(vt_vid) {
+                if let Some(vid) = json_int(et.get("TargetVehicle"))
+                    .or(vt_vid)
+                    .or_else(|| json_int(params.get("VehicleEntityId")))
+                    .or_else(fallback_self_cfg_id)
+                {
                     ensure_quest_entity_spawned(ctx, vid);
                     if target_ty == "Npc" {
                         if let Some(npc_cid) = json_int(et.get("TargetNpc")) {
@@ -7463,11 +7851,6 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                                     scene.find_entity_net_id_by_config_id(vid),
                                 )
                             {
-                                if let Some(vs) = scene.entity_mut(veh_nid)
-                                    && let Some(veh) = vs.vehicle.as_mut()
-                                {
-                                    veh.occupied = true;
-                                }
                                 if let Some(ns) = scene.entity_mut(npc_nid) {
                                     ns.npc_drive_vehicle = Some(
                                         crate::component::entity::small::NpcDriveVehicleComponent {
@@ -7588,9 +7971,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
             record_progress_int(ctx, "vehicle:cur", 0, false)?;
             record_progress_int(ctx, "vehicle:seat", -1, false)?;
             if ctx.scene.is_some() {
-                let clear_occupied =
-                    vehicle_id > 0 && !vehicle_has_other_occupants(ctx, vehicle_id, None);
-                if clear_occupied
+                if vehicle_id > 0
                     && let Some(scene) = ctx.scene.as_deref_mut()
                     && let Some(veh_nid) = scene.find_entity_net_id_by_config_id(vehicle_id)
                     && let Some(vs) = scene.entity_mut(veh_nid)
@@ -7614,42 +7995,25 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
             if let Some(npc_cfg) = json_int(params.get("NpcEntityId"))
                 .or_else(|| json_int(params.get("TargetNpc")))
             {
-                let link_key = format!("vehicle:npc:{npc_cfg}");
-                let previous_vehicle_id = ctx
-                    .progress_comp
-                    .as_deref()
-                    .and_then(|pc| i32::try_from(pc.info.get_key_int(&link_key)).ok())
-                    .unwrap_or(0);
                 record_vehicle_npc_link(ctx, i64::from(npc_cfg), 0, -1)?;
-                if ctx.scene.is_some() {
-                    if npc_cfg > 0
-                        && let Some(scene) = ctx.scene.as_deref_mut()
-                        && let Some(npc_nid) = scene.find_entity_net_id_by_config_id(npc_cfg)
-                    {
-                        if let Some(ns) = scene.entity_mut(npc_nid) {
-                            ns.npc_drive_vehicle = None;
-                        }
-                        ctx.sink.push(
-                            VehicleUpdateEntityNotify::MSG_ID,
-                            &VehicleUpdateEntityNotify {
-                                EntityId: npc_nid,
-                                VehicleCreatureId: 0,
-                                Seat: -1,
-                                IsEntering: false,
-                                ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
-                                ..Default::default()
-                            },
-                        );
+                if let Some(scene) = ctx.scene.as_deref_mut()
+                    && npc_cfg > 0
+                    && let Some(npc_nid) = scene.find_entity_net_id_by_config_id(npc_cfg)
+                {
+                    if let Some(ns) = scene.entity_mut(npc_nid) {
+                        ns.npc_drive_vehicle = None;
                     }
-                    if previous_vehicle_id > 0
-                        && !vehicle_has_other_occupants(ctx, previous_vehicle_id, Some(npc_cfg))
-                        && let Some(scene) = ctx.scene.as_deref_mut()
-                        && let Some(veh_nid) = scene.find_entity_net_id_by_config_id(previous_vehicle_id)
-                        && let Some(vs) = scene.entity_mut(veh_nid)
-                        && let Some(veh) = vs.vehicle.as_mut()
-                    {
-                        veh.occupied = false;
-                    }
+                    ctx.sink.push(
+                        VehicleUpdateEntityNotify::MSG_ID,
+                        &VehicleUpdateEntityNotify {
+                            EntityId: npc_nid,
+                            VehicleCreatureId: 0,
+                            Seat: -1,
+                            IsEntering: false,
+                            ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
+                            ..Default::default()
+                        },
+                    );
                 }
             }
         }
@@ -7730,6 +8094,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
             record_progress_int(ctx, &format!("scene_item_spline_active:{vehicle_cfg_id}"), 0, false)?;
             record_progress_int(ctx, &format!("quest_spline_active:{vehicle_cfg_id}"), 0, false)?;
             ensure_quest_entity_spawned(ctx, vehicle_cfg_id);
+            let move_spline_config = move_spline_config_from_action(params);
             if let Some(scene) = ctx.scene.as_deref_mut()
                 && let Some(net_id) = scene.find_entity_net_id_by_config_id(vehicle_cfg_id)
             {
@@ -7739,7 +8104,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                             move_status: Some(MoveStatus::Moving),
                             spline_entity_id: spline_id,
                             runtime_data: None,
-                            move_spline_config: None,
+                            move_spline_config: move_spline_config.clone(),
                         })
                     } else {
                         None
@@ -7755,7 +8120,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                     },
                     spline_id,
                     None,
-                    None,
+                    move_spline_config,
                 );
             }
         }
@@ -7781,7 +8146,10 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                     _ => 0,
                 }
             } else if matches!(stop_type, "SceneItem" | "Entity") {
-                json_int(stop_target.get("EntityId")).unwrap_or(0)
+                json_int(stop_target.get("EntityId"))
+                    .filter(|&id| id > 0)
+                    .or_else(fallback_self_cfg_id)
+                    .unwrap_or(0)
             } else {
                 0
             };
@@ -7822,6 +8190,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
             let scene_info = ctx.scene.as_deref_mut().and_then(|scene| {
                 let inst_id = scene.instance_id;
                 let net_id = scene.find_entity_net_id_by_config_id(target_cfg_id)?;
+                scene.movement.cancel(net_id);
                 if let Some(storage) = scene.entity_mut(net_id) {
                     if spline_id == 0
                         && let Some(ms) = &storage.world_item.move_spline
@@ -7865,38 +8234,6 @@ fn record_vehicle_npc_link<S: PushSink + ?Sized>(
         .info
         .set_key_int(&format!("vehicle:npc_seat:{npc_config_id}"), i64::from(seat));
     progress.save(ctx.fs)
-}
-
-fn vehicle_has_other_occupants<S: PushSink + ?Sized>(
-    ctx: &QuestContext<'_, S>,
-    vehicle_config_id: i32,
-    excluding_npc_id: Option<i32>,
-) -> bool {
-    let Some(progress) = ctx.progress_comp.as_deref() else {
-        return false;
-    };
-    if let Ok(cur_vehicle_id) = i32::try_from(progress.info.get_key_int("vehicle:cur"))
-        && cur_vehicle_id == vehicle_config_id
-    {
-        return true;
-    }
-    for entry in &progress.info.dynamic.ints {
-        let Some(rest) = entry.key.strip_prefix("vehicle:npc:") else {
-            continue;
-        };
-        let Ok(npc_id) = rest.parse::<i32>() else {
-            continue;
-        };
-        if excluding_npc_id == Some(npc_id) {
-            continue;
-        }
-        if let Ok(linked_vid) = i32::try_from(entry.val)
-            && linked_vid == vehicle_config_id
-        {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

@@ -1,0 +1,442 @@
+use std::io;
+
+use serde_json::Value;
+use sonoro_gamesv_data::Assets;
+use sonoro_gamesv_data::asset_indexes::{entity_world_pos, entity_world_rot};
+use sonoro_proto::pb::{
+    MovePackageNotify, MoveReplaySample, MoveSplineStatusNotify, MovingEntityData, Rotator,
+    SceneItemSplineRuntimeDataRotOneof, Vector,
+};
+
+use crate::helpers::gravity;
+use crate::helpers::quest_actions;
+use crate::helpers::quest_engine;
+use crate::helpers::quest_types::{QuestContext, json_float, json_int};
+use crate::schedulers::{ActiveEntityMotion, MotionSource, SplineWaypoint};
+use crate::scene::Scene;
+use crate::sink::PushSink;
+
+const MOTION_TICK_MS: i64 = 150;
+const DEFAULT_SPEED_CM_S: f32 = 250.0;
+
+fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let dz = b[2] - a[2];
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn yaw_from_delta(from: [f32; 3], to: [f32; 3], fallback_yaw: f32) -> f32 {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    if dx * dx + dy * dy < 1e-4 {
+        fallback_yaw
+    } else {
+        dy.atan2(dx).to_degrees()
+    }
+}
+
+fn read_json_pos3(obj: &serde_json::Map<String, Value>) -> [f32; 3] {
+    [
+        json_float(obj.get("X")).unwrap_or(0.0),
+        json_float(obj.get("Y")).unwrap_or(0.0),
+        json_float(obj.get("Z")).unwrap_or(0.0),
+    ]
+}
+
+/// Parses `SplineComponent.Option` into world-space 3D waypoints (`Points`) and `is_loop`.
+pub fn parse_spline_waypoints(
+    assets: &Assets,
+    instance_id: i32,
+    spline_cfg_id: i32,
+) -> Option<(Vec<SplineWaypoint>, bool)> {
+    let lcfg = assets.find_level_entity(instance_id, i64::from(spline_cfg_id))?;
+    let mut comp = lcfg.ComponentsData.SplineComponent.clone();
+    if comp.is_none()
+        && let Some(tpl) = assets.find_template_config(&lcfg.BlueprintType)
+    {
+        comp = tpl.ComponentsData.SplineComponent.clone();
+    }
+    let sc = comp?;
+    if sc.Disabled.unwrap_or(false) {
+        return None;
+    }
+    let opt = sc.Option.as_ref()?.as_object()?;
+    let pts = opt.get("Points")?.as_array()?;
+    if pts.is_empty() {
+        return None;
+    }
+    let base = entity_world_pos(lcfg.as_ref()).unwrap_or([0.0; 3]);
+    let rot = entity_world_rot(lcfg.as_ref());
+    let is_loop = opt.get("IsCircle").and_then(Value::as_bool).unwrap_or(false);
+    let global_speed = json_float(opt.get("MoveSpeed"))
+        .filter(|&s| s > 1.0)
+        .unwrap_or(DEFAULT_SPEED_CM_S);
+
+    let mut out = Vec::with_capacity(pts.len());
+    for pt in pts {
+        let Some(pobj) = pt.as_object() else {
+            continue;
+        };
+        let local_pos = pobj
+            .get("Position")
+            .and_then(Value::as_object)
+            .map_or([0.0; 3], read_json_pos3);
+        let world_off = gravity::rotate_local_offset_ue(local_pos, rot);
+        let pos = [
+            base[0] + world_off[0],
+            base[1] + world_off[1],
+            base[2] + world_off[2],
+        ];
+        let speed_cm_s = json_float(pobj.get("MoveSpeed"))
+            .filter(|&s| s > 1.0)
+            .unwrap_or(global_speed);
+        let actions = pobj
+            .get("Actions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        out.push(SplineWaypoint {
+            pos,
+            rot,
+            speed_cm_s,
+            actions,
+        });
+    }
+    if out.is_empty() {
+        return None;
+    }
+    for i in 0..out.len() {
+        if i + 1 < out.len() {
+            out[i].rot[2] = yaw_from_delta(out[i].pos, out[i + 1].pos, rot[2]);
+        } else if out.len() >= 2 {
+            out[i].rot[2] = yaw_from_delta(out[i - 1].pos, out[i].pos, rot[2]);
+        }
+    }
+    Some((out, is_loop))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_entity_spline_motion(
+    scene: &mut Scene,
+    assets: &Assets,
+    net_id: i64,
+    cfg_id: i32,
+    spline_cfg_id: i32,
+    now_ms: i64,
+    source: MotionSource,
+    client_driven: bool,
+) -> bool {
+    let Some((points, is_loop)) = parse_spline_waypoints(assets, scene.instance_id, spline_cfg_id)
+    else {
+        return false;
+    };
+    let Some(first) = points.first() else {
+        return false;
+    };
+    let default_speed_cm_s = first.speed_cm_s;
+    let motion = ActiveEntityMotion {
+        net_id,
+        config_id: cfg_id,
+        spline_cfg_id,
+        points,
+        seg_idx: 0,
+        seg_dist: 0.0,
+        default_speed_cm_s,
+        is_loop,
+        last_step_ms: now_ms,
+        next_tick_ms: now_ms + MOTION_TICK_MS,
+        tick_interval_ms: MOTION_TICK_MS,
+        source,
+        client_driven,
+    };
+    scene.movement.upsert(motion);
+    true
+}
+
+fn push_entity_move_notify<S: PushSink + ?Sized>(
+    sink: &mut S,
+    net_id: i64,
+    pos: [f32; 3],
+    rot: [f32; 3],
+) {
+    sink.push(
+        MovePackageNotify::MSG_ID,
+        &MovePackageNotify {
+            MovingEntities: vec![MovingEntityData {
+                EntityId: net_id,
+                Originator: net_id,
+                MoveInfos: vec![MoveReplaySample {
+                    Location: Some(Vector {
+                        X: pos[0],
+                        Y: pos[1],
+                        Z: pos[2],
+                    }),
+                    Rotation: Some(Rotator {
+                        Roll: rot[0],
+                        Pitch: rot[1],
+                        Yaw: rot[2],
+                    }),
+                    ..Default::default()
+                }],
+                ForcePush: false,
+            }],
+        },
+    );
+}
+
+fn persist_entity_world_transform<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    cfg_id: i32,
+    pos: [f32; 3],
+    rot: [f32; 3],
+) -> io::Result<()> {
+    if cfg_id <= 0 {
+        return Ok(());
+    }
+    if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        for (axis, val) in [
+            ("x", pos[0]),
+            ("y", pos[1]),
+            ("z", pos[2]),
+            ("roll", rot[0]),
+            ("pitch", rot[1]),
+            ("yaw", rot[2]),
+        ] {
+            if val.is_finite() {
+                pc.info
+                    .set_key_int(&format!("world_pos:{cfg_id}:{axis}"), i64::from(val.to_bits()));
+            }
+        }
+        pc.save(ctx.fs)?;
+    }
+    Ok(())
+}
+
+/// Steps all due `ActiveEntityMotion` entries in `Scene::movement`, updates 3D transforms,
+/// executes reached waypoint actions, emits `MovePackageNotify`, and notifies `QuestEngine`.
+pub fn step_due_motions<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    now_ms: i64,
+) -> io::Result<()> {
+    let due_ids = match ctx.scene.as_deref() {
+        Some(sc) if !sc.is_scene_loading_or_transitioning() => sc.movement.due_net_ids(now_ms),
+        _ => return Ok(()),
+    };
+    if due_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut moved_cfg_ids: Vec<i32> = Vec::new();
+    let mut completed_cfgs: Vec<(i32, MotionSource)> = Vec::new();
+
+    for net_id in due_ids {
+        let Some(mut motion) = ctx
+            .scene
+            .as_deref_mut()
+            .and_then(|sc| sc.movement.cancel(net_id))
+        else {
+            continue;
+        };
+        if ctx
+            .scene
+            .as_deref()
+            .and_then(|sc| sc.entity(net_id))
+            .is_none()
+        {
+            continue;
+        }
+        let dt_sec = ((now_ms - motion.last_step_ms).max(1) as f32) / 1000.0;
+        motion.last_step_ms = now_ms;
+
+        if motion.points.len() == 1 {
+            let wp = motion.points[0].clone();
+            if let Some(sc) = ctx.scene.as_deref_mut() {
+                sc.set_entity_position(net_id, wp.pos, Some(wp.rot[2]));
+            }
+            if !motion.client_driven {
+                push_entity_move_notify(ctx.sink, net_id, wp.pos, wp.rot);
+            }
+            if !wp.actions.is_empty() {
+                let mut cbs = quest_engine::action_callbacks();
+                cbs.self_entity_config_id = motion.config_id;
+                let _ = quest_actions::execute_action_list(ctx, &mut cbs, 0, 0, &wp.actions);
+            }
+            if motion.config_id > 0 && !moved_cfg_ids.contains(&motion.config_id) {
+                moved_cfg_ids.push(motion.config_id);
+            }
+            let _ = persist_entity_world_transform(ctx, motion.config_id, wp.pos, wp.rot);
+            completed_cfgs.push((motion.config_id, motion.source));
+            continue;
+        }
+
+        let cur_pt = &motion.points[motion.seg_idx];
+        let speed = if cur_pt.speed_cm_s > 1.0 {
+            cur_pt.speed_cm_s
+        } else {
+            motion.default_speed_cm_s
+        };
+        let mut advance = (speed * dt_sec).max(1.0);
+        let mut reached_actions: Vec<Vec<Value>> = Vec::new();
+        let mut finished = false;
+        let mut new_pos = cur_pt.pos;
+        let mut new_rot = cur_pt.rot;
+
+        while advance > 0.0 {
+            if motion.seg_idx + 1 >= motion.points.len() {
+                if motion.is_loop {
+                    motion.seg_idx = 0;
+                    motion.seg_dist = 0.0;
+                } else {
+                    finished = true;
+                    break;
+                }
+            }
+            let p0 = motion.points[motion.seg_idx].pos;
+            let p1 = motion.points[motion.seg_idx + 1].pos;
+            let seg_len = dist3(p0, p1);
+            let remaining = (seg_len - motion.seg_dist).max(0.0);
+            if advance >= remaining {
+                advance -= remaining;
+                motion.seg_idx += 1;
+                motion.seg_dist = 0.0;
+                let wp = &motion.points[motion.seg_idx];
+                new_pos = wp.pos;
+                new_rot = wp.rot;
+                if !wp.actions.is_empty() {
+                    reached_actions.push(wp.actions.clone());
+                }
+                if motion.seg_idx + 1 >= motion.points.len() && !motion.is_loop {
+                    finished = true;
+                    break;
+                }
+            } else {
+                motion.seg_dist += advance;
+                let t = if seg_len > 1e-4 {
+                    (motion.seg_dist / seg_len).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                new_pos = [
+                    p0[0] + (p1[0] - p0[0]) * t,
+                    p0[1] + (p1[1] - p0[1]) * t,
+                    p0[2] + (p1[2] - p0[2]) * t,
+                ];
+                new_rot = [
+                    motion.points[motion.seg_idx].rot[0],
+                    motion.points[motion.seg_idx].rot[1],
+                    yaw_from_delta(p0, p1, motion.points[motion.seg_idx].rot[2]),
+                ];
+                advance = 0.0;
+            }
+        }
+
+        if let Some(sc) = ctx.scene.as_deref_mut() {
+            sc.set_entity_position(net_id, new_pos, Some(new_rot[2]));
+            if let Some(st) = sc.entity_mut(net_id)
+                && let Some(ms) = st.world_item.move_spline.as_mut()
+                && let Some(rd) = ms.runtime_data.as_mut()
+            {
+                rd.CurPos = Some(Vector {
+                    X: new_pos[0],
+                    Y: new_pos[1],
+                    Z: new_pos[2],
+                });
+                rd.Rot = Some(SceneItemSplineRuntimeDataRotOneof::CurRot(Rotator {
+                    Roll: new_rot[0],
+                    Pitch: new_rot[1],
+                    Yaw: new_rot[2],
+                }));
+            }
+        }
+        if !motion.client_driven {
+            push_entity_move_notify(ctx.sink, net_id, new_pos, new_rot);
+        }
+        for acts in reached_actions {
+            let mut cbs = quest_engine::action_callbacks();
+            cbs.self_entity_config_id = motion.config_id;
+            let _ = quest_actions::execute_action_list(ctx, &mut cbs, 0, 0, &acts);
+        }
+        if motion.config_id > 0 && !moved_cfg_ids.contains(&motion.config_id) {
+            moved_cfg_ids.push(motion.config_id);
+        }
+
+        if finished {
+            let _ = persist_entity_world_transform(ctx, motion.config_id, new_pos, new_rot);
+            if matches!(motion.source, MotionSource::QuestSpline) {
+                if let Some(sc) = ctx.scene.as_deref_mut()
+                    && let Some(st) = sc.entity_mut(net_id)
+                {
+                    st.world_item.move_spline = None;
+                }
+                if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                    pc.info
+                        .set_key_int(&format!("quest_spline_active:{}", motion.config_id), 0);
+                    pc.save(ctx.fs)?;
+                }
+                ctx.sink.push(
+                    MoveSplineStatusNotify::MSG_ID,
+                    &MoveSplineStatusNotify {
+                        EntityId: net_id,
+                        MoveStatus: Some(sonoro_proto::enums::MoveStatus::Stop),
+                        SplineEntityId: motion.spline_cfg_id,
+                        SceneItemRuntimeData: None,
+                        MoveSplineConfig: None,
+                    },
+                );
+            }
+            completed_cfgs.push((motion.config_id, motion.source));
+        } else {
+            motion.next_tick_ms = now_ms + motion.tick_interval_ms;
+            if let Some(sc) = ctx.scene.as_deref_mut() {
+                sc.movement.upsert(motion);
+            }
+        }
+    }
+
+    if !moved_cfg_ids.is_empty() {
+        quest_engine::events::on_non_player_entity_moves(ctx, &moved_cfg_ids)?;
+    }
+    for (cfg_id, src) in completed_cfgs {
+        if let MotionSource::LevelAi { .. } = src {
+            let _ = crate::helpers::level_ai::evaluate_entity_level_ai(ctx, cfg_id);
+        }
+    }
+    Ok(())
+}
+
+/// Fast-forwards all currently scheduled entity motions in headless tests/runners up to
+/// completion so offline verification can assert full 3D spline/LevelAI traversal.
+pub fn fast_forward_active_motions_for_sim<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    max_ticks: usize,
+) -> io::Result<()> {
+    let mut now_ms = crate::scene::now_millis();
+    for _ in 0..max_ticks {
+        let next_due = match ctx.scene.as_deref() {
+            Some(sc) => sc
+                .movement
+                .motions
+                .values()
+                .map(|m| m.next_tick_ms)
+                .min(),
+            None => None,
+        };
+        let Some(due_ms) = next_due else {
+            break;
+        };
+        now_ms = now_ms.max(due_ms);
+        step_due_motions(ctx, now_ms)?;
+    }
+    Ok(())
+}
+
+pub fn parse_json_pos_vec3(v: Option<&Value>) -> Option<[f32; 3]> {
+    let obj = v?.as_object()?;
+    Some(read_json_pos3(obj))
+}
+
+#[allow(dead_code)]
+fn _unused_json_int_keep(_v: Option<&Value>) -> Option<i32> {
+    json_int(_v)
+}

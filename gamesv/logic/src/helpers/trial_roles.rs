@@ -554,7 +554,7 @@ pub fn apply_trial_roles_to_scene_formation<S: PushSink + ?Sized>(
     sink: &mut S,
     events: &mut EventQueue,
     role_comp: &mut PlayerRoleComponent,
-    weapon_comp: &PlayerWeaponComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
     echo_comp: &PlayerEchoComponent,
     trial_ids: &[i32],
     create_temp_team: bool,
@@ -647,7 +647,7 @@ pub fn restore_formation_after_trial_removal<S: PushSink + ?Sized>(
     events: &mut EventQueue,
     basic_comp: &PlayerBasicComponent,
     role_comp: &mut PlayerRoleComponent,
-    weapon_comp: &PlayerWeaponComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
     echo_comp: &PlayerEchoComponent,
     quest_comp: &mut PlayerQuestComponent,
     removed_ids: &[i32],
@@ -746,7 +746,7 @@ pub fn sync_formation_entities<S: PushSink + ?Sized>(
     sink: &mut S,
     events: &mut EventQueue,
     role_comp: &mut PlayerRoleComponent,
-    weapon_comp: &PlayerWeaponComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
     echo_comp: &PlayerEchoComponent,
     target_role_ids: &[i32],
     desired_cur_role: i32,
@@ -845,6 +845,13 @@ pub fn sync_formation_entities<S: PushSink + ?Sized>(
             continue;
         };
         if slot_snap.entity_id == -1 || !scene.net_id_map.contains_key(&slot_snap.entity_id) {
+            let _ = crate::helpers::role::ensure_role_weapon(
+                fs,
+                assets,
+                role_comp,
+                weapon_comp,
+                slot_snap.role_id,
+            );
             let entity = role_entity_templates::create_role_entity(
                 fs,
                 scene,

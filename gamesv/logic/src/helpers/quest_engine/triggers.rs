@@ -962,6 +962,10 @@ pub fn start_flow_params_bt<S: PushSink + ?Sized>(
     enqueue_if_busy: bool,
     is_async: bool,
 ) -> io::Result<()> {
+    let Some(_) = ctx.scene.as_deref() else {
+        // Cannot drive or track flow state before a scene exists (e.g. PushData login sync).
+        return Ok(());
+    };
     if let Some(scene) = ctx.scene.as_deref_mut()
         && !is_async
         && scene.active_flow_inc_id != 0
@@ -2431,6 +2435,27 @@ pub fn scene_entity_ctx<S: PushSink + ?Sized>(
     })
 }
 
+pub fn push_dynamic_interact_client_actions<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    entity_id: i64,
+    actions: &[Value],
+) {
+    let cfg_id = ctx
+        .scene
+        .as_deref()
+        .and_then(|s| s.find_config_id_by_net_id(entity_id))
+        .unwrap_or_else(|| i32::try_from(entity_id).unwrap_or(0));
+    let Some(entity_ctx) = scene_entity_ctx(ctx, entity_id, cfg_id) else {
+        return;
+    };
+    push_entity_level_events(
+        ctx,
+        GameCtxType::Entity,
+        GameCtxPbCtxInfoOneof::Entity(entity_ctx),
+        actions,
+    );
+}
+
 /// Client side of an entity-owned action list.
 pub fn push_entity_level_events<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
@@ -3365,6 +3390,7 @@ pub fn handle_interact_option<S: PushSink + ?Sized>(
         } else if tstr == "Actions"
             && let Some(Value::Array(acts)) = tval.get("Actions")
         {
+            push_dynamic_interact_client_actions(ctx, entity_id, acts);
             let prev_owner = if let Some(scene) = ctx.scene.as_deref_mut() {
                 let prev = scene.active_flow_owner_entity_id;
                 scene.active_flow_owner_entity_id = entity_id;
@@ -3604,12 +3630,12 @@ fn matches_reach_role_option<S: PushSink + ?Sized>(
     false
 }
 
-fn check_reach_entity_range<S: PushSink + ?Sized>(
+fn check_reach_entity_range_opt<S: PushSink + ?Sized>(
     ctx: &QuestContext<'_, S>,
     eid: i32,
     check_pos: [f32; 3],
     default_range: f32,
-) -> bool {
+) -> Option<bool> {
     let mut ent_pos: Option<[f32; 3]> = None;
     let mut ent_rot = [0.0f32; 3];
     if let Some(scene) = ctx.scene.as_deref() {
@@ -3650,10 +3676,52 @@ fn check_reach_entity_range<S: PushSink + ?Sized>(
             shape = sh;
         }
     }
-    let Some(base) = ent_pos else {
-        return false;
-    };
-    condition::is_pos_inside_range_shape(check_pos, base, ent_rot, &shape, default_range, 600.0)
+    let base = ent_pos?;
+    Some(condition::is_pos_inside_range_shape(
+        check_pos,
+        base,
+        ent_rot,
+        &shape,
+        default_range,
+        600.0,
+    ))
+}
+
+fn is_nonzero_point(obj: &Map<String, Value>) -> bool {
+    let x = json_float(obj.get("X")).unwrap_or(0.0);
+    let y = json_float(obj.get("Y")).unwrap_or(0.0);
+    let z = json_float(obj.get("Z")).unwrap_or(0.0);
+    x.abs() > 1e-3 || y.abs() > 1e-3 || z.abs() > 1e-3
+}
+
+fn has_nonzero_explicit_reach_target(cond: &Map<String, Value>, node_data: &Value) -> bool {
+    if let Some(Value::Object(pv)) = cond.get("Pos")
+        && is_nonzero_point(pv)
+    {
+        return true;
+    }
+    if let Some(Value::Object(cv)) = cond.get("Center")
+        && is_nonzero_point(cv)
+    {
+        return true;
+    }
+    if let Some(Value::Array(items)) = cond.get("Locations")
+        && items
+            .iter()
+            .any(|v| v.as_object().is_some_and(is_nonzero_point))
+    {
+        return true;
+    }
+    node_data
+        .get("TrackTarget")
+        .and_then(|tt| tt.get("TrackType"))
+        .and_then(|t| t.get("Locations"))
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|v| v.as_object().is_some_and(is_nonzero_point))
+        })
 }
 
 pub fn matches_reach_area_pub<S: PushSink + ?Sized>(
@@ -3708,14 +3776,30 @@ pub fn matches_reach_area<S: PushSink + ?Sized>(
     if let Some(Value::Array(re)) = cond.get("RangeEntities")
         && !re.is_empty()
     {
-        return re.iter().any(|ev| {
-            json_int(Some(ev)).is_some_and(|eid| check_reach_entity_range(ctx, eid, check_pos, range))
-        });
+        let mut resolved_any = false;
+        for ev in re {
+            if let Some(eid) = json_int(Some(ev))
+                && let Some(inside) = check_reach_entity_range_opt(ctx, eid, check_pos, range)
+            {
+                resolved_any = true;
+                if inside {
+                    return true;
+                }
+            }
+        }
+        if resolved_any || !has_nonzero_explicit_reach_target(cond, node_data) {
+            return false;
+        }
     }
     if let Some(reid) = json_int(cond.get("RangeEntityId"))
         && reid > 0
     {
-        return check_reach_entity_range(ctx, reid, check_pos, range);
+        if let Some(inside) = check_reach_entity_range_opt(ctx, reid, check_pos, range) {
+            return inside;
+        }
+        if !has_nonzero_explicit_reach_target(cond, node_data) {
+            return false;
+        }
     }
     let mut has_explicit_target = false;
     if let Some(Value::Object(pv)) = cond.get("Pos") {
@@ -3830,7 +3914,11 @@ pub fn match_do_interact(
             match_i += 1;
         }
     }
-    matched_any
+    if match_i <= 1 {
+        matched_any
+    } else {
+        None
+    }
 }
 
 pub fn matches_hand_in_entity(cond: &Map<String, Value>, entity_id: i64, cfg_id: i32) -> bool {

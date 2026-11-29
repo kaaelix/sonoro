@@ -88,6 +88,31 @@ pub struct QuestContext<'a, S: PushSink + ?Sized> {
 }
 
 impl<'a, S: PushSink + ?Sized> QuestContext<'a, S> {
+    pub fn with_sink<'b, S2: PushSink + ?Sized>(
+        &'b mut self,
+        sink: &'b mut S2,
+    ) -> QuestContext<'b, S2> {
+        QuestContext {
+            assets: self.assets,
+            fs: self.fs,
+            sink,
+            scene: self.scene.as_deref_mut(),
+            scene_comp: self.scene_comp.as_deref_mut(),
+            events: self.events,
+            basic_comp: self.basic_comp,
+            inventory_comp: self.inventory_comp,
+            weapon_comp: self.weapon_comp,
+            echo_comp: self.echo_comp,
+            map_comp: self.map_comp,
+            quest_comp: self.quest_comp,
+            role_comp: self.role_comp.as_deref_mut(),
+            guide_comp: self.guide_comp.as_deref_mut(),
+            mail_comp: self.mail_comp.as_deref_mut(),
+            progress_comp: self.progress_comp.as_deref_mut(),
+            activity_notify: None,
+        }
+    }
+
     pub fn make_eval_context(&self) -> EvalContext<'_> {
         self.make_eval_context_for_quest(0)
     }

@@ -26,6 +26,12 @@ pub struct ShapeConfig {
     #[serde(default)]
     pub Angle: Option<f32>,
     #[serde(default)]
+    pub HalfAngle: Option<f32>,
+    #[serde(default)]
+    pub Yaw: Option<f32>,
+    #[serde(default)]
+    pub Pitch: Option<f32>,
+    #[serde(default)]
     pub Size: Option<Vec3>,
     #[serde(default)]
     pub Center: Option<Vec3>,

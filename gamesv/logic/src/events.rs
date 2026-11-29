@@ -189,6 +189,9 @@ pub enum Event {
     QuestTimersDue {
         now_ms: i64,
     },
+    EntityMotionDue {
+        now_ms: i64,
+    },
     ScenePendingUpdates,
     DirtySavesDue {
         now_ms: i64,

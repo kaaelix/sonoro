@@ -13,6 +13,7 @@ const MAX_DEPTH: usize = 64;
 pub struct PosRollback {
     pub range_entity_id: i32,
     pub position_entity_id: i32,
+    pub gravity_flip: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,9 +87,14 @@ pub fn pos_rollback_of(nodes: &[NodeEntry], block_id: i32) -> Option<PosRollback
     if position_entity_id <= 0 {
         return None;
     }
+    let gravity_flip = pos_cfg
+        .get("GravityFlip")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     Some(PosRollback {
         range_entity_id,
         position_entity_id,
+        gravity_flip,
     })
 }
 
@@ -211,6 +217,7 @@ mod tests {
             Some(PosRollback {
                 range_entity_id: 12000000,
                 position_entity_id: 12000001,
+                gravity_flip: false,
             })
         );
         assert_eq!(pos_rollback_of(&nodes, 136), None);

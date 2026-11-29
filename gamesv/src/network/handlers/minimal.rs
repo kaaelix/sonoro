@@ -1136,7 +1136,10 @@ pub fn handle_black_screen_state_push(
         scene.client_black_screen_open = push.IsOpen;
         if push.IsOpen
             && scene.active_flow_inc_id == 0
-            && push.BlackScreenReason.starts_with(b"SkipPlot_")
+            && !scene.is_scene_loading_or_transitioning()
+            && (push.BlackScreenReason.starts_with(b"SkipPlot_")
+                || push.BlackScreenReason == b"Plot_LastFadeEnd"
+                || push.BlackScreenReason.starts_with(b"FlowAction"))
         {
             scene.client_black_screen_open = false;
             let _ = state.conn.push_msg(

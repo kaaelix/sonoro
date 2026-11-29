@@ -2303,8 +2303,7 @@ pub fn handle_storage_info_update_request(
             continue;
         };
         let mkey = format!("cstorage:msg:{}", info.SystemId);
-        pb_kv::save_msg(&state.fs, &mut state.player_components.progress, &mkey, info)
-            .map_err(|e| e.to_string())?;
+        pb_kv::set_msg(&mut state.player_components.progress, &mkey, info);
         dirty = true;
         match data {
             ClientStorageInfoDataOneof::IntData(v) => {

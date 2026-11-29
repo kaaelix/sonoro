@@ -1,4 +1,5 @@
-use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+use sonoro_gamesv_data::asset_indexes::{entity_world_pos, entity_world_rot};
+use sonoro_gamesv_logic::commands::entity as entity_cmd;
 use sonoro_gamesv_logic::component::comp_util;
 use sonoro_gamesv_logic::component::entity::small::{ConfigComponent, ConfigType, EntityState, EntityType, PositionComponent, VehicleComponent};
 use sonoro_gamesv_logic::component::entity::EntityComponentStorage;
@@ -10,7 +11,7 @@ use sonoro_gamesv_logic::helpers::{
     map as map_helper, quest_actions, quest_engine, role as role_helper,
 };
 use sonoro_gamesv_logic::scene::{DynamicInteractKind, now_millis};
-use sonoro_proto::enums::{BtType, ErrorCode, ExitVehicleType, VehicleSource};
+use sonoro_proto::enums::{BtType, ERemoveEntityType, ErrorCode, ExitVehicleType, VehicleSource};
 use sonoro_proto::pb::{
     AnimalDestroyRequest, AnimalDestroyResponse, AnimalDieRequest, AnimalDieResponse,
     AnimalDropRequest, AnimalDropResponse, ApplySceneClientEntityIncIdRequest,
@@ -21,12 +22,12 @@ use sonoro_proto::pb::{
     EntityEnterVehicleRequest, EntityEnterVehicleRequestExitOneof, EntityEnterVehicleResponse,
     EntityInteractRequest, EntityInteractResponse, EntityPosAbnormalRequest,
     EntityPosAbnormalResponse, EntityPosResetNotify, EntityPositionRequest,
-    EntityPositionResponse, FlowStartNotify, GetRewardTreasureBoxRequest,
-    GetRewardTreasureBoxResponse, JoinSceneNotifyConfirmRequest, JoinSceneNotifyConfirmResponse,
-    MovePackageNotify, MovePackagePush, MoveReplaySample, MovingEntityData, PlayerMotionRequest,
-    PlayerMotionResponse, Rotator, SceneLoadingFinishRequest, SceneLoadingFinishResponse,
-    TeleportUpdateNotify, UpdateSceneDateRequest, UpdateSceneDateResponse, Vector,
-    VehicleChangePassengerRequest, VehicleChangePassengerResponse, VehicleEnterSharingRequest,
+    EntityPositionResponse, EntityRemoveInfo, EntityRemoveNotify, FlowStartNotify,
+    GetRewardTreasureBoxRequest, GetRewardTreasureBoxResponse, JoinSceneNotifyConfirmRequest,
+    JoinSceneNotifyConfirmResponse, MovePackageNotify, MovePackagePush, MoveReplaySample,
+    MovingEntityData, PlayerMotionRequest, PlayerMotionResponse, Rotator,
+    SceneLoadingFinishRequest, SceneLoadingFinishResponse, TeleportUpdateNotify,
+    UpdateSceneDateRequest, UpdateSceneDateResponse, Vector, VehicleChangePassengerRequest, VehicleChangePassengerResponse, VehicleEnterSharingRequest,
     VehicleEnterSharingResponse, VehicleFinishRequest, VehicleFinishResponse,
     VehiclePassengerUpdateNotify, VehicleRemovePassengerRequest, VehicleRemovePassengerResponse,
     VehicleRequest, VehicleResponse, VehicleUpdateEntityNotify,
@@ -271,6 +272,7 @@ pub fn handle_scene_loading_finish_request(
             scene.last_spatial_check_loc = loc;
         }
         let deferred_flow = scene.deferred_join_flow.take();
+        let deferred_teleport = scene.deferred_teleport_notify.take();
 
         super::flow::clear_client_black_screen_if_idle(state);
         if run_deferred && !already_login_synced && !already_instance_synced {
@@ -301,6 +303,14 @@ pub fn handle_scene_loading_finish_request(
                     .map_err(|e| e.to_string())?;
             }
         }
+        if let Some(tp) = deferred_teleport {
+            if let Some(sc) = state.scene.as_mut() {
+                sc.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
+            }
+            let _ = state
+                .conn
+                .push_msg(sonoro_proto::pb::TeleportNotify::MSG_ID, &tp);
+        }
         if let Some(flow) = deferred_flow {
             let _ = state.conn.push_msg(
                 FlowStartNotify::MSG_ID,
@@ -320,23 +330,6 @@ pub fn handle_scene_loading_finish_request(
     })
 }
 
-fn current_role_position(state: &State) -> Option<PositionComponent> {
-    let scene = state.scene.as_ref()?;
-    let f_idx = usize::try_from(scene.formation_info.cur_formation).ok()?;
-    let cur_role = scene.formation_info.formations.get(f_idx)?.cur_role;
-    scene.entities.iter().find_map(|s| {
-        if s.direct_control
-            && s.config.entity_type == EntityType::Player
-            && s.config.config_type == ConfigType::Character
-            && s.config.config_id == cur_role
-        {
-            s.position
-        } else {
-            None
-        }
-    })
-}
-
 fn apply_vehicle_transition(
     state: &mut State,
     events: &mut EventQueue,
@@ -346,8 +339,7 @@ fn apply_vehicle_transition(
     exit_type: Option<ExitVehicleType>,
     client_predicted: bool,
 ) -> Result<ErrorCode, String> {
-    let role_pos = current_role_position(state);
-    let (player_loc, veh_cfg_id) = {
+    let (player_loc, veh_cfg_id, veh_net_id) = {
         let Some(scene) = state.scene.as_mut() else {
             return Ok(if is_entering {
                 ErrorCode::ErrVehicleEntityNotExist
@@ -355,7 +347,17 @@ fn apply_vehicle_transition(
                 ErrorCode::Success
             });
         };
-        if let Some(&idx) = scene.net_id_map.get(&entity_id) {
+        let resolved_nid = if scene.net_id_map.contains_key(&entity_id) {
+            Some(entity_id)
+        } else {
+            i32::try_from(entity_id)
+                .ok()
+                .filter(|&cid| cid > 0)
+                .and_then(|cid| scene.find_entity_net_id_by_config_id(cid))
+        };
+        if let Some(target_nid) = resolved_nid
+            && let Some(&idx) = scene.net_id_map.get(&target_nid)
+        {
             let storage = &mut scene.entities[idx];
             if storage.vehicle.is_none() {
                 storage.vehicle = Some(VehicleComponent {
@@ -366,24 +368,16 @@ fn apply_vehicle_transition(
             if let Some(veh) = storage.vehicle.as_mut() {
                 veh.occupied = is_entering;
             }
-            if is_entering && let Some(rp) = role_pos {
-                if let Some(pos) = storage.position.as_mut() {
-                    pos.location = rp.location;
-                    pos.rotation = rp.rotation;
-                } else {
-                    storage.position = Some(rp);
-                }
-            }
             let cfg_id = i64::from(storage.config.config_id);
             scene
-                .save_entity_by_net_id(&state.fs, entity_id)
+                .save_entity_by_net_id(&state.fs, target_nid)
                 .map_err(|e| e.to_string())?;
             let loc = scene
                 .instance
                 .players
                 .first()
                 .map_or([0.0, 0.0, 0.0], |p| p.location);
-            (loc, cfg_id)
+            (loc, cfg_id, target_nid)
         } else if is_entering {
             return Ok(ErrorCode::ErrVehicleEntityNotExist);
         } else {
@@ -392,14 +386,14 @@ fn apply_vehicle_transition(
                 .players
                 .first()
                 .map_or([0.0, 0.0, 0.0], |p| p.location);
-            (loc, 0)
+            (loc, 0, entity_id)
         }
     };
 
     let _ = state.conn.push_msg(
         VehicleUpdateNotify::MSG_ID,
         &VehicleUpdateNotify {
-            EntityId: if is_entering { entity_id } else { 0 },
+            EntityId: if is_entering { veh_net_id } else { 0 },
             PlayerId: state.player_id,
             SeatId: if is_entering { seat } else { -1 },
             ExitType: if is_entering { None } else { exit_type },
@@ -614,20 +608,87 @@ pub fn handle_awake_item_vehicle_request(
         &format!("vehicle:awake:{}", req.ItemID),
         i64::from(req.PosEntityId),
     );
-    if let Some(scene) = state.scene.as_mut()
-        && let Some(pos) = state
-            .assets
-            .find_level_entity(scene.instance_id, i64::from(req.PosEntityId))
-            .and_then(|cfg| entity_world_pos(&cfg))
-    {
+    let target_transform: Option<([f32; 3], [f32; 3])> = state.scene.as_ref().and_then(|scene| {
+        if req.PosEntityId > 0
+            && let Some(cfg) = state
+                .assets
+                .find_level_entity(scene.instance_id, i64::from(req.PosEntityId))
+            && let Some(pos) = entity_world_pos(&cfg)
+        {
+            return Some((pos, entity_world_rot(&cfg)));
+        }
+        scene
+            .instance
+            .players
+            .first()
+            .map(|p| (p.location, p.rotation))
+    });
+    if let Some((pos, _)) = target_transform {
         for (field, val) in ["x", "y", "z"].into_iter().zip(pos) {
             state.player_components.progress.info.set_key_int(
                 &format!("world_pos:{}:{field}", req.ItemID),
                 i64::from(val.to_bits()),
             );
         }
-        if let Some(veh_nid) = scene.find_entity_net_id_by_config_id(req.ItemID)
-            && scene.set_entity_position(veh_nid, pos, None)
+    }
+    if let Some(scene) = state.scene.as_mut() {
+        let stale_summon_nids: Vec<i64> = scene
+            .entities
+            .iter()
+            .filter(|s| {
+                s.config.config_id != req.ItemID
+                    && s.vehicle.as_ref().is_some_and(|v| {
+                        v.source == Some(VehicleSource::VehicleSourceGongduolaSummon)
+                            && !v.occupied
+                    })
+            })
+            .map(|s| s.net_id)
+            .collect();
+        let mut remove_infos = Vec::new();
+        for nid in stale_summon_nids {
+            if scene.remove(&state.fs, nid).is_ok() {
+                remove_infos.push(EntityRemoveInfo {
+                    EntityId: nid,
+                    Type: Some(ERemoveEntityType::RemoveTypeNormal),
+                });
+            }
+        }
+        if !remove_infos.is_empty() {
+            let _ = state.conn.push_msg(
+                EntityRemoveNotify::MSG_ID,
+                &EntityRemoveNotify {
+                    IsRemove: true,
+                    RemoveInfos: remove_infos,
+                },
+            );
+        }
+    }
+    {
+        let mut qctx = state.quest_context(events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, req.ItemID);
+        if req.ItemID > 0
+            && let Some((pos, rot)) = target_transform
+            && let Some(scene) = qctx.scene.as_deref_mut()
+            && scene.find_entity_net_id_by_config_id(req.ItemID).is_none()
+        {
+            let _ = entity_cmd::spawn_synthetic_template_entity(
+                scene,
+                qctx.fs,
+                qctx.assets,
+                qctx.sink,
+                qctx.basic_comp,
+                "branch2.2_14_Gameplay628",
+                i64::from(req.ItemID),
+                pos,
+                rot,
+            );
+        }
+    }
+    if let Some(scene) = state.scene.as_mut()
+        && let Some(veh_nid) = scene.find_entity_net_id_by_config_id(req.ItemID)
+    {
+        if let Some((pos, rot)) = target_transform
+            && scene.set_entity_position(veh_nid, pos, Some(rot[2]))
         {
             let _ = state.conn.push_msg(
                 MovePackageNotify::MSG_ID,
@@ -642,12 +703,22 @@ pub fn handle_awake_item_vehicle_request(
                                 Y: pos[1],
                                 Z: pos[2],
                             }),
+                            Rotation: Some(Rotator {
+                                Roll: rot[0],
+                                Pitch: rot[1],
+                                Yaw: rot[2],
+                            }),
                             ..Default::default()
                         }],
                     }],
                 },
             );
         }
+        if let Some(storage) = scene.entity_mut(veh_nid) {
+            let veh = storage.vehicle.get_or_insert_with(VehicleComponent::default);
+            veh.source = Some(VehicleSource::VehicleSourceGongduolaSummon);
+        }
+        let _ = scene.save_entity_by_net_id(&state.fs, veh_nid);
     }
     state
         .player_components
@@ -670,24 +741,99 @@ pub fn handle_entity_enter_vehicle_request(
             ErrorCode: Some(ErrorCode::ErrVehicleEntityNotExist),
         });
     };
-    let Some(&idx) = scene.net_id_map.get(&req.VehicleCreatureId) else {
+    let resolved_veh_nid = if scene.net_id_map.contains_key(&req.VehicleCreatureId) {
+        Some(req.VehicleCreatureId)
+    } else if !req.IsEntering {
+        scene
+            .entity(req.EntityId)
+            .and_then(|e| e.npc_drive_vehicle.map(|nd| nd.vehicle_entity_id))
+            .filter(|&vid| scene.net_id_map.contains_key(&vid))
+    } else {
+        i32::try_from(req.VehicleCreatureId)
+            .ok()
+            .filter(|&cid| cid > 0)
+            .and_then(|cid| scene.find_entity_net_id_by_config_id(cid))
+    };
+    let Some(veh_nid) = resolved_veh_nid else {
+        if !req.IsEntering {
+            if let Some(npc_storage) = scene.entity_mut(req.EntityId) {
+                let npc_cfg = npc_storage.config.config_id;
+                npc_storage.npc_drive_vehicle = None;
+                if npc_cfg > 0 {
+                    state
+                        .player_components
+                        .progress
+                        .info
+                        .set_key_int(&format!("vehicle:npc:{npc_cfg}"), 0);
+                    state
+                        .player_components
+                        .progress
+                        .info
+                        .set_key_int(&format!("vehicle:npc_seat:{npc_cfg}"), -1);
+                    let _ = state.player_components.progress.save(&state.fs);
+                }
+            }
+            return Ok(EntityEnterVehicleResponse {
+                ErrorCode: Some(ErrorCode::Success),
+            });
+        }
         return Ok(EntityEnterVehicleResponse {
             ErrorCode: Some(ErrorCode::ErrVehicleEntityNotExist),
         });
     };
-    let storage = &mut scene.entities[idx];
-    if storage.vehicle.is_none() {
-        storage.vehicle = Some(VehicleComponent {
-            source: Some(VehicleSource::VehicleSourceNone),
-            ..Default::default()
-        });
+    let npc_cfg = scene
+        .entity(req.EntityId)
+        .map(|s| s.config.config_id)
+        .unwrap_or(0);
+    let veh_cfg = scene
+        .entity(veh_nid)
+        .map(|s| s.config.config_id)
+        .unwrap_or(0);
+    if let Some(npc_storage) = scene.entity_mut(req.EntityId) {
+        npc_storage.npc_drive_vehicle = if req.IsEntering {
+            Some(
+                sonoro_gamesv_logic::component::entity::small::NpcDriveVehicleComponent {
+                    vehicle_entity_id: veh_nid,
+                    seat: req.Seat,
+                },
+            )
+        } else {
+            None
+        };
     }
-    if let Some(veh) = storage.vehicle.as_mut() {
-        veh.occupied = req.IsEntering;
+    if npc_cfg > 0 {
+        state.player_components.progress.info.set_key_int(
+            &format!("vehicle:npc:{npc_cfg}"),
+            if req.IsEntering { i64::from(veh_cfg) } else { 0 },
+        );
+        state.player_components.progress.info.set_key_int(
+            &format!("vehicle:npc_seat:{npc_cfg}"),
+            if req.IsEntering { i64::from(req.Seat) } else { -1 },
+        );
+        let _ = state.player_components.progress.save(&state.fs);
     }
-    scene
-        .save_entity_by_net_id(&state.fs, req.VehicleCreatureId)
-        .map_err(|e| e.to_string())?;
+    let player_driving = veh_cfg > 0
+        && state
+            .player_components
+            .progress
+            .info
+            .get_key_int("vehicle:cur")
+            == i64::from(veh_cfg);
+    if let Some(&idx) = scene.net_id_map.get(&veh_nid) {
+        let storage = &mut scene.entities[idx];
+        if storage.vehicle.is_none() {
+            storage.vehicle = Some(VehicleComponent {
+                source: Some(VehicleSource::VehicleSourceNone),
+                ..Default::default()
+            });
+        }
+        if let Some(veh) = storage.vehicle.as_mut() {
+            veh.occupied = player_driving;
+        }
+        scene
+            .save_entity_by_net_id(&state.fs, veh_nid)
+            .map_err(|e| e.to_string())?;
+    }
 
     let exit_type = if req.IsEntering {
         None
@@ -700,7 +846,7 @@ pub fn handle_entity_enter_vehicle_request(
         VehicleUpdateEntityNotify::MSG_ID,
         &VehicleUpdateEntityNotify {
             EntityId: req.EntityId,
-            VehicleCreatureId: req.VehicleCreatureId,
+            VehicleCreatureId: veh_nid,
             Seat: if req.IsEntering { req.Seat } else { -1 },
             IsEntering: req.IsEntering,
             ExitType: exit_type,
@@ -719,6 +865,7 @@ pub fn handle_move_package_push(
 ) -> Result<(), String> {
     let sender_id = state.player_id;
     let moving_entities = req.MovingEntities;
+    let mut non_player_moved_cfg_ids: Vec<i32> = Vec::new();
     for data in &moving_entities {
         let Some(last_move_replay) = data.MoveInfos.last() else {
             continue;
@@ -801,6 +948,12 @@ pub fn handle_move_package_push(
                     }
                 }
             }
+            if !controlled {
+                let cfg_id = scene.entities[eidx].config.config_id;
+                if cfg_id > 0 && !non_player_moved_cfg_ids.contains(&cfg_id) {
+                    non_player_moved_cfg_ids.push(cfg_id);
+                }
+            }
             let final_rot = scene.entities[eidx]
                 .position
                 .map_or([0.0, 0.0, 0.0], |p| p.rotation);
@@ -846,6 +999,12 @@ pub fn handle_move_package_push(
         }
     }
 
+    if !non_player_moved_cfg_ids.is_empty() {
+        let mut qctx = state.quest_context(events);
+        quest_engine::events::on_non_player_entity_moves(&mut qctx, &non_player_moved_cfg_ids)
+            .map_err(|e| e.to_string())?;
+    }
+
     if let Some(coop) = state.coop_service.as_ref() {
         coop.broadcast_move_except(sender_id, moving_entities);
     }
@@ -883,6 +1042,7 @@ pub fn handle_apply_scene_client_entity_inc_id_request(
                 });
                 storage.player_id = Some(sender_id);
                 storage.actor_visible = true;
+                storage.world_item.client_data = Some((true, i64::from(sender_id), 0));
                 scene.spawn(storage);
                 net_id
             }
@@ -927,7 +1087,12 @@ fn normal_interact_request_error(
     }
     let idx = usize::try_from(option_index).ok()?;
     if idx >= interact.Options.len() {
-        return Some(ErrorCode::ErrInteractOptionGuidInvalid);
+        let has_dyn = scene.dynamic_interact_options.iter().any(|o| {
+            o.entity_net_id == entity_net_id || (config_id > 0 && o.entity_config_id == config_id)
+        });
+        if !has_dyn {
+            return Some(ErrorCode::ErrInteractOptionGuidInvalid);
+        }
     }
     None
 }
@@ -1243,6 +1408,11 @@ pub fn handle_entity_dynamic_interact_request(
                 if let Ok(acts) = serde_json::from_str::<Vec<serde_json::Value>>(&opt.actions_json)
                     && !acts.is_empty()
                 {
+                    quest_engine::triggers::push_dynamic_interact_client_actions(
+                        &mut qctx,
+                        target_entity_id,
+                        &acts,
+                    );
                     let prev_owner = if let Some(sc) = qctx.scene.as_deref_mut() {
                         let prev = sc.active_flow_owner_entity_id;
                         sc.active_flow_owner_entity_id = target_entity_id;
@@ -1320,12 +1490,30 @@ pub fn handle_entity_pos_abnormal_request(
         && let Some(scene) = state.scene.as_mut()
         && let Some(cfg_id) = scene.find_config_id_by_net_id(req.EntityId)
         && cfg_id > 0
-        && let Some(pos) = state
+        && let Some(cfg) = state
             .assets
             .find_level_entity(scene.instance_id, i64::from(cfg_id))
-            .and_then(|cfg| entity_world_pos(&cfg))
+        && let Some(pos) = entity_world_pos(&cfg)
     {
-        let _ = scene.set_entity_position(req.EntityId, pos, None);
+        let rot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
+        let _ = scene.set_entity_position(req.EntityId, pos, Some(rot[2]));
+        if let Some(st) = scene.entity_mut(req.EntityId)
+            && let Some(p) = st.position.as_mut()
+        {
+            p.rotation = rot;
+        }
+        let info = &mut state.player_components.progress.info;
+        for (axis, val) in [
+            ("x", pos[0]),
+            ("y", pos[1]),
+            ("z", pos[2]),
+            ("roll", rot[0]),
+            ("pitch", rot[1]),
+            ("yaw", rot[2]),
+        ] {
+            info.set_key_int(&format!("world_pos:{cfg_id}:{axis}"), i64::from(val.to_bits()));
+        }
+        let _ = state.player_components.progress.save(&state.fs);
         let _ = state.conn.push_msg(
             EntityPosResetNotify::MSG_ID,
             &EntityPosResetNotify { EntityId: cfg_id },
