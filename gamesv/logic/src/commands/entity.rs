@@ -360,34 +360,13 @@ fn spawn_camp(
 }
 
 fn gravity_for_spawn(base_info: &BaseInfoComponent, rotation: [f32; 3]) -> [f32; 3] {
-    let Some(gc) = &base_info.GravityConfig else {
-        return [0.0, 0.0, -1.0];
-    };
-    let Some(dir) = &gc.GravityDirection else {
-        return [0.0, 0.0, -1.0];
-    };
-    if let Some(vec) = &dir.Direction {
-        return [vec.X, vec.Y, vec.Z];
-    }
-    if let Some(axis) = &dir.WorldAxis {
-        return match axis.as_str() {
-            "PositiveX" => [1.0, 0.0, 0.0],
-            "NegativeX" => [-1.0, 0.0, 0.0],
-            "PositiveY" => [0.0, 1.0, 0.0],
-            "NegativeY" => [0.0, -1.0, 0.0],
-            "PositiveZ" => [0.0, 0.0, 1.0],
-            "NegativeZ" => [0.0, 0.0, -1.0],
-            _ => [0.0, 0.0, -1.0],
-        };
-    }
-    if dir.Type.as_deref() == Some("SelfRotation") {
-        let to_rad = std::f32::consts::PI / 180.0;
-        let (sr, cr) = (rotation[0] * to_rad).sin_cos();
-        let (sp, cp) = (rotation[1] * to_rad).sin_cos();
-        let (sy, cy) = (rotation[2] * to_rad).sin_cos();
-        return [cp * sr * cy + sp * sy, cp * sr * sy - sp * cy, -cp * cr];
-    }
-    [0.0, 0.0, -1.0]
+    base_info
+        .GravityConfig
+        .as_ref()
+        .and_then(|gc| gc.GravityDirection.as_ref())
+        .map_or([0.0, 0.0, -1.0], |dir| {
+            crate::helpers::gravity::resolve_direction(dir, rotation).dir
+        })
 }
 
 fn append_configured_buff_ids(buff_ids: &mut Vec<i64>, components: &Components) {
@@ -1417,16 +1396,29 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     if components_data.TriggerComponent.is_some() {
         storage.world_item.trigger_present = true;
     }
+    let map_id = assets.resolve_map_config_id(scene.instance_id);
     if let Some(dc) = &components_data.DestructibleItem
         && !dc.Disabled.unwrap_or(false)
     {
-        let empty = progress_info
-            .is_some_and(|info| info.has_claim(&format!("durability_empty:{entity_id}")));
+        let empty = progress_info.is_some_and(|info| {
+            info.has_claim(&format!("durability_empty:m{map_id}:{entity_id}"))
+                || (assets.indexes.level_entity_indices_by_id(entity_id).len() <= 1
+                    && info.has_claim(&format!("durability_empty:{entity_id}")))
+        });
         if empty {
             storage.world_item.durability = 0;
         } else {
             let saved_durability = progress_info
-                .map(|info| info.get_key_int(&format!("durability:{entity_id}")))
+                .and_then(|info| {
+                    crate::helpers::entity_motion::get_scoped_progress_int(
+                        info,
+                        Some(assets),
+                        map_id,
+                        "durability",
+                        entity_id,
+                        "",
+                    )
+                })
                 .unwrap_or(0);
             storage.world_item.durability =
                 crate::helpers::destructible::initial_durability(dc.Durability, saved_durability);
@@ -1435,13 +1427,28 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     if let Some(lc) = &components_data.LiftComponent
         && !lc.Disabled.unwrap_or(false)
     {
-        let saved_floor = progress_info
-            .and_then(|info| {
-                let target = info.get_key_int(&format!("lift_target:{entity_id}"));
-                let elev = info.get_key_int(&format!("elevator:{entity_id}"));
-                let picked = if target > 0 { target } else { elev };
-                (picked > 0).then_some(picked as i32)
-            });
+        let saved_floor = progress_info.and_then(|info| {
+            let target = crate::helpers::entity_motion::get_scoped_progress_int(
+                info,
+                Some(assets),
+                map_id,
+                "lift_target",
+                entity_id,
+                "",
+            )
+            .unwrap_or(0);
+            let elev = crate::helpers::entity_motion::get_scoped_progress_int(
+                info,
+                Some(assets),
+                map_id,
+                "elevator",
+                entity_id,
+                "",
+            )
+            .unwrap_or(0);
+            let picked = if target > 0 { target } else { elev };
+            (picked > 0).then_some(picked as i32)
+        });
         storage.world_item.lift = Some(LiftComponent {
             location: saved_floor.unwrap_or_else(|| lc.InitialFloor.unwrap_or(1)),
         });

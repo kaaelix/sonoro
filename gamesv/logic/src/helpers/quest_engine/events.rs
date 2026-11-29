@@ -309,10 +309,16 @@ fn execute_normal_interact_actions<S: PushSink + ?Sized>(
                 }
             } else if let Some(eid) = p.EntityId.and_then(|v| i32::try_from(v).ok()).filter(|&v| v > 0) {
                 if action_type == "Loop" {
+                    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+                    let eid64 = i64::from(eid);
                     let cur = ctx
                         .quest_comp
                         .info
-                        .get_entity_state(i64::from(eid))
+                        .get_entity_state_in_map(
+                            map_id,
+                            eid64,
+                            quest_actions::is_multi_map_entity(ctx.assets, eid64),
+                        )
                         .unwrap_or("");
                     let next_state = if cur.contains("激活") {
                         "关卡.Common.状态.常态"
@@ -670,6 +676,10 @@ pub fn on_player_move<S: PushSink + ?Sized>(
     if check_avinoleum_void_respawn(ctx, pos)? {
         return Ok(());
     }
+    if let Some(cur_map_id) = ctx.scene.as_deref().map(|s| s.instance_id) {
+        quest_actions::sync_trial_ranges_at_pos(ctx, cur_map_id, pos)?;
+    }
+
     let mut progressed = false;
 
     let active_snapshot = snapshot_active_quest_ids(ctx);
@@ -837,6 +847,7 @@ pub fn on_non_player_entity_moves<S: PushSink + ?Sized>(
                 .or(Some(s.last_spatial_check_loc))
         })
         .unwrap_or([0.0, 0.0, 0.0]);
+
     let mut progressed = false;
     let mut recheck_conditions = false;
 
@@ -935,6 +946,7 @@ fn complete_nearby_do_interact_for_teleport_dungeon<S: PushSink + ?Sized>(
         return Ok(false);
     }
     let active_snapshot = snapshot_active_quest_ids(ctx);
+
     let mut progressed = false;
     for qid in active_snapshot {
         let Some(aq) = ctx.quest_comp.info.find_active_quest(qid).cloned() else {
@@ -1455,8 +1467,11 @@ fn resolve_entity_state_for_group_cond<S: PushSink + ?Sized>(
     map_id: i32,
     eid: i64,
 ) -> String {
-    if let Some(saved) = ctx.quest_comp.info.get_entity_state(eid)
-        && !saved.is_empty()
+    if let Some(saved) = ctx.quest_comp.info.get_entity_state_in_map(
+        map_id,
+        eid,
+        quest_actions::is_multi_map_entity(ctx.assets, eid),
+    ) && !saved.is_empty()
     {
         return saved.to_string();
     }
@@ -1613,11 +1628,18 @@ pub fn evaluate_entity_group_triggers_for_member<S: PushSink + ?Sized>(
         if let Some(fs_obj) = spec.component.FinishState.as_ref().and_then(Value::as_object)
             && let Some(gc) = fs_obj.get("GroupCondition").and_then(Value::as_object)
             && eval_entity_group_condition(ctx, map_id, gc)
-            && ctx.quest_comp.info.get_entity_state(gid) != Some("关卡.Common.状态.完成")
+            && ctx.quest_comp.info.get_entity_state_in_map(
+                map_id,
+                gid,
+                quest_actions::is_multi_map_entity(ctx.assets, gid),
+            ) != Some("关卡.Common.状态.完成")
         {
-            ctx.quest_comp
-                .info
-                .set_entity_state(gid, "关卡.Common.状态.完成");
+            ctx.quest_comp.info.set_entity_state_in_map(
+                map_id,
+                gid,
+                "关卡.Common.状态.完成",
+                quest_actions::is_multi_map_entity(ctx.assets, gid),
+            );
             ctx.quest_comp.save(ctx.fs)?;
             if let Ok(gid32) = i32::try_from(gid) {
                 on_entity_state_changed(ctx, gid32, "关卡.Common.状态.完成")?;
@@ -1647,10 +1669,15 @@ pub fn evaluate_entity_group_triggers_for_member<S: PushSink + ?Sized>(
                         let Some(want) = json_str(sobj.get("State")) else {
                             continue;
                         };
+                        let eid64 = i64::from(eid);
                         let cur = ctx
                             .quest_comp
                             .info
-                            .get_entity_state(i64::from(eid))
+                            .get_entity_state_in_map(
+                                map_id,
+                                eid64,
+                                quest_actions::is_multi_map_entity(ctx.assets, eid64),
+                            )
                             .unwrap_or("关卡.Common.状态.常态");
                         if cur == want {
                             if seen_mismatch {
@@ -1675,9 +1702,12 @@ pub fn evaluate_entity_group_triggers_for_member<S: PushSink + ?Sized>(
                     && let Some(ids) = spec.component.EntityIds.as_ref()
                 {
                     for &eid in ids {
-                        ctx.quest_comp
-                            .info
-                            .set_entity_state(eid, "关卡.Common.状态.常态");
+                        ctx.quest_comp.info.set_entity_state_in_map(
+                            map_id,
+                            eid,
+                            "关卡.Common.状态.常态",
+                            quest_actions::is_multi_map_entity(ctx.assets, eid),
+                        );
                     }
                     ctx.quest_comp.save(ctx.fs)?;
                     changed = true;

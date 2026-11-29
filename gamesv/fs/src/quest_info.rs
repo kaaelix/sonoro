@@ -65,7 +65,15 @@ pub struct ChildQuestRecord {
 #[serde(default)]
 pub struct EntityStateRecord {
     pub entity_id: i64,
+    pub map_id: i32,
     pub state_name: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScopedEntityRecord {
+    pub map_id: i32,
+    pub entity_id: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -130,10 +138,26 @@ pub struct WorldState {
     pub hidden_entities: Vec<i32>,
     pub shown_entities: Vec<i32>,
     pub locked_entities: Vec<i32>,
+    pub scoped_hidden_entities: Vec<ScopedEntityRecord>,
+    pub scoped_shown_entities: Vec<ScopedEntityRecord>,
+    pub scoped_locked_entities: Vec<ScopedEntityRecord>,
     pub unlocked_map_marks: Vec<i32>,
     pub hidden_map_marks: Vec<i32>,
     pub entity_states: Vec<EntityStateRecord>,
     pub active_guests: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TrialRangeRule {
+    pub role_ids: Vec<i32>,
+    pub dungeon_ids: Vec<i32>,
+    pub center_bits: [u32; 3],
+    pub enter_range_bits: u32,
+    pub leave_range_bits: u32,
+    pub create_temp_team: bool,
+    pub auto_change: bool,
+    pub currently_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,6 +173,7 @@ pub struct EnvState {
     pub time_lock_hour: i32,
     pub time_lock_minute: i32,
     pub trial_roles: Vec<i32>,
+    pub trial_ranges: Vec<TrialRangeRule>,
     pub pre_trial_roles: Vec<i32>,
     pub pre_trial_cur_role: i32,
 }
@@ -166,6 +191,7 @@ impl Default for EnvState {
             time_lock_hour: 8,
             time_lock_minute: 0,
             trial_roles: Vec::new(),
+            trial_ranges: Vec::new(),
             pre_trial_roles: Vec::new(),
             pre_trial_cur_role: 0,
         }
@@ -410,17 +436,29 @@ impl QuestInfo {
     }
 
     pub fn set_entity_state(&mut self, entity_id: i64, state_name: &str) {
+        self.set_entity_state_in_map(0, entity_id, state_name, false);
+    }
+
+    pub fn set_entity_state_in_map(
+        &mut self,
+        map_id: i32,
+        entity_id: i64,
+        state_name: &str,
+        multi_map: bool,
+    ) {
+        let effective_map = if multi_map && map_id > 0 { map_id } else { 0 };
         if let Some(rec) = self
             .world
             .entity_states
             .iter_mut()
-            .find(|r| r.entity_id == entity_id)
+            .find(|r| r.entity_id == entity_id && r.map_id == effective_map)
         {
             rec.state_name = state_name.to_string();
             return;
         }
         self.world.entity_states.push(EntityStateRecord {
             entity_id,
+            map_id: effective_map,
             state_name: state_name.to_string(),
         });
     }
@@ -429,8 +467,199 @@ impl QuestInfo {
         self.world
             .entity_states
             .iter()
-            .find(|r| r.entity_id == entity_id)
+            .find(|r| r.entity_id == entity_id && r.map_id == 0)
+            .or_else(|| self.world.entity_states.iter().find(|r| r.entity_id == entity_id))
             .map(|r| r.state_name.as_str())
+    }
+
+    pub fn get_entity_state_in_map(
+        &self,
+        map_id: i32,
+        entity_id: i64,
+        _multi_map: bool,
+    ) -> Option<&str> {
+        if map_id > 0
+            && let Some(rec) = self
+                .world
+                .entity_states
+                .iter()
+                .find(|r| r.entity_id == entity_id && r.map_id == map_id)
+        {
+            return Some(rec.state_name.as_str());
+        }
+        self.world
+            .entity_states
+            .iter()
+            .find(|r| r.entity_id == entity_id && r.map_id == 0)
+            .map(|r| r.state_name.as_str())
+    }
+
+    pub fn set_entity_shown_in_map(&mut self, map_id: i32, entity_id: i32, multi_map: bool) {
+        if entity_id <= 0 {
+            return;
+        }
+        if multi_map && map_id > 0 {
+            let rec = ScopedEntityRecord { map_id, entity_id };
+            if !self.world.scoped_shown_entities.contains(&rec) {
+                self.world.scoped_shown_entities.push(rec);
+            }
+            self.world.scoped_hidden_entities.retain(|r| *r != rec);
+        } else {
+            append_unique_int(&mut self.world.shown_entities, entity_id);
+            remove_int_value(&mut self.world.hidden_entities, entity_id);
+        }
+    }
+
+    pub fn set_entity_hidden_in_map(&mut self, map_id: i32, entity_id: i32, multi_map: bool) {
+        if entity_id <= 0 {
+            return;
+        }
+        if multi_map && map_id > 0 {
+            let rec = ScopedEntityRecord { map_id, entity_id };
+            if !self.world.scoped_hidden_entities.contains(&rec) {
+                self.world.scoped_hidden_entities.push(rec);
+            }
+            self.world.scoped_shown_entities.retain(|r| *r != rec);
+        } else {
+            append_unique_int(&mut self.world.hidden_entities, entity_id);
+            remove_int_value(&mut self.world.shown_entities, entity_id);
+        }
+    }
+
+    pub fn clear_entity_visibility_in_map(
+        &mut self,
+        map_id: i32,
+        entity_id: i32,
+        multi_map: bool,
+    ) {
+        if entity_id <= 0 {
+            return;
+        }
+        if multi_map && map_id > 0 {
+            let rec = ScopedEntityRecord { map_id, entity_id };
+            self.world.scoped_shown_entities.retain(|r| *r != rec);
+            self.world.scoped_hidden_entities.retain(|r| *r != rec);
+        } else {
+            remove_int_value(&mut self.world.shown_entities, entity_id);
+            remove_int_value(&mut self.world.hidden_entities, entity_id);
+        }
+    }
+
+    pub fn is_entity_shown_in_map(&self, map_id: i32, entity_id: i32, multi_map: bool) -> bool {
+        if entity_id <= 0 {
+            return false;
+        }
+        if map_id > 0
+            && self
+                .world
+                .scoped_shown_entities
+                .contains(&ScopedEntityRecord { map_id, entity_id })
+        {
+            return true;
+        }
+        if !multi_map || map_id <= 0 {
+            return self.world.shown_entities.contains(&entity_id);
+        }
+        false
+    }
+
+    pub fn is_entity_hidden_in_map(&self, map_id: i32, entity_id: i32, multi_map: bool) -> bool {
+        if entity_id <= 0 {
+            return false;
+        }
+        if map_id > 0
+            && self
+                .world
+                .scoped_hidden_entities
+                .contains(&ScopedEntityRecord { map_id, entity_id })
+        {
+            return true;
+        }
+        if !multi_map || map_id <= 0 {
+            return self.world.hidden_entities.contains(&entity_id);
+        }
+        false
+    }
+
+    pub fn set_entity_locked_in_map(
+        &mut self,
+        map_id: i32,
+        entity_id: i32,
+        locked: bool,
+        multi_map: bool,
+    ) {
+        if entity_id <= 0 {
+            return;
+        }
+        if multi_map && map_id > 0 {
+            let rec = ScopedEntityRecord { map_id, entity_id };
+            if locked {
+                if !self.world.scoped_locked_entities.contains(&rec) {
+                    self.world.scoped_locked_entities.push(rec);
+                }
+            } else {
+                self.world.scoped_locked_entities.retain(|r| *r != rec);
+            }
+        } else if locked {
+            append_unique_int(&mut self.world.locked_entities, entity_id);
+        } else {
+            remove_int_value(&mut self.world.locked_entities, entity_id);
+        }
+    }
+
+    pub fn is_entity_locked_in_map(&self, map_id: i32, entity_id: i32, multi_map: bool) -> bool {
+        if entity_id <= 0 {
+            return false;
+        }
+        if map_id > 0
+            && self
+                .world
+                .scoped_locked_entities
+                .contains(&ScopedEntityRecord { map_id, entity_id })
+        {
+            return true;
+        }
+        if !multi_map || map_id <= 0 {
+            return self.world.locked_entities.contains(&entity_id);
+        }
+        false
+    }
+
+    pub fn collect_hidden_entities_for_map(
+        &self,
+        map_id: i32,
+        is_multi_map: impl Fn(i32) -> bool,
+    ) -> Vec<i32> {
+        let mut out = Vec::new();
+        for &eid in &self.world.hidden_entities {
+            if (map_id <= 0 || !is_multi_map(eid)) && !out.contains(&eid) {
+                out.push(eid);
+            }
+        }
+        if map_id > 0 {
+            for rec in &self.world.scoped_hidden_entities {
+                if rec.map_id == map_id && !out.contains(&rec.entity_id) {
+                    out.push(rec.entity_id);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn collect_entity_states_for_map(
+        &self,
+        map_id: i32,
+        is_multi_map: impl Fn(i64) -> bool,
+    ) -> Vec<(i64, &str)> {
+        let mut out = Vec::new();
+        for rec in &self.world.entity_states {
+            if rec.map_id == map_id && map_id > 0 {
+                out.push((rec.entity_id, rec.state_name.as_str()));
+            } else if rec.map_id == 0 && (map_id <= 0 || !is_multi_map(rec.entity_id)) {
+                out.push((rec.entity_id, rec.state_name.as_str()));
+            }
+        }
+        out
     }
 
     pub fn set_area_state(&mut self, area_id: i32, state: bool) {

@@ -335,22 +335,34 @@ pub fn handle_entity_patrol_start_request(
     req: EntityPatrolStartRequest,
 ) -> Result<EntityPatrolStartResponse, String> {
     let dir_val = i64::from(req.Dir);
-    state
-        .player_components
-        .progress
-        .info
-        .set_key_int(&format!("patrol:dir:{}", req.EntityId), dir_val);
+    let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
     if let Some(scene) = state.scene.as_mut() {
         if let Some(cfg_id) = scene.find_config_id_by_net_id(req.EntityId) {
+            sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                &mut state.player_components.progress.info,
+                Some(&state.assets),
+                map_id,
+                "patrol:dir",
+                i64::from(cfg_id),
+                "",
+                dir_val,
+            );
+        } else {
             state
                 .player_components
                 .progress
                 .info
-                .set_key_int(&format!("patrol:dir:{cfg_id}"), dir_val);
+                .set_key_int(&format!("patrol:dir:{}", req.EntityId), dir_val);
         }
         if let Some(storage) = scene.entity_mut(req.EntityId) {
             storage.world_item.patrol_dir = Some(req.Dir);
         }
+    } else {
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int(&format!("patrol:dir:{}", req.EntityId), dir_val);
     }
     state
         .player_components

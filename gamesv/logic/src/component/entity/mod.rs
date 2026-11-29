@@ -550,6 +550,7 @@ pub fn resolve_timeline_track_pb_state(
 #[derive(Debug, Clone)]
 pub struct EntityComponentStorage {
     pub net_id: i64,
+    pub source_map_id: i32,
     pub config: ConfigComponent,
     pub position: Option<PositionComponent>,
     pub world_item: WorldItemState,
@@ -590,6 +591,7 @@ impl EntityComponentStorage {
     pub fn new(net_id: i64, config: ConfigComponent) -> Self {
         Self {
             net_id,
+            source_map_id: 0,
             config,
             position: None,
             world_item: WorldItemState::default(),
@@ -647,7 +649,12 @@ impl EntityComponentStorage {
         let resolved_sub_type = if self.world_item.sub_entity_type != 0 {
             self.world_item.sub_entity_type
         } else if self.config.entity_type == EntityType::Npc {
-            if let Some(le) = assets.find_level_entity_any_map(i64::from(self.config.config_id)) {
+            let le_opt = if self.source_map_id > 0 {
+                assets.find_level_entity(self.source_map_id, i64::from(self.config.config_id))
+            } else {
+                assets.find_level_entity_any_map(i64::from(self.config.config_id))
+            };
+            if let Some(le) = le_opt {
                 resolve_npc_sub_entity_type(
                     assets,
                     le.ComponentsData.BaseInfoComponent.as_ref(),

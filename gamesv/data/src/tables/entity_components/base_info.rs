@@ -160,6 +160,6 @@ pub struct BaseInfoComponent {
     pub LowerNpcDensity: Option<i32>,
     #[serde(default)]
     pub MapIcon: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::super::de_opt_bool_or_int")]
     pub IsClientEntityFlag: Option<bool>,
 }

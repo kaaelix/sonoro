@@ -7604,7 +7604,7 @@ fn audit_146_elevator_airwall_jinzhou_npcs_tower_and_tod_lock() {
         AccessPasserbyNpcSpawnerRequest {
             EntityId: 11_000_704,
             SplineConfigId: 140_800_452,
-            IsSplneNotValid: false,
+            IsSplneNotValid: true,
         },
     )
     .expect("spawn passerby on spline 140800452");
@@ -15009,6 +15009,444 @@ fn audit_245_client2_fixes_and_revive_quest_fail() {
         assert!(!sonoro_gamesv_logic::helpers::role::is_cur_formation_wiped(
             h_rev.state.scene.as_ref().unwrap()
         ));
+    }
+}
+
+#[test]
+fn audit_systemic_client_log_and_multimap_fixes() {
+    use sonoro_gamesv_logic::helpers::{condition, entity_motion, quest_actions, quest_engine};
+    use sonoro_gamesv_logic::helpers::quest_types::ActionCallbacks;
+    use sonoro_proto::pb::{
+        ApplySceneClientEntityIncIdRequest, ClientEntityInfoPbDOLLARFyOneof, ItemRewardNotify,
+        MovePackageNotify, NormalItemAddNotify,
+    };
+
+    // 1. BaseInfoComponent IsClientEntityFlag handles bool, integer (0/1), and null cleanly.
+    {
+        let bi_int: BaseInfoComponent =
+            serde_json::from_str(r#"{"IsClientEntityFlag": 1}"#).expect("int 1");
+        assert_eq!(bi_int.IsClientEntityFlag, Some(true));
+        let bi_zero: BaseInfoComponent =
+            serde_json::from_str(r#"{"IsClientEntityFlag": 0}"#).expect("int 0");
+        assert_eq!(bi_zero.IsClientEntityFlag, Some(false));
+        let bi_bool: BaseInfoComponent =
+            serde_json::from_str(r#"{"IsClientEntityFlag": true}"#).expect("bool true");
+        assert_eq!(bi_bool.IsClientEntityFlag, Some(true));
+        let bi_null: BaseInfoComponent =
+            serde_json::from_str(r#"{"IsClientEntityFlag": null}"#).expect("null");
+        assert_eq!(bi_null.IsClientEntityFlag, None);
+    }
+
+    // 2. ApplySceneClientEntityIncIdRequest must spawn with the exact IncId returned (no double alloc),
+    //    and MovePackageNotify skips EntityType::Npc and always uses positive TimeStamp.
+    {
+        let mut h = TestHarness::new("audit_sys_incid_movepkg", Some(903));
+        let resp = crate::network::handlers::scene::handle_apply_scene_client_entity_inc_id_request(
+            &mut h.state,
+            ApplySceneClientEntityIncIdRequest {
+                EntityConfigId: vec![999_001_001, 999_001_002],
+            },
+        )
+        .expect("apply inc id");
+        assert_eq!(resp.ClientEntityInfo.len(), 2);
+        for info in &resp.ClientEntityInfo {
+            let Some(ClientEntityInfoPbDOLLARFyOneof::IncId(inc_id)) = info.DOLLARFy else {
+                panic!("missing IncId in response");
+            };
+            let sc = h.state.scene.as_ref().unwrap();
+            let stored = sc
+                .find_entity_net_id_by_config_id(info.EntityConfigId)
+                .expect("client entity spawned in scene");
+            assert_eq!(stored, inc_id, "server net_id must match returned IncId without off-by-one");
+        }
+
+        let sc = h.state.scene.as_mut().unwrap();
+        let npc_nid = sc.spawn(EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 0,
+                state: EntityState::Default,
+                entity_type: EntityType::Npc,
+                config_type: ConfigType::Level,
+                config_id: 999_001_100,
+            },
+        )).net_id;
+        assert!(!entity_motion::entity_supports_move_package(Some(sc), npc_nid));
+
+        let item_nid = sc.spawn(EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 2,
+                state: EntityState::Default,
+                entity_type: EntityType::SceneItem,
+                config_type: ConfigType::Level,
+                config_id: 999_001_101,
+            },
+        )).net_id;
+        assert!(entity_motion::entity_supports_move_package(Some(sc), item_nid));
+        let notify = entity_motion::build_move_package_notify(
+            item_nid,
+            [100.0, 200.0, 300.0],
+            None,
+            0,
+            true,
+        );
+        assert!(notify.MovingEntities[0].MoveInfos[0].TimeStamp > 0.0);
+    }
+
+    // 3. Multi-map entity state isolation (109000000 in map 903 vs map 904) + HideGroup NotAllowHidedByTargetRange
+    //    & ExcludeEntities + Reversible proximity TriggerComponent door non-persistence.
+    {
+        let mut h = TestHarness::new("audit_sys_multimap_hide", Some(904));
+        let mut events = EventQueue::new();
+        assert!(quest_actions::is_multi_map_entity(&h.state.assets, 109_000_000));
+        h.state.player_components.quest.info.set_entity_state_in_map(
+            903,
+            109_000_000,
+            "关卡.Common.状态.激活",
+            true,
+        );
+        assert_eq!(
+            h.state.player_components.quest.info.get_entity_state_in_map(
+                904,
+                109_000_000,
+                true,
+            ),
+            None,
+            "Map 903 state for colliding EntityId 109000000 must NOT leak into Map 904"
+        );
+        let mut eval_904 = condition::EvalContext::new(
+            &h.state.player_components.basic,
+            &h.state.player_components.echo,
+            &h.state.player_components.inventory,
+            &h.state.player_components.map,
+            &h.state.player_components.quest,
+        );
+        eval_904.assets = Some(&h.state.assets);
+        eval_904.progress_comp = Some(&h.state.player_components.progress);
+        eval_904.role_comp = Some(&h.state.player_components.role);
+        eval_904.weapon_comp = Some(&h.state.player_components.weapon);
+        eval_904.scene = h.state.scene.as_ref();
+        assert!(
+            !condition::eval_single_inline_condition(
+                &eval_904,
+                &serde_json::json!({
+                    "Type": "CompareEntityState",
+                    "EntityId": 109_000_000,
+                    "State": "关卡.Common.状态.激活"
+                }),
+            ),
+            "CompareEntityState on Map 904 must NOT match Map 903 state"
+        );
+
+        // HideGroup WorldEntityAndLevelPlay on 904 must protect Gameplay098 (145000007, NotAllowHidedByTargetRange)
+        // and ExcludeEntities.
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_actions::ensure_quest_entity_awakened(&mut qctx, 145_000_007);
+            let mut excl_st = EntityComponentStorage::new(
+                0,
+                ConfigComponent {
+                    camp: 2,
+                    state: EntityState::Default,
+                    entity_type: EntityType::SceneItem,
+                    config_type: ConfigType::Level,
+                    config_id: 161_750_603,
+                },
+            );
+            excl_st.position = Some(PositionComponent {
+                location: [-800.0, -890_200.0, -91_000.0],
+                rotation: [0.0, 0.0, 0.0],
+            });
+            excl_st.visible = true;
+            excl_st.actor_visible = true;
+            qctx.scene.as_deref_mut().unwrap().spawn(excl_st);
+            let hide_action = vec![serde_json::json!({
+                "Name": "HideGroup",
+                "Params": {
+                    "GroupKey": "test_protect_group",
+                    "HideConfig": {
+                        "Type": "WorldEntityAndLevelPlay",
+                        "HideRangeEntities": [145_750_000],
+                        "ExcludeEntities": [161_750_603]
+                    }
+                }
+            })];
+            let mut cbs = ActionCallbacks::default();
+            quest_actions::execute_action_list(&mut qctx, &mut cbs, 145_000_005, 1, &hide_action)
+                .expect("HideGroup");
+        }
+        assert!(
+            !h.state.player_components.quest.info.is_entity_hidden_in_map(
+                904,
+                145_000_007,
+                quest_actions::is_multi_map_entity(&h.state.assets, 145_000_007),
+            ),
+            "Gameplay098 (145000007) has NotAllowHidedByTargetRange and must not be hidden"
+        );
+        assert!(
+            !h.state.player_components.quest.info.is_entity_hidden_in_map(
+                904,
+                161_750_603,
+                quest_actions::is_multi_map_entity(&h.state.assets, 161_750_603),
+            ),
+            "ExcludeEntities must not be hidden"
+        );
+
+        // Reversible proximity trigger entity (106003277 on Map 8) must NOT persist open state.
+        let mut h8 = TestHarness::new("audit_sys_jin_door", Some(8));
+        let reid = 106_003_277i64;
+        assert!(
+            quest_actions::is_reversible_proximity_trigger_entity(&h8.state.assets, 8, reid),
+            "106003277 must be detected as reversible proximity trigger"
+        );
+        let nid = h8
+            .state
+            .scene
+            .as_mut()
+            .unwrap()
+            .spawn(EntityComponentStorage::new(
+                0,
+                ConfigComponent {
+                    camp: 2,
+                    state: EntityState::Default,
+                    entity_type: EntityType::SceneItem,
+                    config_type: ConfigType::Level,
+                    config_id: reid as i32,
+                },
+            ))
+            .net_id;
+        crate::network::handlers::world_puzzle::handle_change_entity_state_request(
+            &mut h8.state,
+            sonoro_proto::pb::ChangeEntityStateRequest {
+                EntityId: nid as i32,
+                StateTagId: 1_966_601_068, // 关卡.Common.状态.激活
+            },
+        )
+        .expect("change state reversible trigger");
+        assert!(
+            h8.state
+                .player_components
+                .quest
+                .info
+                .get_entity_state_in_map(
+                    8,
+                    reid,
+                    quest_actions::is_multi_map_entity(&h8.state.assets, reid),
+                )
+                .is_none(),
+            "Reversible proximity trigger {reid} must not persist active state across reloads"
+        );
+    }
+
+    // 4. GetItem UiType popup & AddTrialCharacter ActiveRange gating.
+    {
+        let mut h = TestHarness::new("audit_sys_item_trial_range", Some(903));
+        let mut events = EventQueue::new();
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.instance.players.push(ScenePlayer {
+                id: 1,
+                group_type: 0,
+                location: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0],
+            });
+            sc.scene_loading_finished = true;
+            sc.join_scene_pushed = true;
+        }
+        h.drain_count();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let acts = vec![
+                serde_json::json!({
+                    "Name": "GetItem",
+                    "Params": { "Items": [{"ItemId": 70140016, "Count": 1}], "UiType": 1 }
+                }),
+                serde_json::json!({
+                    "Name": "AddTrialCharacter",
+                    "Params": {
+                        "CharacterId": 100007,
+                        "CharacterGroup": [100007],
+                        "ActiveRange": {
+                            "CheckPoint": {"X": 50_000.0, "Y": 50_000.0, "Z": 0.0},
+                            "CheckEnterRange": 1000.0,
+                            "CheckLeaveRange": 2000.0
+                        }
+                    }
+                }),
+            ];
+            quest_actions::execute_action_list(&mut qctx, &mut cbs, 145_000_005, 294, &acts)
+                .expect("GetItem + AddTrialCharacter ActiveRange");
+        }
+        let item_rewards: Vec<ItemRewardNotify> = h.drain_decoded(ItemRewardNotify::MSG_ID);
+        assert!(
+            !item_rewards.is_empty(),
+            "GetItem with UiType=1 must push ItemRewardNotify popup"
+        );
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let acts2 = vec![serde_json::json!({
+                "Name": "GetItem",
+                "Params": { "Items": [{"ItemId": 70010029, "Count": 1}], "UiType": 1 }
+            })];
+            quest_actions::execute_action_list(&mut qctx, &mut cbs, 145_000_005, 294, &acts2)
+                .expect("second GetItem UiType=1");
+        }
+        let add_notifies: Vec<NormalItemAddNotify> = h.drain_decoded(NormalItemAddNotify::MSG_ID);
+        assert!(
+            add_notifies.iter().any(|n| !n.NoTips),
+            "GetItem with UiType=1 must set NoTips=false"
+        );
+        assert!(
+            h.state.player_components.quest.info.env.trial_roles.is_empty(),
+            "AddTrialCharacter outside ActiveRange must NOT grant trial character prematurely"
+        );
+
+        // Moving inside CheckEnterRange activates the trial role; moving outside CheckLeaveRange removes it.
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_actions::sync_trial_ranges_at_pos(&mut qctx, 903, [50_100.0, 50_100.0, 0.0])
+                .expect("enter trial range");
+        }
+        assert!(
+            !h.state.player_components.quest.info.env.trial_roles.is_empty(),
+            "Entering ActiveRange CheckEnterRange must activate trial character"
+        );
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_actions::sync_trial_ranges_at_pos(&mut qctx, 903, [60_000.0, 60_000.0, 0.0])
+                .expect("leave trial range");
+        }
+        assert!(
+            h.state.player_components.quest.info.env.trial_roles.is_empty(),
+            "Leaving ActiveRange CheckLeaveRange must restore normal team"
+        );
+        let _: Vec<MovePackageNotify> = h.drain_decoded(MovePackageNotify::MSG_ID);
+    }
+
+    // 5. ConditionSelector latches active slot without mid-run destruction & EnterActions SetPlayerPos
+    //    must not auto-complete ReachArea on the exact same enter tick.
+    {
+        let mut h = TestHarness::new("audit_sys_condsel_enter", Some(8));
+        let mut events = EventQueue::new();
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.instance.players.push(ScenePlayer {
+                id: 1,
+                group_type: 0,
+                location: [1000.0, 2000.0, 300.0],
+                rotation: [0.0, 0.0, 0.0],
+            });
+            sc.scene_loading_finished = true;
+            sc.join_scene_pushed = true;
+        }
+        // Test 145000005 Node 14 (has EnterActions SetPlayerPos(145000240) + Condition ReachArea(145000240))
+        // must remain Running right after enter instead of 0ms auto-completing!
+        let nodes = h.state.assets.quest_nodes.get_owner_nodes(145_000_005).unwrap();
+        let node14 = nodes.iter().find(|n| n.id == 14).expect("Node 14 present").clone();
+        h.state.player_components.quest.info.active_quests.push(
+            sonoro_gamesv_fs::quest_info::ActiveQuest {
+                quest_id: 145_000_005,
+                ..Default::default()
+            },
+        );
+        let mut steps = 0usize;
+        let step_res = {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::step_node(&mut qctx, 145_000_005, &nodes, &node14, false, &mut steps)
+                .expect("step node 14")
+        };
+        assert_eq!(
+            step_res,
+            quest_engine::tree::StepResult::Running,
+            "ChildQuest with spatial EnterActions must stay Running on entry tick"
+        );
+
+        // Test ConditionSelector keeps an already-active slot latched even if its entry Condition flips mid-run.
+        use sonoro_gamesv_data::lazy_node_store::NodeEntry;
+        let sel_nodes = vec![
+            NodeEntry {
+                id: 1,
+                parent_id: 0,
+                node_type: "ConditionSelector".to_string(),
+                count: 0,
+                reward_id: 0,
+                data: serde_json::json!({
+                    "Type": "ConditionSelector",
+                    "Id": 1,
+                    "Slots": [{
+                        "Condition": {
+                            "Type": 0,
+                            "Conditions": [{
+                                "Type": "CompareVar",
+                                "Var1": { "Source": "Global", "Name": "gate_var", "Type": "Int" },
+                                "Compare": "Eq",
+                                "Var2": { "Source": "Constant", "Value": 1, "Type": "Int" }
+                            }]
+                        },
+                        "Node": { "Id": 2, "Type": "ChildQuest" }
+                    }]
+                }),
+            },
+            NodeEntry {
+                id: 2,
+                parent_id: 1,
+                node_type: "ChildQuest".to_string(),
+                count: 0,
+                reward_id: 0,
+                data: serde_json::json!({
+                    "Type": "ChildQuest",
+                    "Id": 2,
+                    "Condition": { "Type": "DoInteract", "AddOptions": [] }
+                }),
+            },
+        ];
+        h.state.player_components.quest.info.set_var_int("gate_var", 1);
+        h.state.player_components.quest.info.active_quests.push(
+            sonoro_gamesv_fs::quest_info::ActiveQuest {
+                quest_id: 9_990_001,
+                ..Default::default()
+            },
+        );
+        let mut s1 = 0usize;
+        let r1 = {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::step_node(&mut qctx, 9_990_001, &sel_nodes, &sel_nodes[0], false, &mut s1)
+                .expect("enter selector slot 0")
+        };
+        assert_eq!(r1, quest_engine::tree::StepResult::Running);
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .find_active_quest(9_990_001)
+                .unwrap()
+                .active_nodes
+                .contains(&2)
+        );
+        // Flip gate_var away from 1 while ChildQuest 2 is running -> must stay active!
+        h.state.player_components.quest.info.set_var_int("gate_var", 0);
+        let mut s2 = 0usize;
+        let r2 = {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::step_node(&mut qctx, 9_990_001, &sel_nodes, &sel_nodes[0], false, &mut s2)
+                .expect("re-step selector after gate flips")
+        };
+        assert_eq!(r2, quest_engine::tree::StepResult::Running);
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .find_active_quest(9_990_001)
+                .unwrap()
+                .active_nodes
+                .contains(&2),
+            "ConditionSelector must latch active child without destroying it mid-run when gate flips"
+        );
     }
 }
 

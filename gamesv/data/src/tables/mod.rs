@@ -327,6 +327,20 @@ where
     Ok(Some(Option::<bool>::deserialize(deserializer)?.unwrap_or(false)))
 }
 
+/// Deserializes `bool`, integer (`!= 0`), or `null` cleanly for mixed-schema config flags.
+pub fn de_opt_bool_or_int<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Bool(b)) => Some(b),
+        Some(serde_json::Value::Number(n)) => Some(n.as_i64().unwrap_or(0) != 0),
+        _ => None,
+    })
+}
+
 /// Used when JSON explicit `null` means `Some(0)` (override template) while omission keeps `None`.
 pub fn de_present_i32<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
 where

@@ -3,18 +3,160 @@ use std::io;
 use serde_json::Value;
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::asset_indexes::{entity_world_pos, entity_world_rot};
+use sonoro_gamesv_fs::progress_info::ProgressInfo;
 use sonoro_proto::pb::{
     MovePackageNotify, MoveReplaySample, MoveSplineStatusNotify, MovingEntityData, Rotator,
     SceneItemSplineRuntimeDataRotOneof, Vector,
 };
 
+use crate::component::entity::small::EntityType;
 use crate::helpers::gravity;
 use crate::helpers::quest_actions;
 use crate::helpers::quest_engine;
 use crate::helpers::quest_types::{QuestContext, json_float, json_int};
 use crate::schedulers::{ActiveEntityMotion, MotionSource, SplineWaypoint};
-use crate::scene::Scene;
+use crate::scene::{Scene, now_millis};
 use crate::sink::PushSink;
+
+pub fn scoped_entity_key(map_id: i32, prefix: &str, cfg_id: i64, suffix: &str) -> String {
+    if map_id > 0 {
+        format!("{prefix}:m{map_id}:{cfg_id}{suffix}")
+    } else {
+        format!("{prefix}:{cfg_id}{suffix}")
+    }
+}
+
+pub fn get_scoped_progress_int(
+    info: &ProgressInfo,
+    assets: Option<&Assets>,
+    map_id: i32,
+    prefix: &str,
+    cfg_id: i64,
+    suffix: &str,
+) -> Option<i64> {
+    if cfg_id <= 0 {
+        return None;
+    }
+    if map_id > 0 {
+        let scoped = scoped_entity_key(map_id, prefix, cfg_id, suffix);
+        if let Some(val) = info.dynamic.ints.iter().find(|e| e.key == scoped).map(|e| e.val) {
+            return Some(val);
+        }
+    }
+    // Only fall back to legacy unscoped keys when this cfg_id is unique across maps.
+    if assets.is_none_or(|a| a.indexes.level_entity_indices_by_id(cfg_id).len() <= 1) {
+        let legacy = format!("{prefix}:{cfg_id}{suffix}");
+        return info.dynamic.ints.iter().find(|e| e.key == legacy).map(|e| e.val);
+    }
+    None
+}
+
+pub fn set_scoped_progress_int(
+    info: &mut ProgressInfo,
+    assets: Option<&Assets>,
+    map_id: i32,
+    prefix: &str,
+    cfg_id: i64,
+    suffix: &str,
+    val: i64,
+) {
+    if cfg_id <= 0 {
+        return;
+    }
+    info.set_key_int(&scoped_entity_key(map_id, prefix, cfg_id, suffix), val);
+    if map_id <= 0 || assets.is_none_or(|a| a.indexes.level_entity_indices_by_id(cfg_id).len() <= 1) {
+        info.set_key_int(&format!("{prefix}:{cfg_id}{suffix}"), val);
+    }
+}
+
+pub fn clear_scoped_world_pos(
+    info: &mut ProgressInfo,
+    assets: Option<&Assets>,
+    map_id: i32,
+    cfg_id: i64,
+) {
+    if cfg_id <= 0 {
+        return;
+    }
+    let prefixes: Vec<String> = ["x", "y", "z", "roll", "pitch", "yaw"]
+        .into_iter()
+        .flat_map(|axis| {
+            let mut keys = Vec::with_capacity(2);
+            if map_id > 0 {
+                keys.push(scoped_entity_key(map_id, "world_pos", cfg_id, &format!(":{axis}")));
+            }
+            if map_id <= 0 || assets.is_none_or(|a| a.indexes.level_entity_indices_by_id(cfg_id).len() <= 1) {
+                keys.push(format!("world_pos:{cfg_id}:{axis}"));
+            }
+            keys
+        })
+        .collect();
+    info.dynamic.ints.retain(|e| !prefixes.contains(&e.key));
+}
+
+pub fn parse_scoped_entity_key_id(
+    assets: &Assets,
+    cur_map_id: i32,
+    raw_key: &str,
+    prefix: &str,
+) -> Option<i32> {
+    let rest = raw_key.strip_prefix(prefix)?;
+    if let Some(after_m) = rest.strip_prefix('m')
+        && let Some((m_str, cid_str)) = after_m.split_once(':')
+        && let (Ok(m), Ok(cid)) = (m_str.parse::<i32>(), cid_str.parse::<i32>())
+    {
+        return (m == cur_map_id && cid > 0).then_some(cid);
+    }
+    if let Ok(cid) = rest.parse::<i32>()
+        && cid > 0
+        && assets.indexes.level_entity_indices_by_id(i64::from(cid)).len() <= 1
+    {
+        return Some(cid);
+    }
+    None
+}
+
+#[inline]
+pub fn positive_move_timestamp(now_ms: i64) -> f32 {
+    let millis = if now_ms > 0 { now_ms } else { now_millis() };
+    ((millis % 86_400_000).max(1) as f32 / 1000.0).max(1.0)
+}
+
+pub fn build_move_package_notify(
+    net_id: i64,
+    pos: [f32; 3],
+    rot: Option<[f32; 3]>,
+    now_ms: i64,
+    force_push: bool,
+) -> MovePackageNotify {
+    MovePackageNotify {
+        MovingEntities: vec![MovingEntityData {
+            EntityId: net_id,
+            Originator: net_id,
+            MoveInfos: vec![MoveReplaySample {
+                Location: Some(Vector {
+                    X: pos[0],
+                    Y: pos[1],
+                    Z: pos[2],
+                }),
+                Rotation: rot.map(|r| Rotator {
+                    Roll: r[0],
+                    Pitch: r[1],
+                    Yaw: r[2],
+                }),
+                TimeStamp: positive_move_timestamp(now_ms),
+                ..Default::default()
+            }],
+            ForcePush: force_push,
+        }],
+    }
+}
+
+pub fn entity_supports_move_package(scene: Option<&Scene>, net_id: i64) -> bool {
+    scene
+        .and_then(|sc| sc.entity(net_id))
+        .is_some_and(|e| e.config.entity_type != EntityType::Npc)
+}
 
 const MOTION_TICK_MS: i64 = 150;
 const DEFAULT_SPEED_CM_S: f32 = 250.0;
@@ -155,34 +297,18 @@ pub fn start_entity_spline_motion(
 }
 
 fn push_entity_move_notify<S: PushSink + ?Sized>(
+    scene: Option<&Scene>,
     sink: &mut S,
     net_id: i64,
     pos: [f32; 3],
     rot: [f32; 3],
+    now_ms: i64,
 ) {
-    sink.push(
-        MovePackageNotify::MSG_ID,
-        &MovePackageNotify {
-            MovingEntities: vec![MovingEntityData {
-                EntityId: net_id,
-                Originator: net_id,
-                MoveInfos: vec![MoveReplaySample {
-                    Location: Some(Vector {
-                        X: pos[0],
-                        Y: pos[1],
-                        Z: pos[2],
-                    }),
-                    Rotation: Some(Rotator {
-                        Roll: rot[0],
-                        Pitch: rot[1],
-                        Yaw: rot[2],
-                    }),
-                    ..Default::default()
-                }],
-                ForcePush: false,
-            }],
-        },
-    );
+    if !entity_supports_move_package(scene, net_id) {
+        return;
+    }
+    let pkg = build_move_package_notify(net_id, pos, Some(rot), now_ms, false);
+    sink.push(MovePackageNotify::MSG_ID, &pkg);
 }
 
 fn persist_entity_world_transform<S: PushSink + ?Sized>(
@@ -194,6 +320,11 @@ fn persist_entity_world_transform<S: PushSink + ?Sized>(
     if cfg_id <= 0 {
         return Ok(());
     }
+    let map_id = ctx
+        .scene
+        .as_deref()
+        .map_or(0, |sc| ctx.assets.resolve_map_config_id(sc.instance_id));
+    let assets = Some(ctx.assets);
     if let Some(pc) = ctx.progress_comp.as_deref_mut() {
         for (axis, val) in [
             ("x", pos[0]),
@@ -204,8 +335,15 @@ fn persist_entity_world_transform<S: PushSink + ?Sized>(
             ("yaw", rot[2]),
         ] {
             if val.is_finite() {
-                pc.info
-                    .set_key_int(&format!("world_pos:{cfg_id}:{axis}"), i64::from(val.to_bits()));
+                set_scoped_progress_int(
+                    &mut pc.info,
+                    assets,
+                    map_id,
+                    "world_pos",
+                    i64::from(cfg_id),
+                    &format!(":{axis}"),
+                    i64::from(val.to_bits()),
+                );
             }
         }
         pc.save(ctx.fs)?;
@@ -219,8 +357,22 @@ pub fn step_due_motions<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     now_ms: i64,
 ) -> io::Result<()> {
+    step_due_motions_inner(ctx, now_ms, false)
+}
+
+fn step_due_motions_inner<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    now_ms: i64,
+    include_client_driven: bool,
+) -> io::Result<()> {
     let due_ids = match ctx.scene.as_deref() {
-        Some(sc) if !sc.is_scene_loading_or_transitioning() => sc.movement.due_net_ids(now_ms),
+        Some(sc) if !sc.is_scene_loading_or_transitioning() => {
+            if include_client_driven {
+                sc.movement.due_all_net_ids(now_ms)
+            } else {
+                sc.movement.due_net_ids(now_ms)
+            }
+        }
         _ => return Ok(()),
     };
     if due_ids.is_empty() {
@@ -255,7 +407,7 @@ pub fn step_due_motions<S: PushSink + ?Sized>(
                 sc.set_entity_position(net_id, wp.pos, Some(wp.rot[2]));
             }
             if !motion.client_driven {
-                push_entity_move_notify(ctx.sink, net_id, wp.pos, wp.rot);
+                push_entity_move_notify(ctx.scene.as_deref(), ctx.sink, net_id, wp.pos, wp.rot, now_ms);
             }
             if !wp.actions.is_empty() {
                 let mut cbs = quest_engine::action_callbacks();
@@ -350,7 +502,7 @@ pub fn step_due_motions<S: PushSink + ?Sized>(
             }
         }
         if !motion.client_driven {
-            push_entity_move_notify(ctx.sink, net_id, new_pos, new_rot);
+            push_entity_move_notify(ctx.scene.as_deref(), ctx.sink, net_id, new_pos, new_rot, now_ms);
         }
         for acts in reached_actions {
             let mut cbs = quest_engine::action_callbacks();
@@ -369,9 +521,21 @@ pub fn step_due_motions<S: PushSink + ?Sized>(
                 {
                     st.world_item.move_spline = None;
                 }
+                let map_id = ctx
+                    .scene
+                    .as_deref()
+                    .map_or(0, |sc| ctx.assets.resolve_map_config_id(sc.instance_id));
+                let assets = Some(ctx.assets);
                 if let Some(pc) = ctx.progress_comp.as_deref_mut() {
-                    pc.info
-                        .set_key_int(&format!("quest_spline_active:{}", motion.config_id), 0);
+                    set_scoped_progress_int(
+                        &mut pc.info,
+                        assets,
+                        map_id,
+                        "quest_spline_active",
+                        i64::from(motion.config_id),
+                        "",
+                        0,
+                    );
                     pc.save(ctx.fs)?;
                 }
                 ctx.sink.push(
@@ -426,7 +590,7 @@ pub fn fast_forward_active_motions_for_sim<S: PushSink + ?Sized>(
             break;
         };
         now_ms = now_ms.max(due_ms);
-        step_due_motions(ctx, now_ms)?;
+        step_due_motions_inner(ctx, now_ms, true)?;
     }
     Ok(())
 }

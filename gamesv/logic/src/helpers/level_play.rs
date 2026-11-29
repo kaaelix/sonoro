@@ -2159,10 +2159,84 @@ fn step_level_play_node<S: PushSink + ?Sized>(
         "ConditionSelector" => {
             let mut active_slot_cid: Option<i32> = None;
             if let Some(Value::Array(slots)) = node.data.get("Slots") {
+                let existing_active = slots.iter().find_map(|slot| {
+                    let cid = slot
+                        .as_object()?
+                        .get("Node")?
+                        .as_object()?
+                        .get("Id")
+                        .and_then(|v| json_int(Some(v)))?;
+                    is_lp_node_or_subtree_active(ctx, lp_id, nodes, cid).then_some(cid)
+                });
+                let mut failed_active: Option<i32> = None;
+                if let Some(cid) = existing_active
+                    && let Some(cnode) = find_lp_node_by_id(nodes, cid)
+                {
+                    let res = step_level_play_node(
+                        ctx,
+                        lp_id,
+                        nodes,
+                        cnode,
+                        defer_bt_notifies,
+                        push_updates,
+                        player_pos_opt,
+                        newly_activated,
+                        newly_actions,
+                        deferred_bt_vars,
+                        dirty_pc,
+                        steps,
+                    )?;
+                    match res {
+                        LpStepResult::Completed => {
+                            deactivate_other_lp_selector_slots(
+                                ctx,
+                                lp_id,
+                                nodes,
+                                slots,
+                                Some(cid),
+                                push_updates,
+                                dirty_pc,
+                            );
+                            finish_lp_non_child_node(
+                                ctx,
+                                lp_id,
+                                node,
+                                push_updates,
+                                dirty_pc,
+                                deferred_bt_vars.as_deref_mut(),
+                            );
+                            return Ok(LpStepResult::Completed);
+                        }
+                        LpStepResult::Running | LpStepResult::TreeEnded => {
+                            deactivate_other_lp_selector_slots(
+                                ctx,
+                                lp_id,
+                                nodes,
+                                slots,
+                                Some(cid),
+                                push_updates,
+                                dirty_pc,
+                            );
+                            return Ok(res);
+                        }
+                        LpStepResult::Failed => {
+                            failed_active = Some(cid);
+                        }
+                    }
+                }
                 for slot in slots {
                     let Value::Object(sobj) = slot else {
                         continue;
                     };
+                    let Some(Value::Object(sn)) = sobj.get("Node") else {
+                        continue;
+                    };
+                    let Some(cid) = json_int(sn.get("Id")) else {
+                        continue;
+                    };
+                    if failed_active == Some(cid) {
+                        continue;
+                    }
                     let pass = if let Some(sc) = sobj.get("Condition") {
                         let qctx = ctx.as_quest_ctx();
                         quest_engine::triggers::eval_inline_condition_bt(
@@ -2177,12 +2251,6 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                     if !pass {
                         continue;
                     }
-                    let Some(Value::Object(sn)) = sobj.get("Node") else {
-                        continue;
-                    };
-                    let Some(cid) = json_int(sn.get("Id")) else {
-                        continue;
-                    };
                     let Some(cnode) = find_lp_node_by_id(nodes, cid) else {
                         continue;
                     };
@@ -2260,6 +2328,11 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                             deferred_bt_vars.as_deref_mut(),
                         );
                         return Ok(LpStepResult::Completed);
+                    }
+                    if find_lp_node_by_id(nodes, node.parent_id)
+                        .is_some_and(|p| p.node_type == "Select")
+                    {
+                        return Ok(LpStepResult::Failed);
                     }
                 }
             }
@@ -2387,8 +2460,26 @@ fn step_level_play_node<S: PushSink + ?Sized>(
         }
         "ChildQuest" => {
             let was_active = is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node.id);
+            let mut defer_same_tick_reach = false;
             if !was_active {
                 if let Some(ea) = node.data.get("EnterActions") {
+                    if let Some(arr) = ea.as_array() {
+                        defer_same_tick_reach = arr.iter().any(|act| {
+                            matches!(
+                                act.get("Name").and_then(Value::as_str),
+                                Some(
+                                    "SetPlayerPos"
+                                        | "TeleportDungeon"
+                                        | "TeleportDungeonPos"
+                                        | "PlayerMoveToPoint"
+                                        | "VehicleTeleport"
+                                        | "SwitchDataLayers"
+                                        | "SwitchSubLevels"
+                                        | "EnableLevelPlay"
+                                )
+                            )
+                        });
+                    }
                     run_level_play_actions(
                         ctx,
                         lp_id,
@@ -2418,7 +2509,14 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                 }
             }
 
-            if is_lp_child_quest_satisfied_now(ctx, lp_id, node, player_pos_opt) {
+            let is_reach_area = quest_engine::get_child_condition_pub(&node.data)
+                .and_then(|c| json_str(c.get("Type")))
+                == Some("ReachArea");
+            let scene_loading = ctx.scene.pending_transition_instance_id.is_some()
+                || (is_reach_area && ctx.scene.is_scene_loading_or_transitioning());
+            if (was_active || (!defer_same_tick_reach && !scene_loading))
+                && is_lp_child_quest_satisfied_now(ctx, lp_id, node, player_pos_opt)
+            {
                 if !was_active && !defer_bt_notifies && push_updates {
                     let mut qctx = ctx.as_quest_ctx();
                     let _ = quest_engine::push_bt_child_node_status(
@@ -3563,10 +3661,15 @@ pub fn on_get_reward_treasure_box<S: PushSink + ?Sized>(
     )?;
 
     if cfg_id > 0 {
+        let map_id = ctx.scene.instance_id;
+        let cfg64 = i64::from(cfg_id);
         ctx.quest_comp.info.mark_chest_opened(cfg_id);
-        ctx.quest_comp
-            .info
-            .set_entity_state(i64::from(cfg_id), "关卡.Common.状态.激活");
+        ctx.quest_comp.info.set_entity_state_in_map(
+            map_id,
+            cfg64,
+            "关卡.Common.状态.激活",
+            quest_actions::is_multi_map_entity(ctx.assets, cfg64),
+        );
         ctx.quest_comp.save(ctx.fs)?;
     }
 
@@ -4479,12 +4582,18 @@ fn reset_lp_entities_on_cleanup<S: PushSink + ?Sized>(
     }
 
     {
+        let map_id = ctx.scene.instance_id;
         let mut qctx = ctx.as_quest_ctx();
         for &eid in &state_entity_ids {
+            let eid64 = i64::from(eid);
             if qctx
                 .quest_comp
                 .info
-                .get_entity_state(i64::from(eid))
+                .get_entity_state_in_map(
+                    map_id,
+                    eid64,
+                    quest_actions::is_multi_map_entity(qctx.assets, eid64),
+                )
                 .is_some_and(|st| st != "关卡.Common.状态.常态" && st != "关卡.Common.状态.完成")
             {
                 let _ = quest_actions::apply_entity_state_change(

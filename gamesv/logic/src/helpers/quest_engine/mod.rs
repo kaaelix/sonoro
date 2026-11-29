@@ -731,6 +731,32 @@ pub fn should_hide_world_entity(
         .any(|grp| grp.entity_ids.contains(&config_id))
 }
 
+pub fn should_hide_world_entity_in_map(
+    assets: &sonoro_gamesv_data::Assets,
+    map_id: i32,
+    info: &QuestInfo,
+    active_targets: &HashSet<i32>,
+    config_id: i32,
+) -> bool {
+    if config_id <= 0 {
+        return false;
+    }
+    let multi_map = quest_actions::is_multi_map_entity(assets, i64::from(config_id));
+    if info.is_entity_shown_in_map(map_id, config_id, multi_map) {
+        return false;
+    }
+    if info.is_entity_hidden_in_map(map_id, config_id, multi_map) {
+        return true;
+    }
+    if active_targets.contains(&config_id) {
+        return false;
+    }
+    info.world
+        .hidden_groups
+        .iter()
+        .any(|grp| grp.entity_ids.contains(&config_id))
+}
+
 pub fn ensure_active_quest_targets_spawned<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) {
     let targets: Vec<i32> = collect_active_quest_target_ids(ctx).into_iter().collect();
     for cfg_id in targets {
@@ -767,13 +793,19 @@ pub fn spawn_node_target_entities<S: PushSink + ?Sized>(
             }
         }
     }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     for cfg_id in ids {
         if let Some(aq) = ctx.quest_comp.info.find_active_quest(quest_id)
             && aq.has_killed_entity(cfg_id)
         {
             continue;
         }
-        if ctx.quest_comp.info.world.hidden_entities.contains(&cfg_id) {
+        let multi_map = quest_actions::is_multi_map_entity(ctx.assets, i64::from(cfg_id));
+        if ctx
+            .quest_comp
+            .info
+            .is_entity_hidden_in_map(map_id, cfg_id, multi_map)
+        {
             continue;
         }
         quest_actions::ensure_quest_entity_spawned(ctx, cfg_id);

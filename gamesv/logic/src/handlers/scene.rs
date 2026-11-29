@@ -24,8 +24,8 @@ use sonoro_proto::pb::{
     ExploreToolAllNotify, ExploreToolAuthorizationNotify,
     FightFormationNotifyInfo, FightRoleInfo, FightRoleInfos, FlowStartNotify, FormationAttr,
     FormationAttrNotify, FormationRoleInfo, GravityFlipUpdateTypeNotify, InfrOneRoad, InfrRoadPb,
-    InfrRoadUpdateNotify, JoinSceneNotify, MovePackageNotify, MoveReplaySample,
-    MoveSplineStatusNotify, MovingEntityData, PlayerFightFormations, PlayerSceneAoiData, Rotator, SceneAreaState, SceneInformation,
+    InfrRoadUpdateNotify, JoinSceneNotify, MovePackageNotify,
+    MoveSplineStatusNotify, PlayerFightFormations, PlayerSceneAoiData, SceneAreaState, SceneInformation,
     SceneItemMoveTargetInfo, SceneItemMoveTargetNotify, SceneItemSplineRuntimeData,
     ScenePlayerInformation, SceneRoadSyncNotify, SwitchBattleModeNotify, TimeCheckNotify,
     TransitionOptionPb, UpdateFormationNotify, Vector, VisionExploreSkillNotify,
@@ -177,72 +177,109 @@ fn opt_key_int(info: &ProgressInfo, key: &str) -> Option<i64> {
     info.dynamic.ints.iter().find(|e| e.key == key).map(|e| e.val)
 }
 
-fn stored_world_float(info: &ProgressInfo, config_id: i32, field: &str) -> Option<f32> {
-    let key = format!("world_pos:{config_id}:{field}");
-    let raw = opt_key_int(info, &key)?;
+fn stored_world_float(
+    info: &ProgressInfo,
+    assets: &Assets,
+    map_id: i32,
+    config_id: i32,
+    field: &str,
+) -> Option<f32> {
+    let raw = crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        Some(assets),
+        map_id,
+        "world_pos",
+        i64::from(config_id),
+        &format!(":{field}"),
+    )?;
     let bits = u32::try_from(raw).ok()?;
     let value = f32::from_bits(bits);
     value.is_finite().then_some(value)
 }
 
-fn stored_world_location(info: &ProgressInfo, config_id: i32) -> Option<[f32; 3]> {
+fn stored_world_location(
+    info: &ProgressInfo,
+    assets: &Assets,
+    map_id: i32,
+    config_id: i32,
+) -> Option<[f32; 3]> {
     Some([
-        stored_world_float(info, config_id, "x")?,
-        stored_world_float(info, config_id, "y")?,
-        stored_world_float(info, config_id, "z")?,
+        stored_world_float(info, assets, map_id, config_id, "x")?,
+        stored_world_float(info, assets, map_id, config_id, "y")?,
+        stored_world_float(info, assets, map_id, config_id, "z")?,
     ])
-}
-
-fn stored_progress_float(info: &ProgressInfo, key: &str) -> Option<f32> {
-    let raw = opt_key_int(info, key)?;
-    let bits = u32::try_from(raw).ok()?;
-    let value = f32::from_bits(bits);
-    value.is_finite().then_some(value)
 }
 
 fn push_stored_world_transform<S: PushSink + ?Sized>(
     scene: &Scene,
+    assets: &Assets,
+    map_id: i32,
     sink: &mut S,
     progress_info: &ProgressInfo,
     config_id: i32,
     net_id: i64,
 ) {
-    if stored_world_float(progress_info, config_id, "roll").is_none()
-        && stored_world_float(progress_info, config_id, "pitch").is_none()
-        && stored_world_float(progress_info, config_id, "yaw").is_none()
+    if !crate::helpers::entity_motion::entity_supports_move_package(Some(scene), net_id) {
+        return;
+    }
+    if stored_world_float(progress_info, assets, map_id, config_id, "roll").is_none()
+        && stored_world_float(progress_info, assets, map_id, config_id, "pitch").is_none()
+        && stored_world_float(progress_info, assets, map_id, config_id, "yaw").is_none()
     {
         return;
     }
     let Some(position) = scene.entity(net_id).and_then(|s| s.position) else {
         return;
     };
-    sink.push(
-        MovePackageNotify::MSG_ID,
-        &MovePackageNotify {
-            MovingEntities: vec![MovingEntityData {
-                EntityId: net_id,
-                Originator: net_id,
-                MoveInfos: vec![MoveReplaySample {
-                    Location: Some(Vector {
-                        X: position.location[0],
-                        Y: position.location[1],
-                        Z: position.location[2],
-                    }),
-                    Rotation: Some(Rotator {
-                        Roll: position.rotation[0],
-                        Pitch: position.rotation[1],
-                        Yaw: position.rotation[2],
-                    }),
-                    ..Default::default()
-                }],
-                ForcePush: true,
-            }],
-        },
+    let notify = crate::helpers::entity_motion::build_move_package_notify(
+        net_id,
+        position.location,
+        Some(position.rotation),
+        now_millis(),
+        true,
     );
+    sink.push(MovePackageNotify::MSG_ID, &notify);
+}
+
+fn lift_stay_pos_matches_spawn(
+    assets: &Assets,
+    map_id: i32,
+    cfg_id: i32,
+    floor: i32,
+    spawn_pos: [f32; 3],
+) -> bool {
+    if floor <= 0 {
+        return true;
+    }
+    let Some(cfg) = assets.find_level_entity(map_id, i64::from(cfg_id)) else {
+        return true;
+    };
+    let mut comps = cfg.ComponentsData.clone();
+    if let Some(tpl) = assets.find_template_config(&cfg.BlueprintType) {
+        tpl.ComponentsData.merge_into(&mut comps);
+    }
+    let Some(lc) = comps.LiftComponent else {
+        return true;
+    };
+    let Some(arr) = lc.StayPositions.as_array() else {
+        return true;
+    };
+    let Some(entry) = arr.get((floor - 1) as usize).and_then(|v| v.as_object()) else {
+        return true;
+    };
+    let fx = entry.get("X").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let fy = entry.get("Y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let fz = entry.get("Z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let dx = spawn_pos[0] - fx;
+    let dy = spawn_pos[1] - fy;
+    let dz = spawn_pos[2] - fz;
+    dx * dx + dy * dy + dz * dz <= 25.0 * 25.0
 }
 
 fn push_stored_elevator_state<S: PushSink + ?Sized>(
     sink: &mut S,
+    assets: &Assets,
+    map_id: i32,
     progress_info: &ProgressInfo,
     storage: &mut crate::component::entity::EntityComponentStorage,
 ) {
@@ -253,13 +290,20 @@ fn push_stored_elevator_state<S: PushSink + ?Sized>(
     if config_id <= 0 {
         return;
     }
-    let key = format!("elevator:{config_id}");
-    let Some(raw) = opt_key_int(progress_info, &key) else {
+    let Some(raw) = crate::helpers::entity_motion::get_scoped_progress_int(
+        progress_info,
+        Some(assets),
+        map_id,
+        "elevator",
+        i64::from(config_id),
+        "",
+    ) else {
         return;
     };
     let Ok(floor) = i32::try_from(raw) else {
         return;
     };
+    let _ = lift_stay_pos_matches_spawn;
     // Avoid re-sending ElevatorMoveNotify when the elevator is already at `floor`
     // (`StartPosition == EndPosition` divides by zero -> NaN in `ElevatorNormalMoveStrategy`).
     if floor <= 0 || current_lift.location == floor {
@@ -301,39 +345,52 @@ fn apply_stored_world_entity_overrides(
         return Ok(None);
     }
     let info = &progress_comp.info;
+    let map_id = assets.resolve_map_config_id(scene.instance_id);
     let mut changed = false;
 
     if let (Some(x), Some(y), Some(z)) = (
-        stored_world_float(info, config_id, "x"),
-        stored_world_float(info, config_id, "y"),
-        stored_world_float(info, config_id, "z"),
+        stored_world_float(info, assets, map_id, config_id, "x"),
+        stored_world_float(info, assets, map_id, config_id, "y"),
+        stored_world_float(info, assets, map_id, config_id, "z"),
     ) && let Some(storage) = scene.entity_mut(net_id)
     {
         let mut position = storage.position.unwrap_or_default();
         position.location = [x, y, z];
-        if let Some(roll) = stored_world_float(info, config_id, "roll") {
+        if let Some(roll) = stored_world_float(info, assets, map_id, config_id, "roll") {
             position.rotation[0] = roll;
         }
-        if let Some(pitch) = stored_world_float(info, config_id, "pitch") {
+        if let Some(pitch) = stored_world_float(info, assets, map_id, config_id, "pitch") {
             position.rotation[1] = pitch;
         }
-        if let Some(yaw) = stored_world_float(info, config_id, "yaw") {
+        if let Some(yaw) = stored_world_float(info, assets, map_id, config_id, "yaw") {
             position.rotation[2] = yaw;
         }
         storage.position = Some(position);
         changed = true;
     }
 
-    if let Some(raw_camp) = opt_key_int(info, &format!("world_camp:{config_id}"))
-        && let Ok(camp32) = i32::try_from(raw_camp)
+    if let Some(raw_camp) = crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        Some(assets),
+        map_id,
+        "world_camp",
+        i64::from(config_id),
+        "",
+    ) && let Ok(camp32) = i32::try_from(raw_camp)
         && let Some(storage) = scene.entity_mut(net_id)
     {
         storage.config.camp = camp32;
         changed = true;
     }
 
-    if let Some(raw_lift) = opt_key_int(info, &format!("lift_target:{config_id}"))
-        && let Ok(lift_loc) = i32::try_from(raw_lift)
+    if let Some(raw_lift) = crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        Some(assets),
+        map_id,
+        "lift_target",
+        i64::from(config_id),
+        "",
+    ) && let Ok(lift_loc) = i32::try_from(raw_lift)
         && let Some(storage) = scene.entity_mut(net_id)
     {
         storage.world_item.lift = Some(LiftComponent { location: lift_loc });
@@ -341,7 +398,14 @@ fn apply_stored_world_entity_overrides(
     }
 
     let mut gravity_type = None;
-    if let Some(raw) = opt_key_int(info, &format!("gravity:{config_id}")) {
+    if let Some(raw) = crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        Some(assets),
+        map_id,
+        "gravity",
+        i64::from(config_id),
+        "",
+    ) {
         if (0..=3).contains(&raw) {
             gravity_type = Some(GravityFlipType::from_i32_or_default(raw as i32));
             if let Some(storage) = scene.entity_mut(net_id) {
@@ -469,7 +533,16 @@ fn apply_stored_world_entity_overrides(
     }
 
     let pdir_opt = opt_key_int(info, &format!("patrol:dir:{net_id}"))
-        .or_else(|| opt_key_int(info, &format!("patrol:dir:{config_id}")))
+        .or_else(|| {
+            crate::helpers::entity_motion::get_scoped_progress_int(
+                info,
+                Some(assets),
+                map_id,
+                "patrol:dir",
+                i64::from(config_id),
+                "",
+            )
+        })
         .map(|v| v != 0);
     if let Some(pdir) = pdir_opt
         && let Some(storage) = scene.entity_mut(net_id)
@@ -493,24 +566,80 @@ fn apply_stored_world_entity_overrides(
 
     let mut spline_entity_id = 0i32;
     let mut spline_active = false;
-    let stored_status = info.get_key_int(&format!("scene_item_spline_status:{config_id}"));
-    if info.get_key_int(&format!("scene_item_spline_active:{config_id}")) == 1
+    let stored_status = crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        Some(assets),
+        map_id,
+        "scene_item_spline_status",
+        i64::from(config_id),
+        "",
+    )
+    .unwrap_or(0);
+    if crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        Some(assets),
+        map_id,
+        "scene_item_spline_active",
+        i64::from(config_id),
+        "",
+    ) == Some(1)
         && (stored_status == i64::from(MoveStatus::Moving.to_i32())
             || stored_status == i64::from(MoveStatus::Switch.to_i32()))
     {
-        spline_entity_id =
-            i32::try_from(info.get_key_int(&format!("scene_item_spline_cfg:{config_id}")))
-                .unwrap_or(0);
+        spline_entity_id = crate::helpers::entity_motion::get_scoped_progress_int(
+            info,
+            Some(assets),
+            map_id,
+            "scene_item_spline_cfg",
+            i64::from(config_id),
+            "",
+        )
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
         spline_active = spline_entity_id > 0;
     }
-    if !spline_active && info.get_key_int(&format!("quest_spline_active:{config_id}")) == 1 {
-        spline_entity_id =
-            i32::try_from(info.get_key_int(&format!("quest_spline:{config_id}"))).unwrap_or(0);
+    if !spline_active
+        && crate::helpers::entity_motion::get_scoped_progress_int(
+            info,
+            Some(assets),
+            map_id,
+            "quest_spline_active",
+            i64::from(config_id),
+            "",
+        ) == Some(1)
+    {
+        spline_entity_id = crate::helpers::entity_motion::get_scoped_progress_int(
+            info,
+            Some(assets),
+            map_id,
+            "quest_spline",
+            i64::from(config_id),
+            "",
+        )
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
         spline_active = spline_entity_id > 0;
     }
-    if !spline_active && info.get_key_int(&format!("vehicle:spline_active:{config_id}")) == 1 {
-        spline_entity_id =
-            i32::try_from(info.get_key_int(&format!("vehicle:spline:{config_id}"))).unwrap_or(0);
+    if !spline_active
+        && crate::helpers::entity_motion::get_scoped_progress_int(
+            info,
+            Some(assets),
+            map_id,
+            "vehicle:spline_active",
+            i64::from(config_id),
+            "",
+        ) == Some(1)
+    {
+        spline_entity_id = crate::helpers::entity_motion::get_scoped_progress_int(
+            info,
+            Some(assets),
+            map_id,
+            "vehicle:spline",
+            i64::from(config_id),
+            "",
+        )
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
         spline_active = spline_entity_id > 0;
     }
 
@@ -526,14 +655,26 @@ fn apply_stored_world_entity_overrides(
     ];
     let mut target_values = [None; 8];
     for (i, field) in target_fields.iter().enumerate() {
-        target_values[i] = stored_progress_float(
+        target_values[i] = crate::helpers::entity_motion::get_scoped_progress_int(
             info,
-            &format!("scene_item_move_target:{config_id}:{field}"),
-        );
+            Some(assets),
+            map_id,
+            "scene_item_move_target",
+            i64::from(config_id),
+            &format!(":{field}"),
+        )
+        .and_then(|raw| u32::try_from(raw).ok())
+        .map(f32::from_bits)
+        .filter(|v| v.is_finite());
     }
-    let move_target_active = info.get_key_int(&format!(
-        "scene_item_move_target_active:{config_id}"
-    )) == 1;
+    let move_target_active = crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        Some(assets),
+        map_id,
+        "scene_item_move_target_active",
+        i64::from(config_id),
+        "",
+    ) == Some(1);
 
     let interact_cfg = entity_interact_config(assets, scene, config_id);
     let has_batch_bullet = assets
@@ -562,7 +703,12 @@ fn apply_stored_world_entity_overrides(
                     }),
                     ..Default::default()
                 }),
-                move_spline_config: spline_state::restore_move_spline_config(info, config_id),
+                move_spline_config: spline_state::restore_move_spline_config_scoped(
+                    info,
+                    Some(assets),
+                    map_id,
+                    config_id,
+                ),
             })
         } else {
             None
@@ -1253,7 +1399,7 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
             Y: player_entry.location[1],
             Z: player_entry.location[2],
         }),
-        Rotation: Some(Rotator {
+        Rotation: Some(sonoro_proto::pb::Rotator {
             Roll: player_entry.rotation[0],
             Pitch: player_entry.rotation[1],
             Yaw: player_entry.rotation[2],
@@ -1325,10 +1471,21 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
     for &(net_id, config_id, entity_type) in &entity_snap {
         if entity_type != EntityType::Player && entity_type != EntityType::PlayerEntity {
             let is_quest_target = active_quest_targets.contains(&config_id);
-            let explicitly_shown =
-                config_id > 0 && quest_comp.info.world.shown_entities.contains(&config_id);
-            let mut should_remove =
-                quest_engine::should_hide_world_entity(&quest_comp.info, &active_quest_targets, config_id);
+            let multi_map =
+                config_id > 0 && quest_actions::is_multi_map_entity(assets, i64::from(config_id));
+            let explicitly_shown = config_id > 0
+                && quest_comp.info.is_entity_shown_in_map(
+                    scene.instance_id,
+                    config_id,
+                    multi_map,
+                );
+            let mut should_remove = quest_engine::should_hide_world_entity_in_map(
+                assets,
+                scene.instance_id,
+                &quest_comp.info,
+                &active_quest_targets,
+                config_id,
+            );
             if !should_remove
                 && let Some(lcfg) = assets.find_level_entity(scene.instance_id, i64::from(config_id))
                 && (is_blocked_world_entity_config(
@@ -1656,9 +1813,10 @@ pub fn after_scene_join<S: PushSink + ?Sized>(
     if let Some(progress) = qctx.progress_comp.as_deref()
         && let Some(scene) = qctx.scene.as_deref_mut()
     {
+        let map_id = qctx.assets.resolve_map_config_id(scene.instance_id);
         for storage in &mut scene.entities {
             if storage.config.entity_type == EntityType::SceneItem {
-                push_stored_elevator_state(qctx.sink, &progress.info, storage);
+                push_stored_elevator_state(qctx.sink, qctx.assets, map_id, &progress.info, storage);
             }
         }
     }
@@ -1951,9 +2109,16 @@ fn is_kept_world_entity(
     {
         return true;
     }
+    let multi_map = quest_actions::is_multi_map_entity(assets, i64::from(s.config.config_id));
     s.config.config_id > 0
-        && (quest_info.world.shown_entities.contains(&s.config.config_id)
-            || quest_info.get_entity_state(i64::from(s.config.config_id)).is_some()
+        && (quest_info.is_entity_shown_in_map(scene.instance_id, s.config.config_id, multi_map)
+            || quest_info
+                .get_entity_state_in_map(
+                    scene.instance_id,
+                    i64::from(s.config.config_id),
+                    multi_map,
+                )
+                .is_some()
             || assets
                 .indexes
                 .level_play_indices_for_ref_entity(s.config.config_id)
@@ -2303,12 +2468,19 @@ fn collect_nearby_passerby_spawners(
         if let Some(meta) = assets.indexes.quick_entity_meta(cfg_idx) {
             let cfg_id32 = i32::try_from(meta.entity_id).unwrap_or(0);
             let is_quest_target = cfg_id32 > 0 && active_quest_targets.contains(&cfg_id32);
-            let explicitly_shown =
-                cfg_id32 > 0 && quest_info.world.shown_entities.contains(&cfg_id32);
+            let multi_map = cfg_id32 > 0 && quest_actions::is_multi_map_entity(assets, meta.entity_id);
+            let explicitly_shown = cfg_id32 > 0
+                && quest_info.is_entity_shown_in_map(scene.instance_id, cfg_id32, multi_map);
             if (meta.in_sleep || meta.is_hidden) && !explicitly_shown && !is_quest_target {
                 continue;
             }
-            if quest_engine::should_hide_world_entity(quest_info, active_quest_targets, cfg_id32) {
+            if quest_engine::should_hide_world_entity_in_map(
+                assets,
+                scene.instance_id,
+                quest_info,
+                active_quest_targets,
+                cfg_id32,
+            ) {
                 continue;
             }
         }
@@ -2330,12 +2502,19 @@ fn collect_nearby_passerby_spawners(
         }
         let cfg_id32 = i32::try_from(cfg.EntityId).unwrap_or(0);
         let is_quest_target = cfg_id32 > 0 && active_quest_targets.contains(&cfg_id32);
-        let explicitly_shown =
-            cfg_id32 > 0 && quest_info.world.shown_entities.contains(&cfg_id32);
+        let multi_map = cfg_id32 > 0 && quest_actions::is_multi_map_entity(assets, cfg.EntityId);
+        let explicitly_shown = cfg_id32 > 0
+            && quest_info.is_entity_shown_in_map(scene.instance_id, cfg_id32, multi_map);
         if (cfg.InSleep || cfg.IsHidden) && !explicitly_shown && !is_quest_target {
             continue;
         }
-        if quest_engine::should_hide_world_entity(quest_info, active_quest_targets, cfg_id32) {
+        if quest_engine::should_hide_world_entity_in_map(
+            assets,
+            scene.instance_id,
+            quest_info,
+            active_quest_targets,
+            cfg_id32,
+        ) {
             continue;
         }
         let tpl_opt = assets.find_template_config(&cfg.BlueprintType);
@@ -2390,8 +2569,9 @@ fn consider_spawn_candidates(
         if let Some(meta) = assets.indexes.quick_entity_meta(cfg_idx) {
             let cfg_id32 = i32::try_from(meta.entity_id).unwrap_or(0);
             let is_quest_target = cfg_id32 > 0 && active_quest_targets.contains(&cfg_id32);
-            let explicitly_shown =
-                cfg_id32 > 0 && quest_info.world.shown_entities.contains(&cfg_id32);
+            let multi_map = cfg_id32 > 0 && quest_actions::is_multi_map_entity(assets, meta.entity_id);
+            let explicitly_shown = cfg_id32 > 0
+                && quest_info.is_entity_shown_in_map(scene.instance_id, cfg_id32, multi_map);
             if (meta.in_sleep || meta.is_hidden) && !explicitly_shown && !is_quest_target {
                 continue;
             }
@@ -2406,7 +2586,13 @@ fn consider_spawn_candidates(
             {
                 continue;
             }
-            if quest_engine::should_hide_world_entity(quest_info, active_quest_targets, cfg_id32) {
+            if quest_engine::should_hide_world_entity_in_map(
+                assets,
+                scene.instance_id,
+                quest_info,
+                active_quest_targets,
+                cfg_id32,
+            ) {
                 continue;
             }
         }
@@ -2428,8 +2614,9 @@ fn consider_spawn_candidates(
         }
         let cfg_id32 = i32::try_from(cfg.EntityId).unwrap_or(0);
         let is_quest_target = cfg_id32 > 0 && active_quest_targets.contains(&cfg_id32);
-        let explicitly_shown =
-            cfg_id32 > 0 && quest_info.world.shown_entities.contains(&cfg_id32);
+        let multi_map = cfg_id32 > 0 && quest_actions::is_multi_map_entity(assets, cfg.EntityId);
+        let explicitly_shown = cfg_id32 > 0
+            && quest_info.is_entity_shown_in_map(scene.instance_id, cfg_id32, multi_map);
         let is_npc = is_npc_world_entity(assets, &cfg);
         let is_priority = is_quest_target || is_npc || is_priority_world_entity(assets, &cfg);
         if !is_priority
@@ -2644,10 +2831,23 @@ fn saved_spawn_state<'a>(
     map_id: i32,
     entity_config_id: i64,
 ) -> Option<&'a str> {
-    if let Some(saved) = quest_comp.info.get_entity_state(entity_config_id) {
+    let multi_map = quest_actions::is_multi_map_entity(assets, entity_config_id);
+    if let Some(saved) = quest_comp
+        .info
+        .get_entity_state_in_map(map_id, entity_config_id, multi_map)
+    {
         if matches!(saved, "关卡.电梯.上升" | "关卡.电梯.下降") {
             // Do not respawn an elevator stuck in a transient movement state from an interrupted run.
             return Some("关卡.电梯.停靠");
+        }
+        if saved == "关卡.Common.状态.激活"
+            && quest_actions::is_reversible_proximity_trigger_entity(
+                assets,
+                map_id,
+                entity_config_id,
+            )
+        {
+            return None;
         }
         return (!saved.is_empty()).then_some(saved);
     }
@@ -2734,12 +2934,24 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
     max_count: usize,
     now_ms: i64,
 ) -> io::Result<Vec<i32>> {
-    let need_evict = scene.entities.len() >= 280;
-
     let mut active_quest_targets = HashSet::new();
     collect_active_target_entity_ids(assets, quest_comp, Some(progress_comp), &mut active_quest_targets);
 
-    if need_evict {
+    // Always evict non-kept distant ambient NPCs/entities outside client streaming range (280m)
+    // so ambient pedestrians/NPCs don't fall under unloaded terrain (`Z = -88000..-120000`).
+    evict_distant_ambient_entities(
+        scene,
+        fs,
+        assets,
+        sink,
+        &quest_comp.info,
+        &active_quest_targets,
+        player_loc,
+        28000.0,
+        false,
+    );
+
+    if scene.entities.len() >= 280 {
         evict_distant_ambient_entities(
             scene,
             fs,
@@ -2930,7 +3142,11 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
             let cfg_id32_hint = i32::try_from(cfg.EntityId).unwrap_or(0);
             let is_qt = cfg_id32_hint > 0 && active_quest_targets.contains(&cfg_id32_hint);
             let exp_shown = cfg_id32_hint > 0
-                && quest_comp.info.world.shown_entities.contains(&cfg_id32_hint);
+                && quest_comp.info.is_entity_shown_in_map(
+                    map_id,
+                    cfg_id32_hint,
+                    quest_actions::is_multi_map_entity(assets, cfg.EntityId),
+                );
             let mut merged_comps = cfg.ComponentsData.clone();
             if let Some(tpl) = assets.find_template_config(&cfg.BlueprintType) {
                 tpl.ComponentsData.merge_into(&mut merged_comps);
@@ -2941,20 +3157,45 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                 .filter(|lc| !lc.Disabled.unwrap_or(false));
             let is_lift = active_lift.is_some();
             let lift_target_floor = active_lift.and_then(|lc| {
-                let floor = opt_key_int(&progress_comp.info, &format!("lift_target:{}", cfg.EntityId))
+                let stored = crate::helpers::entity_motion::get_scoped_progress_int(
+                    &progress_comp.info,
+                    Some(assets),
+                    map_id,
+                    "lift_target",
+                    cfg.EntityId,
+                    "",
+                )
+                .filter(|&v| v > 0)
+                .or_else(|| {
+                    crate::helpers::entity_motion::get_scoped_progress_int(
+                        &progress_comp.info,
+                        Some(assets),
+                        map_id,
+                        "elevator",
+                        cfg.EntityId,
+                        "",
+                    )
                     .filter(|&v| v > 0)
-                    .or_else(|| {
-                        opt_key_int(&progress_comp.info, &format!("elevator:{}", cfg.EntityId))
-                            .filter(|&v| v > 0)
-                    })
-                    .and_then(|v| i32::try_from(v).ok())
-                    .unwrap_or_else(|| lc.InitialFloor.unwrap_or(1));
-                (floor > 1).then_some(floor)
+                })
+                .and_then(|v| i32::try_from(v).ok());
+                let init_floor = lc.InitialFloor.unwrap_or(1);
+                let floor = stored.unwrap_or(init_floor);
+                let should_notify = floor > 1
+                    || (stored.is_some()
+                        && (floor != init_floor
+                            || !lift_stay_pos_matches_spawn(
+                                assets,
+                                map_id,
+                                cfg_id32_hint,
+                                floor,
+                                [cand.x, cand.y, cand.z],
+                            )));
+                should_notify.then_some(floor)
             });
             let saved_location = if is_lift {
                 None
             } else if cfg_id32_hint > 0 {
-                stored_world_location(&progress_comp.info, cfg_id32_hint)
+                stored_world_location(&progress_comp.info, assets, map_id, cfg_id32_hint)
             } else {
                 None
             };
@@ -3110,7 +3351,15 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                 group_trigger_members.push(cfg_id);
             }
             if !item.is_lift {
-                push_stored_world_transform(scene, sink, &progress_comp.info, cfg_id, net_id);
+                push_stored_world_transform(
+                    scene,
+                    assets,
+                    map_id,
+                    sink,
+                    &progress_comp.info,
+                    cfg_id,
+                    net_id,
+                );
             }
             if let Some(location) = item.lift_target_floor {
                 if let Some(storage) = scene.entity_mut(net_id) {
@@ -3132,8 +3381,15 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     },
                 );
             } else if !item.is_lift
-                && let Some(location) = opt_key_int(&progress_comp.info, &format!("lift_target:{cfg_id}"))
-                    .and_then(|v| i32::try_from(v).ok())
+                && let Some(location) = crate::helpers::entity_motion::get_scoped_progress_int(
+                    &progress_comp.info,
+                    Some(assets),
+                    map_id,
+                    "lift_target",
+                    i64::from(cfg_id),
+                    "",
+                )
+                .and_then(|v| i32::try_from(v).ok())
             {
                 sink.push(
                     ElevatorMoveNotify::MSG_ID,
@@ -3147,7 +3403,7 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
             if item.lift_target_floor.is_none()
                 && let Some(storage) = scene.entity_mut(net_id)
             {
-                push_stored_elevator_state(sink, &progress_comp.info, storage);
+                push_stored_elevator_state(sink, assets, map_id, &progress_comp.info, storage);
             }
             if let Some(flip_type) = item.gravity_type {
                 sink.push(

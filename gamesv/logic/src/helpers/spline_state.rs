@@ -12,6 +12,16 @@ pub fn persist_move_spline_config(
     config_id: i32,
     config_opt: Option<&MoveSplineConfig>,
 ) {
+    persist_move_spline_config_scoped(info, None, 0, config_id, config_opt);
+}
+
+pub fn persist_move_spline_config_scoped(
+    info: &mut ProgressInfo,
+    assets: Option<&Assets>,
+    map_id: i32,
+    config_id: i32,
+    config_opt: Option<&MoveSplineConfig>,
+) {
     if config_id <= 0 {
         return;
     }
@@ -46,51 +56,123 @@ pub fn persist_move_spline_config(
         ("cycle", cycle),
         ("circle", circle),
     ] {
-        info.set_key_int(&format!("scene_item_spline_opt:{config_id}:{field}"), value);
+        crate::helpers::entity_motion::set_scoped_progress_int(
+            info,
+            assets,
+            map_id,
+            "scene_item_spline_opt",
+            i64::from(config_id),
+            &format!(":{field}"),
+            value,
+        );
     }
-    info.set_key_int(&format!("scene_item_spline_opt:{config_id}:written"), 1);
+    crate::helpers::entity_motion::set_scoped_progress_int(
+        info,
+        assets,
+        map_id,
+        "scene_item_spline_opt",
+        i64::from(config_id),
+        ":written",
+        1,
+    );
 }
 
 pub fn restore_move_spline_config(info: &ProgressInfo, config_id: i32) -> Option<MoveSplineConfig> {
-    if config_id <= 0 || info.get_key_int(&format!("scene_item_spline_opt:{config_id}:written")) != 1
+    restore_move_spline_config_scoped(info, None, 0, config_id)
+}
+
+pub fn restore_move_spline_config_scoped(
+    info: &ProgressInfo,
+    assets: Option<&Assets>,
+    map_id: i32,
+    config_id: i32,
+) -> Option<MoveSplineConfig> {
+    if config_id <= 0
+        || crate::helpers::entity_motion::get_scoped_progress_int(
+            info,
+            assets,
+            map_id,
+            "scene_item_spline_opt",
+            i64::from(config_id),
+            ":written",
+        ) != Some(1)
     {
         return None;
     }
     let mut config = MoveSplineConfig::default();
     let mut has_config = false;
 
-    let start = info.get_key_int(&format!("scene_item_spline_opt:{config_id}:start"));
+    let start = crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        assets,
+        map_id,
+        "scene_item_spline_opt",
+        i64::from(config_id),
+        ":start",
+    )
+    .unwrap_or(0);
     if start != ABSENT_VALUE {
         config.StartPoint = Some(MoveSplineConfigStartPointOneof::StartPointIndex(
             i32::try_from(start).ok()?,
         ));
         has_config = true;
     }
-    let end = info.get_key_int(&format!("scene_item_spline_opt:{config_id}:end"));
+    let end = crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        assets,
+        map_id,
+        "scene_item_spline_opt",
+        i64::from(config_id),
+        ":end",
+    )
+    .unwrap_or(0);
     if end != ABSENT_VALUE {
         config.EndPoint = Some(MoveSplineConfigEndPointOneof::EndPointIndex(
             i32::try_from(end).ok()?,
         ));
         has_config = true;
     }
-    let look_dir = info.get_key_int(&format!("scene_item_spline_opt:{config_id}:look_dir"));
+    let look_dir = crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        assets,
+        map_id,
+        "scene_item_spline_opt",
+        i64::from(config_id),
+        ":look_dir",
+    )
+    .unwrap_or(0);
     if look_dir != ABSENT_VALUE {
         config.LookDir = Some(MoveSplineConfigLookDirOneof::IsLookDir(look_dir != 0));
         has_config = true;
     }
-    let cycle = info.get_key_int(&format!("scene_item_spline_opt:{config_id}:cycle"));
+    let cycle = crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        assets,
+        map_id,
+        "scene_item_spline_opt",
+        i64::from(config_id),
+        ":cycle",
+    )
+    .unwrap_or(0);
     if cycle != ABSENT_VALUE {
         config.Cycle = Some(MoveSplineConfigCycleOneof::CycleCount(
             i32::try_from(cycle).ok()?,
         ));
         has_config = true;
     }
-    let circle = info.get_key_int(&format!("scene_item_spline_opt:{config_id}:circle"));
+    let circle = crate::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        assets,
+        map_id,
+        "scene_item_spline_opt",
+        i64::from(config_id),
+        ":circle",
+    )
+    .unwrap_or(0);
     if circle != ABSENT_VALUE {
         config.Circle = Some(MoveSplineConfigCircleOneof::IsCircle(circle != 0));
         has_config = true;
     }
 
-    let _ = Assets::load_default;
     has_config.then_some(config)
 }

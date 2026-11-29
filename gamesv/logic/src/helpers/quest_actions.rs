@@ -29,12 +29,12 @@ use sonoro_proto::pb::{
     IllustratedUnlockNotify, InstanceTimer, InstanceTimerNotify, InstResultNotify, InstSettleNotify,
     LeaveSceneNotify, LevelPlayStateNotify, LiftMoveTypeCustomSpeedPb, LiftMoveTypeDefaultPb,
     LiftMoveTypePb, LiftMoveTypeTeleportPb, MailInfosNotify, MapMarkShowIdInfoUpdateNotify,
-    ModifyEntityCampNotify, MovePackageNotify, MoveReplaySample, MoveSplineConfig,
+    ModifyEntityCampNotify, MovePackageNotify, MoveSplineConfig,
     MoveSplineConfigCircleOneof, MoveSplineConfigCycleOneof, MoveSplineConfigEndPointOneof,
     MoveSplineConfigLookDirOneof, MoveSplineConfigStartPointOneof, MoveSplineStatusNotify,
-    MovingEntityData, NormalItem, NormalItemUpdateNotify, OccupationPbInfo,
+    NormalItem, NormalItemUpdateNotify, OccupationPbInfo,
     OperationRestrictionNotify, PlayerVarNotify, RemoveGuestNotify,
-    RoleTrialCloseNotify, RoleTrialOpenNotify, Rotator, RoverRogueRoomInfoNotify, SceneAreaState,
+    RoleTrialCloseNotify, RoleTrialOpenNotify, RoverRogueRoomInfoNotify, SceneAreaState,
     SceneAreaStateNotify, SceneChangeDataLayerNotify, SceneItemMoveTargetInfo,
     SceneItemMoveTargetNotify, SceneItemSplineRuntimeData, SceneItemStateChangeConditionAction,
     SceneSubLevelsChangedNotify, SceneTimeInfo, ShortMessageInfo, ShortMessageUpdateNotify,
@@ -392,7 +392,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
                 cb(ctx, target_qid)?;
             }
         }
-        "GetItem" | "FixGetItem" => grant_action_items(ctx, callbacks, params.get("Items"))?,
+        "GetItem" | "FixGetItem" => grant_action_items(ctx, callbacks, params)?,
         "DestroyQuestItem" => destroy_quest_items(ctx, params)?,
         "UnlockTeleportTrigger" => {
             if let Some(tp_id) = json_int(params.get("TeleportId")) {
@@ -1968,6 +1968,25 @@ pub fn remove_trial_roles<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     role_ids: &[i32],
 ) -> io::Result<()> {
+    remove_trial_roles_with_rule_cleanup(ctx, role_ids, true)
+}
+
+fn remove_trial_roles_with_rule_cleanup<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    role_ids: &[i32],
+    clear_ranges: bool,
+) -> io::Result<()> {
+    if clear_ranges {
+        if role_ids.is_empty() {
+            ctx.quest_comp.info.env.trial_ranges.clear();
+        } else {
+            ctx.quest_comp
+                .info
+                .env
+                .trial_ranges
+                .retain(|r| !r.role_ids.iter().any(|id| role_ids.contains(id)));
+        }
+    }
     let mut removed_ids = Vec::new();
     let mut notify = RoleTrialCloseNotify {
         EnableMapAndTeleport: true,
@@ -2347,6 +2366,42 @@ pub fn push_quest_entity_visibility_updates<S: PushSink + ?Sized>(
     }
 }
 
+pub fn is_multi_map_entity(assets: &Assets, cfg_id: i64) -> bool {
+    assets.indexes.level_entity_indices_by_id(cfg_id).len() > 1
+}
+
+fn action_list_changes_entity_state(val: &Value) -> bool {
+    let Some(items) = val.as_array() else {
+        return false;
+    };
+    items.iter().any(|act| {
+        matches!(
+            act.get("Name").and_then(Value::as_str),
+            Some("ChangeSelfEntityState" | "ChangeEntityState")
+        )
+    })
+}
+
+pub fn is_reversible_proximity_trigger_entity(assets: &Assets, map_id: i32, cfg_id: i64) -> bool {
+    if cfg_id <= 0 {
+        return false;
+    }
+    let Some(lcfg) = assets.find_level_entity(map_id, cfg_id) else {
+        return false;
+    };
+    let mut comps = lcfg.ComponentsData.clone();
+    if let Some(tpl) = assets.find_template_config(&lcfg.BlueprintType) {
+        tpl.ComponentsData.merge_into(&mut comps);
+    }
+    let Some(trig) = comps.TriggerComponent.as_ref() else {
+        return false;
+    };
+    let Some(exit_actions) = trig.ExitConfig.get("Actions") else {
+        return false;
+    };
+    action_list_changes_entity_state(exit_actions)
+}
+
 pub fn send_quest_entity_visibility<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     entity_ids: &[i32],
@@ -2355,6 +2410,7 @@ pub fn send_quest_entity_visibility<S: PushSink + ?Sized>(
     if ctx.scene.is_none() || entity_ids.is_empty() {
         return Ok(());
     }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
 
     if visible {
         for &eid in entity_ids {
@@ -2362,8 +2418,10 @@ pub fn send_quest_entity_visibility<S: PushSink + ?Sized>(
                 continue;
             }
             // Update visibility flags before spawning so previously hidden entities aren't skipped.
-            append_unique_int(&mut ctx.quest_comp.info.world.shown_entities, eid);
-            remove_int_value(&mut ctx.quest_comp.info.world.hidden_entities, eid);
+            let multi_map = is_multi_map_entity(ctx.assets, i64::from(eid));
+            ctx.quest_comp
+                .info
+                .set_entity_shown_in_map(map_id, eid, multi_map);
             ensure_quest_entity_spawned(ctx, eid);
         }
     } else {
@@ -2371,8 +2429,10 @@ pub fn send_quest_entity_visibility<S: PushSink + ?Sized>(
             if eid <= 0 {
                 continue;
             }
-            append_unique_int(&mut ctx.quest_comp.info.world.hidden_entities, eid);
-            remove_int_value(&mut ctx.quest_comp.info.world.shown_entities, eid);
+            let multi_map = is_multi_map_entity(ctx.assets, i64::from(eid));
+            ctx.quest_comp
+                .info
+                .set_entity_hidden_in_map(map_id, eid, multi_map);
         }
     }
 
@@ -2386,12 +2446,36 @@ pub fn apply_entity_state_change<S: PushSink + ?Sized>(
     entity_cfg_id: i32,
     state_str: &str,
 ) -> io::Result<()> {
+    apply_entity_state_change_with_persist(ctx, callbacks, entity_cfg_id, state_str, true)
+}
+
+pub fn apply_entity_state_change_transient<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    callbacks: &ActionCallbacks<'_, S>,
+    entity_cfg_id: i32,
+    state_str: &str,
+) -> io::Result<()> {
+    apply_entity_state_change_with_persist(ctx, callbacks, entity_cfg_id, state_str, false)
+}
+
+fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    callbacks: &ActionCallbacks<'_, S>,
+    entity_cfg_id: i32,
+    state_str: &str,
+    persist_world_state: bool,
+) -> io::Result<()> {
     if entity_cfg_id <= 0 || state_str.is_empty() {
         return Ok(());
     }
-    ctx.quest_comp
-        .info
-        .set_entity_state(i64::from(entity_cfg_id), state_str);
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    if persist_world_state {
+        let cfg64 = i64::from(entity_cfg_id);
+        let multi_map = is_multi_map_entity(ctx.assets, cfg64);
+        ctx.quest_comp
+            .info
+            .set_entity_state_in_map(map_id, cfg64, state_str, multi_map);
+    }
 
     let is_sleep = state_str.contains("休眠") || state_str.contains("未激活");
     let is_visible = !is_sleep && !state_str.contains("隐藏");
@@ -2653,6 +2737,16 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
             },
         );
     }
+    if let Some((cur_map_id, pos)) = ctx.scene.as_deref().and_then(|s| {
+        s.instance
+            .players
+            .iter()
+            .find(|p| p.id == s.player_id)
+            .or_else(|| s.instance.players.first())
+            .map(|p| (s.instance_id, p.location))
+    }) {
+        sync_trial_ranges_at_pos(ctx, cur_map_id, pos)?;
+    }
     if !ctx.quest_comp.info.env.trial_roles.is_empty() {
         let trial_roles_copy = ctx.quest_comp.info.env.trial_roles.clone();
         let is_temp_team = !ctx.quest_comp.info.env.pre_trial_roles.is_empty();
@@ -2689,9 +2783,15 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
     }
 
     if ctx.scene.is_some() {
+        let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
         let mut combat_pack = Vec::new();
         {
-            let hidden_entities = ctx.quest_comp.info.world.hidden_entities.clone();
+            let hidden_entities = ctx
+                .quest_comp
+                .info
+                .collect_hidden_entities_for_map(map_id, |eid| {
+                    is_multi_map_entity(ctx.assets, i64::from(eid))
+                });
             let hidden_groups = ctx.quest_comp.info.world.hidden_groups.clone();
             let scene = ctx.scene.as_deref_mut().expect("checked");
             for hid_cfg in hidden_entities {
@@ -2708,19 +2808,25 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
             }
         }
 
-        let entity_states = ctx.quest_comp.info.world.entity_states.clone();
+        let entity_states: Vec<(i64, String)> = ctx
+            .quest_comp
+            .info
+            .collect_entity_states_for_map(map_id, |eid| is_multi_map_entity(ctx.assets, eid))
+            .into_iter()
+            .map(|(eid, st)| (eid, st.to_string()))
+            .collect();
         let mut state_updates = Vec::new();
         {
             let scene = ctx.scene.as_deref_mut().expect("checked");
-            for rec in &entity_states {
-                let Ok(cfg_id) = i32::try_from(rec.entity_id) else {
+            for (entity_id, state_name) in &entity_states {
+                let Ok(cfg_id) = i32::try_from(*entity_id) else {
                     continue;
                 };
                 if let Some(nid) = scene.find_entity_net_id_by_config_id(cfg_id)
                     && let Some(upd) = scene.update_entity_state_tag(
                         &ctx.assets.tables.gameplay_tag_remap,
                         nid,
-                        &rec.state_name,
+                        state_name,
                     )
                 {
                     state_updates.push((nid, upd));
@@ -2737,10 +2843,14 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
             let vehicle_seat = i32::try_from(pc.info.get_key_int("vehicle:seat")).unwrap_or(0);
             {
                 let scene = ctx.scene.as_deref_mut().expect("checked");
+                let cur_map_id = scene.instance_id;
                 for entry in &ints_snapshot {
-                    if let Some(rest) = entry.key.strip_prefix("gravity:")
-                        && let Ok(config_id) = rest.parse::<i32>()
-                        && config_id > 0
+                    if let Some(config_id) = crate::helpers::entity_motion::parse_scoped_entity_key_id(
+                        ctx.assets,
+                        cur_map_id,
+                        &entry.key,
+                        "gravity:",
+                    )
                         && (0..=3).contains(&entry.val)
                         && let Some(nid) = scene.find_entity_net_id_by_config_id(config_id)
                     {
@@ -2756,9 +2866,12 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
                     }
                 }
                 for entry in &ints_snapshot {
-                    if let Some(rest) = entry.key.strip_prefix("lift_target:")
-                        && let Ok(config_id) = rest.parse::<i32>()
-                        && config_id > 0
+                    if let Some(config_id) = crate::helpers::entity_motion::parse_scoped_entity_key_id(
+                        ctx.assets,
+                        cur_map_id,
+                        &entry.key,
+                        "lift_target:",
+                    )
                         && let Some(net_id) = scene.find_entity_net_id_by_config_id(config_id)
                         && let Ok(location) = i32::try_from(entry.val)
                         && location > 0
@@ -2977,10 +3090,12 @@ fn apply_change_entity_state<S: PushSink + ?Sized>(
         return Ok(());
     };
     if action_type == "Loop" {
+        let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+        let eid64 = i64::from(entity_id);
         let cur = ctx
             .quest_comp
             .info
-            .get_entity_state(i64::from(entity_id))
+            .get_entity_state_in_map(map_id, eid64, is_multi_map_entity(ctx.assets, eid64))
             .unwrap_or("");
         let next_state = if cur.contains("激活") {
             "关卡.Common.状态.常态"
@@ -3019,7 +3134,9 @@ fn apply_change_self_entity_state<S: PushSink + ?Sized>(
     }) else {
         return Ok(());
     };
-    apply_entity_state_change(ctx, callbacks, cfg_id, state_str)
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let persist = !is_reversible_proximity_trigger_entity(ctx.assets, map_id, i64::from(cfg_id));
+    apply_entity_state_change_with_persist(ctx, callbacks, cfg_id, state_str, persist)
 }
 
 fn apply_set_entity_visible<S: PushSink + ?Sized>(
@@ -3074,8 +3191,21 @@ fn apply_hide_group<S: PushSink + ?Sized>(
         "WorldEntityAndLevelPlay" | "WorldMonsterAndMonsterTreasure" => {
             let only_m_and_c = hide_ty == "WorldMonsterAndMonsterTreasure";
             for rid in parse_int_list(cfg_val.get("HideRangeEntities")) {
-                collect_config_ids_in_range_entity(ctx, rid, only_m_and_c, &mut entities_to_hide);
+                collect_config_ids_in_range_entity(
+                    ctx,
+                    rid,
+                    only_m_and_c,
+                    params,
+                    cfg_val,
+                    &mut entities_to_hide,
+                );
             }
+            for append_id in parse_int_list(cfg_val.get("AppendEntities")) {
+                if append_id > 0 && !entities_to_hide.contains(&append_id) {
+                    entities_to_hide.push(append_id);
+                }
+            }
+            filter_excluded_hide_targets(ctx, cfg_val, &mut entities_to_hide);
         }
         _ => {}
     }
@@ -3123,13 +3253,20 @@ fn apply_hide_target_range<S: PushSink + ?Sized>(
     let Some(rid) = json_int(params.get("RangeEntity")) else {
         return Ok(());
     };
-    let only_m_and_c = params
+    let empty_cfg = Map::new();
+    let hide_cfg = params
         .get("HideConfig")
         .and_then(|v| v.as_object())
-        .and_then(|o| json_str(o.get("Type")))
-        == Some("WorldMonsterAndMonsterTreasure");
+        .unwrap_or(&empty_cfg);
+    let only_m_and_c = json_str(hide_cfg.get("Type")) == Some("WorldMonsterAndMonsterTreasure");
     let mut ids = Vec::new();
-    collect_config_ids_in_range_entity(ctx, rid, only_m_and_c, &mut ids);
+    collect_config_ids_in_range_entity(ctx, rid, only_m_and_c, params, hide_cfg, &mut ids);
+    for append_id in parse_int_list(hide_cfg.get("AppendEntities")) {
+        if append_id > 0 && !ids.contains(&append_id) {
+            ids.push(append_id);
+        }
+    }
+    filter_excluded_hide_targets(ctx, hide_cfg, &mut ids);
     ctx.quest_comp
         .info
         .set_hidden_group(&format!("__range_{rid}"), &ids, &[], &[]);
@@ -3214,10 +3351,37 @@ fn restore_all_hidden_groups<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn filter_excluded_hide_targets<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    cfg_val: &Map<String, Value>,
+    out: &mut Vec<i32>,
+) {
+    let mut excluded = parse_int_list(cfg_val.get("ExcludeEntities"));
+    for lpid in parse_int_list(cfg_val.get("ExcludeLevelPlays")) {
+        if let Some(lp) = ctx.assets.tables.level_play_data.get_data_by_id(&lpid) {
+            if lp.Data.LevelPlayEntityId > 0 {
+                excluded.push(lp.Data.LevelPlayEntityId);
+            }
+            for child_key in &lp.Data.Children {
+                if let Some(cid) = child_key.rsplit('_').next().and_then(|s| s.parse::<i32>().ok())
+                    && cid > 0
+                {
+                    excluded.push(cid);
+                }
+            }
+        }
+    }
+    if !excluded.is_empty() {
+        out.retain(|id| !excluded.contains(id));
+    }
+}
+
 fn collect_config_ids_in_range_entity<S: PushSink + ?Sized>(
     ctx: &QuestContext<'_, S>,
     range_cfg_id: i32,
     only_monsters_and_chests: bool,
+    params: &Map<String, Value>,
+    _cfg_val: &Map<String, Value>,
     out: &mut Vec<i32>,
 ) {
     let Some(scene) = ctx.scene.as_deref() else {
@@ -3246,9 +3410,39 @@ fn collect_config_ids_in_range_entity<S: PushSink + ?Sized>(
             ..Default::default()
         });
 
+    let hide_passerby_npc = json_bool(params.get("IsHidePasserByNpc")).unwrap_or(true);
+    let hide_simple_npc = json_bool(params.get("IsHideSimpleNpc")).unwrap_or(true);
     for storage in &scene.entities {
         let cid = storage.config.config_id;
         if cid <= 0 {
+            continue;
+        }
+        if storage.config.entity_type == EntityType::Npc {
+            if storage.world_item.npc_spawn_id > 0 && !hide_passerby_npc {
+                continue;
+            }
+            if storage.world_item.npc_spawn_id == 0 && !hide_simple_npc {
+                continue;
+            }
+        }
+        let ent_cfg_opt = ctx
+            .assets
+            .find_level_entity(scene.instance_id, i64::from(cid));
+        let tpl_opt = ent_cfg_opt
+            .as_ref()
+            .and_then(|ent_cfg| ctx.assets.find_template_config(&ent_cfg.BlueprintType));
+        let not_allowed = ent_cfg_opt
+            .as_ref()
+            .and_then(|ent_cfg| ent_cfg.ComponentsData.BaseInfoComponent.as_ref())
+            .and_then(|bi| bi.NotAllowHidedByTargetRange)
+            .or_else(|| {
+                tpl_opt
+                    .as_ref()
+                    .and_then(|tpl| tpl.ComponentsData.BaseInfoComponent.as_ref())
+                    .and_then(|bi| bi.NotAllowHidedByTargetRange)
+            })
+            .unwrap_or(false);
+        if not_allowed {
             continue;
         }
         if only_monsters_and_chests {
@@ -3260,32 +3454,16 @@ fn collect_config_ids_in_range_entity<S: PushSink + ?Sized>(
             }
             // WorldMonsterAndMonsterTreasure only hides open-world (non-InSleep) monsters and
             // monster-camp chests; never hide quest/flow-awakened or InSleep quest entities.
-            if !storage.visible || ctx.quest_comp.info.world.shown_entities.contains(&cid) {
+            let is_shown = ctx.quest_comp.info.is_entity_shown_in_map(
+                scene.instance_id,
+                cid,
+                is_multi_map_entity(ctx.assets, i64::from(cid)),
+            );
+            if !storage.visible || is_shown {
                 continue;
             }
-            if let Some(ent_cfg) = ctx
-                .assets
-                .find_level_entity(scene.instance_id, i64::from(cid))
-            {
+            if let Some(ent_cfg) = ent_cfg_opt.as_ref() {
                 if ent_cfg.InSleep || ent_cfg.IsHidden {
-                    continue;
-                }
-                let tpl_opt = ctx.assets.find_template_config(&ent_cfg.BlueprintType);
-                let not_allowed = ent_cfg
-                    .ComponentsData
-                    .BaseInfoComponent
-                    .as_ref()
-                    .and_then(|bi| bi.NotAllowHidedByTargetRange)
-                    .or_else(|| {
-                        tpl_opt.as_ref().and_then(|tpl| {
-                            tpl.ComponentsData
-                                .BaseInfoComponent
-                                .as_ref()
-                                .and_then(|bi| bi.NotAllowHidedByTargetRange)
-                        })
-                    })
-                    .unwrap_or(false);
-                if not_allowed {
                     continue;
                 }
                 if storage.config.entity_type == EntityType::SceneItem {
@@ -3322,11 +3500,11 @@ fn set_entity_locked<S: PushSink + ?Sized>(
     if eid <= 0 {
         return;
     }
-    if locked {
-        append_unique_int(&mut ctx.quest_comp.info.world.locked_entities, eid);
-    } else {
-        remove_int_value(&mut ctx.quest_comp.info.world.locked_entities, eid);
-    }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let multi_map = is_multi_map_entity(ctx.assets, i64::from(eid));
+    ctx.quest_comp
+        .info
+        .set_entity_locked_in_map(map_id, eid, locked, multi_map);
 }
 
 fn apply_lock_entities<S: PushSink + ?Sized>(
@@ -3343,12 +3521,32 @@ fn apply_stop_scene_item_move<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     params: &Map<String, Value>,
 ) -> io::Result<()> {
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     for eid in parse_int_list(params.get("EntityIds")) {
         if eid <= 0 {
             continue;
         }
-        record_progress_int(ctx, &format!("quest_spline_active:{eid}"), 0, false)?;
-        record_progress_int(ctx, &format!("scene_item_spline_active:{eid}"), 0, false)?;
+        if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            crate::helpers::entity_motion::set_scoped_progress_int(
+                &mut pc.info,
+                Some(ctx.assets),
+                map_id,
+                "quest_spline_active",
+                i64::from(eid),
+                "",
+                0,
+            );
+            crate::helpers::entity_motion::set_scoped_progress_int(
+                &mut pc.info,
+                Some(ctx.assets),
+                map_id,
+                "scene_item_spline_active",
+                i64::from(eid),
+                "",
+                0,
+            );
+            pc.save(ctx.fs)?;
+        }
         if let Some(scene) = ctx.scene.as_deref_mut()
             && let Some(net_id) = scene.find_entity_net_id_by_config_id(eid)
         {
@@ -3592,11 +3790,103 @@ fn apply_add_trial_character<S: PushSink + ?Sized>(
     {
         ids.push(cid);
     }
+    if ids.is_empty() {
+        return Ok(());
+    }
     let auto_change = json_bool(params.get("AutoChange")).unwrap_or(false);
     let create_temp_team = json_bool(params.get("CreateTempTeam")).unwrap_or(false);
     let dungeon_ids = parse_int_list(params.get("DungeonList"));
-    if !ids.is_empty() {
-        apply_trial_roles_with_options(ctx, &ids, true, create_temp_team, auto_change, &dungeon_ids)?;
+
+    if let Some(range_obj) = params.get("ActiveRange").and_then(|v| v.as_object())
+        && let Some(center) = parse_vector_pos(range_obj.get("CheckPoint"))
+    {
+        let enter_r = json_float(range_obj.get("CheckEnterRange")).unwrap_or(3000.0).max(0.0);
+        let leave_r = json_float(range_obj.get("CheckLeaveRange")).unwrap_or(enter_r);
+        let rule = sonoro_gamesv_fs::quest_info::TrialRangeRule {
+            role_ids: ids.clone(),
+            dungeon_ids: dungeon_ids.clone(),
+            center_bits: [center[0].to_bits(), center[1].to_bits(), center[2].to_bits()],
+            enter_range_bits: enter_r.to_bits(),
+            leave_range_bits: leave_r.to_bits(),
+            create_temp_team,
+            auto_change,
+            currently_active: false,
+        };
+        ctx.quest_comp
+            .info
+            .env
+            .trial_ranges
+            .retain(|r| r.role_ids != rule.role_ids);
+        ctx.quest_comp.info.env.trial_ranges.push(rule);
+        if let Some((cur_map_id, pos)) = ctx.scene.as_deref().and_then(|s| {
+            s.instance
+                .players
+                .iter()
+                .find(|p| p.id == s.player_id)
+                .or_else(|| s.instance.players.first())
+                .map(|p| (s.instance_id, p.location))
+        }) {
+            sync_trial_ranges_at_pos(ctx, cur_map_id, pos)?;
+        }
+        return Ok(());
+    }
+
+    apply_trial_roles_with_options(ctx, &ids, true, create_temp_team, auto_change, &dungeon_ids)?;
+    Ok(())
+}
+
+pub fn sync_trial_ranges_at_pos<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    cur_map_id: i32,
+    pos: [f32; 3],
+) -> io::Result<()> {
+    if ctx.quest_comp.info.env.trial_ranges.is_empty() {
+        return Ok(());
+    }
+    let rules = ctx.quest_comp.info.env.trial_ranges.clone();
+    let mut dirty = false;
+    for (idx, rule) in rules.iter().enumerate() {
+        let map_ok = rule.dungeon_ids.is_empty() || rule.dungeon_ids.contains(&cur_map_id);
+        let center = [
+            f32::from_bits(rule.center_bits[0]),
+            f32::from_bits(rule.center_bits[1]),
+            f32::from_bits(rule.center_bits[2]),
+        ];
+        let dx = pos[0] - center[0];
+        let dy = pos[1] - center[1];
+        let dz = pos[2] - center[2];
+        let dist2 = dx * dx + dy * dy + dz * dz;
+        let enter_r = f32::from_bits(rule.enter_range_bits);
+        let leave_r = f32::from_bits(rule.leave_range_bits);
+        if !rule.currently_active {
+            if map_ok && dist2 <= enter_r * enter_r {
+                if let Some(slot) = ctx.quest_comp.info.env.trial_ranges.get_mut(idx) {
+                    slot.currently_active = true;
+                    dirty = true;
+                }
+                apply_trial_roles_with_options(
+                    ctx,
+                    &rule.role_ids,
+                    true,
+                    rule.create_temp_team,
+                    rule.auto_change,
+                    &rule.dungeon_ids,
+                )?;
+            }
+        } else {
+            let left_map = !map_ok;
+            let left_dist = leave_r > 0.0 && dist2 > leave_r * leave_r;
+            if left_map || left_dist {
+                if let Some(slot) = ctx.quest_comp.info.env.trial_ranges.get_mut(idx) {
+                    slot.currently_active = false;
+                    dirty = true;
+                }
+                remove_trial_roles_with_rule_cleanup(ctx, &rule.role_ids, false)?;
+            }
+        }
+    }
+    if dirty {
+        ctx.quest_comp.save(ctx.fs)?;
     }
     Ok(())
 }
@@ -3919,11 +4209,13 @@ fn apply_enable_level_play<S: PushSink + ?Sized>(
 fn grant_action_items<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     callbacks: &ActionCallbacks<'_, S>,
-    items_opt: Option<&Value>,
+    params: &Map<String, Value>,
 ) -> io::Result<()> {
-    let Some(Value::Array(arr)) = items_opt else {
+    let Some(Value::Array(arr)) = params.get("Items") else {
         return Ok(());
     };
+    let ui_type = json_int(params.get("UiType")).unwrap_or(0);
+    let show_popup = ui_type > 0;
     let mut list = Vec::new();
     for it in arr {
         let Some(obj) = it.as_object() else {
@@ -3943,7 +4235,7 @@ fn grant_action_items<S: PushSink + ?Sized>(
     if !list.is_empty() {
         {
             let mut rctx = ctx.make_reward_context();
-            let _ = reward::grant_items(&mut rctx, 0, false, &list, 2)?;
+            let _ = reward::grant_items(&mut rctx, 0, show_popup, &list, 2)?;
         }
         if let Some(cb) = callbacks.on_item_gained {
             for it in &list {
@@ -4817,8 +5109,14 @@ pub fn ensure_quest_entity_awakened<S: PushSink + ?Sized>(
     if entity_config_id <= 0 {
         return;
     }
-    append_unique_int(&mut ctx.quest_comp.info.world.shown_entities, entity_config_id);
-    remove_int_value(&mut ctx.quest_comp.info.world.hidden_entities, entity_config_id);
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let multi_map = is_multi_map_entity(ctx.assets, i64::from(entity_config_id));
+    ctx.quest_comp
+        .info
+        .set_entity_shown_in_map(map_id, entity_config_id, multi_map);
+    for grp in &mut ctx.quest_comp.info.world.hidden_groups {
+        grp.entity_ids.retain(|&id| id != entity_config_id);
+    }
     ensure_quest_entity_spawned(ctx, entity_config_id);
 }
 
@@ -4859,21 +5157,19 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
     if ctx.quest_comp.info.has_opened_chest(entity_config_id) {
         return;
     }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let multi_map = is_multi_map_entity(ctx.assets, i64::from(entity_config_id));
     if ctx
         .quest_comp
         .info
-        .world
-        .hidden_entities
-        .contains(&entity_config_id)
+        .is_entity_hidden_in_map(map_id, entity_config_id, multi_map)
     {
         return;
     }
     let is_shown = ctx
         .quest_comp
         .info
-        .world
-        .shown_entities
-        .contains(&entity_config_id);
+        .is_entity_shown_in_map(map_id, entity_config_id, multi_map);
     {
         let scene = ctx.scene.as_deref().expect("checked");
         if let Some(entity_cfg) = ctx
@@ -4893,7 +5189,7 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
             .iter()
             .find(|s| s.config.config_id == entity_config_id)
         {
-            if is_shown && !existing.visible {
+            if is_shown && (!existing.visible || !existing.actor_visible) {
                 push_quest_entity_visibility_updates(ctx, &[entity_config_id], true);
             }
             return;
@@ -4918,7 +5214,7 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
             .scene
             .as_deref()
             .and_then(|s| s.entities.iter().find(|e| e.config.config_id == entity_config_id))
-            .is_some_and(|e| !e.visible)
+            .is_some_and(|e| !e.visible || !e.actor_visible)
     {
         push_quest_entity_visibility_updates(ctx, &[entity_config_id], true);
     }
@@ -4932,10 +5228,44 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
     };
 
     if let Some(pc) = ctx.progress_comp.as_deref() {
-        let xr = pc.info.get_key_int(&format!("world_pos:{entity_config_id}:x"));
-        let yr = pc.info.get_key_int(&format!("world_pos:{entity_config_id}:y"));
-        let zr = pc.info.get_key_int(&format!("world_pos:{entity_config_id}:z"));
-        let cval = pc.info.get_key_int(&format!("world_camp:{entity_config_id}"));
+        let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+        let eid = i64::from(entity_config_id);
+        let xr = crate::helpers::entity_motion::get_scoped_progress_int(
+            &pc.info,
+            Some(ctx.assets),
+            map_id,
+            "world_pos",
+            eid,
+            ":x",
+        )
+        .unwrap_or(0);
+        let yr = crate::helpers::entity_motion::get_scoped_progress_int(
+            &pc.info,
+            Some(ctx.assets),
+            map_id,
+            "world_pos",
+            eid,
+            ":y",
+        )
+        .unwrap_or(0);
+        let zr = crate::helpers::entity_motion::get_scoped_progress_int(
+            &pc.info,
+            Some(ctx.assets),
+            map_id,
+            "world_pos",
+            eid,
+            ":z",
+        )
+        .unwrap_or(0);
+        let cval = crate::helpers::entity_motion::get_scoped_progress_int(
+            &pc.info,
+            Some(ctx.assets),
+            map_id,
+            "world_camp",
+            eid,
+            "",
+        )
+        .unwrap_or(0);
         let scene = ctx.scene.as_deref_mut().expect("checked");
         if xr != 0 || yr != 0 || zr != 0 {
             let fx = f32::from_bits(xr as u32);
@@ -4951,10 +5281,11 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
         }
     }
 
+    let eid64 = i64::from(entity_config_id);
     if let Some(saved_state) = ctx
         .quest_comp
         .info
-        .get_entity_state(i64::from(entity_config_id))
+        .get_entity_state_in_map(map_id, eid64, is_multi_map_entity(ctx.assets, eid64))
         && !saved_state.is_empty()
     {
         let upd_opt = ctx.scene.as_deref_mut().and_then(|scene| {
@@ -5076,7 +5407,11 @@ pub fn spawn_default_passengers_for_vehicle<S: PushSink + ?Sized>(
         let Ok(npc_cid32) = i32::try_from(npc_id) else {
             continue;
         };
-        if quest_info.world.hidden_entities.contains(&npc_cid32) {
+        if quest_info.is_entity_hidden_in_map(
+            scene.instance_id,
+            npc_cid32,
+            is_multi_map_entity(assets, npc_id),
+        ) {
             continue;
         }
         let npc_nid = if let Some(existing) = scene.find_entity_net_id_by_config_id(npc_cid32) {
@@ -5895,9 +6230,12 @@ fn destroy_config_ids<S: PushSink + ?Sized>(
     if ids.is_empty() {
         return Ok(());
     }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     for &target_cfg in ids {
-        append_unique_int(&mut ctx.quest_comp.info.world.hidden_entities, target_cfg);
-        remove_int_value(&mut ctx.quest_comp.info.world.shown_entities, target_cfg);
+        let multi_map = is_multi_map_entity(ctx.assets, i64::from(target_cfg));
+        ctx.quest_comp
+            .info
+            .set_entity_hidden_in_map(map_id, target_cfg, multi_map);
     }
     let Some(scene) = ctx.scene.as_deref_mut() else {
         return Ok(());
@@ -5941,33 +6279,23 @@ fn parse_vector_pos(val_opt: Option<&Value>) -> Option<[f32; 3]> {
 
 fn push_entity_moved<S: PushSink + ?Sized>(
     sink: &mut S,
+    scene: Option<&Scene>,
     net_id: i64,
     pos: [f32; 3],
     yaw_opt: Option<f32>,
 ) {
-    sink.push(
-        MovePackageNotify::MSG_ID,
-        &MovePackageNotify {
-            MovingEntities: vec![MovingEntityData {
-                EntityId: net_id,
-                Originator: net_id,
-                MoveInfos: vec![MoveReplaySample {
-                    Location: Some(Vector {
-                        X: pos[0],
-                        Y: pos[1],
-                        Z: pos[2],
-                    }),
-                    Rotation: yaw_opt.map(|yaw| Rotator {
-                        Pitch: 0.0,
-                        Yaw: yaw,
-                        Roll: 0.0,
-                    }),
-                    ..Default::default()
-                }],
-                ForcePush: true,
-            }],
-        },
+    if !crate::helpers::entity_motion::entity_supports_move_package(scene, net_id) {
+        return;
+    }
+    let rot = yaw_opt.map(|yaw| [0.0, 0.0, yaw]);
+    let notify = crate::helpers::entity_motion::build_move_package_notify(
+        net_id,
+        pos,
+        rot,
+        crate::scene::now_millis(),
+        true,
     );
+    sink.push(MovePackageNotify::MSG_ID, &notify);
 }
 
 fn push_spline_status<S: PushSink + ?Sized>(
@@ -6275,7 +6603,7 @@ fn apply_set_entity_pos<S: PushSink + ?Sized>(
     if !scene.set_entity_position(net_id, pos, yaw_opt) {
         return Ok(());
     }
-    push_entity_moved(ctx.sink, net_id, pos, yaw_opt);
+    push_entity_moved(ctx.sink, Some(scene), net_id, pos, yaw_opt);
     let _ = persist_quest_entity_position(ctx, cfg_id, net_id, pos);
     Ok(())
 }
@@ -6300,7 +6628,7 @@ fn apply_reset_entity_pos<S: PushSink + ?Sized>(
         return Ok(());
     };
     if let Some(net_id) = scene.find_entity_net_id_by_config_id(cfg_id) {
-        push_entity_moved(ctx.sink, net_id, pos, None);
+        push_entity_moved(ctx.sink, Some(scene), net_id, pos, None);
         let _ = persist_quest_entity_position(ctx, cfg_id, net_id, pos);
     }
     ctx.sink.push(
@@ -6325,9 +6653,17 @@ fn apply_change_entity_camp<S: PushSink + ?Sized>(
     let Some(camp) = json_int(params.get("Camp")) else {
         return Ok(());
     };
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     if let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.info
-            .set_key_int(&format!("world_camp:{cfg_id}"), i64::from(camp));
+        crate::helpers::entity_motion::set_scoped_progress_int(
+            &mut pc.info,
+            Some(ctx.assets),
+            map_id,
+            "world_camp",
+            i64::from(cfg_id),
+            "",
+            i64::from(camp),
+        );
         pc.save(ctx.fs)?;
     }
     let scene = ctx.scene.as_deref_mut().expect("checked");
@@ -7016,7 +7352,7 @@ fn apply_exec_battle_action<S: PushSink + ?Sized>(
                         .and_then(|s| s.find_entity_net_id_by_config_id(mid))
                 {
                     persist_quest_entity_position(ctx, mid, mnid, pos)?;
-                    push_entity_moved(ctx.sink, mnid, pos, None);
+                    push_entity_moved(ctx.sink, ctx.scene.as_deref(), mnid, pos, None);
                 }
                 if let Some(scene) = ctx.scene.as_deref_mut() {
                     wake_entity_fsm(scene, mid, wake_reason::EVENT);
@@ -7489,7 +7825,7 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
                         },
                     );
                 } else {
-                    push_entity_moved(ctx.sink, net_id, pos, None);
+                    push_entity_moved(ctx.sink, ctx.scene.as_deref(), net_id, pos, None);
                 }
             }
         }
@@ -7519,7 +7855,7 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
                 .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
             {
                 persist_quest_entity_position(ctx, cfg_id, net_id, pos)?;
-                push_entity_moved(ctx.sink, net_id, pos, None);
+                push_entity_moved(ctx.sink, ctx.scene.as_deref(), net_id, pos, None);
             }
         }
         "CharacterMoveToPoint" => {
@@ -7536,7 +7872,7 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
                 .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
             {
                 persist_quest_entity_position(ctx, cfg_id, net_id, pos)?;
-                push_entity_moved(ctx.sink, net_id, pos, None);
+                push_entity_moved(ctx.sink, ctx.scene.as_deref(), net_id, pos, None);
             }
         }
         "MoveWithSpline" | "NewMoveWithSpline" => {
@@ -7581,15 +7917,54 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
                 Some(net_id)
             });
             if let Some(net_id) = net_id_opt {
-                record_progress_int(ctx, &format!("quest_spline:{target}"), i64::from(spline_id), false)?;
-                record_progress_int(ctx, &format!("quest_spline_active:{target}"), 1, false)?;
                 if let Some(pc) = ctx.progress_comp.as_deref_mut() {
-                    pc.info
-                        .set_key_int(&format!("scene_item_spline_active:{target}"), 0);
-                    pc.info
-                        .set_key_int(&format!("vehicle:spline_active:{target}"), 0);
-                    spline_state::persist_move_spline_config(
+                    let tid = i64::from(target);
+                    crate::helpers::entity_motion::set_scoped_progress_int(
                         &mut pc.info,
+                        Some(ctx.assets),
+                        inst_id,
+                        "quest_spline",
+                        tid,
+                        "",
+                        i64::from(spline_id),
+                    );
+                    crate::helpers::entity_motion::set_scoped_progress_int(
+                        &mut pc.info,
+                        Some(ctx.assets),
+                        inst_id,
+                        "quest_spline_active",
+                        tid,
+                        "",
+                        1,
+                    );
+                    crate::helpers::entity_motion::set_scoped_progress_int(
+                        &mut pc.info,
+                        Some(ctx.assets),
+                        inst_id,
+                        "scene_item_spline_active",
+                        tid,
+                        "",
+                        0,
+                    );
+                    crate::helpers::entity_motion::set_scoped_progress_int(
+                        &mut pc.info,
+                        Some(ctx.assets),
+                        inst_id,
+                        "vehicle:spline_active",
+                        tid,
+                        "",
+                        0,
+                    );
+                    crate::helpers::entity_motion::clear_scoped_world_pos(
+                        &mut pc.info,
+                        Some(ctx.assets),
+                        inst_id,
+                        tid,
+                    );
+                    spline_state::persist_move_spline_config_scoped(
+                        &mut pc.info,
+                        Some(ctx.assets),
+                        inst_id,
                         target,
                         move_spline_config.as_ref(),
                     );
@@ -7628,12 +8003,39 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
         "ChangeLiftTarget" => {
             if let Some(cfg_id) = resolve_action_entity_cfg_id(ctx.scene.as_deref(), params) {
                 let prev_persisted = ctx.progress_comp.as_deref().and_then(|pc| {
-                    let v = pc.info.get_key_int(&format!("elevator:{cfg_id}"));
+                    let v = crate::helpers::entity_motion::get_scoped_progress_int(
+                        &pc.info,
+                        Some(ctx.assets),
+                        inst_id,
+                        "elevator",
+                        i64::from(cfg_id),
+                        "",
+                    )
+                    .unwrap_or(0);
                     (v > 0).then_some(v as i32)
                 });
                 let loc = json_int(params.get("Location")).unwrap_or(0);
-                record_progress_int(ctx, &format!("lift_target:{cfg_id}"), i64::from(loc), false)?;
-                record_progress_int(ctx, &format!("elevator:{cfg_id}"), i64::from(loc), false)?;
+                if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                    crate::helpers::entity_motion::set_scoped_progress_int(
+                        &mut pc.info,
+                        Some(ctx.assets),
+                        inst_id,
+                        "lift_target",
+                        i64::from(cfg_id),
+                        "",
+                        i64::from(loc),
+                    );
+                    crate::helpers::entity_motion::set_scoped_progress_int(
+                        &mut pc.info,
+                        Some(ctx.assets),
+                        inst_id,
+                        "elevator",
+                        i64::from(cfg_id),
+                        "",
+                        i64::from(loc),
+                    );
+                    pc.save(ctx.fs)?;
+                }
                 ensure_quest_entity_spawned(ctx, cfg_id);
                 let move_type = parse_lift_move_type_pb(params);
                 let move_info = ctx.scene.as_deref_mut().and_then(|scene| {
@@ -7734,9 +8136,15 @@ fn persist_quest_entity_position<S: PushSink + ?Sized>(
             position.rotation[1],
             position.rotation[2],
         ];
+        let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
         for (field, value) in fields.into_iter().zip(values) {
-            pc.info.set_key_int(
-                &format!("world_pos:{config_id}:{field}"),
+            crate::helpers::entity_motion::set_scoped_progress_int(
+                &mut pc.info,
+                Some(ctx.assets),
+                map_id,
+                "world_pos",
+                i64::from(config_id),
+                &format!(":{field}"),
                 i64::from(value.to_bits()),
             );
         }
@@ -8033,7 +8441,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                     .collect();
                 for (cfg_id, net_id) in occupied_vehicles {
                     persist_quest_entity_position(ctx, cfg_id, net_id, pos)?;
-                    push_entity_moved(ctx.sink, net_id, pos, None);
+                    push_entity_moved(ctx.sink, ctx.scene.as_deref(), net_id, pos, None);
                 }
                 let inst_id = ctx.scene.as_deref().expect("checked").instance_id;
                 push_teleport_notify(
@@ -8079,22 +8487,64 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
             }
             let spline_id = json_int(params.get("SplineEntityId")).unwrap_or(0);
             let is_entering = control_type == "EnterPathMoving";
-            record_progress_int(
-                ctx,
-                &format!("vehicle:spline:{vehicle_cfg_id}"),
-                if is_entering { i64::from(spline_id) } else { 0 },
-                false,
-            )?;
-            record_progress_int(
-                ctx,
-                &format!("vehicle:spline_active:{vehicle_cfg_id}"),
-                i64::from(is_entering),
-                false,
-            )?;
-            record_progress_int(ctx, &format!("scene_item_spline_active:{vehicle_cfg_id}"), 0, false)?;
-            record_progress_int(ctx, &format!("quest_spline_active:{vehicle_cfg_id}"), 0, false)?;
-            ensure_quest_entity_spawned(ctx, vehicle_cfg_id);
             let move_spline_config = move_spline_config_from_action(params);
+            let inst_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+            if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                let vid = i64::from(vehicle_cfg_id);
+                crate::helpers::entity_motion::set_scoped_progress_int(
+                    &mut pc.info,
+                    Some(ctx.assets),
+                    inst_id,
+                    "vehicle:spline",
+                    vid,
+                    "",
+                    if is_entering { i64::from(spline_id) } else { 0 },
+                );
+                crate::helpers::entity_motion::set_scoped_progress_int(
+                    &mut pc.info,
+                    Some(ctx.assets),
+                    inst_id,
+                    "vehicle:spline_active",
+                    vid,
+                    "",
+                    i64::from(is_entering),
+                );
+                crate::helpers::entity_motion::set_scoped_progress_int(
+                    &mut pc.info,
+                    Some(ctx.assets),
+                    inst_id,
+                    "scene_item_spline_active",
+                    vid,
+                    "",
+                    0,
+                );
+                crate::helpers::entity_motion::set_scoped_progress_int(
+                    &mut pc.info,
+                    Some(ctx.assets),
+                    inst_id,
+                    "quest_spline_active",
+                    vid,
+                    "",
+                    0,
+                );
+                if is_entering {
+                    crate::helpers::entity_motion::clear_scoped_world_pos(
+                        &mut pc.info,
+                        Some(ctx.assets),
+                        inst_id,
+                        vid,
+                    );
+                    spline_state::persist_move_spline_config_scoped(
+                        &mut pc.info,
+                        Some(ctx.assets),
+                        inst_id,
+                        vehicle_cfg_id,
+                        move_spline_config.as_ref(),
+                    );
+                }
+                pc.save(ctx.fs)?;
+            }
+            ensure_quest_entity_spawned(ctx, vehicle_cfg_id);
             if let Some(scene) = ctx.scene.as_deref_mut()
                 && let Some(net_id) = scene.find_entity_net_id_by_config_id(vehicle_cfg_id)
             {
@@ -8157,16 +8607,36 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                 return Ok(());
             }
 
+            let inst_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
             let mut spline_id = ctx.progress_comp.as_deref().map_or(0, |progress| {
-                let vsp = progress
-                    .info
-                    .get_key_int(&format!("vehicle:spline:{target_cfg_id}"));
-                let qsp = progress
-                    .info
-                    .get_key_int(&format!("quest_spline:{target_cfg_id}"));
-                let isp = progress
-                    .info
-                    .get_key_int(&format!("scene_item_spline:{target_cfg_id}"));
+                let tid = i64::from(target_cfg_id);
+                let vsp = crate::helpers::entity_motion::get_scoped_progress_int(
+                    &progress.info,
+                    Some(ctx.assets),
+                    inst_id,
+                    "vehicle:spline",
+                    tid,
+                    "",
+                )
+                .unwrap_or(0);
+                let qsp = crate::helpers::entity_motion::get_scoped_progress_int(
+                    &progress.info,
+                    Some(ctx.assets),
+                    inst_id,
+                    "quest_spline",
+                    tid,
+                    "",
+                )
+                .unwrap_or(0);
+                let isp = crate::helpers::entity_motion::get_scoped_progress_int(
+                    &progress.info,
+                    Some(ctx.assets),
+                    inst_id,
+                    "scene_item_spline",
+                    tid,
+                    "",
+                )
+                .unwrap_or(0);
                 let chosen = if vsp != 0 {
                     vsp
                 } else if qsp != 0 {
@@ -8177,9 +8647,37 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                 i32::try_from(chosen).unwrap_or(0)
             });
 
-            record_progress_int(ctx, &format!("vehicle:spline_active:{target_cfg_id}"), 0, false)?;
-            record_progress_int(ctx, &format!("quest_spline_active:{target_cfg_id}"), 0, false)?;
-            record_progress_int(ctx, &format!("scene_item_spline_active:{target_cfg_id}"), 0, false)?;
+            if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                let tid = i64::from(target_cfg_id);
+                crate::helpers::entity_motion::set_scoped_progress_int(
+                    &mut pc.info,
+                    Some(ctx.assets),
+                    inst_id,
+                    "vehicle:spline_active",
+                    tid,
+                    "",
+                    0,
+                );
+                crate::helpers::entity_motion::set_scoped_progress_int(
+                    &mut pc.info,
+                    Some(ctx.assets),
+                    inst_id,
+                    "quest_spline_active",
+                    tid,
+                    "",
+                    0,
+                );
+                crate::helpers::entity_motion::set_scoped_progress_int(
+                    &mut pc.info,
+                    Some(ctx.assets),
+                    inst_id,
+                    "scene_item_spline_active",
+                    tid,
+                    "",
+                    0,
+                );
+                pc.save(ctx.fs)?;
+            }
 
             let stop_at_end = params
                 .get("StopType")
@@ -8208,7 +8706,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                         resolve_quest_spline_end_pos(ctx.assets, inst_id, i64::from(spline_id))
                 {
                     persist_quest_entity_position(ctx, target_cfg_id, net_id, end_pos)?;
-                    push_entity_moved(ctx.sink, net_id, end_pos, None);
+                    push_entity_moved(ctx.sink, ctx.scene.as_deref(), net_id, end_pos, None);
                 }
                 push_spline_status(ctx.sink, net_id, MoveStatus::Stop, spline_id, None, None);
             }

@@ -68,11 +68,20 @@ impl MovementScheduler {
     pub fn next_wake_delay_ms(&self, now_ms: i64) -> Option<i64> {
         self.motions
             .values()
+            .filter(|m| !m.client_driven)
             .map(|m| (m.next_tick_ms - now_ms).max(0))
             .min()
     }
 
     pub fn due_net_ids(&self, now_ms: i64) -> Vec<i64> {
+        self.motions
+            .values()
+            .filter(|m| !m.client_driven && m.next_tick_ms <= now_ms)
+            .map(|m| m.net_id)
+            .collect()
+    }
+
+    pub fn due_all_net_ids(&self, now_ms: i64) -> Vec<i64> {
         self.motions
             .values()
             .filter(|m| m.next_tick_ms <= now_ms)

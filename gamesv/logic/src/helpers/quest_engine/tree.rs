@@ -240,10 +240,16 @@ pub fn entity_has_state_tag<S: PushSink + ?Sized>(
     if eid <= 0 || want_state.is_empty() {
         return false;
     }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let eid64 = i64::from(eid);
     if ctx
         .quest_comp
         .info
-        .get_entity_state(i64::from(eid))
+        .get_entity_state_in_map(
+            map_id,
+            eid64,
+            quest_actions::is_multi_map_entity(ctx.assets, eid64),
+        )
         .is_some_and(|st| st == want_state)
     {
         return true;
@@ -1181,10 +1187,64 @@ pub fn step_node<S: PushSink + ?Sized>(
         "ConditionSelector" => {
             let mut active_slot_cid: Option<i32> = None;
             if let Some(Value::Array(slots)) = node.data.get("Slots") {
+                let existing_active = ctx.quest_comp.info.find_active_quest(quest_id).and_then(|aq| {
+                    slots.iter().find_map(|slot| {
+                        let cid = slot
+                            .as_object()?
+                            .get("Node")?
+                            .as_object()?
+                            .get("Id")
+                            .and_then(|v| json_int(Some(v)))?;
+                        is_node_or_subtree_active(aq, nodes, cid).then_some(cid)
+                    })
+                });
+                let mut failed_active: Option<i32> = None;
+                if let Some(cid) = existing_active
+                    && let Some(cnode) = find_node_by_id(nodes, cid)
+                {
+                    let res = step_node(ctx, quest_id, nodes, cnode, push_updates, steps)?;
+                    match res {
+                        StepResult::Completed => {
+                            deactivate_other_selector_slots(
+                                ctx,
+                                quest_id,
+                                nodes,
+                                slots,
+                                Some(cid),
+                                push_updates,
+                            )?;
+                            finish_non_child_node(ctx, quest_id, node, push_updates)?;
+                            return Ok(StepResult::Completed);
+                        }
+                        StepResult::Running | StepResult::QuestEnded => {
+                            deactivate_other_selector_slots(
+                                ctx,
+                                quest_id,
+                                nodes,
+                                slots,
+                                Some(cid),
+                                push_updates,
+                            )?;
+                            return Ok(res);
+                        }
+                        StepResult::Failed => {
+                            failed_active = Some(cid);
+                        }
+                    }
+                }
                 for slot in slots {
                     let Value::Object(sobj) = slot else {
                         continue;
                     };
+                    let Some(Value::Object(sn)) = sobj.get("Node") else {
+                        continue;
+                    };
+                    let Some(cid) = json_int(sn.get("Id")) else {
+                        continue;
+                    };
+                    if failed_active == Some(cid) {
+                        continue;
+                    }
                     let pass = sobj.get("Condition").is_none_or(|sc| {
                         condition::eval_inline_condition_block(
                             &ctx.make_eval_context_for_quest(quest_id),
@@ -1194,12 +1254,6 @@ pub fn step_node<S: PushSink + ?Sized>(
                     if !pass {
                         continue;
                     }
-                    let Some(Value::Object(sn)) = sobj.get("Node") else {
-                        continue;
-                    };
-                    let Some(cid) = json_int(sn.get("Id")) else {
-                        continue;
-                    };
                     let Some(cnode) = find_node_by_id(nodes, cid) else {
                         continue;
                     };
@@ -1240,6 +1294,11 @@ pub fn step_node<S: PushSink + ?Sized>(
                     if slots.len() <= 1 {
                         finish_non_child_node(ctx, quest_id, node, push_updates)?;
                         return Ok(StepResult::Completed);
+                    }
+                    if find_node_by_id(nodes, node.parent_id)
+                        .is_some_and(|p| p.node_type == "Select")
+                    {
+                        return Ok(StepResult::Failed);
                     }
                 }
             } else {
@@ -1372,10 +1431,36 @@ fn step_child_quest<S: PushSink + ?Sized>(
                 ChildQuestNodeStatus::Progress,
             )?;
         }
+        let mut defer_same_tick_reach = false;
         if let Some(Value::Array(acts)) = node.data.get("EnterActions") {
+            defer_same_tick_reach = acts.iter().any(|act| {
+                matches!(
+                    act.get("Name").and_then(Value::as_str),
+                    Some(
+                        "SetPlayerPos"
+                            | "TeleportDungeon"
+                            | "TeleportDungeonPos"
+                            | "PlayerMoveToPoint"
+                            | "VehicleTeleport"
+                            | "SwitchDataLayers"
+                            | "SwitchSubLevels"
+                            | "EnableLevelPlay"
+                    )
+                )
+            });
             execute_actions(ctx, quest_id, node.id, acts)?;
         }
         on_enter_child_quest_special(ctx, quest_id, node, push_updates)?;
+        let is_reach_area = super::triggers::get_child_condition(&node.data)
+            .and_then(|c| json_str(c.get("Type")))
+            == Some("ReachArea");
+        let scene_loading = ctx.scene.as_deref().is_some_and(|s| {
+            s.pending_transition_instance_id.is_some()
+                || (is_reach_area && s.is_scene_loading_or_transitioning())
+        });
+        if defer_same_tick_reach || scene_loading {
+            return Ok(StepResult::Running);
+        }
     }
 
     if should_auto_complete_child_quest(ctx, quest_id, node) {
@@ -1629,11 +1714,16 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
         .unwrap_or_default();
     if !due_state_changes.is_empty() {
         let cbs = crate::helpers::quest_engine::action_callbacks::<S>();
+        let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
         for item in due_state_changes {
             let cur_state = ctx
                 .quest_comp
                 .info
-                .get_entity_state(item.entity_config_id)
+                .get_entity_state_in_map(
+                    map_id,
+                    item.entity_config_id,
+                    quest_actions::is_multi_map_entity(ctx.assets, item.entity_config_id),
+                )
                 .unwrap_or("");
             if item.expected_from_state.is_empty() || cur_state == item.expected_from_state {
                 let _ = crate::helpers::quest_actions::apply_entity_state_change(
@@ -3349,14 +3439,19 @@ fn hide_revealed_do_interact_replacements_while_active<S: PushSink + ?Sized>(
         if own_opts.contains(&eid) || active_targets.contains(&eid) {
             continue;
         }
-        remove_int_value(&mut ctx.quest_comp.info.world.shown_entities, eid);
+        let multi_map = quest_actions::is_multi_map_entity(ctx.assets, i64::from(eid));
+        ctx.quest_comp
+            .info
+            .clear_entity_visibility_in_map(inst_id, eid, multi_map);
         let default_hidden = ctx
             .assets
             .find_level_entity(inst_id, i64::from(eid))
             .or_else(|| ctx.assets.find_level_entity(8, i64::from(eid)))
             .is_some_and(|cfg| cfg.IsHidden || cfg.InSleep);
         if !default_hidden {
-            append_unique_int(&mut ctx.quest_comp.info.world.hidden_entities, eid);
+            ctx.quest_comp
+                .info
+                .set_entity_hidden_in_map(inst_id, eid, multi_map);
         }
         to_hide.push(eid);
     }
@@ -3388,7 +3483,11 @@ fn cleanup_finished_do_interact_temp_entities<S: PushSink + ?Sized>(
             continue;
         }
         if is_temporary_do_interact_entity(ctx, inst_id, eid) {
-            remove_int_value(&mut ctx.quest_comp.info.world.shown_entities, eid);
+            ctx.quest_comp.info.clear_entity_visibility_in_map(
+                inst_id,
+                eid,
+                quest_actions::is_multi_map_entity(ctx.assets, i64::from(eid)),
+            );
             to_hide.push(eid);
         }
     }
@@ -3428,12 +3527,28 @@ pub fn reconcile_do_interact_doorway_visibility<S: PushSink + ?Sized>(
     }
 
     let inst_id = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
-    let has_shown_temp = ctx.quest_comp.info.world.shown_entities.iter().any(|&eid| {
-        ctx.assets
-            .find_level_entity(inst_id, i64::from(eid))
-            .or_else(|| ctx.assets.find_level_entity(8, i64::from(eid)))
-            .is_some_and(|cfg| cfg.BlueprintType.starts_with("Quest"))
-    });
+    let has_shown_temp = ctx
+        .quest_comp
+        .info
+        .world
+        .shown_entities
+        .iter()
+        .copied()
+        .chain(
+            ctx.quest_comp
+                .info
+                .world
+                .scoped_shown_entities
+                .iter()
+                .filter(|r| r.map_id == inst_id)
+                .map(|r| r.entity_id),
+        )
+        .any(|eid| {
+            ctx.assets
+                .find_level_entity(inst_id, i64::from(eid))
+                .or_else(|| ctx.assets.find_level_entity(8, i64::from(eid)))
+                .is_some_and(|cfg| cfg.BlueprintType.starts_with("Quest"))
+        });
     if has_shown_temp {
         let finished_ids = ctx.quest_comp.info.finished_quests.clone();
         for qid in finished_ids {

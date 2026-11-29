@@ -1574,11 +1574,16 @@ pub fn handle_target_gear_hit_request(
         scene.mark_fsm_dirty(net_id, wake_reason::TAG | wake_reason::STATE);
     }
     if cfg_id > 0 {
-        state
-            .player_components
-            .quest
-            .info
-            .set_entity_state(cfg_id, "关卡.Common.状态.激活");
+        let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
+        state.player_components.quest.info.set_entity_state_in_map(
+            map_id,
+            cfg_id,
+            "关卡.Common.状态.激活",
+            sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+                &state.assets,
+                cfg_id,
+            ),
+        );
         let _ = state.player_components.quest.save(&state.fs);
         if let Ok(cid32) = i32::try_from(cfg_id) {
             let mut qctx = state.quest_context(events);
@@ -1920,7 +1925,14 @@ pub fn handle_quick_hack_skill_request(
         .player_components
         .quest
         .info
-        .get_entity_state(cfg_id)
+        .get_entity_state_in_map(
+            map_id,
+            cfg_id,
+            sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+                &state.assets,
+                cfg_id,
+            ),
+        )
         .map(|s| s.to_string());
     if let Some(resolved) = level_play::resolve_entity_config(&state.assets, map_id, cfg_id) {
         if cur_state.is_none() {
@@ -1987,11 +1999,16 @@ pub fn handle_quick_hack_skill_request(
             scene.mark_fsm_dirty(net_id, wake_reason::TAG | wake_reason::STATE);
         }
         if cfg_id > 0 {
-            state
-                .player_components
-                .quest
-                .info
-                .set_entity_state(cfg_id, "关卡.Common.状态.激活");
+            let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
+            state.player_components.quest.info.set_entity_state_in_map(
+                map_id,
+                cfg_id,
+                "关卡.Common.状态.激活",
+                sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+                    &state.assets,
+                    cfg_id,
+                ),
+            );
             let _ = state.player_components.quest.save(&state.fs);
             if let Ok(cid32) = i32::try_from(cfg_id) {
                 let mut qctx = state.quest_context(events);

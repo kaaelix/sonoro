@@ -24,8 +24,8 @@ use sonoro_proto::pb::{
     EntityPosAbnormalResponse, EntityPosResetNotify, EntityPositionRequest,
     EntityPositionResponse, EntityRemoveInfo, EntityRemoveNotify, FlowStartNotify,
     GetRewardTreasureBoxRequest, GetRewardTreasureBoxResponse, JoinSceneNotifyConfirmRequest,
-    JoinSceneNotifyConfirmResponse, MovePackageNotify, MovePackagePush, MoveReplaySample,
-    MovingEntityData, PlayerMotionRequest, PlayerMotionResponse, Rotator,
+    JoinSceneNotifyConfirmResponse, MovePackageNotify, MovePackagePush,
+    PlayerMotionRequest, PlayerMotionResponse, Rotator,
     SceneLoadingFinishRequest, SceneLoadingFinishResponse, TeleportUpdateNotify,
     UpdateSceneDateRequest, UpdateSceneDateResponse, Vector, VehicleChangePassengerRequest, VehicleChangePassengerResponse, VehicleEnterSharingRequest,
     VehicleEnterSharingResponse, VehicleFinishRequest, VehicleFinishResponse,
@@ -624,9 +624,15 @@ pub fn handle_awake_item_vehicle_request(
             .map(|p| (p.location, p.rotation))
     });
     if let Some((pos, _)) = target_transform {
+        let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
         for (field, val) in ["x", "y", "z"].into_iter().zip(pos) {
-            state.player_components.progress.info.set_key_int(
-                &format!("world_pos:{}:{field}", req.ItemID),
+            sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                &mut state.player_components.progress.info,
+                Some(&state.assets),
+                map_id,
+                "world_pos",
+                i64::from(req.ItemID),
+                &format!(":{field}"),
                 i64::from(val.to_bits()),
             );
         }
@@ -689,30 +695,19 @@ pub fn handle_awake_item_vehicle_request(
     {
         if let Some((pos, rot)) = target_transform
             && scene.set_entity_position(veh_nid, pos, Some(rot[2]))
+            && sonoro_gamesv_logic::helpers::entity_motion::entity_supports_move_package(
+                Some(scene),
+                veh_nid,
+            )
         {
-            let _ = state.conn.push_msg(
-                MovePackageNotify::MSG_ID,
-                &MovePackageNotify {
-                    MovingEntities: vec![MovingEntityData {
-                        EntityId: veh_nid,
-                        Originator: veh_nid,
-                        ForcePush: true,
-                        MoveInfos: vec![MoveReplaySample {
-                            Location: Some(Vector {
-                                X: pos[0],
-                                Y: pos[1],
-                                Z: pos[2],
-                            }),
-                            Rotation: Some(Rotator {
-                                Roll: rot[0],
-                                Pitch: rot[1],
-                                Yaw: rot[2],
-                            }),
-                            ..Default::default()
-                        }],
-                    }],
-                },
+            let notify = sonoro_gamesv_logic::helpers::entity_motion::build_move_package_notify(
+                veh_nid,
+                pos,
+                Some(rot),
+                sonoro_gamesv_logic::scene::now_millis(),
+                true,
             );
+            let _ = state.conn.push_msg(MovePackageNotify::MSG_ID, &notify);
         }
         if let Some(storage) = scene.entity_mut(veh_nid) {
             let veh = storage.vehicle.get_or_insert_with(VehicleComponent::default);
@@ -1043,7 +1038,9 @@ pub fn handle_apply_scene_client_entity_inc_id_request(
                 storage.player_id = Some(sender_id);
                 storage.actor_visible = true;
                 storage.world_item.client_data = Some((true, i64::from(sender_id), 0));
-                scene.spawn(storage);
+                if let Err(err) = scene.spawn_with_net_id(net_id, storage) {
+                    tracing::warn!("ApplySceneClientEntityIncId spawn failed for {cfg_id}: {err}");
+                }
                 net_id
             }
         };
@@ -1148,11 +1145,12 @@ fn try_unlock_teleporter_for_interaction(state: &mut State, entity_id: i64) -> R
             if let Ok(cfg_id32) = i32::try_from(tp.TeleportEntityConfigId)
                 && cfg_id32 > 0
             {
-                state
-                    .player_components
-                    .quest
-                    .info
-                    .set_entity_state(tp.TeleportEntityConfigId, "关卡.Common.状态.激活");
+                state.player_components.quest.info.set_entity_state_in_map(
+                    scene.instance_id,
+                    tp.TeleportEntityConfigId,
+                    "关卡.Common.状态.激活",
+                    quest_actions::is_multi_map_entity(&state.assets, tp.TeleportEntityConfigId),
+                );
                 quest_dirty = true;
                 if let Some(nid) = scene.find_entity_net_id_by_config_id(cfg_id32)
                     && let Some(upd) = scene.update_entity_state_tag(
@@ -1503,6 +1501,7 @@ pub fn handle_entity_pos_abnormal_request(
             p.rotation = rot;
         }
         let info = &mut state.player_components.progress.info;
+        let map_id = scene.instance_id;
         for (axis, val) in [
             ("x", pos[0]),
             ("y", pos[1]),
@@ -1511,7 +1510,15 @@ pub fn handle_entity_pos_abnormal_request(
             ("pitch", rot[1]),
             ("yaw", rot[2]),
         ] {
-            info.set_key_int(&format!("world_pos:{cfg_id}:{axis}"), i64::from(val.to_bits()));
+            sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                info,
+                Some(&state.assets),
+                map_id,
+                "world_pos",
+                i64::from(cfg_id),
+                &format!(":{axis}"),
+                i64::from(val.to_bits()),
+            );
         }
         let _ = state.player_components.progress.save(&state.fs);
         let _ = state.conn.push_msg(

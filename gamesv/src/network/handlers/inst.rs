@@ -573,12 +573,14 @@ pub fn handle_level_play_reward_request(
     if let Ok(cfg_id32) = i32::try_from(resolved_cfg_id)
         && cfg_id32 > 0
     {
+        let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
         state.player_components.quest.info.mark_chest_opened(cfg_id32);
-        state
-            .player_components
-            .quest
-            .info
-            .set_entity_state(resolved_cfg_id, "关卡.Common.状态.激活");
+        state.player_components.quest.info.set_entity_state_in_map(
+            map_id,
+            resolved_cfg_id,
+            "关卡.Common.状态.激活",
+            quest_actions::is_multi_map_entity(&state.assets, resolved_cfg_id),
+        );
         state
             .player_components
             .quest

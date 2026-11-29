@@ -1781,11 +1781,12 @@ pub fn handle_commit_board_request(
                 .map(i64::from)
                 .unwrap_or(req.BoardEntityId);
             if cfg_id > 0 {
-                state
-                    .player_components
-                    .quest
-                    .info
-                    .set_entity_state(cfg_id, "关卡.Common.状态.激活");
+                state.player_components.quest.info.set_entity_state_in_map(
+                    scene.instance_id,
+                    cfg_id,
+                    "关卡.Common.状态.激活",
+                    quest_actions::is_multi_map_entity(&state.assets, cfg_id),
+                );
                 let _ = state.player_components.quest.save(&state.fs);
             }
             if let Some(upd) = scene.update_entity_state_tag(

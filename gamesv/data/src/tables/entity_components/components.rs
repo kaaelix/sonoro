@@ -226,6 +226,7 @@ impl MergeFields for super::base_info::BaseInfoComponent {
         if self.SpecifiedOnlineStandaloneParentUids.is_none() { self.SpecifiedOnlineStandaloneParentUids = template.SpecifiedOnlineStandaloneParentUids.clone(); }
         if self.LowerNpcDensity.is_none() { self.LowerNpcDensity = template.LowerNpcDensity.clone(); }
         if self.MapIcon.is_none() { self.MapIcon = template.MapIcon.clone(); }
+        if self.IsClientEntityFlag.is_none() { self.IsClientEntityFlag = template.IsClientEntityFlag.clone(); }
     }
 }
 
@@ -387,6 +388,7 @@ impl MergeFields for super::lift::LiftComponent {
         if self.InitialFloor.is_none() { self.InitialFloor = template.InitialFloor.clone(); }
         if self.MaxSpeed.is_none() { self.MaxSpeed = template.MaxSpeed.clone(); }
         if self.UniformMovement.is_none() { self.UniformMovement = template.UniformMovement.clone(); }
+        if self.StayPositions.is_null() { self.StayPositions = template.StayPositions.clone(); }
     }
 }
 

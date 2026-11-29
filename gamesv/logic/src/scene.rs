@@ -976,6 +976,9 @@ impl Scene {
         };
 
         storage.net_id = id;
+        if storage.source_map_id == 0 && self.instance_id > 0 {
+            storage.source_map_id = self.instance_id;
+        }
         if let Some(ctx) = &mut storage.motor_da_ctx
             && ctx.context_id == 0
         {

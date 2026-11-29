@@ -89,9 +89,9 @@ use sonoro_proto::pb::{
     LstBattleRecordResponse, MaterialReplaceRequest, MaterialReplaceResponse,
     MobileButtonSettingUpdateRequest, MobileButtonSettingUpdateResponse,
     MonsterPatrolPointReachedRequest, MonsterPatrolPointReachedResponse, MovePackageNotify,
-    MovePlacementNotify, MovePlacementRequest, MovePlacementResponse, MoveReplaySample,
+    MovePlacementNotify, MovePlacementRequest, MovePlacementResponse,
     MoveSceneItemPush, MoveSceneItemResetPositionRequest, MoveSceneItemResetPositionResponse,
-    MoveSplineStatusNotify, MovingEntityData, MulFishingIllustratedRewardRequest,
+    MoveSplineStatusNotify, MulFishingIllustratedRewardRequest,
     MulFishingIllustratedRewardResponse, NavigationFindPathRequest, NavigationFindPathResponse,
     NpcTraceFailedRequest, NpcTraceFailedResponse, OnlineMotorActivityLevelRequest,
     OnlineMotorActivityLevelResponse, PassPortalRequest, PassPortalResponse, PhotographPush,
@@ -492,19 +492,28 @@ pub fn handle_change_entity_state_request(
             }
         }
     }
+    let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
+    let is_reversible_door = quest_actions::is_reversible_proximity_trigger_entity(
+        &state.assets,
+        map_id,
+        resolved_cfg_id,
+    );
     if resolved_cfg_id != 0
         && let Some(sname) = &state_name_opt
     {
-        state
-            .player_components
-            .quest
-            .info
-            .set_entity_state(resolved_cfg_id, sname);
-        state
-            .player_components
-            .quest
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        if !is_reversible_door {
+            state.player_components.quest.info.set_entity_state_in_map(
+                map_id,
+                resolved_cfg_id,
+                sname,
+                quest_actions::is_multi_map_entity(&state.assets, resolved_cfg_id),
+            );
+            state
+                .player_components
+                .quest
+                .save(&state.fs)
+                .map_err(|e| e.to_string())?;
+        }
         if let Ok(cid32) = i32::try_from(resolved_cfg_id)
             && cid32 > 0
         {
@@ -512,19 +521,37 @@ pub fn handle_change_entity_state_request(
             {
                 let mut qctx = state.quest_context(&mut events);
                 let cbs = quest_engine::action_callbacks();
-                let _ = quest_actions::apply_entity_state_change(&mut qctx, &cbs, cid32, sname);
+                if is_reversible_door {
+                    let _ = quest_actions::apply_entity_state_change_transient(
+                        &mut qctx,
+                        &cbs,
+                        cid32,
+                        sname,
+                    );
+                } else {
+                    let _ = quest_actions::apply_entity_state_change(&mut qctx, &cbs, cid32, sname);
+                }
                 let _ = quest_engine::on_condition_state_changed(&mut qctx);
             }
             drain_event_queue_best_effort(&mut events, state);
         }
     }
-    pb_kv::persist_int(
-        &state.fs,
-        &mut state.player_components.progress,
-        &format!("ent_state:{resolved_cfg_id}"),
-        i64::from(req.StateTagId),
-    )
-    .map_err(|e| e.to_string())?;
+    if !is_reversible_door {
+        sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+            &mut state.player_components.progress.info,
+            Some(&state.assets),
+            map_id,
+            "ent_state",
+            resolved_cfg_id,
+            "",
+            i64::from(req.StateTagId),
+        );
+        state
+            .player_components
+            .progress
+            .save(&state.fs)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(ChangeEntityStateResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -761,24 +788,19 @@ pub fn handle_entity_adsorb_request(
             .progress
             .save(&state.fs)
             .map_err(|e| e.to_string())?;
-        let _ = state.conn.push_msg(
-            MovePackageNotify::MSG_ID,
-            &MovePackageNotify {
-                MovingEntities: vec![MovingEntityData {
-                    EntityId: entity_id,
-                    Originator: entity_id,
-                    MoveInfos: vec![MoveReplaySample {
-                        Location: Some(Vector {
-                            X: ppos[0],
-                            Y: ppos[1],
-                            Z: ppos[2],
-                        }),
-                        ..Default::default()
-                    }],
-                    ForcePush: true,
-                }],
-            },
-        );
+        if sonoro_gamesv_logic::helpers::entity_motion::entity_supports_move_package(
+            state.scene.as_ref(),
+            entity_id,
+        ) {
+            let notify = sonoro_gamesv_logic::helpers::entity_motion::build_move_package_notify(
+                entity_id,
+                ppos,
+                None,
+                sonoro_gamesv_logic::scene::now_millis(),
+                true,
+            );
+            let _ = state.conn.push_msg(MovePackageNotify::MSG_ID, &notify);
+        }
     }
     flush_quest_condition_changed(state);
     Ok(EntityAdsorbResponse {
@@ -840,7 +862,8 @@ pub fn handle_entity_beam_receive_request(
         },
     );
     if let Some(scene) = state.scene.as_ref() {
-        let map_id = state.assets.resolve_map_config_id(scene.instance_id);
+        let scene_inst_id = scene.instance_id;
+    let map_id = state.assets.resolve_map_config_id(scene_inst_id);
         let player_id = scene.player_id;
         let net_id = if scene.net_id_map.contains_key(&req.EntityId) {
             req.EntityId
@@ -945,7 +968,8 @@ pub fn handle_entity_camera_alert_request(
             IsAlert: req.IsAlert,
         });
     };
-    let map_id = state.assets.resolve_map_config_id(scene.instance_id);
+    let scene_inst_id = scene.instance_id;
+    let map_id = state.assets.resolve_map_config_id(scene_inst_id);
     let config_id = scene
         .find_config_id_by_net_id(req.EntityId)
         .or_else(|| i32::try_from(req.EntityId).ok())
@@ -966,11 +990,16 @@ pub fn handle_entity_camera_alert_request(
                     IsAlert: req.IsAlert,
                 });
             }
+            let cid64 = i64::from(config_id);
             let cur_state = state
                 .player_components
                 .quest
                 .info
-                .get_entity_state(i64::from(config_id))
+                .get_entity_state_in_map(
+                    scene_inst_id,
+                    cid64,
+                    quest_actions::is_multi_map_entity(&state.assets, cid64),
+                )
                 .map(|s| s.to_string())
                 .or_else(|| {
                     resolved
@@ -1411,11 +1440,15 @@ pub fn handle_quest_npc_move_over_request(
         } else if let Some(ms) = scene.entities[index].world_item.move_spline.take() {
             resolve_spline_endpoint_pos(state, inst_id, i64::from(ms.spline_entity_id))
         } else if config_id > 0 {
-            let spline_cfg_id = state
-                .player_components
-                .progress
-                .info
-                .get_key_int(&format!("quest_spline:{config_id}"));
+            let spline_cfg_id = sonoro_gamesv_logic::helpers::entity_motion::get_scoped_progress_int(
+                &state.player_components.progress.info,
+                Some(&state.assets),
+                inst_id,
+                "quest_spline",
+                i64::from(config_id),
+                "",
+            )
+            .unwrap_or(0);
             if spline_cfg_id > 0 {
                 resolve_spline_endpoint_pos(state, inst_id, spline_cfg_id)
             } else {
@@ -1694,10 +1727,25 @@ pub fn handle_elevator_state_change_request(
                 });
             }
             if let Some(pc) = qctx.progress_comp.as_deref_mut() {
-                pc.info
-                    .set_key_int(&format!("elevator:{config_id}"), i64::from(req.TagState));
-                pc.info
-                    .set_key_int(&format!("lift_target:{config_id}"), i64::from(req.TagState));
+                let map_id = qctx.scene.as_deref().map_or(0, |s| s.instance_id);
+                sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                    &mut pc.info,
+                    Some(qctx.assets),
+                    map_id,
+                    "elevator",
+                    i64::from(config_id),
+                    "",
+                    i64::from(req.TagState),
+                );
+                sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                    &mut pc.info,
+                    Some(qctx.assets),
+                    map_id,
+                    "lift_target",
+                    i64::from(config_id),
+                    "",
+                    i64::from(req.TagState),
+                );
             }
         }
         let cbs = quest_engine::action_callbacks();
@@ -1760,18 +1808,32 @@ pub fn handle_scene_item_state_request(
     state: &mut State,
     req: SceneItemStateRequest,
 ) -> Result<SceneItemStateResponse, String> {
-    let cfg_id = state
+    let (map_id, cfg_id) = state
         .scene
         .as_ref()
-        .and_then(|s| s.find_config_id_by_net_id(req.EntityId).map(i64::from))
-        .unwrap_or(req.EntityId);
-    pb_kv::persist_int(
-        &state.fs,
-        &mut state.player_components.progress,
-        &format!("scene_item_state:{cfg_id}"),
+        .map(|s| {
+            (
+                s.instance_id,
+                s.find_config_id_by_net_id(req.EntityId)
+                    .map(i64::from)
+                    .unwrap_or(req.EntityId),
+            )
+        })
+        .unwrap_or((0, req.EntityId));
+    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+        &mut state.player_components.progress.info,
+        Some(&state.assets),
+        map_id,
+        "scene_item_state",
+        cfg_id,
+        "",
         i64::from(req.OperateType),
-    )
-    .map_err(|e| e.to_string())?;
+    );
+    state
+        .player_components
+        .progress
+        .save(&state.fs)
+        .map_err(|e| e.to_string())?;
     Ok(SceneItemStateResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1863,24 +1925,78 @@ pub fn handle_scene_item_move_spline_request(
     }
 
     let info = &mut state.player_components.progress.info;
-    info.set_key_int(
-        &format!("scene_item_spline_cfg:{config_id}"),
+    let cid = i64::from(config_id);
+    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+        info,
+        Some(&state.assets),
+        instance_id,
+        "scene_item_spline_cfg",
+        cid,
+        "",
         i64::from(req.SplineEntityId),
     );
-    info.set_key_int(
-        &format!("scene_item_spline_status:{config_id}"),
+    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+        info,
+        Some(&state.assets),
+        instance_id,
+        "scene_item_spline_status",
+        cid,
+        "",
         i64::from(status.to_i32()),
     );
-    info.set_key_int(
-        &format!("scene_item_spline_active:{config_id}"),
+    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+        info,
+        Some(&state.assets),
+        instance_id,
+        "scene_item_spline_active",
+        cid,
+        "",
         i64::from(spline_active),
     );
     if let Some(cfg) = &req.MoveSplineConfig {
-        spline_state::persist_move_spline_config(info, config_id, Some(cfg));
+        spline_state::persist_move_spline_config_scoped(
+            info,
+            Some(&state.assets),
+            instance_id,
+            config_id,
+            Some(cfg),
+        );
     }
-    info.set_key_int(&format!("quest_spline_active:{config_id}"), 0);
-    info.set_key_int(&format!("vehicle:spline_active:{config_id}"), 0);
-    info.set_key_int(&format!("scene_item_move_target_active:{config_id}"), 0);
+    if spline_active && req.RuntimeData.as_ref().and_then(|r| r.CurPos.as_ref()).is_none() {
+        sonoro_gamesv_logic::helpers::entity_motion::clear_scoped_world_pos(
+            info,
+            Some(&state.assets),
+            instance_id,
+            cid,
+        );
+    }
+    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+        info,
+        Some(&state.assets),
+        instance_id,
+        "quest_spline_active",
+        cid,
+        "",
+        0,
+    );
+    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+        info,
+        Some(&state.assets),
+        instance_id,
+        "vehicle:spline_active",
+        cid,
+        "",
+        0,
+    );
+    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+        info,
+        Some(&state.assets),
+        instance_id,
+        "scene_item_move_target_active",
+        cid,
+        "",
+        0,
+    );
     state
         .player_components
         .progress
@@ -1953,6 +2069,7 @@ pub fn handle_scene_item_move_target_request(
             acceleration: mi.Acceleration,
         });
     }
+    let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
     let info = &mut state.player_components.progress.info;
     let fields = [
         ("x", target_pos[0]),
@@ -1965,12 +2082,25 @@ pub fn handle_scene_item_move_target_request(
         ("is_exact", if is_exact { 1.0 } else { 0.0 }),
     ];
     for (field, value) in fields {
-        info.set_key_int(
-            &format!("scene_item_move_target:{config_id}:{field}"),
+        sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+            info,
+            Some(&state.assets),
+            map_id,
+            "scene_item_move_target",
+            i64::from(config_id),
+            &format!(":{field}"),
             i64::from(value.to_bits()),
         );
     }
-    info.set_key_int(&format!("scene_item_move_target_active:{config_id}"), 1);
+    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+        info,
+        Some(&state.assets),
+        map_id,
+        "scene_item_move_target_active",
+        i64::from(config_id),
+        "",
+        1,
+    );
     state
         .player_components
         .progress
@@ -2202,19 +2332,38 @@ pub fn handle_scene_item_stop_request(
         if let Some(scene) = state.scene.as_mut()
             && let Some(&index) = scene.net_id_map.get(&si.EntityId)
         {
+            let inst_id = scene.instance_id;
             let config_id = scene.entities[index].config.config_id;
             scene.entities[index].world_item.move_spline = None;
             scene.entities[index].world_item.move_to_point = None;
             if config_id > 0 {
                 let info = &mut state.player_components.progress.info;
-                info.set_key_int(&format!("scene_item_spline_active:{config_id}"), 0);
-                info.set_key_int(
-                    &format!("scene_item_spline_status:{config_id}"),
+                let cid = i64::from(config_id);
+                for prefix in [
+                    "scene_item_spline_active",
+                    "scene_item_move_target_active",
+                    "quest_spline_active",
+                    "vehicle:spline_active",
+                ] {
+                    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                        info,
+                        Some(&state.assets),
+                        inst_id,
+                        prefix,
+                        cid,
+                        "",
+                        0,
+                    );
+                }
+                sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                    info,
+                    Some(&state.assets),
+                    inst_id,
+                    "scene_item_spline_status",
+                    cid,
+                    "",
                     i64::from(MoveStatus::Stop.to_i32()),
                 );
-                info.set_key_int(&format!("scene_item_move_target_active:{config_id}"), 0);
-                info.set_key_int(&format!("quest_spline_active:{config_id}"), 0);
-                info.set_key_int(&format!("vehicle:spline_active:{config_id}"), 0);
                 changed = true;
             }
         }
@@ -2260,14 +2409,32 @@ pub fn handle_move_scene_item_reset_position_request(
         }
         if cfg_id > 0 {
             let info = &mut state.player_components.progress.info;
-            info.set_key_int(&format!("scene_item_spline_active:{cfg_id}"), 0);
-            info.set_key_int(
-                &format!("scene_item_spline_status:{cfg_id}"),
+            let cid = i64::from(cfg_id);
+            for prefix in [
+                "scene_item_spline_active",
+                "scene_item_move_target_active",
+                "quest_spline_active",
+                "vehicle:spline_active",
+            ] {
+                sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                    info,
+                    Some(&state.assets),
+                    inst_id,
+                    prefix,
+                    cid,
+                    "",
+                    0,
+                );
+            }
+            sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                info,
+                Some(&state.assets),
+                inst_id,
+                "scene_item_spline_status",
+                cid,
+                "",
                 i64::from(MoveStatus::Stop.to_i32()),
             );
-            info.set_key_int(&format!("scene_item_move_target_active:{cfg_id}"), 0);
-            info.set_key_int(&format!("quest_spline_active:{cfg_id}"), 0);
-            info.set_key_int(&format!("vehicle:spline_active:{cfg_id}"), 0);
             info.set_key_int(&format!("be_ctrl:active:{cfg_id}"), 0);
             info.set_key_int(&format!("item_bb:{cfg_id}:0"), 0);
         }
@@ -2299,26 +2466,20 @@ pub fn handle_move_scene_item_reset_position_request(
             Pitch: r[1],
             Yaw: r[2],
         });
-        let _ = persist_world_entity_transform(state, req.EntityId, pos, rot_pb.clone())?;
-        let _ = state.conn.push_msg(
-            MovePackageNotify::MSG_ID,
-            &MovePackageNotify {
-                MovingEntities: vec![MovingEntityData {
-                    EntityId: req.EntityId,
-                    Originator: req.EntityId,
-                    ForcePush: true,
-                    MoveInfos: vec![MoveReplaySample {
-                        Location: Some(Vector {
-                            X: pos[0],
-                            Y: pos[1],
-                            Z: pos[2],
-                        }),
-                        Rotation: rot_pb,
-                        ..Default::default()
-                    }],
-                }],
-            },
-        );
+        let _ = persist_world_entity_transform(state, req.EntityId, pos, rot_pb)?;
+        if sonoro_gamesv_logic::helpers::entity_motion::entity_supports_move_package(
+            state.scene.as_ref(),
+            req.EntityId,
+        ) {
+            let notify = sonoro_gamesv_logic::helpers::entity_motion::build_move_package_notify(
+                req.EntityId,
+                pos,
+                reset_rot,
+                sonoro_gamesv_logic::scene::now_millis(),
+                true,
+            );
+            let _ = state.conn.push_msg(MovePackageNotify::MSG_ID, &notify);
+        }
     }
     let _ = state.conn.push_msg(
         MoveSplineStatusNotify::MSG_ID,
@@ -2550,49 +2711,133 @@ pub fn handle_stop_move_spline_request(
         &format!("spline:stop:{}", req.EntityId),
         i64::from(req.SplineEntityId),
     );
-    let end_pos_opt = if !req.IsInterrupt
-        && let Some(scene) = state.scene.as_ref()
-    {
-        let spline_cfg_id = scene
-            .find_config_id_by_net_id(i64::from(req.SplineEntityId))
-            .unwrap_or(req.SplineEntityId);
-        resolve_spline_endpoint_pos(state, scene.instance_id, i64::from(spline_cfg_id))
-    } else {
-        None
-    };
-    if let Some(end_pos) = end_pos_opt {
-        let _ = persist_world_entity_transform(state, req.EntityId, end_pos, None)?;
-    }
-    if let Some(scene) = state.scene.as_mut()
+    let mut should_persist_end = false;
+    let end_pos_opt = if let Some(scene) = state.scene.as_mut()
         && let Some(&index) = scene.net_id_map.get(&req.EntityId)
     {
         scene.movement.cancel(req.EntityId);
+        let inst_id = scene.instance_id;
         let config_id = scene.entities[index].config.config_id;
-        if config_id > 0 {
+        let in_memory_match = scene.entities[index]
+            .world_item
+            .move_spline
+            .as_ref()
+            .is_some_and(|ms| ms.spline_entity_id == req.SplineEntityId);
+        let active_matches = if config_id > 0 {
             let info = &mut state.player_components.progress.info;
-            let active_matches = (info.get_key_int(&format!("vehicle:spline_active:{config_id}"))
+            let cid = i64::from(config_id);
+            let assets_opt = Some(&*state.assets);
+            let v_act = sonoro_gamesv_logic::helpers::entity_motion::get_scoped_progress_int(
+                info,
+                assets_opt,
+                inst_id,
+                "vehicle:spline_active",
+                cid,
+                "",
+            )
+            .unwrap_or(0)
                 == 1
-                && info.get_key_int(&format!("vehicle:spline:{config_id}"))
-                    == i64::from(req.SplineEntityId))
-                || (info.get_key_int(&format!("quest_spline_active:{config_id}")) == 1
-                    && info.get_key_int(&format!("quest_spline:{config_id}"))
-                        == i64::from(req.SplineEntityId))
-                || (info.get_key_int(&format!("scene_item_spline_active:{config_id}")) == 1
-                    && info.get_key_int(&format!("scene_item_spline_cfg:{config_id}"))
-                        == i64::from(req.SplineEntityId));
-            if active_matches {
-                info.set_key_int(&format!("vehicle:spline_active:{config_id}"), 0);
-                info.set_key_int(&format!("quest_spline_active:{config_id}"), 0);
-                info.set_key_int(&format!("scene_item_spline_active:{config_id}"), 0);
-                info.set_key_int(&format!("scene_item_move_target_active:{config_id}"), 0);
-                info.set_key_int(
-                    &format!("scene_item_spline_status:{config_id}"),
+                && sonoro_gamesv_logic::helpers::entity_motion::get_scoped_progress_int(
+                    info,
+                    assets_opt,
+                    inst_id,
+                    "vehicle:spline",
+                    cid,
+                    "",
+                )
+                .unwrap_or(0)
+                    == i64::from(req.SplineEntityId);
+            let q_act = sonoro_gamesv_logic::helpers::entity_motion::get_scoped_progress_int(
+                info,
+                assets_opt,
+                inst_id,
+                "quest_spline_active",
+                cid,
+                "",
+            )
+            .unwrap_or(0)
+                == 1
+                && sonoro_gamesv_logic::helpers::entity_motion::get_scoped_progress_int(
+                    info,
+                    assets_opt,
+                    inst_id,
+                    "quest_spline",
+                    cid,
+                    "",
+                )
+                .unwrap_or(0)
+                    == i64::from(req.SplineEntityId);
+            let s_act = sonoro_gamesv_logic::helpers::entity_motion::get_scoped_progress_int(
+                info,
+                assets_opt,
+                inst_id,
+                "scene_item_spline_active",
+                cid,
+                "",
+            )
+            .unwrap_or(0)
+                == 1
+                && sonoro_gamesv_logic::helpers::entity_motion::get_scoped_progress_int(
+                    info,
+                    assets_opt,
+                    inst_id,
+                    "scene_item_spline_cfg",
+                    cid,
+                    "",
+                )
+                .unwrap_or(0)
+                    == i64::from(req.SplineEntityId);
+            let matched = in_memory_match || v_act || q_act || s_act;
+            if matched {
+                for prefix in [
+                    "vehicle:spline_active",
+                    "quest_spline_active",
+                    "scene_item_spline_active",
+                    "scene_item_move_target_active",
+                ] {
+                    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                        info,
+                        assets_opt,
+                        inst_id,
+                        prefix,
+                        cid,
+                        "",
+                        0,
+                    );
+                }
+                sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                    info,
+                    assets_opt,
+                    inst_id,
+                    "scene_item_spline_status",
+                    cid,
+                    "",
                     i64::from(MoveStatus::Stop.to_i32()),
                 );
                 scene.entities[index].world_item.move_spline = None;
                 scene.entities[index].world_item.move_to_point = None;
             }
+            matched
+        } else {
+            in_memory_match
+        };
+        should_persist_end = !req.IsInterrupt && active_matches;
+        if should_persist_end {
+            let spline_cfg_id = scene
+                .find_config_id_by_net_id(i64::from(req.SplineEntityId))
+                .unwrap_or(req.SplineEntityId);
+            let cur_pos = scene.entities[index].position.map(|p| p.location);
+            resolve_spline_endpoint_pos(state, inst_id, i64::from(spline_cfg_id)).filter(
+                |end_pos| cur_pos.is_none_or(|cur| dist_sq3(cur, *end_pos) <= 500_000.0),
+            )
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if should_persist_end && let Some(end_pos) = end_pos_opt {
+        let _ = persist_world_entity_transform(state, req.EntityId, end_pos, None)?;
     }
     state
         .player_components
@@ -2660,13 +2905,20 @@ pub fn handle_gravity_flip_interact_request(
         }
         scene.set_current_role_gravity(grav_vec);
     }
-    pb_kv::persist_int(
-        &state.fs,
-        &mut state.player_components.progress,
-        &format!("gravity:{config_id}"),
+    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+        &mut state.player_components.progress.info,
+        Some(&state.assets),
+        instance_id,
+        "gravity",
+        i64::from(config_id),
+        "",
         cur_val,
-    )
-    .map_err(|e| e.to_string())?;
+    );
+    state
+        .player_components
+        .progress
+        .save(&state.fs)
+        .map_err(|e| e.to_string())?;
     flush_quest_condition_changed(state);
     let _ = state.conn.push_msg(
         GravityFlipUpdateTypeNotify::MSG_ID,
@@ -5501,7 +5753,7 @@ pub fn handle_access_passerby_npc_spawner_request(
         i64::from(req.SplineConfigId),
     )
     .map_err(|e| e.to_string())?;
-    if !req.IsSplneNotValid
+    if req.IsSplneNotValid
         && let Some(scene) = state.scene.as_mut()
     {
         let cfg_id = scene
@@ -5789,25 +6041,20 @@ pub fn handle_seamless_teleport_vehicle_request(
             }
             drain_event_queue_best_effort(&mut events, state);
         }
-        let _ = state.conn.push_msg(
-            MovePackageNotify::MSG_ID,
-            &MovePackageNotify {
-                MovingEntities: vec![MovingEntityData {
-                    EntityId: vehicle_net_id,
-                    Originator: vehicle_net_id,
-                    MoveInfos: vec![MoveReplaySample {
-                        Location: Some(Vector {
-                            X: location[0],
-                            Y: location[1],
-                            Z: location[2],
-                        }),
-                        Rotation: req.Rotation,
-                        ..Default::default()
-                    }],
-                    ForcePush: true,
-                }],
-            },
-        );
+        if sonoro_gamesv_logic::helpers::entity_motion::entity_supports_move_package(
+            state.scene.as_ref(),
+            vehicle_net_id,
+        ) {
+            let rot_arr = req.Rotation.as_ref().map(|r| [r.Roll, r.Pitch, r.Yaw]);
+            let notify = sonoro_gamesv_logic::helpers::entity_motion::build_move_package_notify(
+                vehicle_net_id,
+                location,
+                rot_arr,
+                sonoro_gamesv_logic::scene::now_millis(),
+                true,
+            );
+            let _ = state.conn.push_msg(MovePackageNotify::MSG_ID, &notify);
+        }
     }
     Ok(SeamlessTeleportVehicleResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -7640,25 +7887,43 @@ fn clear_reached_scene_item_move_target(
     if !finite_vec3(location) {
         return false;
     }
-    let Some(config_id) = state
+    let Some((inst_id, config_id)) = state
         .scene
         .as_ref()
-        .and_then(|s| s.net_id_map.get(&net_id).map(|&idx| s.entities[idx].config.config_id))
+        .and_then(|s| s.net_id_map.get(&net_id).map(|&idx| (s.instance_id, s.entities[idx].config.config_id)))
     else {
         return false;
     };
     if config_id <= 0 {
         return false;
     }
-    let active_key = format!("scene_item_move_target_active:{config_id}");
+    let cid = i64::from(config_id);
     let info = &mut state.player_components.progress.info;
-    if info.get_key_int(&active_key) != 1 {
+    let active_val = sonoro_gamesv_logic::helpers::entity_motion::get_scoped_progress_int(
+        info,
+        Some(&state.assets),
+        inst_id,
+        "scene_item_move_target_active",
+        cid,
+        "",
+    )
+    .unwrap_or(0);
+    if active_val != 1 {
         return false;
     }
     let mut target = [0.0f32; 3];
     for (i, field) in ["x", "y", "z"].into_iter().enumerate() {
-        let Ok(raw) = u32::try_from(info.get_key_int(&format!("scene_item_move_target:{config_id}:{field}")))
-        else {
+        let Some(raw_i64) = sonoro_gamesv_logic::helpers::entity_motion::get_scoped_progress_int(
+            info,
+            Some(&state.assets),
+            inst_id,
+            "scene_item_move_target",
+            cid,
+            &format!(":{field}"),
+        ) else {
+            return false;
+        };
+        let Ok(raw) = u32::try_from(raw_i64) else {
             return false;
         };
         target[i] = f32::from_bits(raw);
@@ -7669,7 +7934,15 @@ fn clear_reached_scene_item_move_target(
     if dist_sq3(location, target) > 1.0 {
         return false;
     }
-    info.set_key_int(&active_key, 0);
+    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+        info,
+        Some(&state.assets),
+        inst_id,
+        "scene_item_move_target_active",
+        cid,
+        "",
+        0,
+    );
     true
 }
 
@@ -7727,9 +8000,18 @@ fn persist_world_entity_transform(
         ("pitch", position.rotation[1]),
         ("yaw", position.rotation[2]),
     ];
+    let inst_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
     let info = &mut state.player_components.progress.info;
     for (part, value) in parts {
-        info.set_key_int(&format!("world_pos:{config_id}:{part}"), i64::from(value.to_bits()));
+        sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+            info,
+            Some(&state.assets),
+            inst_id,
+            "world_pos",
+            i64::from(config_id),
+            &format!(":{part}"),
+            i64::from(value.to_bits()),
+        );
     }
     Ok(true)
 }

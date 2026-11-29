@@ -474,6 +474,39 @@ fn collect_condition_semantics(cond: &Value, sem: &mut SlotSemantics) {
                 }
             }
         }
+        Some("CheckEntityState") => {
+            if let Some(subs) = obj.get("Conditions").and_then(Value::as_array) {
+                for sub in subs {
+                    if let Some(sobj) = sub.as_object()
+                        && let Some(eid) = sobj
+                            .get("EntityId")
+                            .and_then(Value::as_i64)
+                            .and_then(|v| i32::try_from(v).ok())
+                        && let Some(st) = sobj.get("State").and_then(Value::as_str)
+                    {
+                        let pair = (eid, st.to_string());
+                        if !sem.check_entity_states.contains(&pair) {
+                            sem.check_entity_states.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+        Some("ListenToEvent") => {
+            if let Some(et) = obj.get("EventType").and_then(Value::as_object)
+                && et.get("Type").and_then(Value::as_str) == Some("EntityStateChange")
+                && let Some(eid) = et
+                    .get("EntityId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                && let Some(st) = et.get("State").and_then(Value::as_str)
+            {
+                let pair = (eid, st.to_string());
+                if !sem.check_entity_states.contains(&pair) {
+                    sem.check_entity_states.push(pair);
+                }
+            }
+        }
         _ => {}
     }
     if let Some(subs) = obj.get("Conditions").and_then(Value::as_array) {
@@ -507,6 +540,30 @@ fn collect_actions_semantics(acts_opt: Option<&Value>, is_finish: bool, sem: &mu
                 collect_param_entity_ids(p, target);
             }
             "UnlockEntity" => collect_param_entity_ids(p, &mut sem.unlock_entities),
+            "ChangeEntityState" => {
+                if let Some(st) = p.get("State").and_then(Value::as_str) {
+                    if let Some(eid) = p
+                        .get("EntityId")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                    {
+                        let pair = (eid, st.to_string());
+                        if !sem.set_entity_states.contains(&pair) {
+                            sem.set_entity_states.push(pair);
+                        }
+                    }
+                    if let Some(eids) = p.get("EntityIds").and_then(Value::as_array) {
+                        for ev in eids {
+                            if let Some(eid) = ev.as_i64().and_then(|v| i32::try_from(v).ok()) {
+                                let pair = (eid, st.to_string());
+                                if !sem.set_entity_states.contains(&pair) {
+                                    sem.set_entity_states.push(pair);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             "EnableLevelPlay" => {
                 if let Some(cfgs) = p.get("Configs").and_then(Value::as_array) {
                     for cfg in cfgs {
@@ -690,6 +747,8 @@ struct SlotSemantics {
     interact_entities: Vec<i32>,
     awake_entities: Vec<i32>,
     awake_finish_entities: Vec<i32>,
+    set_entity_states: Vec<(i32, String)>,
+    check_entity_states: Vec<(i32, String)>,
 }
 
 struct ChildSlot {
@@ -1067,6 +1126,16 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                             })
                         {
                             candidates.push((6, j, i));
+                        }
+
+                        // Priority 7: ChangeEntityState(j) -> CheckEntityState / EntityStateChange(i)
+                        if not_rev_tid
+                            && sj.set_entity_states.iter().any(|pair| {
+                                si.check_entity_states.contains(pair)
+                                    && !si.set_entity_states.contains(pair)
+                            })
+                        {
+                            candidates.push((7, j, i));
                         }
                     }
                 }

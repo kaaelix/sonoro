@@ -58,7 +58,12 @@ fn is_entity_destroyed_or_dead(
     if cfg_id <= 0 {
         return false;
     }
-    if qctx.quest_comp.info.world.hidden_entities.contains(&cfg_id) {
+    let map_id = qctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    if qctx.quest_comp.info.is_entity_hidden_in_map(
+        map_id,
+        cfg_id,
+        crate::helpers::quest_actions::is_multi_map_entity(qctx.assets, i64::from(cfg_id)),
+    ) {
         return true;
     }
     qctx.progress_comp
@@ -70,11 +75,12 @@ fn clear_destroyed_entity<S: crate::sink::PushSink + ?Sized>(
     qctx: &mut QuestContext<'_, S>,
     cfg_id: i32,
 ) {
-    qctx.quest_comp
-        .info
-        .world
-        .hidden_entities
-        .retain(|&id| id != cfg_id);
+    let map_id = qctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    qctx.quest_comp.info.clear_entity_visibility_in_map(
+        map_id,
+        cfg_id,
+        crate::helpers::quest_actions::is_multi_map_entity(qctx.assets, i64::from(cfg_id)),
+    );
     if let Some(prog) = qctx.progress_comp.as_deref_mut() {
         prog.info.set_key_int(&format!("entity_dead:{cfg_id}"), 0);
     }

@@ -1319,7 +1319,7 @@ fn eval_entity_state_by_bp_type(
             if lcfg.BlueprintType != bp_type || area_id.is_some_and(|aid| lcfg.AreaId != aid) {
                 continue;
             }
-            let st_str = if let Some(saved) = ctx.quest_comp.info.get_entity_state(meta.entity_id) {
+            let st_str = if let Some(saved) = get_saved_entity_state_in_ctx(ctx, meta.entity_id) {
                 std::borrow::Cow::Borrowed(saved)
             } else {
                 let mut comps = lcfg.ComponentsData.clone();
@@ -1994,11 +1994,21 @@ pub fn eval_inline_condition_block(ctx: &EvalContext<'_>, block_val: &Value) -> 
     !is_or
 }
 
+fn get_saved_entity_state_in_ctx<'a>(ctx: &'a EvalContext<'_>, eid: i64) -> Option<&'a str> {
+    let map_id = ctx.scene.map_or(0, |s| s.instance_id);
+    let multi_map = ctx
+        .assets
+        .is_some_and(|a| crate::helpers::quest_actions::is_multi_map_entity(a, eid));
+    ctx.quest_comp
+        .info
+        .get_entity_state_in_map(map_id, eid, multi_map)
+}
+
 fn resolve_current_entity_state_cow<'a>(
     ctx: &'a EvalContext<'_>,
     eid: i32,
 ) -> std::borrow::Cow<'a, str> {
-    if let Some(saved) = ctx.quest_comp.info.get_entity_state(i64::from(eid)) {
+    if let Some(saved) = get_saved_entity_state_in_ctx(ctx, i64::from(eid)) {
         return std::borrow::Cow::Borrowed(saved);
     }
     if let Some(assets) = ctx.assets {
@@ -2530,10 +2540,7 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
             let Some(want_state) = obj.get("State").and_then(Value::as_str) else {
                 return false;
             };
-            let cur = ctx
-                .quest_comp
-                .info
-                .get_entity_state(i64::from(eid))
+            let cur = get_saved_entity_state_in_ctx(ctx, i64::from(eid))
                 .unwrap_or("关卡.Common.状态.常态");
             cur == want_state
         }
@@ -3523,10 +3530,7 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
                 let Some(want_state) = get_param_str(eobj, "State") else {
                     continue;
                 };
-                let cur = ctx
-                    .quest_comp
-                    .info
-                    .get_entity_state(i64::from(eid))
+                let cur = get_saved_entity_state_in_ctx(ctx, i64::from(eid))
                     .unwrap_or("关卡.Common.状态.常态");
                 if cur == want_state {
                     matched += 1;
@@ -3951,10 +3955,7 @@ fn eval_extra_inline_condition(
                 .and_then(|t| get_param_str(t, "State"))
                 .or_else(|| get_param_str(obj, "State"))
                 .unwrap_or("关卡.Common.状态.完成");
-            let cur = ctx
-                .quest_comp
-                .info
-                .get_entity_state(i64::from(eid))
+            let cur = get_saved_entity_state_in_ctx(ctx, i64::from(eid))
                 .unwrap_or("关卡.Common.状态.常态");
             cur == want
         }
@@ -5823,14 +5824,25 @@ fn is_entity_target_invisible(ctx: &EvalContext<'_>, eid: i32) -> bool {
     {
         return !scene.entities[idx].visible;
     }
-    if ctx.quest_comp.info.world.hidden_entities.contains(&eid) {
+    let map_id = ctx.scene.map_or(8, |sc| sc.instance_id);
+    let multi_map = ctx
+        .assets
+        .is_some_and(|a| crate::helpers::quest_actions::is_multi_map_entity(a, i64::from(eid)));
+    if ctx
+        .quest_comp
+        .info
+        .is_entity_hidden_in_map(map_id, eid, multi_map)
+    {
         return true;
     }
-    if ctx.quest_comp.info.world.shown_entities.contains(&eid) {
+    if ctx
+        .quest_comp
+        .info
+        .is_entity_shown_in_map(map_id, eid, multi_map)
+    {
         return false;
     }
     if let Some(assets) = ctx.assets {
-        let map_id = ctx.scene.map_or(8, |sc| sc.instance_id);
         if let Some(lcfg) = assets.find_level_entity(map_id, i64::from(eid)) {
             return lcfg.IsHidden || lcfg.InSleep;
         }
@@ -6005,12 +6017,33 @@ fn eval_player_state_restriction(ctx: &EvalContext<'_>, restriction_id: i32) -> 
 }
 
 fn resolve_compare_lift_location(ctx: &EvalContext<'_>, eid: i32) -> i32 {
+    let map_id = match (ctx.assets, ctx.scene) {
+        (Some(a), Some(s)) => a.resolve_map_config_id(s.instance_id),
+        (_, Some(s)) => s.instance_id,
+        _ => 0,
+    };
     if let Some(pc) = ctx.progress_comp {
-        let lift_target = pc.info.get_key_int(&format!("lift_target:{eid}"));
+        let lift_target = crate::helpers::entity_motion::get_scoped_progress_int(
+            &pc.info,
+            ctx.assets,
+            map_id,
+            "lift_target",
+            i64::from(eid),
+            "",
+        )
+        .unwrap_or(0);
         if lift_target > 0 {
             return lift_target.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         }
-        let elevator = pc.info.get_key_int(&format!("elevator:{eid}"));
+        let elevator = crate::helpers::entity_motion::get_scoped_progress_int(
+            &pc.info,
+            ctx.assets,
+            map_id,
+            "elevator",
+            i64::from(eid),
+            "",
+        )
+        .unwrap_or(0);
         if elevator > 0 {
             return elevator.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         }

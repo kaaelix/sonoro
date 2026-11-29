@@ -4451,8 +4451,12 @@ pub(super) fn should_auto_complete_child_quest_for_bt<S: PushSink + ?Sized>(
                 let eid = json_int(et.get("EntityId")).unwrap_or(0);
                 let want_state = json_str(et.get("State")).unwrap_or("");
                 if eid > 0
-                    && ctx.scene.is_some()
-                    && let Some(st) = ctx.quest_comp.info.get_entity_state(i64::from(eid))
+                    && let Some(scene) = ctx.scene.as_deref()
+                    && let Some(st) = ctx.quest_comp.info.get_entity_state_in_map(
+                        scene.instance_id,
+                        i64::from(eid),
+                        quest_actions::is_multi_map_entity(ctx.assets, i64::from(eid)),
+                    )
                 {
                     return want_state.is_empty() || want_state == st;
                 }
