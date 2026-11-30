@@ -45,5 +45,7 @@ pub struct ShapeConfig {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct RangeComponent {
     #[serde(default)]
+    pub ExtraRange: Option<f32>,
+    #[serde(default)]
     pub Shape: Option<ShapeConfig>,
 }

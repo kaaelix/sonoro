@@ -907,7 +907,7 @@ pub struct LevelAiComponent {
     pub BtTreeAsset: Option<String>,
     #[serde(default)]
     pub Disabled: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
     pub States: Vec<serde_json::Value>,
 }
 

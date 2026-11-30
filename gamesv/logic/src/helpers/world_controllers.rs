@@ -169,6 +169,36 @@ fn tick_refresh_groups<S: crate::sink::PushSink + ?Sized>(
             child_ids.push(ctrl.EntityId);
         }
 
+        let init_key = format!("refresh:init:{}", ctrl.EntityId);
+        let ctrl_awake_in_scene = ctrl.InSleep
+            && i32::try_from(ctrl.EntityId)
+                .is_ok_and(|cid| !is_entity_destroyed_or_dead(qctx, cid))
+            && qctx
+                .scene
+                .as_deref()
+                .and_then(|s| i32::try_from(ctrl.EntityId).ok().map(|cid| s.find_entity_net_id_by_config_id(cid).is_some()))
+                .unwrap_or(false);
+        let needs_initial_wake = ctrl_awake_in_scene
+            && qctx
+                .progress_comp
+                .as_ref()
+                .is_some_and(|p| p.info.get_key_int(&init_key) == 0);
+
+        if needs_initial_wake {
+            if let Some(prog) = qctx.progress_comp.as_deref_mut() {
+                prog.info.set_key_int(&init_key, 1);
+                changed = true;
+            }
+            for &eid in &child_ids {
+                if let Ok(cid) = i32::try_from(eid)
+                    && !is_entity_destroyed_or_dead(qctx, cid)
+                {
+                    let _ = try_spawn_level_entity_near_player(qctx, eid, None);
+                }
+            }
+            continue;
+        }
+
         let any_destroyed = child_ids.iter().any(|&eid| {
             i32::try_from(eid).is_ok_and(|id| is_entity_destroyed_or_dead(qctx, id))
         });

@@ -1047,6 +1047,7 @@ pub fn select_quest_branch<S: PushSink + ?Sized>(
             ErrorCode: Some(ErrorCode::Success),
         },
     );
+    events::on_condition_state_changed(ctx)?;
     Ok(page_pb)
 }
 

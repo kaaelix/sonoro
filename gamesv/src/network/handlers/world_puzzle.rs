@@ -4124,19 +4124,37 @@ pub fn handle_sit_chair_request(
         i64::from(req.IsSitDown),
     )
     .map_err(|e| e.to_string())?;
-    let chair_pos = if req.IsSitDown
-        && let Some(scene) = state.scene.as_ref()
-        && let Some(&idx) = scene.net_id_map.get(&req.EntityId)
-    {
-        scene.entities[idx].position
-    } else {
-        None
+    let (chair_pos, cfg_id) = {
+        let sc_opt = state.scene.as_ref();
+        let cfg = sc_opt
+            .and_then(|s| s.find_config_id_by_net_id(req.EntityId))
+            .or_else(|| i32::try_from(req.EntityId).ok().filter(|&id| id > 0));
+        let pos = if req.IsSitDown
+            && let Some(scene) = sc_opt
+            && let Some(&idx) = scene.net_id_map.get(&req.EntityId)
+        {
+            scene.entities[idx].position
+        } else {
+            None
+        };
+        (pos, cfg)
     };
-    if let Some(pos) = chair_pos {
+    {
         let mut events = EventQueue::new();
         {
             let mut qctx = state.quest_context(&mut events);
-            let _ = quest_actions::update_player_scene_state(&mut qctx, pos.location, Some(pos.rotation));
+            if let Some(pos) = chair_pos {
+                let _ = quest_actions::update_player_scene_state(&mut qctx, pos.location, Some(pos.rotation));
+            }
+            if let Some(cid) = cfg_id {
+                let cbs = quest_engine::action_callbacks();
+                let st = if req.IsSitDown {
+                    "关卡.Common.状态.场景物件交互中"
+                } else {
+                    "关卡.Common.状态.常态"
+                };
+                let _ = quest_actions::apply_entity_state_change(&mut qctx, &cbs, cid, st);
+            }
         }
         drain_event_queue_best_effort(&mut events, state);
     }

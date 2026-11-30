@@ -15679,10 +15679,234 @@ fn teleport_and_same_tick_reach_area_respect_loading_and_sibling_transitions() {
     assert!(!aq.finished_nodes.contains(&3));
 }
 
+#[test]
+fn level_ai_null_states_and_range_extra_range_merge() {
+    use sonoro_gamesv_data::tables::entity_components::{
+        components::Components,
+        extra::LevelAiComponent,
+    };
 
+    let parsed: LevelAiComponent = serde_json::from_str(
+        r#"{"BtTreeAsset":"/Game/Aki/AI/AINPC/LevelAiBT/906/BT_119000007.uasset","Disabled":null,"States":null}"#,
+    )
+    .expect("LevelAiComponent with null States must deserialize");
+    assert!(parsed.States.is_empty());
 
+    let mut level_comps: Components = serde_json::from_str(
+        r#"{"RangeComponent":{"Shape":{"Type":"Sphere","Radius":300.0},"ExtraRange":150.0}}"#,
+    )
+    .expect("level RangeComponent");
+    let template_comps: Components = serde_json::from_str(
+        r#"{"RangeComponent":{"Shape":{"Type":"Box","Size":{"X":500.0,"Y":500.0,"Z":500.0}},"ExtraRange":200.0,"Disabled":false}}"#,
+    )
+    .expect("template RangeComponent");
+    template_comps.merge_into(&mut level_comps);
+    let rc = level_comps.RangeComponent.expect("merged RangeComponent");
+    assert_eq!(rc.ExtraRange, Some(150.0));
+    assert_eq!(rc.Shape.as_ref().and_then(|s| s.Radius), Some(300.0));
 
+    let mut missing_extra: Components = serde_json::from_str(r#"{"RangeComponent":{}}"#).unwrap();
+    template_comps.merge_into(&mut missing_extra);
+    assert_eq!(missing_extra.RangeComponent.unwrap().ExtraRange, Some(200.0));
+}
 
+#[test]
+fn unlock_entity_clears_seal_and_set_var_mirrors_self_entity() {
+    let mut h = TestHarness::new("unlock_and_self_var", Some(8));
+    let mut events = EventQueue::new();
 
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_state_in_map(8, 157_750_049, "关卡.Common.状态.封锁", false);
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_locked_in_map(8, 157_750_049, true, false);
 
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        let unlock_act = serde_json::json!({
+            "Name": "UnlockEntity",
+            "Params": { "EntityIds": [157_750_049] }
+        });
+        sonoro_gamesv_logic::helpers::quest_actions::execute_action(
+            &mut qctx,
+            &mut cbs,
+            0,
+            0,
+            &unlock_act,
+        )
+        .expect("UnlockEntity action");
+    }
+    assert!(
+        !h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_locked_in_map(8, 157_750_049, false)
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 157_750_049, false),
+        Some("关卡.Common.状态.常态")
+    );
 
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        cbs.self_entity_config_id = 168_800_005;
+        let set_var_act = serde_json::json!({
+            "Name": "SetVar",
+            "Params": {
+                "VarLeft": { "Name": "是否完成对话", "Source": "Self", "Type": "Boolean" },
+                "VarRight": { "Source": "Constant", "Type": "Boolean", "Value": true }
+            }
+        });
+        sonoro_gamesv_logic::helpers::quest_actions::execute_action(
+            &mut qctx,
+            &mut cbs,
+            0,
+            0,
+            &set_var_act,
+        )
+        .expect("SetVar self entity action");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_var_int("Entity:168800005:是否完成对话"),
+        1
+    );
+}
+
+#[test]
+fn leave_dungeon_accepts_hub_906_and_compare_lift_resolves_across_maps() {
+    let mut h = TestHarness::new("hub_906_and_lift_any_map", Some(2524));
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+    }
+    let mut events = EventQueue::new();
+
+    // Quest 119000000 node 116 has Condition.Type == "LeaveDungeon".
+    h.state.player_components.quest.info.active_quests.push(
+        sonoro_gamesv_fs::quest_info::ActiveQuest {
+            quest_id: 119_000_000,
+            active_nodes: vec![116],
+            ..Default::default()
+        },
+    );
+    let progressed_in_2524 = {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::recheck_pending_conditions(&mut qctx)
+            .expect("recheck LeaveDungeon in dungeon 2524")
+    };
+    assert!(!progressed_in_2524, "LeaveDungeon must stay pending inside dungeon 2524");
+
+    h.state.scene = Some(sonoro_gamesv_logic::scene::Scene::init(&h.state.fs, 1, 906).unwrap());
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+    }
+    let progressed_in_906 = {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::recheck_pending_conditions(&mut qctx)
+            .expect("recheck LeaveDungeon in hub 906")
+    };
+    assert!(progressed_in_906, "LeaveDungeon must complete on Lahai-Roi world hub 906");
+
+    h.state.scene = Some(sonoro_gamesv_logic::scene::Scene::init(&h.state.fs, 1, 909).unwrap());
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+    }
+    // Cross-map CompareLift for 693700122 (owned by map 906, InitialFloor = 1) while in 909.
+    let lift_block = serde_json::json!({
+        "Type": 0,
+        "Conditions": [{
+            "Type": "CompareLift",
+            "EntityId": 693_700_122,
+            "Location": 1,
+            "Compare": "Eq",
+            "IsSelf": false
+        }]
+    });
+    let eval_ctx = h.state.eval_context();
+    assert!(
+        sonoro_gamesv_logic::helpers::condition::eval_inline_condition_block(
+            &eval_ctx,
+            &lift_block
+        ),
+        "CompareLift must resolve InitialFloor=1 via find_level_entity_any_map even from map 909"
+    );
+}
+
+#[test]
+fn extra_range_and_target_gear_merge_progression() {
+    use sonoro_gamesv_data::tables::entity_components::range::{ShapeConfig, Vec3 as RangeVec3};
+    use sonoro_gamesv_logic::helpers::condition::{
+        is_pos_inside_range_shape, is_pos_inside_range_shape_with_extra,
+    };
+
+    // 1. Box/Sphere/Cylinder ExtraRange padding (e.g. 915000003 RangeLimiting entity 164700253).
+    let box_shape = ShapeConfig {
+        Type: Some("Box".to_string()),
+        Size: Some(RangeVec3 {
+            X: Some(6000.0),
+            Y: Some(30000.0),
+            Z: Some(2300.0),
+        }),
+        ..Default::default()
+    };
+    let center = [0.0, 0.0, 0.0];
+    let pt_in_margin = [100.0, 100.0, -2580.4];
+    assert!(
+        !is_pos_inside_range_shape(pt_in_margin, center, [0.0; 3], &box_shape, 0.0, 500.0),
+        "base Box check must exclude point outside Z=2300 without ExtraRange padding"
+    );
+    assert!(
+        is_pos_inside_range_shape_with_extra(pt_in_margin, center, [0.0; 3], &box_shape, 0.0, 0.0, 500.0),
+        "Box check with ExtraRange=500 must include point within 2300+500"
+    );
+
+    let mut h = TestHarness::new("extra_range_and_target_gear", Some(911));
+    let mut events = EventQueue::new();
+
+    // 2. TargetGearHitRequest on entity overriding HitBullet (683000054) must inherit template
+    // CycleStates ["激活", "完成"] and advance state from "激活" -> "完成".
+    h.state.player_components.quest.info.set_entity_state_in_map(
+        911,
+        683_000_054,
+        "关卡.Common.状态.激活",
+        true,
+    );
+    crate::network::handlers::combat_sync::handle_target_gear_hit_request(
+        &mut h.state,
+        &mut events,
+        sonoro_proto::pb::TargetGearHitRequest {
+            EntityId: 683_000_054,
+            ..Default::default()
+        },
+    )
+    .expect("target gear hit succeeds");
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(911, 683_000_054, true),
+        Some("关卡.Common.状态.完成")
+    );
+}

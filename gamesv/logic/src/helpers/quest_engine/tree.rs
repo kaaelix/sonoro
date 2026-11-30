@@ -406,7 +406,11 @@ fn recheck_pending_conditions_pass<S: PushSink + ?Sized>(
                 complete_child_quest(c, qid, nodes, node)?;
                 return Ok(true);
             }
-        } else if ctype == "LeaveDungeon" && c.scene.as_deref().is_some_and(|s| s.instance_id == 8) {
+        } else if ctype == "LeaveDungeon"
+            && c.scene
+                .as_deref()
+                .is_some_and(|s| matches!(s.instance_id, 8 | 906))
+        {
             complete_child_quest(c, qid, nodes, node)?;
             return Ok(true);
         }
@@ -998,22 +1002,22 @@ fn step_node_inner<S: PushSink + ?Sized>(
             let mut failed_count = 0i32;
             let mut total_children = 0i32;
             let mut any_ended = false;
+            let mut monitors: Vec<&NodeEntry> = Vec::new();
 
             for child in nodes {
                 if child.parent_id != node.id {
                     continue;
                 }
-                let is_monitor = child.node_type == "QuestFailed";
-                if !is_monitor {
-                    total_children += 1;
+                if child.node_type == "QuestFailed" {
+                    monitors.push(child);
+                    continue;
                 }
+                total_children += 1;
                 let Some(cur_aq) = ctx.quest_comp.info.find_active_quest(quest_id) else {
                     return Ok(StepResult::QuestEnded);
                 };
                 if cur_aq.is_node_finished(child.id) {
-                    if !is_monitor {
-                        finished_count += 1;
-                    }
+                    finished_count += 1;
                     continue;
                 }
                 let child_res = step_node_inner(
@@ -1031,17 +1035,13 @@ fn step_node_inner<S: PushSink + ?Sized>(
                         break;
                     }
                     StepResult::Completed => {
-                        if !is_monitor {
-                            finished_count += 1;
-                            if !is_parallel_all && finished_count >= needed_sel {
-                                break;
-                            }
+                        finished_count += 1;
+                        if !is_parallel_all && finished_count >= needed_sel {
+                            break;
                         }
                     }
                     StepResult::Failed => {
-                        if !is_monitor {
-                            failed_count += 1;
-                        }
+                        failed_count += 1;
                     }
                     StepResult::Running => {}
                 }
@@ -1072,6 +1072,46 @@ fn step_node_inner<S: PushSink + ?Sized>(
                 && (total_children - failed_count) < needed
             {
                 return Ok(StepResult::Failed);
+            }
+            // Evaluate QuestFailed monitors only if the Parallel/ParallelSelect remains open.
+            for monitor in monitors {
+                let pre_sig = ctx
+                    .quest_comp
+                    .info
+                    .find_active_quest(quest_id)
+                    .map(|aq| (aq.finished_nodes.len(), aq.active_nodes.clone()));
+                let Some((fin_len, _)) = pre_sig.as_ref().map(|s| (s.0, ())) else {
+                    return Ok(StepResult::QuestEnded);
+                };
+                let _ = fin_len;
+                if ctx
+                    .quest_comp
+                    .info
+                    .find_active_quest(quest_id)
+                    .is_some_and(|aq| aq.is_node_finished(monitor.id))
+                {
+                    continue;
+                }
+                let mon_res = step_node_inner(
+                    ctx,
+                    quest_id,
+                    nodes,
+                    monitor,
+                    push_updates,
+                    steps,
+                    defer_next_reach,
+                )?;
+                if mon_res == StepResult::QuestEnded || !ctx.quest_comp.info.has_active_quest(quest_id) {
+                    return Ok(StepResult::QuestEnded);
+                }
+                let post_sig = ctx
+                    .quest_comp
+                    .info
+                    .find_active_quest(quest_id)
+                    .map(|aq| (aq.finished_nodes.len(), aq.active_nodes.clone()));
+                if post_sig != pre_sig {
+                    break;
+                }
             }
             Ok(StepResult::Running)
         }
@@ -1783,6 +1823,7 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
     for entry in due_wait_actions {
         let mut cbs = super::action_callbacks::<S>();
         cbs.bt_type = entry.bt_type;
+        cbs.self_entity_config_id = entry.self_entity_config_id;
         if entry.bt_type == BtType::BtTypeLevelPlay && entry.quest_id > 0 {
             lp_wait_recheck_ids.push(entry.quest_id);
         } else if entry.bt_type == BtType::BtTypeQuest && entry.quest_id > 0 {
@@ -2189,7 +2230,27 @@ fn check_node_occupation_and_save<S: PushSink + ?Sized>(
             {
                 let mut cbs = super::action_callbacks::<S>();
                 cbs.bt_type = bt_type;
-                quest_actions::execute_action_list(ctx, &mut cbs, quest_id, node.id, init_acts)?;
+                for entry in init_acts {
+                    let Some(obj) = entry.as_object() else {
+                        continue;
+                    };
+                    if obj.get("Name").is_some() {
+                        quest_actions::execute_action(ctx, &mut cbs, quest_id, node.id, entry)?;
+                        continue;
+                    }
+                    let cond_ok = {
+                        let eval_ctx = ctx.make_eval_context_for_bt(bt_type, quest_id);
+                        obj.get("Condition").is_none_or(|c| {
+                            c.is_null() || condition::eval_inline_condition_block(&eval_ctx, c)
+                        })
+                    };
+                    if cond_ok
+                        && let Some(Value::Array(acts)) =
+                            obj.get("Action").or_else(|| obj.get("Actions"))
+                    {
+                        quest_actions::execute_action_list(ctx, &mut cbs, quest_id, node.id, acts)?;
+                    }
+                }
             }
             if let Some(Value::Array(enter_acts)) = save_val.get("EnterActions")
                 && !enter_acts.is_empty()
@@ -2231,23 +2292,80 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
     if let Some(Value::Object(rl_val)) = fc.get("RangeLimiting") {
         let pt_obj = rl_val.get("Point").and_then(|p| p.as_object());
         let range = json_float(rl_val.get("Range")).unwrap_or(0.0);
-        if let Some(pt) = pt_obj
-            && range > 0.0
-        {
+        let has_point = pt_obj.is_some_and(|pt| {
             let px = json_float(pt.get("X")).unwrap_or(0.0);
             let py = json_float(pt.get("Y")).unwrap_or(0.0);
             let pz = json_float(pt.get("Z")).unwrap_or(0.0);
-            if px != 0.0 || py != 0.0 || pz != 0.0 {
-                let ppos_opt = player_pos_opt.or_else(|| {
-                    condition::current_player_pos_3d(&ctx.make_eval_context_for_bt(bt_type, quest_id))
-                });
-                if let Some(ppos) = ppos_opt
-                    && let Some(scene) = ctx.scene.as_deref_mut()
-                {
+            range > 0.0 && (px != 0.0 || py != 0.0 || pz != 0.0)
+        });
+        let range_entities = rl_val
+            .get("RangeEntities")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let has_entities = !range_entities.is_empty();
+        if has_point || has_entities {
+            let ppos_opt = player_pos_opt.or_else(|| {
+                condition::current_player_pos_3d(&ctx.make_eval_context_for_bt(bt_type, quest_id))
+            });
+            if let Some(ppos) = ppos_opt
+                && let Some(scene_ref) = ctx.scene.as_deref()
+            {
+                let point_inside = if has_point && let Some(pt) = pt_obj {
+                    let px = json_float(pt.get("X")).unwrap_or(0.0);
+                    let py = json_float(pt.get("Y")).unwrap_or(0.0);
+                    let pz = json_float(pt.get("Z")).unwrap_or(0.0);
                     let dx = ppos[0] - px;
                     let dy = ppos[1] - py;
                     let dz = ppos[2] - pz;
-                    let inside = (dx * dx + dy * dy + dz * dz) <= (range * range);
+                    (dx * dx + dy * dy + dz * dz) <= (range * range)
+                } else {
+                    false
+                };
+                let map_id = ctx.assets.resolve_map_config_id(scene_ref.instance_id);
+                let mut any_valid_entity = false;
+                let mut entity_inside = false;
+                for reid_val in range_entities {
+                    let Some(reid) = reid_val.as_i64().filter(|&v| v > 0) else {
+                        continue;
+                    };
+                    let Some(lcfg) = ctx.assets.find_level_entity(map_id, reid) else {
+                        continue;
+                    };
+                    let mut comps = lcfg.ComponentsData.clone();
+                    if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
+                        tpl.ComponentsData.merge_into(&mut comps);
+                    }
+                    let Some(rc) = comps.RangeComponent.as_ref() else {
+                        continue;
+                    };
+                    let Some(shape) = rc.Shape.as_ref() else {
+                        continue;
+                    };
+                    let (ent_pos, ent_rot) = if let Ok(reid32) = i32::try_from(reid)
+                        && let Some(nid) = scene_ref.find_entity_net_id_by_config_id(reid32)
+                        && let Some(ent) = scene_ref.entity(nid)
+                        && let Some(loc) = ent.position
+                    {
+                        (loc.location, loc.rotation)
+                    } else if let Some(wpos) = entity_world_pos(&lcfg) {
+                        (wpos, sonoro_gamesv_data::asset_indexes::entity_world_rot(&lcfg))
+                    } else {
+                        continue;
+                    };
+                    any_valid_entity = true;
+                    let extra = rc.ExtraRange.unwrap_or(0.0).max(0.0);
+                    if condition::is_pos_inside_range_shape_with_extra(
+                        ppos, ent_pos, ent_rot, shape, 0.0, 0.0, extra,
+                    ) {
+                        entity_inside = true;
+                        break;
+                    }
+                }
+                if (has_point || any_valid_entity)
+                    && let Some(scene) = ctx.scene.as_deref_mut()
+                {
+                    let inside = point_inside || entity_inside;
                     let entered_marker_id = node.id + 1_000_000_000;
                     if inside {
                         scene.mark_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id);

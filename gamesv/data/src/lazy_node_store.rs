@@ -296,8 +296,8 @@ pub fn append_node_flattened(
     }
 }
 
-/// Parses the `(hi, lo)` prefix/sequence pair from a node's `TidTip`.
-fn parse_tid_tip_parts(data: &Value) -> Option<(u32, u32)> {
+/// Parses the `(bucket, lo)` prefix/sequence pair from a node's `TidTip`.
+fn parse_tid_tip_parts(data: &Value) -> Option<(u64, u32)> {
     let tid = data.as_object()?.get("TidTip")?.as_str()?;
     let last_us = tid.rfind('_')?;
     let lo = tid[last_us + 1..].parse::<u32>().ok()?;
@@ -305,7 +305,12 @@ fn parse_tid_tip_parts(data: &Value) -> Option<(u32, u32)> {
         .rfind('_')
         .and_then(|prev| tid[prev + 1..last_us].parse::<u32>().ok())
         .unwrap_or(0);
-    Some((hi, lo))
+    let qtag = tid
+        .strip_prefix("Quest_")
+        .and_then(|rest| rest.split('_').next())
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some(((u64::from(qtag) << 32) | u64::from(hi), lo))
 }
 
 fn push_unique_i32(out: &mut Vec<i32>, v: i32) {
@@ -693,6 +698,15 @@ fn json_contains_live_entity_id(val: &Value, target: i32) -> bool {
             if cond_ty == Some("AwakeAndLoadEntity") {
                 return false;
             }
+            // `Kill { TargetsToAwake }` spawns its own targets, so it does not need
+            // an earlier sibling to keep them alive.
+            if obj
+                .get("TargetsToAwake")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|v| v.as_i64() == Some(i64::from(target))))
+            {
+                return false;
+            }
             if cond_ty == Some("CheckEntitesExist")
                 && obj.get("IsExist").and_then(Value::as_bool) == Some(false)
             {
@@ -835,6 +849,18 @@ fn manual_sequence_order(owner_id: i32, parent_id: i32) -> Option<&'static [i32]
         (189000000, 1) => Some(&[2, 5, 101, 4, 7]),
         (886000000, 14) => Some(&[15, 16, 167, 143, 13, 203, 227, 103]),
         (190000001, 70) => Some(&[16, 15, 31, 68, 69]),
+        (171000004, 1) => Some(&[2, 26, 24, 17, 12]),
+        (690000001, 29) => Some(&[338, 370, 303, 35, 69, 25, 122, 119]),
+        (886000001, 32) => Some(&[38, 57, 86, 34, 45, 79, 95, 99]),
+        (192000006, 118) => Some(&[44, 87, 54]),
+        (168800009, 119) => Some(&[139, 125, 126, 127, 151, 128, 279, 343, 289]),
+        (114000029, 292) => Some(&[286, 287, 288, 359, 283, 397, 70, 364, 73, 285, 290, 370, 345]),
+        (168000001, 2) => Some(&[4, 48, 63]),
+        (119000000, 113) => Some(&[115, 124, 116]),
+        (189000005, 129) => Some(&[135, 158]),
+        (880000045, 100) => Some(&[70, 31, 42, 32]),
+        (915000003, 200) => Some(&[307, 202, 203, 211]),
+        (114000032, 17) => Some(&[59, 20, 37, 18, 21]),
         _ => None,
     }
 }
@@ -863,13 +889,13 @@ struct SlotSemantics {
 
 struct ChildSlot {
     entry: NodeEntry,
-    tid_map: Vec<(u32, u32)>,
-    primary_tid: Option<(u32, u32)>,
+    tid_map: Vec<(u64, u32)>,
+    primary_tid: Option<(u64, u32)>,
     orig_pos: usize,
     paired: bool,
 }
 
-fn merge_tid_entry(dst: &mut Vec<(u32, u32)>, hi: u32, lo: u32) -> bool {
+fn merge_tid_entry(dst: &mut Vec<(u64, u32)>, hi: u64, lo: u32) -> bool {
     if let Some(pair) = dst.iter_mut().find(|(h, _)| *h == hi) {
         if lo < pair.1 {
             pair.1 = lo;
@@ -922,8 +948,9 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
     } else {
         0
     };
-    let mut prefix_counts: Vec<(u32, usize)> = Vec::new();
-    let mut sub_tids: Vec<Vec<(u32, u32)>> = vec![Vec::new(); nodes.len()];
+    let owner_bucket = (u64::from(owner_id.max(0) as u32) << 32) | u64::from(owner_prefix);
+    let mut prefix_counts: Vec<(u64, usize)> = Vec::new();
+    let mut sub_tids: Vec<Vec<(u64, u32)>> = vec![Vec::new(); nodes.len()];
 
     for (i, node) in nodes.iter().enumerate() {
         if node.node_type == "AlwaysFalse" {
@@ -931,7 +958,7 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
         }
         if let Some((hi, lo)) = parse_tid_tip_parts(&node.data) {
             sub_tids[i].push((hi, lo));
-            if hi > 0 {
+            if hi != 0 {
                 if let Some(entry) = prefix_counts.iter_mut().find(|(h, _)| *h == hi) {
                     entry.1 += 1;
                 } else {
@@ -941,15 +968,20 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
         }
     }
 
-    let eff_prefix = if prefix_counts.iter().any(|&(h, _)| h == owner_prefix)
+    let eff_prefix = if prefix_counts.iter().any(|&(h, _)| h == owner_bucket)
         || prefix_counts.is_empty()
     {
-        owner_prefix
+        owner_bucket
+    } else if let Some(&(h, _)) = prefix_counts
+        .iter()
+        .find(|&&(h, _)| (h & 0xFFFF_FFFF) == u64::from(owner_prefix))
+    {
+        h
     } else {
         prefix_counts
             .iter()
             .max_by_key(|&&(h, cnt)| (cnt, std::cmp::Reverse(h)))
-            .map_or(owner_prefix, |&(h, _)| h)
+            .map_or(owner_bucket, |&(h, _)| h)
     };
 
     for _ in 0..nodes.len() {
@@ -1026,7 +1058,7 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
             });
         } else {
             // Count per-prefix child coverage in this parent to resolve foreign clones cleanly.
-            let mut hi_cov: Vec<(u32, usize)> = Vec::new();
+            let mut hi_cov: Vec<(u64, usize)> = Vec::new();
             for s in &non_term {
                 for &(h, _) in &s.tid_map {
                     if let Some(e) = hi_cov.iter_mut().find(|(eh, _)| *eh == h) {
@@ -1037,7 +1069,7 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                 }
             }
             if !hi_cov.is_empty() {
-                let global_cnt = |h: u32| {
+                let global_cnt = |h: u64| {
                     prefix_counts
                         .iter()
                         .find(|&&(ph, _)| ph == h)
@@ -1049,7 +1081,8 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                         (
                             cov,
                             h == eff_prefix,
-                            h == owner_prefix,
+                            h == owner_bucket,
+                            (h & 0xFFFF_FFFF) == u64::from(owner_prefix),
                             h != 0,
                             global_cnt(h),
                             std::cmp::Reverse(h),
@@ -1068,7 +1101,7 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                     eff_prefix
                 };
 
-                let cov_of = |h: u32| hi_cov.iter().find(|&&(eh, _)| eh == h).map_or(0, |&(_, c)| c);
+                let cov_of = |h: u64| hi_cov.iter().find(|&&(eh, _)| eh == h).map_or(0, |&(_, c)| c);
                 for s in &mut non_term {
                     if s.tid_map.is_empty() {
                         continue;
@@ -1080,7 +1113,8 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                     } else if let Some(&(oh, lo)) = s.tid_map.iter().max_by_key(|&&(h, _)| {
                         (
                             cov_of(h),
-                            h == owner_prefix,
+                            h == owner_bucket,
+                            (h & 0xFFFF_FFFF) == u64::from(owner_prefix),
                             h != 0,
                             global_cnt(h),
                             std::cmp::Reverse(h),
@@ -1091,7 +1125,7 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                 }
 
                 // Sort each prefix bucket within the slots currently occupied by that prefix.
-                let mut distinct_his: Vec<u32> = Vec::new();
+                let mut distinct_his: Vec<u64> = Vec::new();
                 for s in &non_term {
                     if let Some((h, _)) = s.primary_tid
                         && !distinct_his.contains(&h)
@@ -1139,6 +1173,32 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                         sem
                     })
                     .collect();
+
+                // Pre-Phase A: if a dungeon-container node `m` without its own `TidTip`
+                // sorted before a `TeleportDungeon(d)` producer `k` that originally
+                // preceded it (`orig_pos[k] < orig_pos[m]`), move `m` right after `k`
+                // so Priority 1 does not yank `k` backward to `m`'s misplaced slot.
+                let mut m = 0usize;
+                while m < non_term.len() {
+                    if non_term[m].entry.data.get("TidTip").is_none()
+                        && sems[m].tp_dungeons.is_empty()
+                        && let Some(k) = ((m + 1)..non_term.len()).rfind(|&k| {
+                            non_term[k].orig_pos < non_term[m].orig_pos
+                                && sems[k].tp_dungeons.iter().any(|&d| {
+                                    !is_world_hub_dungeon(d) && sems[m].node_dungeons.contains(&d)
+                                })
+                                && !any_overlap_i32(&sems[m].tp_dungeons, &sems[k].node_dungeons)
+                        })
+                    {
+                        let mut target = non_term.remove(m);
+                        let target_sem = sems.remove(m);
+                        target.paired = true;
+                        non_term.insert(k, target);
+                        sems.insert(k, target_sem);
+                    } else {
+                        m += 1;
+                    }
+                }
 
                 let mut k = 0usize;
                 while k < non_term.len() {
@@ -1190,9 +1250,13 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                             .tp_dungeons
                             .iter()
                             .any(|&d| !is_world_hub_dungeon(d) && si.cond_dungeons.contains(&d));
-                        let has_untagged_node = non_term[j].primary_tid.is_none()
+                        let has_untagged_node = (non_term[j].primary_tid.is_none()
+                            || (non_term[i].entry.data.get("TidTip").is_none()
+                                && non_term[j].orig_pos < non_term[i].orig_pos))
                             && si.tp_dungeons.is_empty()
-                            && any_overlap_i32(&sj.tp_dungeons, &si.node_dungeons);
+                            && sj.tp_dungeons.iter().any(|&d| {
+                                !is_world_hub_dungeon(d) && si.node_dungeons.contains(&d)
+                            });
                         let mutual = any_overlap_i32(&si.tp_dungeons, &sj.cond_dungeons)
                             || any_overlap_i32(&si.tp_dungeons, &sj.node_dungeons);
                         if (has_inst_cond || has_untagged_node) && !mutual {
@@ -1276,6 +1340,14 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                         if si.destroy_finish_entities.iter().any(|&e| {
                             !sj.destroy_finish_entities.contains(&e)
                                 && !si.awake_finish_entities.contains(&e)
+                                // Another later sibling (`k > i`) re-spawns e after cleanup `i`:
+                                // the consumer depends on that producer, not on beating `i`.
+                                && !((i + 1)..n_cnt).any(|k| {
+                                    k != j
+                                        && !same_hi_earlier(&non_term[k], &non_term[i])
+                                        && (sems[k].awake_entities.contains(&e)
+                                            || sems[k].awake_finish_entities.contains(&e))
+                                })
                                 && if sj.awake_entities.contains(&e)
                                     || sj.awake_finish_entities.contains(&e)
                                 {
@@ -1556,7 +1628,7 @@ mod tests {
         }
         let db = AssetsDb::open(db_path).unwrap();
         let quests = LazyNodeStore::with_db(Arc::clone(&db), 0, "");
-        let lps = LazyNodeStore::with_db(db, 1, "");
+        let lps = LazyNodeStore::with_db(Arc::clone(&db), 1, "");
 
         let check_before = |store: &LazyNodeStore, owner_id: i32, parent_id: i32, a: i32, b: i32| {
             let nodes = store.get_owner_nodes(owner_id).unwrap();
@@ -1605,6 +1677,7 @@ mod tests {
         check_before(&quests, 690000001, 337, 97, 56);
         check_before(&quests, 915000004, 180, 179, 36);
         check_before(&quests, 915000004, 182, 181, 133);
+        check_before(&quests, 192000006, 1, 35, 25);
         check_before(&quests, 880000044, 53, 161, 59);
         check_before(&quests, 923700000, 1, 2, 6);
         check_before(&lps, 217750007, 7, 10, 15);
@@ -1615,6 +1688,22 @@ mod tests {
             vec![2, 5, 101, 4, 7, 3]
         );
         assert_eq!(
+            children_ids(&quests.get_owner_nodes(171000004).unwrap(), 1),
+            vec![2, 26, 24, 17, 12, 3]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(690000001).unwrap(), 29),
+            vec![338, 370, 303, 35, 69, 25, 122, 119]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(886000001).unwrap(), 32),
+            vec![38, 57, 86, 34, 45, 79, 95, 99]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(192000006).unwrap(), 118),
+            vec![44, 87, 54]
+        );
+        assert_eq!(
             children_ids(&quests.get_owner_nodes(886000000).unwrap(), 14),
             vec![15, 16, 167, 143, 13, 203, 227, 103]
         );
@@ -1622,5 +1711,47 @@ mod tests {
             children_ids(&lps.get_owner_nodes(190000001).unwrap(), 70),
             vec![16, 15, 31, 68, 69]
         );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(168800009).unwrap(), 119),
+            vec![139, 125, 126, 127, 151, 128, 279, 343, 289]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(114000029).unwrap(), 292),
+            vec![286, 287, 288, 359, 283, 397, 70, 364, 73, 285, 290, 370, 345]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(168000001).unwrap(), 2),
+            vec![4, 48, 63]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(119000000).unwrap(), 113),
+            vec![115, 124, 116]
+        );
+        check_before(&quests, 119000000, 1, 102, 113);
+        check_before(&quests, 311000002, 80, 65, 84);
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(189000005).unwrap(), 129),
+            vec![135, 158]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(880000045).unwrap(), 100),
+            vec![70, 31, 42, 32]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(915000003).unwrap(), 200),
+            vec![307, 202, 203, 211]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(114000032).unwrap(), 17),
+            vec![59, 20, 37, 18, 21]
+        );
+        let tpl = db
+            .find_template_by_blueprint("branch3.4_232_Gameplay_3_7")
+            .expect("branch3.4_232_Gameplay_3_7 template must deserialize");
+        assert!(tpl.ComponentsData.has_extra(crate::tables::entity_components::extra::ExtraKind::TargetGearComponent));
+        let le683 = db
+            .get_level_entity_by_idx(174613)
+            .expect("683000054 level entity must deserialize");
+        assert!(le683.ComponentsData.has_extra(crate::tables::entity_components::extra::ExtraKind::TargetGearComponent));
     }
 }

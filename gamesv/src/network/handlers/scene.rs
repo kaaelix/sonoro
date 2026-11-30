@@ -986,7 +986,8 @@ pub fn handle_move_package_push(
             let mut qctx = state.quest_context(events);
             quest_engine::events::on_player_move(&mut qctx, pos[0], pos[1], pos[2])
                 .map_err(|e| e.to_string())?;
-        } else if mode_changed {
+        }
+        if mode_changed {
             let mut qctx = state.quest_context(events);
             if let Err(err) = quest_engine::events::on_condition_state_changed(&mut qctx) {
                 tracing::warn!(target: "scene", "on_move_mode failed: {err}");

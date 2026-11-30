@@ -152,6 +152,7 @@ pub struct PendingDeferredAction {
     pub bt_type: BtType,
     pub quest_id: i32,
     pub node_id: i32,
+    pub self_entity_config_id: i32,
     pub actions: Vec<serde_json::Value>,
 }
 
@@ -830,6 +831,7 @@ impl Scene {
         bt_type: BtType,
         quest_id: i32,
         node_id: i32,
+        self_entity_config_id: i32,
         actions: Vec<serde_json::Value>,
     ) {
         if actions.is_empty() {
@@ -841,6 +843,7 @@ impl Scene {
             bt_type,
             quest_id,
             node_id,
+            self_entity_config_id,
             actions,
         });
     }
@@ -851,6 +854,7 @@ impl Scene {
         bt_type: BtType,
         quest_id: i32,
         node_id: i32,
+        self_entity_config_id: i32,
         actions: Vec<serde_json::Value>,
     ) {
         if actions.is_empty() {
@@ -862,6 +866,7 @@ impl Scene {
             bt_type,
             quest_id,
             node_id,
+            self_entity_config_id,
             actions,
         });
     }

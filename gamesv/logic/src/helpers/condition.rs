@@ -2013,7 +2013,10 @@ fn resolve_current_entity_state_cow<'a>(
     }
     if let Some(assets) = ctx.assets {
         let inst_id = ctx.scene.map_or(8, |s| s.instance_id);
-        if let Some(lcfg) = assets.find_level_entity(inst_id, i64::from(eid)) {
+        if let Some(lcfg) = assets
+            .find_level_entity(inst_id, i64::from(eid))
+            .or_else(|| assets.find_level_entity_any_map(i64::from(eid)))
+        {
             let mut comps = lcfg.ComponentsData.clone();
             if let Some(tpl) = assets.find_template_config(&lcfg.BlueprintType) {
                 tpl.ComponentsData.merge_into(&mut comps);
@@ -4419,11 +4422,10 @@ pub fn eval_player_motion_state(ctx: &EvalContext<'_>, motion: &str) -> Option<b
     }
     let &entity_index = scene.net_id_map.get(&role_entity_id)?;
     let entity = scene.entities.get(entity_index)?;
-    let logic_state = entity.logic_state.as_ref()?;
-
-    let ps = logic_state.position_state;
-    let ms = logic_state.move_state;
-    let pss = logic_state.position_sub_state;
+    let (ps, ms, pss) = match entity.logic_state.as_ref() {
+        Some(ls) => (ls.position_state, ls.move_state, ls.position_sub_state),
+        None => (0, 0, 0),
+    };
     let matched = match motion {
         "Ground" => ps == 0 && pss == 0,
         "Air" => ps == 2,
@@ -4504,10 +4506,35 @@ pub fn is_pos_inside_range_shape(
         shape,
         default_radius,
         min_sphere_radius,
+        0.0,
         0,
     )
 }
 
+/// Evaluates oriented 3D containment with an additive outer margin (`extra_range`,
+/// used for `RangeComponent.ExtraRange` hysteresis on `Box`/`Cylinder`/`Sphere`).
+pub fn is_pos_inside_range_shape_with_extra(
+    pos: [f32; 3],
+    base_pos: [f32; 3],
+    entity_rot: [f32; 3],
+    shape: &ShapeConfig,
+    default_radius: f32,
+    min_sphere_radius: f32,
+    extra_range: f32,
+) -> bool {
+    is_pos_inside_range_shape_depth(
+        pos,
+        base_pos,
+        entity_rot,
+        shape,
+        default_radius,
+        min_sphere_radius,
+        extra_range,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn is_pos_inside_range_shape_depth(
     pos: [f32; 3],
     base_pos: [f32; 3],
@@ -4515,8 +4542,10 @@ fn is_pos_inside_range_shape_depth(
     shape: &ShapeConfig,
     default_radius: f32,
     min_sphere_radius: f32,
+    extra_range: f32,
     depth: u8,
 ) -> bool {
+    let extra = extra_range.max(0.0);
     let stype = shape.Type.as_deref().unwrap_or("");
     if stype == "Combination" || (shape.CombinationShapes.is_some() && stype.is_empty()) {
         if depth >= 4 {
@@ -4533,6 +4562,7 @@ fn is_pos_inside_range_shape_depth(
                 sub,
                 default_radius,
                 min_sphere_radius,
+                extra_range,
                 depth + 1,
             )
         });
@@ -4583,17 +4613,17 @@ fn is_pos_inside_range_shape_depth(
         let Some(sz) = &shape.Size else {
             return false;
         };
-        let sx = sz.X.filter(|&v| v > 0.0).unwrap_or(100.0);
-        let sy = sz.Y.filter(|&v| v > 0.0).unwrap_or(100.0);
-        let sz_v = sz.Z.filter(|&v| v > 0.0).unwrap_or(100.0);
+        let sx = sz.X.filter(|&v| v > 0.0).unwrap_or(100.0) + extra;
+        let sy = sz.Y.filter(|&v| v > 0.0).unwrap_or(100.0) + extra;
+        let sz_v = sz.Z.filter(|&v| v > 0.0).unwrap_or(100.0) + extra;
         return dx.abs() <= sx && dy.abs() <= sy && dz.abs() <= sz_v;
     }
 
-    let r = shape.Radius.unwrap_or(default_radius).max(min_sphere_radius);
+    let r = shape.Radius.unwrap_or(default_radius).max(min_sphere_radius) + extra;
     if stype == "Cone" {
         if let Some(ang_deg) = shape.Angle {
             let dist_sq = dx * dx + dy * dy + dz * dz;
-            let max_r = shape.Height.filter(|&h| h > 0.0).map_or(r, |h| r.max(h));
+            let max_r = shape.Height.filter(|&h| h > 0.0).map_or(r, |h| r.max(h + extra));
             if dist_sq > max_r * max_r {
                 return false;
             }
@@ -4606,7 +4636,7 @@ fn is_pos_inside_range_shape_depth(
             }
             return true;
         }
-        let h = shape.Height.filter(|&v| v > 0.0).unwrap_or(r);
+        let h = shape.Height.filter(|&v| v > 0.0).unwrap_or(r) + extra;
         if dz < 0.0 || dz > h {
             return false;
         }
@@ -4616,12 +4646,12 @@ fn is_pos_inside_range_shape_depth(
     if stype == "Spotlight" {
         let spot_rot = [0.0, shape.Pitch.unwrap_or(0.0), shape.Yaw.unwrap_or(0.0)];
         let dir_local = rotate_inverse_euler([dx, dy, dz], spot_rot);
-        let h = shape.Height.filter(|&v| v > 0.0).unwrap_or(r);
+        let h = shape.Height.filter(|&v| v > 0.0).unwrap_or(r) + extra;
         if dir_local[0] < 0.0 || dir_local[0] > h {
             return false;
         }
         let half_ang = shape.HalfAngle.unwrap_or(45.0).clamp(0.1, 89.0).to_radians();
-        let max_rad = dir_local[0] * half_ang.tan();
+        let max_rad = dir_local[0] * half_ang.tan() + extra;
         return (dir_local[1] * dir_local[1] + dir_local[2] * dir_local[2]) <= (max_rad * max_rad);
     }
 
@@ -4634,7 +4664,7 @@ fn is_pos_inside_range_shape_depth(
         let half_h = shape
             .Height
             .filter(|&h| h > 0.0)
-            .map_or_else(|| r.max(1500.0), |h| h * 0.5);
+            .map_or_else(|| r.max(1500.0 + extra), |h| h * 0.5 + extra);
         if xy_sq > r * r || dz.abs() > half_h {
             return false;
         }
@@ -6062,7 +6092,10 @@ fn resolve_compare_lift_location(ctx: &EvalContext<'_>, eid: i32) -> i32 {
             .map(|s| s.instance_id)
             .filter(|&id| id > 0)
             .unwrap_or(8);
-        if let Some(lcfg) = assets.find_level_entity(inst_id, i64::from(eid)) {
+        if let Some(lcfg) = assets
+            .find_level_entity(inst_id, i64::from(eid))
+            .or_else(|| assets.find_level_entity_any_map(i64::from(eid)))
+        {
             let mut comps = lcfg.ComponentsData.clone();
             if let Some(tpl) = assets.find_template_config(&lcfg.BlueprintType) {
                 tpl.ComponentsData.merge_into(&mut comps);

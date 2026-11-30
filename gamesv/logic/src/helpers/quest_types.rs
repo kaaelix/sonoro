@@ -326,6 +326,12 @@ pub fn scoped_var_key_with_bt(
     let ref_id = json_i64(obj.get("RefId")).unwrap_or(0);
     if ref_id > 0 {
         let ref_type = json_str(obj.get("RefType")).unwrap_or("Entity");
+        if ref_type == "Quest" {
+            return Some(format!("Self:{ref_id}:{var_name}"));
+        }
+        if ref_type == "LevelPlay" {
+            return Some(format!("LpSelf:{ref_id}:{var_name}"));
+        }
         return Some(format!("{ref_type}:{ref_id}:{var_name}"));
     }
     if owner_id > 0 {

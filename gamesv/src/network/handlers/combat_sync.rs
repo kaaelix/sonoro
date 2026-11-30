@@ -1,4 +1,4 @@
-use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
+use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind};
 use sonoro_gamesv_data::tables::buff::FormationPolicy;
 use sonoro_gamesv_logic::component::entity::small::EntityType;
 use sonoro_gamesv_logic::event_queue::EventQueue;
@@ -1530,6 +1530,76 @@ pub fn handle_deadeye_shoot_hit_request(
     })
 }
 
+fn resolve_target_gear_next_state(state: &State, map_id: i32, cfg_id: i64, multi_map: bool) -> String {
+    let mut default_state = "关卡.Common.状态.常态".to_string();
+    let mut ent_tg = None;
+    let mut tpl_tg = None;
+    if let Some(le) = state.assets.find_level_entity(map_id, cfg_id) {
+        let mut comps = le.ComponentsData.clone();
+        if let Some(tpl) = state.assets.find_template_config(&le.BlueprintType) {
+            tpl.ComponentsData.merge_into(&mut comps);
+        }
+        if let Some(init_st) = comps.EntityStateComponent.as_ref().and_then(|e| e.State.clone()) {
+            default_state = init_st;
+        }
+        let (ent_e, tpl_e) = comps.find_extra_entry_pair(ExtraKind::TargetGearComponent);
+        if let Some(ExtraEntry::TargetGearComponent(tg)) = ent_e {
+            ent_tg = Some(tg.clone());
+        }
+        if let Some(ExtraEntry::TargetGearComponent(tg)) = tpl_e {
+            tpl_tg = Some(tg.clone());
+        }
+    }
+    let cur_state = state
+        .player_components
+        .quest
+        .info
+        .get_entity_state_in_map(map_id, cfg_id, multi_map)
+        .map(str::to_string)
+        .unwrap_or(default_state);
+    if ent_tg.is_none() && tpl_tg.is_none() {
+        return "关卡.Common.状态.激活".to_string();
+    }
+    let hit_logic = ent_tg
+        .as_ref()
+        .and_then(|t| t.HitLogicType.as_ref())
+        .or_else(|| tpl_tg.as_ref().and_then(|t| t.HitLogicType.as_ref()));
+    let target_state = hit_logic
+        .and_then(|h| h.get("TargetState"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let cycle = ent_tg
+        .as_ref()
+        .and_then(|t| t.CycleStates.as_deref())
+        .filter(|c| !c.is_empty())
+        .or_else(|| tpl_tg.as_ref().and_then(|t| t.CycleStates.as_deref()))
+        .unwrap_or(&[]);
+    let is_cycle = ent_tg
+        .as_ref()
+        .and_then(|t| t.IsCycle)
+        .or_else(|| tpl_tg.as_ref().and_then(|t| t.IsCycle))
+        .unwrap_or(false);
+    if !cycle.is_empty() {
+        if let Some(idx) = cycle.iter().position(|s| s == &cur_state) {
+            if idx + 1 < cycle.len() {
+                return cycle[idx + 1].clone();
+            }
+            if is_cycle {
+                return cycle[0].clone();
+            }
+            if let Some(ts) = target_state {
+                return ts.to_string();
+            }
+            return cur_state;
+        }
+        return cycle[0].clone();
+    }
+    if let Some(ts) = target_state {
+        return ts.to_string();
+    }
+    "关卡.Common.状态.激活".to_string()
+}
+
 pub fn handle_target_gear_hit_request(
     state: &mut State,
     events: &mut EventQueue,
@@ -1557,11 +1627,18 @@ pub fn handle_target_gear_hit_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+    let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
+    let multi_map = cfg_id > 0 && quest_actions::is_multi_map_entity(&state.assets, cfg_id);
+    let next_state = if cfg_id > 0 {
+        resolve_target_gear_next_state(state, map_id, cfg_id, multi_map)
+    } else {
+        "关卡.Common.状态.激活".to_string()
+    };
     if let (Some(scene), Some(net_id)) = (state.scene.as_mut(), net_id_opt) {
         if let Some(upd) = scene.update_entity_state_tag(
             &state.assets.tables.gameplay_tag_remap,
             net_id,
-            "关卡.Common.状态.激活",
+            &next_state,
         ) {
             quest_actions::emit_entity_state_tag_update_checked(
                 scene,
@@ -1574,24 +1651,19 @@ pub fn handle_target_gear_hit_request(
         scene.mark_fsm_dirty(net_id, wake_reason::TAG | wake_reason::STATE);
     }
     if cfg_id > 0 {
-        let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
         state.player_components.quest.info.set_entity_state_in_map(
             map_id,
             cfg_id,
-            "关卡.Common.状态.激活",
-            sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
-                &state.assets,
-                cfg_id,
-            ),
+            &next_state,
+            multi_map,
         );
         let _ = state.player_components.quest.save(&state.fs);
         if let Ok(cid32) = i32::try_from(cfg_id) {
             let mut qctx = state.quest_context(events);
-            let _ = quest_engine::on_entity_state_changed(
-                &mut qctx,
-                cid32,
-                "关卡.Common.状态.激活",
-            );
+            let cbs = quest_engine::action_callbacks();
+            let _ = quest_actions::apply_entity_state_change(&mut qctx, &cbs, cid32, &next_state);
+            let _ = quest_engine::on_entity_state_changed(&mut qctx, cid32, &next_state);
+            let _ = quest_engine::on_condition_state_changed(&mut qctx);
         }
     }
     Ok(TargetGearHitResponse {

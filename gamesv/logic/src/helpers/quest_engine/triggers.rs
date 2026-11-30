@@ -4096,6 +4096,16 @@ pub fn nested_dungeon_id(cond: &Map<String, Value>, field: &str) -> i32 {
         .unwrap_or(0)
 }
 
+/// Returns true when a `FinishDungeon` condition requires the player to exit the dungeon first.
+pub fn finish_dungeon_requires_exit(cond: &Map<String, Value>) -> bool {
+    json_bool(cond.get("IsExitDungeon")).unwrap_or(false)
+        || cond
+            .get("Condition")
+            .and_then(|v| v.as_object())
+            .and_then(|sub| json_bool(sub.get("IsExitDungeon")))
+            .unwrap_or(false)
+}
+
 pub fn is_check_entity_state_satisfied<S: PushSink + ?Sized>(
     ctx: &QuestContext<'_, S>,
     cond: &Map<String, Value>,
@@ -4410,7 +4420,7 @@ pub(super) fn should_auto_complete_child_quest_for_bt<S: PushSink + ?Sized>(
         "LeaveDungeon" => ctx.scene.as_deref().is_none_or(|s| {
             s.pending_transition_instance_id.is_none()
                 && !s.is_scene_loading_or_transitioning()
-                && s.instance_id == 8
+                && matches!(s.instance_id, 8 | 906)
         }),
         "Kill" | "MonsterCreator" => ctx
             .quest_comp

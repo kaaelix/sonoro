@@ -679,6 +679,7 @@ pub fn on_player_move<S: PushSink + ?Sized>(
     if let Some(cur_map_id) = ctx.scene.as_deref().map(|s| s.instance_id) {
         quest_actions::sync_trial_ranges_at_pos(ctx, cur_map_id, pos)?;
     }
+    super::triggers::evaluate_preload_range_triggers(ctx, pos)?;
 
     let mut progressed = false;
 
@@ -697,8 +698,12 @@ pub fn on_player_move<S: PushSink + ?Sized>(
             let Some(cond) = get_child_condition(&node.data) else {
                 continue;
             };
-            if json_str(cond.get("Type")) == Some("ReachArea")
-                && matches_reach_area(ctx, qid, &node.data, cond, pos)
+            let ctype = json_str(cond.get("Type")).unwrap_or("");
+            if ctype == "ReachArea" && matches_reach_area(ctx, qid, &node.data, cond, pos) {
+                complete_child_quest(ctx, qid, &nodes, &node)?;
+                progressed = true;
+            } else if matches!(ctype, "CheckConditionGroup" | "CheckClientConditionGroup")
+                && super::triggers::should_auto_complete_child_quest(ctx, qid, &node)
             {
                 complete_child_quest(ctx, qid, &nodes, &node)?;
                 progressed = true;
@@ -715,7 +720,6 @@ pub fn on_player_move<S: PushSink + ?Sized>(
     }
 
     super::triggers::check_auto_interact_triggers(ctx, pos)?;
-    super::triggers::evaluate_preload_range_triggers(ctx, pos)?;
 
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
         level_play::on_player_move(&mut lp_ctx, x, y, z)?;
@@ -1948,11 +1952,27 @@ pub fn on_dungeon_event<S: PushSink + ?Sized>(
                 }
             } else if fin && ctype == "FinishDungeon" {
                 let target = nested_dungeon_id(cond, "Condition");
-                if target == 0 || target == iid {
+                let requires_exit = super::triggers::finish_dungeon_requires_exit(cond);
+                let cur_inst = c.scene.as_deref().map_or(8, |s| s.instance_id);
+                if (target == 0 || target == iid)
+                    && (!requires_exit || (target > 0 && cur_inst != target))
+                {
                     complete_child_quest(c, qid, nodes, node)?;
                     return Ok(true);
                 }
-            } else if !fin && iid == 8 && ctype == "LeaveDungeon" {
+            } else if !fin
+                && ctype == "FinishDungeon"
+                && super::triggers::finish_dungeon_requires_exit(cond)
+            {
+                let target = nested_dungeon_id(cond, "Condition");
+                if target > 0
+                    && iid != target
+                    && c.quest_comp.info.completed_dungeons.contains(&target)
+                {
+                    complete_child_quest(c, qid, nodes, node)?;
+                    return Ok(true);
+                }
+            } else if !fin && matches!(iid, 8 | 906) && ctype == "LeaveDungeon" {
                 complete_child_quest(c, qid, nodes, node)?;
                 return Ok(true);
             }
@@ -3519,6 +3539,7 @@ fn finish_ended_flow_and_advance_inner<S: PushSink + ?Sized>(
     for entry in deferred_post {
         let mut cbs = super::action_callbacks();
         cbs.bt_type = entry.bt_type;
+        cbs.self_entity_config_id = entry.self_entity_config_id;
         quest_actions::execute_action_list(
             ctx,
             &mut cbs,

@@ -187,6 +187,13 @@ impl Components {
             .chain(self.template_extra.iter())
             .find(|e| e.kind() == kind)
     }
+
+    /// Returns `(entity_override, template_default)` for extra components that need field-level merge.
+    pub fn find_extra_entry_pair(&self, kind: ExtraKind) -> (Option<&ExtraEntry>, Option<&ExtraEntry>) {
+        let ent = self.extra.iter().find(|e| e.kind() == kind);
+        let tpl = self.template_extra.iter().find(|e| e.kind() == kind);
+        (ent, tpl)
+    }
 }
 
 /// LevelEntity/Template GravityFlipComponent.DefaultGravity uses 1-based EGravityFlipType (1..4),
@@ -297,9 +304,45 @@ impl MergeFields for super::vision_capture::VisionCaptureComponent {
     }
 }
 
+fn merge_opt_vec3(dst: &mut Option<super::range::Vec3>, src: &Option<super::range::Vec3>) {
+    match (dst, src) {
+        (Some(d), Some(s)) => {
+            if d.X.is_none() { d.X = s.X; }
+            if d.Y.is_none() { d.Y = s.Y; }
+            if d.Z.is_none() { d.Z = s.Z; }
+        }
+        (d @ None, Some(s)) => *d = Some(s.clone()),
+        _ => {}
+    }
+}
+
+fn merge_shape_config(dst: &mut super::range::ShapeConfig, src: &super::range::ShapeConfig) {
+    if dst.Type.is_none() { dst.Type = src.Type.clone(); }
+    if dst.Radius.is_none() { dst.Radius = src.Radius; }
+    if dst.Height.is_none() { dst.Height = src.Height; }
+    if dst.InnerRadius.is_none() { dst.InnerRadius = src.InnerRadius; }
+    if dst.Angle.is_none() { dst.Angle = src.Angle; }
+    if dst.HalfAngle.is_none() { dst.HalfAngle = src.HalfAngle; }
+    if dst.Yaw.is_none() { dst.Yaw = src.Yaw; }
+    if dst.Pitch.is_none() { dst.Pitch = src.Pitch; }
+    merge_opt_vec3(&mut dst.Size, &src.Size);
+    merge_opt_vec3(&mut dst.Center, &src.Center);
+    merge_opt_vec3(&mut dst.Rotator, &src.Rotator);
+    if dst.CombinationShapes.is_none() {
+        dst.CombinationShapes = src.CombinationShapes.clone();
+    }
+}
+
 impl MergeFields for super::range::RangeComponent {
     fn merge_fields_from(&mut self, template: &Self) {
-        if self.Shape.is_none() { self.Shape = template.Shape.clone(); }
+        if self.ExtraRange.is_none() {
+            self.ExtraRange = template.ExtraRange;
+        }
+        match (&mut self.Shape, &template.Shape) {
+            (Some(d), Some(s)) => merge_shape_config(d, s),
+            (d @ None, Some(s)) => *d = Some(s.clone()),
+            _ => {}
+        }
     }
 }
 
