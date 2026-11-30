@@ -7,7 +7,7 @@
   "sha256": "0a2be854a5976672b3cd2c9a70d04597a7809d5df073c89e7f95d18e3a78e75f",
   "url": "https://github.com/kaaelix/sonoroserver/releases/download/assets-db/assets.db",
   "server": {
-    "version": "3.8.0-20261130-2",
+    "version": "3.8.0-20261130-3",
     "exclude": [
       "assets/BinData/",
       "assets/assets.db"
@@ -65,7 +65,7 @@
       "gamesv/data/src/gameplay_tables.rs": "6f1bfd66a71e6d1a6dd040a4c9ef98f425ebf26b297456524077d24dc2b7a755",
       "gamesv/data/src/inline_tables.rs": "68a77916e2187344ea6096da11766ba28670f2e463a7c615f9b6450c67a74642",
       "gamesv/data/src/lazy_flow_store.rs": "05c1f93202f145130e9cb02fc97307c3621a2c5492e9cf4026532729002ec151",
-      "gamesv/data/src/lazy_node_store.rs": "8cd65d77a9ed588be3cf415de5de18110109879dcd3ebd5bbc6124f17bfd3236",
+      "gamesv/data/src/lazy_node_store.rs": "4ac550f3280fe03837a2b38c727d13cf4b9ab6a8a416c8607b3eb05aca169a65",
       "gamesv/data/src/lib.rs": "4bf0ab2a9eecd73bca696c561c9bf8e8d1dace83a09a0c02595750758f52b937",
       "gamesv/data/src/reward_index.rs": "c15629ebfdcc20feedc5fa9dbc982f7d6a23f19e7fe53a58c8afe75aad0415cf",
       "gamesv/data/src/sqlite_store.rs": "1f16dc5bd3b73881258bdf3d80fe8d1e34161a97f7411a13209d0156bab373a6",

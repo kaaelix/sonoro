@@ -1095,12 +1095,27 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
 
                 // Phase B: cycle-free prioritized causal producer-before-consumer refinement for i < j.
                 let n_cnt = non_term.len();
+                let mut forward_tp_edges: Vec<(usize, usize)> = Vec::new();
                 let mut candidates: Vec<(u8, usize, usize)> = Vec::new();
                 for j in 1..n_cnt {
                     for i in 0..j {
                         let si = &sems[i];
                         let sj = &sems[j];
                         let not_rev_tid = !same_hi_earlier(&non_term[i], &non_term[j]);
+
+                        // Preserve already-satisfied Priority 1 / Phase A TeleportDungeon -> consumer order.
+                        let i_has_inst_cond = si
+                            .tp_dungeons
+                            .iter()
+                            .any(|&d| !is_world_hub_dungeon(d) && sj.cond_dungeons.contains(&d));
+                        let i_has_untagged_node = non_term[i].primary_tid.is_none()
+                            && sj.tp_dungeons.is_empty()
+                            && any_overlap_i32(&si.tp_dungeons, &sj.node_dungeons);
+                        let ij_mutual = any_overlap_i32(&sj.tp_dungeons, &si.cond_dungeons)
+                            || any_overlap_i32(&sj.tp_dungeons, &si.node_dungeons);
+                        if (i_has_inst_cond || i_has_untagged_node) && !ij_mutual {
+                            forward_tp_edges.push((i, j));
+                        }
 
                         // Priority 1: TeleportDungeon(j) -> EnterDungeon/FinishDungeon(i)
                         let has_inst_cond = sj
@@ -1117,8 +1132,7 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                         }
 
                         // Priority 2: EnableLevelPlay(j) -> CheckLevelPlay(i)
-                        if not_rev_tid
-                            && any_overlap_i32(&sj.enable_lps, &si.check_lps)
+                        if any_overlap_i32(&sj.enable_lps, &si.check_lps)
                             && !any_overlap_i32(&sj.enable_lps, &si.enable_lps)
                         {
                             candidates.push((2, j, i));
@@ -1219,6 +1233,11 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                     candidates.sort();
                     let orig_ids: Vec<i32> = non_term.iter().map(|s| s.entry.id).collect();
                     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n_cnt];
+                    for (u, v) in forward_tp_edges {
+                        if !edges[u].contains(&v) {
+                            edges[u].push(v);
+                        }
+                    }
                     let mut accepted: Vec<(usize, usize)> = Vec::new();
                     for (_, u, v) in candidates {
                         if edges[u].contains(&v) {
@@ -1492,6 +1511,20 @@ mod tests {
         check_before(&quests, 154000000, 1, 652, 653);
         check_before(&quests, 145000004, 4, 39, 40);
         check_before(&quests, 143000000, 1, 126, 4);
+        check_before(&quests, 147000000, 1, 81, 92);
+        check_before(&quests, 923700000, 1, 28, 2);
+        check_before(&quests, 115750000, 1, 8, 10);
+        check_before(&quests, 122000009, 1, 81, 6);
+        check_before(&quests, 147000002, 75, 101, 50);
+        check_before(&quests, 147000007, 1, 18, 5);
+        check_before(&quests, 151000002, 1, 10, 23);
+        check_before(&quests, 151000002, 29, 66, 9);
+        check_before(&quests, 161750001, 1, 38, 5);
+        check_before(&quests, 169750002, 1, 6, 8);
+        check_before(&quests, 311000001, 263, 266, 261);
+        check_before(&quests, 690000001, 337, 97, 56);
+        check_before(&quests, 915000004, 180, 179, 36);
+        check_before(&quests, 915000004, 182, 181, 133);
         assert_eq!(
             children_ids(&quests.get_owner_nodes(189000000).unwrap(), 1),
             vec![2, 5, 101, 4, 7, 3]
