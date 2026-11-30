@@ -685,6 +685,74 @@ fn collect_subtree_semantics(nodes: &[NodeEntry], root_id: i32, sem: &mut SlotSe
     }
 }
 
+fn json_contains_live_entity_id(val: &Value, target: i32) -> bool {
+    match val {
+        Value::Number(n) => n.as_i64() == Some(i64::from(target)),
+        Value::Object(obj) => {
+            let cond_ty = obj.get("Type").and_then(Value::as_str);
+            if cond_ty == Some("AwakeAndLoadEntity") {
+                return false;
+            }
+            if cond_ty == Some("CheckEntitesExist")
+                && obj.get("IsExist").and_then(Value::as_bool) == Some(false)
+            {
+                return false;
+            }
+            obj.iter().any(|(k, v)| {
+                if matches!(
+                    k.as_str(),
+                    "EntityId" | "EntityIds" | "TargetsToAwake" | "ExistTargets" | "RangeEntities"
+                ) || v.is_object()
+                    || v.is_array()
+                {
+                    json_contains_live_entity_id(v, target)
+                } else {
+                    false
+                }
+            })
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .any(|item| json_contains_live_entity_id(item, target)),
+        _ => false,
+    }
+}
+
+fn subtree_condition_references_live_entity(
+    nodes: &[NodeEntry],
+    root_id: i32,
+    targets: &[i32],
+) -> bool {
+    if targets.is_empty() {
+        return false;
+    }
+    for n in nodes {
+        if n.id != root_id {
+            continue;
+        }
+        if n.node_type == "AlwaysFalse" {
+            return false;
+        }
+        if let Some(cond_val) = n.data.as_object().and_then(|o| o.get("Condition")) {
+            for &tid in targets {
+                if json_contains_live_entity_id(cond_val, tid) {
+                    return true;
+                }
+            }
+        }
+        break;
+    }
+    for child in nodes {
+        if child.parent_id == root_id
+            && child.node_type != "AlwaysFalse"
+            && subtree_condition_references_live_entity(nodes, child.id, targets)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn subtree_condition_references_any(nodes: &[NodeEntry], root_id: i32, targets: &[i32]) -> bool {
     if targets.is_empty() {
         return false;
@@ -1155,16 +1223,23 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                             candidates.push((4, j, i));
                         }
 
-                        // Priority 5: AwakeEntity(Enter+Actions, j) -> Condition(i)
-                        if !sj.awake_entities.is_empty()
+                        // Priority 5: AwakeEntity(Enter+Actions, j) -> Condition(i), unless j also destroys e.
+                        let pure_awake: Vec<i32> = sj
+                            .awake_entities
+                            .iter()
+                            .copied()
+                            .filter(|e| {
+                                !sj.destroy_finish_entities.contains(e)
+                                    && !si.awake_entities.contains(e)
+                                    && !si.awake_finish_entities.contains(e)
+                            })
+                            .collect();
+                        if !pure_awake.is_empty()
                             && subtree_condition_references_any(
                                 nodes,
                                 non_term[i].entry.id,
-                                &sj.awake_entities,
+                                &pure_awake,
                             )
-                            && !sj.awake_entities.iter().any(|e| {
-                                si.awake_entities.contains(e) || si.awake_finish_entities.contains(e)
-                            })
                         {
                             candidates.push((5, j, i));
                         }
@@ -1194,21 +1269,26 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                             candidates.push((7, j, i));
                         }
 
-                        // Priority 8: AwakeEntity/Interact/Condition referencing entity e (j)
-                        // must precede FinishActions DestroyEntity(e) (i).
-                        if not_rev_tid
-                            && si.destroy_finish_entities.iter().any(|&e| {
-                                !sj.destroy_finish_entities.contains(&e)
-                                    && (sj.awake_entities.contains(&e)
-                                        || sj.awake_finish_entities.contains(&e)
-                                        || sj.interact_entities.contains(&e)
-                                        || subtree_condition_references_any(
+                        // Priority 8: Interact/LiveCondition referencing entity e (j), or
+                        // AwakeEntity(e) (j) when TidTip is not reversed, must precede
+                        // FinishActions DestroyEntity(e) (i). A later-TidTip subtree that
+                        // calls AwakeEntity(e) itself is re-spawning e after an earlier cleanup.
+                        if si.destroy_finish_entities.iter().any(|&e| {
+                            !sj.destroy_finish_entities.contains(&e)
+                                && !si.awake_finish_entities.contains(&e)
+                                && if sj.awake_entities.contains(&e)
+                                    || sj.awake_finish_entities.contains(&e)
+                                {
+                                    not_rev_tid
+                                } else {
+                                    sj.interact_entities.contains(&e)
+                                        || subtree_condition_references_live_entity(
                                             nodes,
                                             non_term[j].entry.id,
                                             &[e],
-                                        ))
-                            })
-                        {
+                                        )
+                                }
+                        }) {
                             candidates.push((8, j, i));
                         }
 
@@ -1525,6 +1605,11 @@ mod tests {
         check_before(&quests, 690000001, 337, 97, 56);
         check_before(&quests, 915000004, 180, 179, 36);
         check_before(&quests, 915000004, 182, 181, 133);
+        check_before(&quests, 880000044, 53, 161, 59);
+        check_before(&quests, 923700000, 1, 2, 6);
+        check_before(&lps, 217750007, 7, 10, 15);
+        check_before(&lps, 146850025, 1, 6, 11);
+        check_before(&lps, 313700010, 29, 41, 42);
         assert_eq!(
             children_ids(&quests.get_owner_nodes(189000000).unwrap(), 1),
             vec![2, 5, 101, 4, 7, 3]
