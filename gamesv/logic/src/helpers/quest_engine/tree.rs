@@ -666,7 +666,14 @@ pub fn is_eligible_quest<S: PushSink + ?Sized>(
             && d.ActivityId > 0
             && ctx.quest_comp.info.progress.opened_activities.contains(&d.ActivityId);
         let is_standard_quest = (1..=4).contains(&d.Type) || d.Type == 7 || d.Type == 9;
-        if !is_standard_quest && !explicitly_opened {
+        let is_instance_sys_quest = d.Type == 11
+            && is_sys
+            && d.DungeonId > 8
+            && ctx
+                .scene
+                .as_deref()
+                .is_some_and(|s| s.instance_id == d.DungeonId);
+        if !is_standard_quest && !explicitly_opened && !is_instance_sys_quest {
             let has_meaningful_cond = (|| -> bool {
                 let Some(Value::Object(pt)) = &d.ProvideType else {
                     return false;

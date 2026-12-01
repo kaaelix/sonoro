@@ -4823,6 +4823,17 @@ fn scoped_var_name(ctx: &EvalContext<'_>, var_obj: &Map<String, Value>, name: &s
         let ref_type = get_param_str(var_obj, "RefType").unwrap_or("");
         let ref_id = json_int(var_obj.get("RefId")).unwrap_or(0);
         if !ref_type.is_empty() && ref_id != 0 {
+            if ref_type == "LevelPlay" {
+                let lpk = format!("LpSelf:{ref_id}:{name}");
+                if ctx.quest_comp.info.has_var(&lpk) {
+                    return lpk;
+                }
+            } else if ref_type == "Quest" {
+                let qk = format!("Self:{ref_id}:{name}");
+                if ctx.quest_comp.info.has_var(&qk) {
+                    return qk;
+                }
+            }
             return format!("{ref_type}:{ref_id}:{name}");
         }
     } else if src == "Self" {

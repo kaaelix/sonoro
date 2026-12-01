@@ -3074,14 +3074,37 @@ fn resolve_hook_interact_config(
     if let Some(tpl_cfg) = state.assets.find_template_config(&level_cfg.BlueprintType) {
         tpl_cfg.ComponentsData.merge_into(&mut components);
     }
+    let mut merged: Option<HookInteractConfig> = None;
     for entry in components.extra.into_iter().chain(components.template_extra) {
         if let ExtraEntry::HookLockPoint(hlp) = entry
             && let Some(cfg) = hlp.HookInteractConfig
         {
-            return Some(cfg);
+            match &mut merged {
+                None => merged = Some(cfg),
+                Some(acc) => {
+                    if acc.Type.is_none() {
+                        acc.Type = cfg.Type;
+                    }
+                    if acc.TitanEntityId.is_none() {
+                        acc.TitanEntityId = cfg.TitanEntityId;
+                    }
+                    if acc.GravityDirection.is_none() {
+                        acc.GravityDirection = cfg.GravityDirection;
+                    }
+                    if acc.HookActions.is_none() {
+                        acc.HookActions = cfg.HookActions;
+                    }
+                    if acc.FinishActions.is_none() {
+                        acc.FinishActions = cfg.FinishActions;
+                    }
+                    if acc.ExitHookActions.is_none() {
+                        acc.ExitHookActions = cfg.ExitHookActions;
+                    }
+                }
+            }
         }
     }
-    None
+    merged
 }
 
 fn handle_hook_lock_point_action(

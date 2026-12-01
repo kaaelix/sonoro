@@ -170,6 +170,41 @@ enum WeatherDeferTarget {
     Wait(i64),
 }
 
+thread_local! {
+    static DEFERRED_ENTITY_STATE_CBS: std::cell::RefCell<Option<Vec<(i32, String)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct EntityStateCbDeferGuard(bool);
+
+impl Drop for EntityStateCbDeferGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            DEFERRED_ENTITY_STATE_CBS.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+}
+
+fn flush_deferred_entity_state_callbacks<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    callbacks: &ActionCallbacks<'_, S>,
+) -> io::Result<()> {
+    let pending = DEFERRED_ENTITY_STATE_CBS.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    });
+    if let Some(cb) = callbacks.on_entity_state_changed {
+        for (eid, state_str) in pending {
+            cb(ctx, eid, &state_str)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn execute_action_list<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     callbacks: &mut ActionCallbacks<'_, S>,
@@ -177,6 +212,21 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
     node_id: i32,
     actions: &[Value],
 ) -> io::Result<()> {
+    let installed_state_defer =
+        if actions.len() > 1 && callbacks.on_entity_state_changed.is_some() {
+            DEFERRED_ENTITY_STATE_CBS.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if guard.is_none() {
+                    *guard = Some(Vec::new());
+                    true
+                } else {
+                    false
+                }
+            })
+        } else {
+            false
+        };
+    let _state_cb_guard = EntityStateCbDeferGuard(installed_state_defer);
     let mut weather_defer: Option<WeatherDeferTarget> = None;
     let mut cumulative_wait_ms = 0i64;
     let mut has_queued_wait_action = false;
@@ -256,6 +306,9 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
             }
         }
 
+        if is_sync_flow && installed_state_defer {
+            flush_deferred_entity_state_callbacks(ctx, callbacks)?;
+        }
         execute_action(ctx, callbacks, quest_id, node_id, act)?;
 
         if is_sync_flow && let Some(scene) = ctx.scene.as_deref() {
@@ -271,6 +324,9 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
             cumulative_wait_ms += step_delay_ms;
             weather_defer = Some(WeatherDeferTarget::Wait(now_millis() + cumulative_wait_ms));
         }
+    }
+    if installed_state_defer {
+        flush_deferred_entity_state_callbacks(ctx, callbacks)?;
     }
     Ok(())
 }
@@ -297,7 +353,13 @@ pub fn execute_action<S: PushSink + ?Sized>(
     match name {
         "AwakeEntity" => apply_awake_entity(ctx, params)?,
         "DestroyEntity" => apply_destroy_entity(ctx, params)?,
-        "DestroySelf" => apply_destroy_self(ctx)?,
+        "DestroySelf" => {
+            if callbacks.self_entity_config_id > 0 {
+                destroy_config_ids(ctx, &[callbacks.self_entity_config_id])?;
+            } else {
+                apply_destroy_self(ctx)?;
+            }
+        }
         "ChangeEntityState" => apply_change_entity_state(ctx, callbacks, params)?,
         "ChangeSelfEntityState" => apply_change_self_entity_state(ctx, callbacks, params)?,
         "SetEntityVisible" => apply_set_entity_visible(ctx, params)?,
@@ -699,10 +761,17 @@ pub fn execute_action<S: PushSink + ?Sized>(
             }
         }
         "HonamiStoryGetItem" => {
-            let iid = json_int(params.get("ItemId")).unwrap_or(0);
-            record_progress_add(ctx, "honami:pickup", 1)?;
-            if iid > 0 {
-                record_progress_add(ctx, &format!("honami:item:{iid}"), 1)?;
+            if let Some(arr) = params.get("ItemId").and_then(Value::as_array) {
+                for iid in arr.iter().filter_map(|v| json_int(Some(v))).filter(|&i| i > 0) {
+                    record_progress_add(ctx, "honami:pickup", 1)?;
+                    record_progress_add(ctx, &format!("honami:item:{iid}"), 1)?;
+                }
+            } else {
+                let iid = json_int(params.get("ItemId")).unwrap_or(0);
+                record_progress_add(ctx, "honami:pickup", 1)?;
+                if iid > 0 {
+                    record_progress_add(ctx, &format!("honami:item:{iid}"), 1)?;
+                }
             }
         }
         "HonamiStoryInteractPickUp" => {
@@ -1158,9 +1227,21 @@ pub fn execute_action<S: PushSink + ?Sized>(
                     record_progress_int(ctx, &format!("system_board:{bid}"), 1, false)?;
                 }
                 if let Some(rv) = st.get("ReturnVar").and_then(Value::as_object)
-                    && let Some(vname) = json_str(rv.get("Name"))
+                    && let Some(vname) = resolve_var_name(rv)
                 {
-                    ctx.quest_comp.info.set_var_int(vname, 1);
+                    let store_key = if json_str(rv.get("Source")).unwrap_or("Self") == "Global" {
+                        vname.to_string()
+                    } else {
+                        scoped_var_key_with_bt(
+                            ctx.scene.as_deref(),
+                            callbacks.bt_type,
+                            quest_id,
+                            rv,
+                            vname,
+                        )
+                        .unwrap_or_else(|| vname.to_string())
+                    };
+                    ctx.quest_comp.info.set_var_int(&store_key, 1);
                     ctx.quest_comp.save(ctx.fs)?;
                 }
             } else if let Some(bid) = json_int(params.get("BoardId")) {
@@ -2589,7 +2670,17 @@ fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
     }
 
     if let Some(cb) = callbacks.on_entity_state_changed {
-        cb(ctx, entity_cfg_id, state_str)?;
+        let queued = DEFERRED_ENTITY_STATE_CBS.with(|cell| {
+            if let Some(buf) = cell.borrow_mut().as_mut() {
+                buf.push((entity_cfg_id, state_str.to_string()));
+                true
+            } else {
+                false
+            }
+        });
+        if !queued {
+            cb(ctx, entity_cfg_id, state_str)?;
+        }
     }
     execute_entity_state_change_behaviors(ctx, callbacks, entity_cfg_id, state_str)?;
     Ok(())
