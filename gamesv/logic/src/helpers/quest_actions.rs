@@ -40,7 +40,7 @@ use sonoro_proto::pb::{
     SceneSubLevelsChangedNotify, SceneTimeInfo, ShortMessageInfo, ShortMessageUpdateNotify,
     StateChangeActionCtxPb, SummonEntityNotify, SyncSceneTimeNotify, TeleportNotify,
     TeleportUpdateNotify, TemporaryTeleportAllInfoNotify, TimeLockInfoNotify, TimerInfoPb,
-    TreasureBoxSlotAllInfoNotify, TreasureBoxSlotInfo, TrialRoleItem, UpdateEnableFunctionNotify,
+    TreasureBoxSlotAllInfoNotify, TrialRoleItem, UpdateEnableFunctionNotify,
     UpdateEnableSystemNotify, UpdateTimerInfoNotify, VarDefinePb, VarDefinePbValueOneof, Vector,
     VehicleUpdateEntityNotify, VehicleUpdateNotify, WeatherNotify,
 };
@@ -2300,6 +2300,16 @@ pub fn transition_to_scene<S: PushSink + ?Sized>(
         if scene.pending_transition_instance_id == Some(target_dungeon_id) {
             return Ok(());
         }
+        if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            crate::helpers::role::dismount_active_vehicle(
+                ctx.sink,
+                Some(scene),
+                pc,
+                ctx.assets,
+                ctx.fs,
+                ctx.basic_comp.player_id,
+            );
+        }
         scene.pending_transition_instance_id = Some(target_dungeon_id);
         if cur_inst_id == 8 && !scene.instance.players.is_empty() {
             scene.instance.prev_world_instance_id = 8;
@@ -3064,6 +3074,7 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
                             EntityId: net_id,
                             PlayerId: player_id,
                             SeatId: vehicle_seat,
+                            ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
                             ..Default::default()
                         },
                     );
@@ -3108,48 +3119,14 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
             &AddGuestNotify { GuestId: gid },
         );
     }
-    if !ctx.map_comp.info.temp_teleports.is_empty() {
-        let tp_list = ctx
-            .map_comp
-            .info
-            .temp_teleports
-            .iter()
-            .map(|tp| tp.to_pb())
-            .collect();
-        ctx.sink.push(
-            TemporaryTeleportAllInfoNotify::MSG_ID,
-            &TemporaryTeleportAllInfoNotify {
-                AllTemporaryTeleportInfo: tp_list,
-            },
-        );
+    if let Some(temp_tps) = crate::handlers::misc::build_temporary_teleport_all_info_notify(ctx.map_comp) {
+        ctx.sink
+            .push(TemporaryTeleportAllInfoNotify::MSG_ID, &temp_tps);
     }
-    if let Some(pc) = ctx.progress_comp.as_deref() {
-        let raw_slots = pc.info.get_key_str("treasure_slots");
-        if !raw_slots.is_empty() {
-            let mut slot_ids: Vec<i64> = raw_slots
-                .split(',')
-                .filter_map(|tok| tok.parse::<i64>().ok())
-                .filter(|&id| id > 0)
-                .collect();
-            if slot_ids.len() > 3 {
-                slot_ids.drain(0..(slot_ids.len() - 3));
-            }
-            if !slot_ids.is_empty() {
-                let pb_slots = slot_ids
-                    .into_iter()
-                    .map(|id| TreasureBoxSlotInfo {
-                        DetectionSlotId: id,
-                        MarkId: 1,
-                    })
-                    .collect();
-                ctx.sink.push(
-                    TreasureBoxSlotAllInfoNotify::MSG_ID,
-                    &TreasureBoxSlotAllInfoNotify {
-                        AllTreasureBoxSlotInfo: pb_slots,
-                    },
-                );
-            }
-        }
+    if let Some(pc) = ctx.progress_comp.as_deref()
+        && let Some(tb) = crate::handlers::misc::build_treasure_box_slot_all_info_notify(pc)
+    {
+        ctx.sink.push(TreasureBoxSlotAllInfoNotify::MSG_ID, &tb);
     }
     crate::helpers::alert::sync_alert_areas_on_join(ctx);
     Ok(())
@@ -4807,6 +4784,16 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
         return;
     };
     if let Some(scene) = ctx.scene.as_deref_mut() {
+        if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            crate::helpers::role::dismount_active_vehicle(
+                ctx.sink,
+                Some(scene),
+                pc,
+                ctx.assets,
+                ctx.fs,
+                ctx.basic_comp.player_id,
+            );
+        }
         scene.arm_teleport_fall_immunity(crate::scene::now_millis(), 6_000);
         scene.flow_teleported_player = true;
     }
@@ -4863,6 +4850,16 @@ pub fn apply_quest_rollback_teleport<S: PushSink + ?Sized>(
 ) -> io::Result<()> {
     let inst_id = match ctx.scene.as_deref_mut() {
         Some(scene) => {
+            if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                crate::helpers::role::dismount_active_vehicle(
+                    ctx.sink,
+                    Some(scene),
+                    pc,
+                    ctx.assets,
+                    ctx.fs,
+                    ctx.basic_comp.player_id,
+                );
+            }
             scene.arm_teleport_fall_immunity(crate::scene::now_millis(), 6_000);
             if let Some(g) = grav_opt {
                 scene.set_current_role_gravity(g);
@@ -6527,6 +6524,25 @@ fn destroy_config_ids<S: PushSink + ?Sized>(
     if to_remove.is_empty() {
         return Ok(());
     }
+    let removing_occupied = to_remove.iter().any(|&nid| {
+        scene
+            .entity(nid)
+            .and_then(|s| s.vehicle.as_ref())
+            .is_some_and(|v| v.occupied)
+    });
+    if removing_occupied && let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        crate::helpers::role::dismount_active_vehicle(
+            ctx.sink,
+            Some(scene),
+            pc,
+            ctx.assets,
+            ctx.fs,
+            ctx.basic_comp.player_id,
+        );
+    }
+    let Some(scene) = ctx.scene.as_deref_mut() else {
+        return Ok(());
+    };
     let mut remove_infos = Vec::with_capacity(to_remove.len());
     for net_id in to_remove {
         scene.remove(ctx.fs, net_id)?;
@@ -8484,6 +8500,7 @@ fn apply_vehicle_enter_for_player<S: PushSink + ?Sized>(
                 EntityId: veh_nid,
                 PlayerId: player_id,
                 SeatId: seat,
+                ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
                 ..Default::default()
             },
         );
@@ -8577,17 +8594,21 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                     if let Some(pc) = ctx.progress_comp.as_deref() {
                         let prev_vid = pc.info.get_key_int("vehicle:cur") as i32;
                         if prev_vid > 0 && prev_vid != vid {
+                            let mut old_veh_nid = 0i64;
                             if let Some(scene) = ctx.scene.as_deref_mut()
                                 && let Some(old_nid) = scene.find_entity_net_id_by_config_id(prev_vid)
-                                && let Some(os) = scene.entity_mut(old_nid)
-                                && let Some(old_veh) = os.vehicle.as_mut()
                             {
-                                old_veh.occupied = false;
+                                old_veh_nid = old_nid;
+                                if let Some(os) = scene.entity_mut(old_nid)
+                                    && let Some(old_veh) = os.vehicle.as_mut()
+                                {
+                                    old_veh.occupied = false;
+                                }
                             }
                             ctx.sink.push(
                                 VehicleUpdateNotify::MSG_ID,
                                 &VehicleUpdateNotify {
-                                    EntityId: 0,
+                                    EntityId: old_veh_nid,
                                     PlayerId: ctx.basic_comp.player_id,
                                     SeatId: -1,
                                     ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
@@ -8641,6 +8662,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                                 EntityId: nid,
                                 PlayerId: ctx.basic_comp.player_id,
                                 SeatId: seat,
+                                ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
                                 ..Default::default()
                             },
                         );
@@ -8653,27 +8675,63 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                 .progress_comp
                 .as_deref()
                 .map_or(0, |pc| pc.info.get_key_int("vehicle:cur") as i32);
+            let motor_eid = ctx
+                .progress_comp
+                .as_deref()
+                .map_or(0, |pc| pc.info.get_key_int("motor:entity_id"));
             record_progress_int(ctx, "vehicle:cur", 0, false)?;
             record_progress_int(ctx, "vehicle:seat", -1, false)?;
+            record_progress_int(ctx, "motor:riding", 0, false)?;
+            record_progress_int(ctx, "motor:entity_id", 0, false)?;
+            let exit_type = match params
+                .get("ExitType")
+                .and_then(|v| v.get("Type"))
+                .and_then(Value::as_str)
+            {
+                Some("Launch") => ExitVehicleType::ExitVehicleTypeLaunch,
+                Some("DelayShow") => ExitVehicleType::ExitVehicleTypeDelayShow,
+                Some("SeatStandUp") => ExitVehicleType::ExitVehicleTypeSeatStandUp,
+                Some("AllRole") => ExitVehicleType::ExitVehicleTypeAllRole,
+                _ => ExitVehicleType::ExitVehicleTypeNormal,
+            };
             if ctx.scene.is_some() {
-                if vehicle_id > 0
-                    && let Some(scene) = ctx.scene.as_deref_mut()
-                    && let Some(veh_nid) = scene.find_entity_net_id_by_config_id(vehicle_id)
-                    && let Some(vs) = scene.entity_mut(veh_nid)
-                    && let Some(veh) = vs.vehicle.as_mut()
-                {
-                    veh.occupied = false;
+                let mut veh_nid = 0i64;
+                if let Some(scene) = ctx.scene.as_deref_mut() {
+                    if vehicle_id > 0
+                        && let Some(nid) = scene.find_entity_net_id_by_config_id(vehicle_id)
+                    {
+                        veh_nid = nid;
+                    } else if let Some(found) = scene
+                        .entities
+                        .iter()
+                        .find(|e| e.vehicle.as_ref().is_some_and(|v| v.occupied))
+                    {
+                        veh_nid = found.net_id;
+                    } else if motor_eid > 0 {
+                        veh_nid = motor_eid;
+                    }
+                    if veh_nid != 0
+                        && let Some(vs) = scene.entity_mut(veh_nid)
+                        && let Some(veh) = vs.vehicle.as_mut()
+                    {
+                        veh.occupied = false;
+                    }
                 }
                 ctx.sink.push(
                     VehicleUpdateNotify::MSG_ID,
                     &VehicleUpdateNotify {
-                        EntityId: 0,
+                        EntityId: veh_nid,
                         PlayerId: ctx.basic_comp.player_id,
                         SeatId: -1,
-                        ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
+                        ExitType: Some(exit_type),
                         ..Default::default()
                     },
                 );
+                if params.get("DestroyVehicle").and_then(Value::as_bool) == Some(true)
+                    && vehicle_id > 0
+                {
+                    destroy_config_ids(ctx, &[vehicle_id])?;
+                }
             }
         }
         "VehicleExitNpc" => {

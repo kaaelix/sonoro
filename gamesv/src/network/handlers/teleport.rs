@@ -19,16 +19,16 @@ use sonoro_proto::pb::{
 use super::State;
 
 #[derive(Debug, Clone, Copy)]
-struct SpawnTransform {
-    x: f32,
-    y: f32,
-    z: f32,
-    yaw: f32,
-    gravity: [f32; 3],
-    has_gravity_config: bool,
+pub(crate) struct SpawnTransform {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub yaw: f32,
+    pub gravity: [f32; 3],
+    pub has_gravity_config: bool,
 }
 
-fn resolve_teleporter_spawn(
+pub(crate) fn resolve_teleporter_spawn(
     is_nexus: bool,
     entity_cfg: &LevelEntityConfig,
 ) -> Option<SpawnTransform> {
@@ -149,15 +149,139 @@ pub fn handle_teleport_data_request(
 
 pub fn handle_teleport_finish_request(
     state: &mut State,
+    events: &mut EventQueue,
     _req: TeleportFinishRequest,
 ) -> Result<TeleportFinishResponse, String> {
     if let Some(scene) = state.scene.as_mut() {
         scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
+        if let Some(loc) = scene
+            .instance
+            .players
+            .iter()
+            .find(|p| p.id == state.player_id)
+            .or_else(|| scene.instance.players.first())
+            .map(|p| p.location)
+        {
+            scene.last_spatial_check_loc = loc;
+            events.enqueue(Event::SpatialSpawnsCheck {
+                player_id: state.player_id,
+            });
+        }
     }
     super::flow::clear_client_black_screen_if_idle(state);
     Ok(TeleportFinishResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
+}
+
+pub(crate) fn teleport_player_to_spawn(
+    state: &mut State,
+    events: &mut EventQueue,
+    target_inst_id: i32,
+    target_map_id: i32,
+    spawn: SpawnTransform,
+    reason: TeleportReason,
+    game_ctx: Option<GameCtxPb>,
+) -> Result<(), String> {
+    let cur_inst_id = state.player_components.scene.last_scene_info.instance_id;
+    let cur_map_id = state.assets.resolve_map_config_id(cur_inst_id);
+    {
+        let mut qctx = state.quest_context(events);
+        if let Err(err) = quest_engine::events::on_player_transfer_or_leave_inst(
+            &mut qctx,
+            cur_map_id != 8 && target_map_id == 8,
+        ) {
+            tracing::warn!(target: "teleport", "on_player_transfer_or_leave_inst failed: {err}");
+        }
+    }
+
+    let target_pos = [spawn.x, spawn.y, spawn.z];
+    state.dismount_active_vehicle();
+    if cur_inst_id == target_inst_id {
+        let mut need_gravity_notify = spawn.has_gravity_config;
+        if let Some(scene) = state.scene.as_mut() {
+            scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
+            let prev_grav = scene
+                .entity(scene.current_role_entity_id())
+                .and_then(|e| e.world_item.gravity)
+                .map(|g| g.location)
+                .unwrap_or([0.0, 0.0, -1.0]);
+            let grav_changed = (prev_grav[0] - spawn.gravity[0]).abs() > 0.01
+                || (prev_grav[1] - spawn.gravity[1]).abs() > 0.01
+                || (prev_grav[2] - spawn.gravity[2]).abs() > 0.01;
+            if spawn.has_gravity_config || grav_changed {
+                scene.set_current_role_gravity(spawn.gravity);
+                need_gravity_notify = true;
+            }
+            scene.flow_teleported_player = true;
+            scene.force_battle_state(false);
+            let mut battle_data = Vec::new();
+            if scene.append_battle_state_notify(&mut battle_data) {
+                let _ = state.conn.push_msg(
+                    CombatReceivePackNotify::MSG_ID,
+                    &CombatReceivePackNotify { Data: battle_data },
+                );
+            }
+        }
+        {
+            let mut qctx = state.quest_context(events);
+            quest_actions::update_player_scene_state(
+                &mut qctx,
+                target_pos,
+                Some([0.0, 0.0, spawn.yaw]),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let _ = state.conn.push_msg(
+            TeleportNotify::MSG_ID,
+            &TeleportNotify {
+                MapId: target_map_id,
+                Pos: Some(Vector {
+                    X: spawn.x,
+                    Y: spawn.y,
+                    Z: spawn.z,
+                }),
+                Rot: Some(Vector {
+                    X: 0.0,
+                    Y: 0.0,
+                    Z: spawn.yaw,
+                }),
+                Gravity: need_gravity_notify.then_some(Vector {
+                    X: spawn.gravity[0],
+                    Y: spawn.gravity[1],
+                    Z: spawn.gravity[2],
+                }),
+                Reason: Some(reason),
+                GameCtx: game_ctx,
+                ..Default::default()
+            },
+        );
+        if let Some(coop) = state.coop_service.as_ref() {
+            let role_nid = state
+                .scene
+                .as_ref()
+                .map_or(0, |s| s.current_role_entity_id());
+            coop.notify_teleport_state(
+                state.player_id,
+                EPlayerTeleportState::Default,
+                role_nid,
+                target_pos,
+                [0.0, 0.0, spawn.yaw],
+            );
+        }
+    } else {
+        if let Some(coop) = state.coop_service.as_ref() {
+            coop.notify_teleport_state(
+                state.player_id,
+                EPlayerTeleportState::Teleporting,
+                0,
+                target_pos,
+                [0.0, 0.0, spawn.yaw],
+            );
+        }
+        enqueue_scene_transfer(state, events, target_inst_id, target_pos, spawn.yaw)?;
+    }
+    Ok(())
 }
 
 pub fn handle_teleport_transfer_request(
@@ -220,117 +344,22 @@ pub fn handle_teleport_transfer_request(
         state.scene = scene;
     }
 
-    let cur_inst_id = state.player_components.scene.last_scene_info.instance_id;
-    let cur_map_id = state.assets.resolve_map_config_id(cur_inst_id);
     let target_inst_id = state.assets.resolve_instance_id_for_map(teleporter.MapId);
-    {
-        let mut qctx = state.quest_context(events);
-        if let Err(err) = quest_engine::events::on_player_transfer_or_leave_inst(
-            &mut qctx,
-            cur_map_id != 8 && teleporter.MapId == 8,
-        ) {
-            tracing::warn!(target: "teleport", "on_player_transfer_or_leave_inst failed: {err}");
-        }
-    }
-
-    let target_pos = [spawn.x, spawn.y, spawn.z];
-    role_helper::dismount_active_vehicle(
-        &mut state.conn,
-        state.scene.as_mut(),
-        &mut state.player_components.progress,
-        &state.assets,
-        &state.fs,
-        state.player_id,
-    );
-    if cur_inst_id == target_inst_id {
-        let mut need_gravity_notify = spawn.has_gravity_config;
-        if let Some(scene) = state.scene.as_mut() {
-            scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
-            let prev_grav = scene
-                .entity(scene.current_role_entity_id())
-                .and_then(|e| e.world_item.gravity)
-                .map(|g| g.location)
-                .unwrap_or([0.0, 0.0, -1.0]);
-            let grav_changed = (prev_grav[0] - spawn.gravity[0]).abs() > 0.01
-                || (prev_grav[1] - spawn.gravity[1]).abs() > 0.01
-                || (prev_grav[2] - spawn.gravity[2]).abs() > 0.01;
-            if spawn.has_gravity_config || grav_changed {
-                scene.set_current_role_gravity(spawn.gravity);
-                need_gravity_notify = true;
-            }
-            scene.flow_teleported_player = true;
-            scene.force_battle_state(false);
-            let mut battle_data = Vec::new();
-            if scene.append_battle_state_notify(&mut battle_data) {
-                let _ = state.conn.push_msg(
-                    CombatReceivePackNotify::MSG_ID,
-                    &CombatReceivePackNotify { Data: battle_data },
-                );
-            }
-        }
-        {
-            let mut qctx = state.quest_context(events);
-            quest_actions::update_player_scene_state(
-                &mut qctx,
-                target_pos,
-                Some([0.0, 0.0, spawn.yaw]),
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        let _ = state.conn.push_msg(
-            TeleportNotify::MSG_ID,
-            &TeleportNotify {
-                MapId: teleporter.MapId,
-                Pos: Some(Vector {
-                    X: spawn.x,
-                    Y: spawn.y,
-                    Z: spawn.z,
-                }),
-                Rot: Some(Vector {
-                    X: 0.0,
-                    Y: 0.0,
-                    Z: spawn.yaw,
-                }),
-                Gravity: need_gravity_notify.then_some(Vector {
-                    X: spawn.gravity[0],
-                    Y: spawn.gravity[1],
-                    Z: spawn.gravity[2],
-                }),
-                Reason: Some(TeleportReason::Transfer),
-                GameCtx: Some(GameCtxPb {
-                    CtxInfo: Some(GameCtxPbCtxInfoOneof::Transfer(TransferCtxPb {
-                        TeleportId: teleporter.Id,
-                    })),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        );
-        if let Some(coop) = state.coop_service.as_ref() {
-            let role_nid = state
-                .scene
-                .as_ref()
-                .map_or(0, |s| s.current_role_entity_id());
-            coop.notify_teleport_state(
-                state.player_id,
-                EPlayerTeleportState::Default,
-                role_nid,
-                target_pos,
-                [0.0, 0.0, spawn.yaw],
-            );
-        }
-    } else {
-        if let Some(coop) = state.coop_service.as_ref() {
-            coop.notify_teleport_state(
-                state.player_id,
-                EPlayerTeleportState::Teleporting,
-                0,
-                target_pos,
-                [0.0, 0.0, spawn.yaw],
-            );
-        }
-        enqueue_scene_transfer(state, events, target_inst_id, target_pos, spawn.yaw)?;
-    }
+    let game_ctx = Some(GameCtxPb {
+        CtxInfo: Some(GameCtxPbCtxInfoOneof::Transfer(TransferCtxPb {
+            TeleportId: teleporter.Id,
+        })),
+        ..Default::default()
+    });
+    teleport_player_to_spawn(
+        state,
+        events,
+        target_inst_id,
+        teleporter.MapId,
+        spawn,
+        TeleportReason::Transfer,
+        game_ctx,
+    )?;
 
     Ok(TeleportTransferResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -441,14 +470,7 @@ pub fn handle_teleport_to_target_request(
     }
 
     let target_pos = [tp.pos_x, tp.pos_y, tp.pos_z];
-    role_helper::dismount_active_vehicle(
-        &mut state.conn,
-        state.scene.as_mut(),
-        &mut state.player_components.progress,
-        &state.assets,
-        &state.fs,
-        state.player_id,
-    );
+    state.dismount_active_vehicle();
     let cur_inst_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
     let target_inst_id = if tp.inst_id > 0
         && state

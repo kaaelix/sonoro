@@ -1843,21 +1843,35 @@ pub fn handle_scene_item_move_spline_request(
     state: &mut State,
     req: SceneItemMoveSplineRequest,
 ) -> Result<SceneItemMoveSplineResponse, String> {
+    let status = req.MoveStatus.unwrap_or(MoveStatus::Moving);
+    let spline_active = status == MoveStatus::Moving || status == MoveStatus::Switch;
     let (instance_id, index, config_id) = {
         let Some(scene) = state.scene.as_ref() else {
             return Ok(SceneItemMoveSplineResponse {
-                ErrorCode: Some(ErrorCode::ErrSceneEntityNotExist),
+                ErrorCode: Some(if spline_active {
+                    ErrorCode::ErrSceneEntityNotExist
+                } else {
+                    ErrorCode::Success
+                }),
             });
         };
         let Some(&index) = scene.net_id_map.get(&req.EntityId) else {
             return Ok(SceneItemMoveSplineResponse {
-                ErrorCode: Some(ErrorCode::ErrSceneEntityNotExist),
+                ErrorCode: Some(if spline_active {
+                    ErrorCode::ErrSceneEntityNotExist
+                } else {
+                    ErrorCode::Success
+                }),
             });
         };
         let config_id = scene.entities[index].config.config_id;
         if config_id <= 0 {
             return Ok(SceneItemMoveSplineResponse {
-                ErrorCode: Some(ErrorCode::ErrSceneEntityNotExist),
+                ErrorCode: Some(if spline_active {
+                    ErrorCode::ErrSceneEntityNotExist
+                } else {
+                    ErrorCode::Success
+                }),
             });
         }
         (scene.instance_id, index, config_id)
@@ -1868,8 +1882,6 @@ pub fn handle_scene_item_move_spline_request(
         });
     }
 
-    let status = req.MoveStatus.unwrap_or(MoveStatus::Moving);
-    let spline_active = status == MoveStatus::Moving || status == MoveStatus::Switch;
     if spline_active && req.SplineEntityId <= 0 {
         return Ok(SceneItemMoveSplineResponse {
             ErrorCode: Some(ErrorCode::ErrSplineEntityIdNotExist),
@@ -5994,11 +6006,20 @@ pub fn handle_seamless_teleport_request(
                 ErrorCode: Some(ErrorCode::ErrTeleportPositionIllegal),
             });
         }
+        if req.VehicleId == 0 {
+            state.dismount_active_vehicle();
+        }
         let mut events = EventQueue::new();
         {
             let mut qctx = state.quest_context(&mut events);
             quest_actions::update_player_scene_state(&mut qctx, [loc.X, loc.Y, loc.Z], rotation)
                 .map_err(|e| e.to_string())?;
+        }
+        if let Some(scene) = state.scene.as_mut() {
+            scene.last_spatial_check_loc = [loc.X, loc.Y, loc.Z];
+            events.enqueue(Event::SpatialSpawnsCheck {
+                player_id: state.player_id,
+            });
         }
         drain_event_queue_best_effort(&mut events, state);
         if let Some(coop) = state.coop_service.as_ref() {
@@ -6112,11 +6133,18 @@ pub fn handle_pass_portal_request(
                 ErrorCode: Some(ErrorCode::ErrTeleportPositionIllegal),
             });
         }
+        state.dismount_active_vehicle();
         let mut events = EventQueue::new();
         {
             let mut qctx = state.quest_context(&mut events);
             quest_actions::update_player_scene_state(&mut qctx, [loc.X, loc.Y, loc.Z], None)
                 .map_err(|e| e.to_string())?;
+        }
+        if let Some(scene) = state.scene.as_mut() {
+            scene.last_spatial_check_loc = [loc.X, loc.Y, loc.Z];
+            events.enqueue(Event::SpatialSpawnsCheck {
+                player_id: state.player_id,
+            });
         }
         drain_event_queue_best_effort(&mut events, state);
     }
@@ -6374,14 +6402,7 @@ pub fn handle_inst_entity_teleport_request(
     };
     if let Some((inst_id, map_id, pos, rot)) = tp_data {
         let mut events = EventQueue::new();
-        role_helper::dismount_active_vehicle(
-            &mut state.conn,
-            state.scene.as_mut(),
-            &mut state.player_components.progress,
-            &state.assets,
-            &state.fs,
-            state.player_id,
-        );
+        state.dismount_active_vehicle();
         if inst_id == cur_inst && state.scene.is_some() {
             {
                 let mut qctx = state.quest_context(&mut events);
@@ -6489,6 +6510,7 @@ pub fn handle_flow_teleport_to_plot_pos_request(
         found.map(|(pos, rot)| (inst_id, pos, rot))
     });
     if let Some((inst_id, pos, rot)) = plot_target {
+        state.dismount_active_vehicle();
         let mut events = EventQueue::new();
         {
             let mut qctx = state.quest_context(&mut events);
@@ -6612,6 +6634,7 @@ pub fn handle_un_opened_area_pullback_request(
             .then_some((scene.instance_id, safe_loc))
     });
     if let Some((inst_id, safe_loc)) = pullback {
+        state.dismount_active_vehicle();
         let mut events = EventQueue::new();
         {
             let mut qctx = state.quest_context(&mut events);

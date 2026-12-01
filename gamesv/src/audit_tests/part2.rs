@@ -12905,6 +12905,7 @@ fn audit_issue16_hide_target_range_teleport_fall_and_quest_order() {
     h.state.scene.as_mut().unwrap().teleport_fall_immune_until_ms = 0;
     crate::network::handlers::teleport::handle_teleport_finish_request(
         &mut h.state,
+        &mut events,
         TeleportFinishRequest::default(),
     )
     .expect("tp finish");
@@ -15908,5 +15909,467 @@ fn extra_range_and_target_gear_merge_progression() {
             .info
             .get_entity_state_in_map(911, 683_000_054, true),
         Some("关卡.Common.状态.完成")
+    );
+}
+
+#[test]
+fn vehicle_teleport_dismount_and_lp_rollback_clean() {
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::{BtType, ExitVehicleType, MoveStatus};
+    use sonoro_proto::pb::{
+        BtGiveUpRequest, EntityRemoveNotify, LeaveLevelPlayNotify, MotorSummonAndRidePush,
+        RecallTeleportToMarkIdRequest, SceneItemMoveSplineRequest, TeleportNotify,
+        VehicleUpdateNotify,
+    };
+
+    let mut h = TestHarness::new("vehicle_teleport_dismount", Some(8));
+    let mut events = EventQueue::new();
+    let drain_raw = |h: &mut TestHarness| -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                out.push((msg.header.message_id(), msg.payload));
+            }
+        }
+        out
+    };
+
+    // 1. Motorcycle summon+ride persists motor:entity_id; TeleportTransferRequest emits
+    //    VehicleUpdateNotify with real EntityId & AllRole before TeleportNotify.
+    let motor_inc = 888_001i64;
+    crate::network::handlers::motor::handle_motor_summon_and_ride_push(
+        &mut h.state,
+        &mut events,
+        MotorSummonAndRidePush {
+            VehicleIncId: motor_inc,
+            ..Default::default()
+        },
+    )
+    .expect("motor summon push");
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("motor:entity_id"),
+        motor_inc
+    );
+
+    let tp_id = h
+        .state
+        .assets
+        .tables
+        .teleporter
+        .items
+        .iter()
+        .find(|t| t.MapId == 8 && t.TeleportEntityConfigId > 0)
+        .expect("map 8 teleporter")
+        .Id;
+    let _ = h.drain_count();
+    let tp_resp = teleport::handle_teleport_transfer_request(
+        &mut h.state,
+        &mut events,
+        TeleportTransferRequest { Id: tp_id },
+    )
+    .expect("map teleport from motorcycle");
+    assert_eq!(tp_resp.ErrorCode, Some(ErrorCode::Success));
+    let packets = drain_raw(&mut h);
+    let v_idx = packets
+        .iter()
+        .position(|(m, _)| *m == VehicleUpdateNotify::MSG_ID)
+        .expect("VehicleUpdateNotify sent on motorcycle teleport");
+    let t_idx = packets
+        .iter()
+        .position(|(m, _)| *m == TeleportNotify::MSG_ID)
+        .expect("TeleportNotify sent");
+    assert!(
+        v_idx < t_idx,
+        "VehicleUpdateNotify must precede TeleportNotify"
+    );
+    let v_notify = VehicleUpdateNotify::decode(&packets[v_idx].1).unwrap();
+    assert_eq!(v_notify.EntityId, motor_inc);
+    assert_eq!(v_notify.SeatId, -1);
+    assert_eq!(v_notify.ExitType, Some(ExitVehicleType::ExitVehicleTypeAllRole));
+
+    // 2. SceneItemMoveSplineRequest: Stop on already-despawned entity returns Success;
+    //    Moving on missing entity still returns ErrSceneEntityNotExist.
+    let stop_resp = crate::network::handlers::world_puzzle::handle_scene_item_move_spline_request(
+        &mut h.state,
+        SceneItemMoveSplineRequest {
+            EntityId: 999_223,
+            SplineEntityId: 145_750_139,
+            MoveStatus: Some(MoveStatus::Stop),
+            ..Default::default()
+        },
+    )
+    .expect("spline stop missing entity");
+    assert_eq!(stop_resp.ErrorCode, Some(ErrorCode::Success));
+    let move_resp = crate::network::handlers::world_puzzle::handle_scene_item_move_spline_request(
+        &mut h.state,
+        SceneItemMoveSplineRequest {
+            EntityId: 999_223,
+            SplineEntityId: 145_750_139,
+            MoveStatus: Some(MoveStatus::Moving),
+            ..Default::default()
+        },
+    )
+    .expect("spline move missing entity");
+    assert_eq!(move_resp.ErrorCode, Some(ErrorCode::ErrSceneEntityNotExist));
+
+    // 3. LevelPlay 145750001 GiveUp while riding 145750138: dismounts BEFORE EntityRemoveNotify
+    //    without ExitType=Launch, and never pushes orphaned BtRollbackNotify before LeaveLevelPlayNotify.
+    h.state
+        .player_components
+        .quest
+        .info
+        .progress
+        .entered_level_plays
+        .push(145_750_001);
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        sonoro_gamesv_logic::helpers::quest_actions::ensure_quest_entity_spawned(
+            &mut qctx,
+            145_750_138,
+        );
+    }
+    let train_nid = h
+        .state
+        .scene
+        .as_mut()
+        .and_then(|sc| sc.find_entity_net_id_by_config_id(145_750_138))
+        .expect("train 145750138 spawned");
+    if let Some(sc) = h.state.scene.as_mut()
+        && let Some(st) = sc.entity_mut(train_nid)
+    {
+        st.vehicle = Some(sonoro_gamesv_logic::component::entity::VehicleComponent {
+            occupied: true,
+            ..Default::default()
+        });
+    }
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("vehicle:cur", 145_750_138);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("vehicle:seat", 0);
+    let _ = h.drain_count();
+
+    let give_up_resp = crate::network::handlers::quest::handle_bt_give_up_request(
+        &mut h.state,
+        &mut events,
+        BtGiveUpRequest {
+            TreeOwnerId: 145_750_001,
+            TreeIncId: sonoro_gamesv_logic::helpers::quest_types::bt_tree_inc_id(
+                BtType::BtTypeLevelPlay,
+                145_750_001,
+            ),
+            NodeId: 278,
+        },
+    )
+    .expect("bt give up lp 145750001");
+    assert_eq!(give_up_resp.ErrorId, Some(ErrorCode::Success));
+    let lp_pkts = drain_raw(&mut h);
+    let veh_leave_idx = lp_pkts
+        .iter()
+        .position(|(m, _)| *m == VehicleUpdateNotify::MSG_ID)
+        .expect("VehicleUpdateNotify sent on GiveUp");
+    let v_leave = VehicleUpdateNotify::decode(&lp_pkts[veh_leave_idx].1).unwrap();
+    assert_eq!(v_leave.EntityId, train_nid);
+    assert_eq!(v_leave.SeatId, -1);
+    assert_ne!(
+        v_leave.ExitType,
+        Some(ExitVehicleType::ExitVehicleTypeLaunch),
+        "must never exit with Launch before removal"
+    );
+    if let Some(rem_idx) = lp_pkts
+        .iter()
+        .position(|(m, _)| *m == EntityRemoveNotify::MSG_ID)
+    {
+        assert!(
+            veh_leave_idx < rem_idx,
+            "VehicleUpdateNotify must arrive before EntityRemoveNotify"
+        );
+    }
+    assert!(
+        lp_pkts
+            .iter()
+            .any(|(m, _)| *m == LeaveLevelPlayNotify::MSG_ID),
+        "LeaveLevelPlayNotify emitted on GiveUp"
+    );
+    assert!(
+        !lp_pkts
+            .iter()
+            .any(|(m, _)| *m == sonoro_proto::pb::BtRollbackNotify::MSG_ID),
+        "must not emit dangling BtRollbackNotify alongside LeaveLevelPlayNotify"
+    );
+
+    // 4. RecallTeleportToMarkId resolves MapMark -> TeleportNotify cleanly.
+    if let Some(recall_mark) = h
+        .state
+        .assets
+        .tables
+        .map_mark
+        .items
+        .iter()
+        .find(|m| m.MapId == 8 && m.EntityConfigId > 0)
+        .map(|m| m.MarkId)
+    {
+        let _ = h.drain_count();
+        let rec_resp =
+            crate::network::handlers::region_prog::handle_recall_teleport_to_mark_id_request(
+                &mut h.state,
+                RecallTeleportToMarkIdRequest {
+                    MarkId: recall_mark,
+                },
+            )
+            .expect("recall mark teleport");
+        assert_eq!(rec_resp.ErrorId, Some(ErrorCode::Success));
+        let rec_ids = h.drain_push_msg_ids();
+        assert!(
+            rec_ids.contains(&TeleportNotify::MSG_ID),
+            "RecallTeleportToMarkIdRequest must push TeleportNotify"
+        );
+    }
+}
+
+#[test]
+fn audit_145_login_and_indoor_to_outdoor_sync_map_and_npcs() {
+    use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+    use sonoro_gamesv_fs::map_info::TempTeleport;
+    use sonoro_gamesv_logic::events::Event;
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::pb::{
+        ExploreLevelNotify, ExploreProgressRewardIdsNotify, JoinSceneNotify, LevelPlayInfoNotify,
+        MapMarkInfoNotify, MapUnlockFieldNotify, MultiMapInfoNotify, SceneLoadingFinishRequest,
+        TeleportFinishRequest, TemporaryTeleportAllInfoNotify, TreasureBoxSlotAllInfoNotify,
+    };
+
+    let mut h = TestHarness::new("audit145", None);
+    let mut events = EventQueue::new();
+    sonoro_gamesv_logic::handlers::weapon::ensure_role_weapons(
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+    )
+    .expect("ensure starter role weapons");
+
+    h.state.player_components.map.info.unlocked_fogs.push(101);
+    h.state
+        .player_components
+        .map
+        .info
+        .temp_teleports
+        .push(TempTeleport {
+            id: 77,
+            pos_x: 100.0,
+            pos_y: 200.0,
+            pos_z: 300.0,
+            ..Default::default()
+        });
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_str("treasure_slots", "555");
+
+    let outdoor_loc = h
+        .state
+        .assets
+        .tables
+        .teleporter
+        .items
+        .iter()
+        .find(|tp| tp.MapId == 8 && tp.TeleportEntityConfigId > 0)
+        .and_then(|tp| h.state.assets.find_level_entity(8, tp.TeleportEntityConfigId))
+        .and_then(|lcfg| entity_world_pos(&lcfg))
+        .expect("map 8 teleporter entity pos");
+    let far_loc = h
+        .state
+        .assets
+        .tables
+        .teleporter
+        .items
+        .iter()
+        .rev()
+        .find(|tp| tp.MapId == 8 && tp.TeleportEntityConfigId > 0)
+        .and_then(|tp| h.state.assets.find_level_entity(8, tp.TeleportEntityConfigId))
+        .and_then(|lcfg| entity_world_pos(&lcfg))
+        .expect("distant map 8 teleporter entity pos");
+
+    // 1. Login PushData must push full map/explore state upfront.
+    let _ = h.drain_count();
+    events.enqueue(Event::PushData {
+        player_id: 1,
+        map_config_id: 8,
+        instance_id: 8,
+    });
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let push_ids = h.drain_push_msg_ids();
+    for expected in [
+        MapMarkInfoNotify::MSG_ID,
+        LevelPlayInfoNotify::MSG_ID,
+        MultiMapInfoNotify::MSG_ID,
+        MapUnlockFieldNotify::MSG_ID,
+        TemporaryTeleportAllInfoNotify::MSG_ID,
+        ExploreLevelNotify::MSG_ID,
+        ExploreProgressRewardIdsNotify::MSG_ID,
+        TreasureBoxSlotAllInfoNotify::MSG_ID,
+    ] {
+        assert!(
+            push_ids.contains(&expected),
+            "login PushData missing msg_id={expected}"
+        );
+    }
+
+    // 2. InitialSceneJoin must embed nearby NPC/world entities in JoinSceneNotify.AoiData.Entities
+    //    without flooding EntityAddNotify.
+    events.enqueue(Event::InitialSceneJoin {
+        player_id: 1,
+        map_config_id: 8,
+        instance_id: 8,
+        location: Some(outdoor_loc),
+        rotation: None,
+        pending_flow: None,
+    });
+    while let Some(ev) = events.dequeue() {
+        let mut rt = h.state.as_runtime(
+            &mut events,
+            Some(crate::network::handlers::activity::push_activity_update_notify),
+        );
+        sonoro_gamesv_logic::handlers::dispatch_event(&mut rt, ev)
+            .expect("dispatch_event InitialSceneJoin must not error");
+    }
+    let mut join_entities = Vec::new();
+    let mut saw_entity_add = false;
+    let mut seen_ids = Vec::new();
+    let mut join_decode_err = None;
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() < 3 {
+            continue;
+        }
+        match crate::network::message::Message::decode(&frame[3..]) {
+            Ok(msg) => {
+                let mid = msg.header.message_id();
+                seen_ids.push(mid);
+                if mid == EntityAddNotify::MSG_ID {
+                    saw_entity_add = true;
+                } else if mid == JoinSceneNotify::MSG_ID {
+                    match JoinSceneNotify::decode(&msg.payload) {
+                        Ok(js) => {
+                            if let Some(aoi) = js.SceneInfo.and_then(|s| s.AoiData) {
+                                join_entities = aoi.Entities;
+                            }
+                        }
+                        Err(err) => join_decode_err = Some(format!("{err:?}")),
+                    }
+                }
+            }
+            Err(_) => seen_ids.push(u16::MAX),
+        }
+    }
+    assert!(
+        !saw_entity_add,
+        "InitialSceneJoin must embed initial entities in AoiData instead of emitting EntityAddNotify"
+    );
+    let sc_cfg_ids: Vec<i32> = h
+        .state
+        .scene
+        .as_ref()
+        .map(|s| s.entities.iter().map(|e| e.config.config_id).collect())
+        .unwrap_or_default();
+    let j_cfg_ids: Vec<i32> = join_entities.iter().map(|e| e.ConfigId).collect();
+    assert!(
+        join_entities.iter().any(|e| e.ConfigId > 0),
+        "JoinSceneNotify.AoiData.Entities must contain nearby open-world entities on login; js_id={} loc={outdoor_loc:?} seen_ids={seen_ids:?} err={join_decode_err:?} j_cfg_ids={j_cfg_ids:?} sc_cfg_ids={sc_cfg_ids:?}",
+        JoinSceneNotify::MSG_ID
+    );
+
+    // 3. Indoor (904) -> Outdoor (8) transfer populates outdoor AoiData + re-syncs outdoor map data.
+    events.enqueue(Event::InitialSceneJoin {
+        player_id: 1,
+        map_config_id: 904,
+        instance_id: 904,
+        location: None,
+        rotation: None,
+        pending_flow: None,
+    });
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    crate::network::handlers::scene::handle_scene_loading_finish_request(
+        &mut h.state,
+        &mut events,
+        SceneLoadingFinishRequest::default(),
+    )
+    .expect("finish loading indoor 904");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let _ = h.drain_count();
+
+    events.enqueue(Event::InitialSceneJoin {
+        player_id: 1,
+        map_config_id: 8,
+        instance_id: 8,
+        location: Some(outdoor_loc),
+        rotation: None,
+        pending_flow: None,
+    });
+    while let Some(ev) = events.dequeue() {
+        let mut rt = h.state.as_runtime(
+            &mut events,
+            Some(crate::network::handlers::activity::push_activity_update_notify),
+        );
+        sonoro_gamesv_logic::handlers::dispatch_event(&mut rt, ev)
+            .expect("dispatch_event InitialSceneJoin must not error");
+    }
+    let out_joins: Vec<JoinSceneNotify> = h.drain_decoded(JoinSceneNotify::MSG_ID);
+    assert!(
+        out_joins
+            .last()
+            .and_then(|j| j.SceneInfo.as_ref())
+            .and_then(|s| s.AoiData.as_ref())
+            .is_some_and(|a| a.Entities.iter().any(|e| e.ConfigId > 0)),
+        "indoor->outdoor JoinSceneNotify must include outdoor entities"
+    );
+    crate::network::handlers::scene::handle_scene_loading_finish_request(
+        &mut h.state,
+        &mut events,
+        SceneLoadingFinishRequest::default(),
+    )
+    .expect("finish loading outdoor 8");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let finish_ids = h.drain_push_msg_ids();
+    assert!(
+        finish_ids.contains(&MapMarkInfoNotify::MSG_ID)
+            && finish_ids.contains(&MultiMapInfoNotify::MSG_ID)
+            && finish_ids.contains(&MapUnlockFieldNotify::MSG_ID),
+        "indoor->outdoor SceneLoadingFinish must refresh outdoor map data: {finish_ids:?}"
+    );
+
+    // 4. Same-map TeleportFinishRequest immediately triggers SpatialSpawnsCheck at destination.
+    if let Some(sc) = h.state.scene.as_mut()
+        && let Some(p) = sc.instance.players.first_mut()
+    {
+        p.location = far_loc;
+    }
+    let before_count = h.state.scene.as_ref().unwrap().entities.len();
+    crate::network::handlers::teleport::handle_teleport_finish_request(
+        &mut h.state,
+        &mut events,
+        TeleportFinishRequest::default(),
+    )
+    .expect("same-map TeleportFinishRequest");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let after_loc = h.state.scene.as_ref().unwrap().last_spatial_check_loc;
+    assert_eq!(after_loc, far_loc);
+    assert!(
+        h.state.scene.as_ref().unwrap().entities.len() >= before_count.min(1),
+        "scene must remain populated after same-map TeleportFinishRequest"
     );
 }

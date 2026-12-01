@@ -8,7 +8,7 @@ use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::helpers::consume::CostItem;
 use sonoro_gamesv_logic::helpers::reward::RewardItem;
 use sonoro_gamesv_logic::helpers::{condition, consume, pb_kv, quest_engine, reward};
-use sonoro_proto::enums::{CabinType, ErrorCode, FishCup, FishingItemRotate};
+use sonoro_proto::enums::{CabinType, ErrorCode, FishCup, FishingItemRotate, TeleportReason};
 use sonoro_proto::pb::{
     CabinInfo, FishingActivityLimitRewardRequest,
     FishingActivityLimitRewardResponse, FishingActivityMilestoneRewardRequest,
@@ -1252,6 +1252,66 @@ pub fn handle_fishing_teleport_to_boat_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+    let veh_cur = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("vehicle:cur") as i32;
+    let boat_target = state.scene.as_ref().and_then(|scene| {
+        let inst_id = scene.instance_id;
+        let map_id = state.assets.resolve_map_config_id(inst_id);
+        let boat_entity = scene
+            .entities
+            .iter()
+            .find(|e| {
+                veh_cur > 0
+                    && e.config.config_id == veh_cur
+                    && e.vehicle.is_some()
+                    && e.position.is_some()
+            })
+            .or_else(|| {
+                scene.entities.iter().find(|e| {
+                    e.vehicle.is_some()
+                        && e.position.is_some()
+                        && state
+                            .assets
+                            .find_level_entity(inst_id, i64::from(e.config.config_id))
+                            .is_some_and(|cfg| {
+                                cfg.BlueprintType.contains("Ship")
+                                    || cfg.BlueprintType.contains("Boat")
+                                    || cfg.BlueprintType.contains("Fishing")
+                            })
+                })
+            });
+        boat_entity.and_then(|e| {
+            let pos = e.position?;
+            (pos.location.iter().all(|v| v.is_finite())).then_some((
+                inst_id,
+                map_id,
+                super::teleport::SpawnTransform {
+                    x: pos.location[0],
+                    y: pos.location[1],
+                    z: pos.location[2],
+                    yaw: pos.rotation[2],
+                    gravity: [0.0, 0.0, -1.0],
+                    has_gravity_config: false,
+                },
+            ))
+        })
+    });
+    if let Some((inst_id, map_id, spawn)) = boat_target {
+        let mut events = EventQueue::new();
+        super::teleport::teleport_player_to_spawn(
+            state,
+            &mut events,
+            inst_id,
+            map_id,
+            spawn,
+            TeleportReason::Transfer,
+            None,
+        )?;
+        crate::network::connection::drain_event_queue_best_effort(&mut events, state);
+    }
     Ok(FishingTeleportToBoatResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

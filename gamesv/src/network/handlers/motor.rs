@@ -1431,6 +1431,13 @@ pub fn handle_motor_summon_and_ride_push(
         .progress
         .info
         .set_key_int("motor:riding", 1);
+    if msg.VehicleIncId > 0 {
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int("motor:entity_id", msg.VehicleIncId);
+    }
     if let Some(scene) = state.scene.as_mut()
         && let Some(tr) = msg.Transform
         && let Some(p) = tr.Pos

@@ -2,9 +2,10 @@ use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_fs::role_info::RoleInfo;
 use sonoro_gamesv_logic::component::player::PlayerProgressComponent;
 use sonoro_gamesv_logic::helpers::condition::EvalContext as CondEvalContext;
+use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::helpers::reward::RewardItem;
 use sonoro_gamesv_logic::helpers::{condition as cond_helper, pb_kv, reward};
-use sonoro_proto::enums::ErrorCode;
+use sonoro_proto::enums::{ErrorCode, TeleportReason};
 use sonoro_proto::pb::{
     ArrayIntInt, BuildingInfo, EntrustInfo, EntrustRoleInfo, InfrArchiveReadRequest,
     InfrArchiveReadResponse, InfrArchiveTaskRewardRequest, InfrArchiveTaskRewardResponse,
@@ -985,6 +986,69 @@ pub fn handle_recall_teleport_to_mark_id_request(
         i64::from(req.MarkId),
     )
     .map_err(|e| e.to_string())?;
+    let Some(mark) = state
+        .assets
+        .tables
+        .map_mark
+        .get_data_by_id(&req.MarkId)
+        .map(|m| m.into_owned())
+    else {
+        return Ok(RecallTeleportToMarkIdResponse {
+            ErrorId: Some(ErrorCode::ErrTeleportIdNotExist),
+        });
+    };
+    let target_map_id = if mark.MapId > 0 {
+        mark.MapId
+    } else {
+        state.assets.resolve_map_config_id(
+            state.player_components.scene.last_scene_info.instance_id,
+        )
+    };
+    let target_inst_id = state.assets.resolve_instance_id_for_map(target_map_id);
+    let spawn = if mark.EntityConfigId > 0
+        && let Some(cfg) = state
+            .assets
+            .find_level_entity(target_inst_id, mark.EntityConfigId)
+    {
+        let is_nexus = state
+            .assets
+            .tables
+            .teleporter
+            .items
+            .iter()
+            .any(|tp| tp.TeleportEntityConfigId == mark.EntityConfigId && tp.Type == 1);
+        super::teleport::resolve_teleporter_spawn(is_nexus, cfg.as_ref())
+    } else {
+        None
+    }
+    .or_else(|| {
+        let v = &mark.MarkVector;
+        ((v.X != 0.0 || v.Y != 0.0 || v.Z != 0.0)
+            && v.X.is_finite()
+            && v.Y.is_finite()
+            && v.Z.is_finite())
+        .then_some(super::teleport::SpawnTransform {
+            x: v.X,
+            y: v.Y,
+            z: v.Z,
+            yaw: 0.0,
+            gravity: [0.0, 0.0, -1.0],
+            has_gravity_config: false,
+        })
+    });
+    if let Some(spawn) = spawn {
+        let mut events = EventQueue::new();
+        super::teleport::teleport_player_to_spawn(
+            state,
+            &mut events,
+            target_inst_id,
+            target_map_id,
+            spawn,
+            TeleportReason::Transfer,
+            None,
+        )?;
+        crate::network::connection::drain_event_queue_best_effort(&mut events, state);
+    }
     Ok(RecallTeleportToMarkIdResponse {
         ErrorId: Some(ErrorCode::Success),
     })

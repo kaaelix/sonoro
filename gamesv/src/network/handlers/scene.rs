@@ -279,10 +279,40 @@ pub fn handle_scene_loading_finish_request(
             if let Some(sc) = state.scene.as_mut() {
                 sc.synced_world_instance_id = Some(inst_id);
             }
-            let mut qctx = state.quest_context(events);
-            quest_actions::sync_world_state_on_join(&mut qctx).map_err(|e| e.to_string())?;
-            if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx) {
-                level_play::sync_on_login(&mut lp_ctx).map_err(|e| e.to_string())?;
+            {
+                let mut qctx = state.quest_context(events);
+                quest_actions::sync_world_state_on_join(&mut qctx).map_err(|e| e.to_string())?;
+                if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx) {
+                    level_play::sync_on_login(&mut lp_ctx).map_err(|e| e.to_string())?;
+                }
+            }
+            if inst_id == 8 {
+                let _ = state.conn.push_msg(
+                    sonoro_proto::pb::LevelPlayInfoNotify::MSG_ID,
+                    &sonoro_gamesv_logic::handlers::misc::build_level_play_info_notify_with_progress(
+                        &state.assets,
+                        &state.player_components.basic,
+                        &state.player_components.quest,
+                        Some(&state.player_components.progress),
+                    ),
+                );
+                let _ = state.conn.push_msg(
+                    sonoro_proto::pb::MapMarkInfoNotify::MSG_ID,
+                    &sonoro_gamesv_logic::handlers::misc::build_map_mark_info_notify(
+                        &state.assets,
+                        &state.player_components.map,
+                        &state.player_components.basic,
+                        &state.player_components.quest,
+                    ),
+                );
+                sonoro_gamesv_logic::handlers::misc::push_map_and_explore_sync(
+                    &mut state.conn,
+                    &state.assets,
+                    &state.player_components.map,
+                    &state.player_components.progress,
+                    &state.player_components.quest,
+                    inst_id,
+                );
             }
         } else if inst_id != 8 {
             let mut qctx = state.quest_context(events);
@@ -390,13 +420,18 @@ fn apply_vehicle_transition(
         }
     };
 
+    let effective_exit_type = if is_entering {
+        Some(ExitVehicleType::ExitVehicleTypeNormal)
+    } else {
+        exit_type.or(Some(ExitVehicleType::ExitVehicleTypeNormal))
+    };
     let _ = state.conn.push_msg(
         VehicleUpdateNotify::MSG_ID,
         &VehicleUpdateNotify {
             EntityId: if is_entering { veh_net_id } else { 0 },
             PlayerId: state.player_id,
             SeatId: if is_entering { seat } else { -1 },
-            ExitType: if is_entering { None } else { exit_type },
+            ExitType: effective_exit_type,
             ClientPredicted: client_predicted,
         },
     );
@@ -409,6 +444,29 @@ fn apply_vehicle_transition(
         "vehicle:seat",
         if is_entering { i64::from(seat) } else { -1 },
     );
+    if !is_entering {
+        let motor_cfg = state.assets.get_motorcycle_config_id();
+        let tracked_motor = state
+            .player_components
+            .progress
+            .info
+            .get_key_int("motor:entity_id");
+        if motor_cfg.is_some_and(|mid| i64::from(mid) == veh_cfg_id)
+            || (tracked_motor > 0 && veh_net_id == tracked_motor)
+            || veh_cfg_id == 0
+        {
+            state
+                .player_components
+                .progress
+                .info
+                .set_key_int("motor:riding", 0);
+            state
+                .player_components
+                .progress
+                .info
+                .set_key_int("motor:entity_id", 0);
+        }
+    }
     let _ = state.player_components.progress.save(&state.fs);
 
     let mut qctx = state.quest_context(events);

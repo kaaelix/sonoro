@@ -1384,16 +1384,24 @@ pub fn dismount_active_vehicle<S: PushSink + ?Sized>(
     let mut active_vehicle_ids: Vec<i64> = Vec::new();
     let motor_cfg_id = assets.get_motorcycle_config_id();
     let motor_riding = progress.info.get_key_int("motor:riding") > 0;
+    let motor_entity_id = progress.info.get_key_int("motor:entity_id");
     let vehicle_cur = progress.info.get_key_int("vehicle:cur");
 
     if let Some(sc) = scene {
         let mut motor_fallback_id: Option<i64> = None;
+        let mut cur_fallback_id: Option<i64> = None;
         for storage in &mut sc.entities {
             if let Some(veh) = storage.vehicle.as_mut()
                 && veh.occupied
             {
                 veh.occupied = false;
                 active_vehicle_ids.push(storage.net_id);
+            }
+            if cur_fallback_id.is_none()
+                && vehicle_cur > 0
+                && i64::from(storage.config.config_id) == vehicle_cur
+            {
+                cur_fallback_id = Some(storage.net_id);
             }
             if motor_fallback_id.is_none()
                 && motor_riding
@@ -1407,19 +1415,28 @@ pub fn dismount_active_vehicle<S: PushSink + ?Sized>(
             let _ = sc.save_entity_by_net_id(fs, eid);
         }
         if active_vehicle_ids.is_empty()
+            && let Some(cid_nid) = cur_fallback_id
+        {
+            active_vehicle_ids.push(cid_nid);
+        }
+        if active_vehicle_ids.is_empty()
             && let Some(mid) = motor_fallback_id
         {
             active_vehicle_ids.push(mid);
         }
     }
+    if active_vehicle_ids.is_empty() && motor_riding && motor_entity_id > 0 {
+        active_vehicle_ids.push(motor_entity_id);
+    }
 
-    if active_vehicle_ids.is_empty() && vehicle_cur <= 0 && !motor_riding {
+    if active_vehicle_ids.is_empty() && vehicle_cur <= 0 && !motor_riding && motor_entity_id <= 0 {
         return;
     }
 
     progress.info.set_key_int("vehicle:cur", 0);
     progress.info.set_key_int("vehicle:seat", -1);
     progress.info.set_key_int("motor:riding", 0);
+    progress.info.set_key_int("motor:entity_id", 0);
     let _ = progress.save(fs);
 
     let vehicle_entity_id = active_vehicle_ids.first().copied().unwrap_or(0);
@@ -1781,6 +1798,26 @@ mod tests {
             100000001,
         );
         assert!(noop_sink.packets.is_empty());
+
+        // Motorcycle dismount fallback via persisted motor:entity_id when motor entity is absent from scene
+        progress.info.set_key_int("motor:riding", 1);
+        progress.info.set_key_int("motor:entity_id", 777_001);
+        let mut motor_sink = VecPushSink::default();
+        dismount_active_vehicle(
+            &mut motor_sink,
+            Some(&mut scene),
+            &mut progress,
+            &assets,
+            &fs,
+            100000001,
+        );
+        assert_eq!(progress.info.get_key_int("motor:riding"), 0);
+        assert_eq!(progress.info.get_key_int("motor:entity_id"), 0);
+        assert_eq!(motor_sink.packets.len(), 1);
+        let motor_decoded = VehicleUpdateNotify::decode(&motor_sink.packets[0].payload).unwrap();
+        assert_eq!(motor_decoded.EntityId, 777_001);
+        assert_eq!(motor_decoded.SeatId, -1);
+        assert_eq!(motor_decoded.ExitType, Some(ExitVehicleType::ExitVehicleTypeAllRole));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

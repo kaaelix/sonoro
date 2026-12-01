@@ -816,6 +816,7 @@ pub fn handle_single_inst_rechallenge_request(
     state.scene = Some(scene);
 
     if req.RechallengeInInst {
+        state.dismount_active_vehicle();
         if let Some(cfg) = state
             .assets
             .tables
@@ -938,6 +939,7 @@ pub fn handle_inst_teleport_to_reset_point_request(
             .get_data_by_id(&inst_id)
             .map(|c| c.into_owned())
     {
+        state.dismount_active_vehicle();
         let pos = [
             inst.BornPosition[0] as f32,
             inst.BornPosition[1] as f32,

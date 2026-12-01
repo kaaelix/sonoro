@@ -214,6 +214,7 @@ pub fn handle_drown_end_teleport_push(
     if cur_map_id <= 0 {
         return;
     }
+    state.dismount_active_vehicle();
     let mut qctx = state.quest_context(events);
     let _ = quest_actions::update_player_scene_state(&mut qctx, [v.X, v.Y, v.Z], None);
     let _ = state.conn.push_msg(

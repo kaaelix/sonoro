@@ -3206,7 +3206,7 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::TeleportDataResponse,
             teleport::handle_teleport_data_request
         ),
-        pb::TeleportFinishRequest::MSG_ID => req_noev!(
+        pb::TeleportFinishRequest::MSG_ID => req_ev!(
             state,
             rpc_id,
             msg_id,

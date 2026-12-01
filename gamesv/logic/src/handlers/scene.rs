@@ -1548,11 +1548,44 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
         }
     }
 
+    for nid in &stale_net_ids {
+        if let Err(err) = scene.remove(fs, *nid) {
+            tracing::warn!(target: "scene", "failed to remove stale net_id {nid}: {err}");
+        }
+    }
+
+    let mut noop_sink = crate::sink::NoopSink;
+    let spawned_members = spawn_nearby_world_entities(
+        events,
+        scene,
+        fs,
+        assets,
+        &mut noop_sink,
+        basic_comp,
+        inventory_comp,
+        weapon_comp,
+        echo_comp,
+        map_comp,
+        quest_comp,
+        progress_comp,
+        role_comp,
+        player_entry.location,
+        20000.0,
+        48,
+        now_ms,
+    )?;
+    for cfg_id in spawned_members {
+        let _ = quest_engine::register_dynamic_interact_options_for_entity(
+            scene,
+            assets,
+            &quest_comp.info,
+            Some(progress_comp),
+            i64::from(cfg_id),
+        );
+    }
+
     let mut aoi_entities = Vec::with_capacity(scene.entities.len());
     for storage in &scene.entities {
-        if stale_net_ids.contains(&storage.net_id) {
-            continue;
-        }
         let mut pb_ent = storage.to_proto(assets, now_ms);
         entity_cmd::attach_dynamic_interact_infos(scene, &mut pb_ent);
         if force_hidden_ids.contains(&storage.net_id) {
@@ -1560,12 +1593,6 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
             pb_ent.IsActorVisible = false;
         }
         aoi_entities.push(pb_ent);
-    }
-
-    for nid in stale_net_ids {
-        if let Err(err) = scene.remove(fs, nid) {
-            tracing::warn!(target: "scene", "failed to remove stale net_id {nid}: {err}");
-        }
     }
 
     scene_info.AoiData = Some(PlayerSceneAoiData {
@@ -1581,6 +1608,7 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
             TransitionOption: Some(TransitionOptionPb::default()),
         },
     );
+    scene.last_spatial_check_loc = player_entry.location;
     scene.join_scene_pushed = true;
     scene.scene_loading_finished = false;
     scene.deferred_join_sync_pending = true;

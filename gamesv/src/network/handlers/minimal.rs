@@ -1472,6 +1472,7 @@ pub fn handle_drown_end_teleport_request(
         }
     }
     if let Some((map_id, pos, _rot)) = teleport_target {
+        state.dismount_active_vehicle();
         {
             let mut qctx = state.quest_context(&mut events);
             let _ = quest_actions::update_player_scene_state(&mut qctx, pos, None);

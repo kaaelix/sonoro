@@ -58,123 +58,23 @@ fn append_custom_marks(state: &State) -> Vec<sonoro_proto::pb::MarkPointInfo> {
 }
 
 fn compute_area_explore_percent(state: &State, area_id: i32) -> i32 {
-    let mut pct = 0i32;
-
-    for &rid in &state.player_components.map.info.claimed_area_rewards {
-        if let Some(cfg) = state
-            .assets
-            .tables
-            .explore_progress_reward
-            .get_data_by_id(&rid)
-            && cfg.Area == area_id
-            && cfg.NeedExploreProgress > pct
-        {
-            pct = cfg.NeedExploreProgress;
-        }
-    }
-
-    if let Some(es) = state.assets.tables.explore_score.get_data_by_id(&area_id) {
-        for &step in es.Score.keys() {
-            let key = format!("explore_score:{area_id}:{step}");
-            if state.player_components.progress.info.has_claim(&key) && step > pct {
-                pct = step;
-            }
-        }
-    }
-
-    let mut total_tp = 0i32;
-    let mut unlocked_tp = 0i32;
-    for &tp_idx in state.assets.indexes.teleporter_indices_for_area(area_id) {
-        let tp = &state.assets.tables.teleporter.items[tp_idx as usize];
-        total_tp += 1;
-        if state
-            .player_components
-            .map
-            .info
-            .unlocked_teleporters
-            .contains(&tp.Id)
-        {
-            unlocked_tp += 1;
-        }
-    }
-    if total_tp > 0 {
-        let tp_pct = (unlocked_tp * 100) / total_tp;
-        if tp_pct > pct {
-            pct = tp_pct;
-        }
-    }
-
-    if pct == 0
-        && state
-            .player_components
-            .map
-            .info
-            .unlocked_areas
-            .contains(&area_id)
-    {
-        pct = 10;
-    }
-    pct.clamp(0, 100)
-}
-
-fn compute_country_explore_score(state: &State, country_id: i32) -> i32 {
-    let mut total_score = 0i32;
-    for area in &state.assets.tables.area.items {
-        if area.CountryId != country_id {
-            continue;
-        }
-        let Some(es) = state
-            .assets
-            .tables
-            .explore_score
-            .get_data_by_id(&area.AreaId)
-        else {
-            continue;
-        };
-        for (&step, &pts) in es.Score.iter() {
-            let key = format!("explore_score:{}:{step}", area.AreaId);
-            if state.player_components.progress.info.has_claim(&key) {
-                total_score += pts;
-            }
-        }
-    }
-    total_score
+    sonoro_gamesv_logic::handlers::misc::compute_area_explore_percent(
+        &state.assets,
+        &state.player_components.map,
+        &state.player_components.progress,
+        area_id,
+    )
 }
 
 fn append_max_explore_level_entries(
     state: &State,
     country_filter: Option<i32>,
 ) -> Vec<CountryExploreLevel> {
-    let mut levels: Vec<CountryExploreLevel> = Vec::new();
-    for rw in &state.assets.tables.explore_reward.items {
-        if let Some(cid) = country_filter
-            && rw.Country != cid
-        {
-            continue;
-        }
-        if levels.iter().any(|entry| entry.CountryId == rw.Country) {
-            continue;
-        }
-        let score = compute_country_explore_score(state, rw.Country);
-        let mut lvl = 0i32;
-        let mut max_lvl = 0i32;
-        for r in &state.assets.tables.explore_reward.items {
-            if r.Country != rw.Country {
-                continue;
-            }
-            if r.ExploreLevel > max_lvl {
-                max_lvl = r.ExploreLevel;
-            }
-            if r.NeedScore > 0 && score >= r.NeedScore && r.ExploreLevel + 1 > lvl {
-                lvl = r.ExploreLevel + 1;
-            }
-        }
-        levels.push(CountryExploreLevel {
-            CountryId: rw.Country,
-            ExploreLevel: lvl.min(max_lvl),
-        });
-    }
-    levels
+    sonoro_gamesv_logic::handlers::misc::build_country_explore_level_entries(
+        &state.assets,
+        &state.player_components.progress,
+        country_filter,
+    )
 }
 
 pub fn handle_map_trace_request(
@@ -323,144 +223,27 @@ pub fn handle_map_remove_all_mark_request(
     })
 }
 
-fn multi_map_rules(assets: &sonoro_gamesv_data::Assets) -> &'static [(i32, i32, Vec<i32>, i32)] {
-    static RULES: OnceLock<Vec<(i32, i32, Vec<i32>, i32)>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        assets
-            .read_raw_json_array("MultiMap")
-            .into_iter()
-            .filter_map(|row| {
-                let id = row.get("Id").and_then(Value::as_i64)? as i32;
-                let map_id = row.get("MapId").and_then(Value::as_i64).unwrap_or(0) as i32;
-                let cond_id = row
-                    .get("ConditionId")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0) as i32;
-                let areas = row
-                    .get("Area")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_i64().map(|x| x as i32))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Some((id, map_id, areas, cond_id))
-            })
-            .collect()
-    })
-}
-
-fn map_block_rules(assets: &sonoro_gamesv_data::Assets) -> &'static [(i32, i32)] {
-    static RULES: OnceLock<Vec<(i32, i32)>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        assets
-            .read_raw_json_array("MapBlockInfo")
-            .into_iter()
-            .filter_map(|row| {
-                let block_id = row.get("BlockId").and_then(Value::as_i64)? as i32;
-                let map_id = row.get("MapId").and_then(Value::as_i64).unwrap_or(0) as i32;
-                Some((block_id, map_id))
-            })
-            .collect()
-    })
-}
-
 pub fn handle_map_unlock_field_info_request(
     state: &mut State,
     _req: MapUnlockFieldInfoRequest,
 ) -> Result<MapUnlockFieldInfoResponse, String> {
-    let progress = &state.player_components.progress.info;
-    let map_info = &state.player_components.map.info;
-    let quest_info = &state.player_components.quest.info;
     let cur_inst = state
         .scene
         .as_ref()
         .map_or(state.player_components.scene.last_scene_info.instance_id, |s| s.instance_id);
-    let cur_map_id = state.assets.resolve_map_config_id(cur_inst);
-
-    let multi_rules = multi_map_rules(&state.assets);
-    let multi_maps: Vec<i32> = if multi_rules.is_empty() {
-        state
-            .assets
-            .tables
-            .multi_map
-            .items
-            .iter()
-            .filter(|m| {
-                progress.has_claim(&format!("map_unlock:multi:{}", m.Id))
-                    || progress.get_key_int(&format!("map_unlock:multi:{}", m.Id)) > 0
-            })
-            .map(|m| m.Id)
-            .collect()
-    } else {
-        multi_rules
-            .iter()
-            .filter(|(id, map_id, areas, cond_id)| {
-                progress.has_claim(&format!("map_unlock:multi:{id}"))
-                    || progress.get_key_int(&format!("map_unlock:multi:{id}")) > 0
-                    || (*cond_id == 0
-                        && (*map_id == cur_map_id || *map_id == 8)
-                        && (areas.is_empty()
-                            || areas
-                                .iter()
-                                .any(|a| map_info.unlocked_areas.contains(a))))
-            })
-            .map(|(id, _, _, _)| *id)
-            .collect()
-    };
-
-    let block_rules = map_block_rules(&state.assets);
-    let mut unlocked_map_ids = Vec::new();
-    if cur_map_id > 0 {
-        unlocked_map_ids.push(cur_map_id);
-    }
-    for &tid in &map_info.unlocked_teleporters {
-        if let Some(tp) = state.assets.tables.teleporter.get_data_by_id(&tid)
-            && !unlocked_map_ids.contains(&tp.MapId)
-        {
-            unlocked_map_ids.push(tp.MapId);
-        }
-    }
-    let map_blocks: Vec<i32> = if block_rules.is_empty() {
-        state
-            .assets
-            .tables
-            .map_block_info
-            .items
-            .iter()
-            .filter(|b| {
-                b.BlockId == 1
-                    || progress.has_claim(&format!("map_unlock:block:{}", b.BlockId))
-                    || progress.get_key_int(&format!("map_unlock:block:{}", b.BlockId)) > 0
-            })
-            .map(|b| b.BlockId)
-            .collect()
-    } else {
-        block_rules
-            .iter()
-            .filter(|(block_id, map_id)| {
-                *block_id == 1
-                    || progress.has_claim(&format!("map_unlock:block:{block_id}"))
-                    || progress.get_key_int(&format!("map_unlock:block:{block_id}")) > 0
-                    || (*map_id != 8
-                        && (unlocked_map_ids.contains(map_id)
-                            || quest_info.completed_dungeons.contains(map_id)))
-            })
-            .map(|(block_id, _)| *block_id)
-            .collect()
-    };
-
-    let _ = state.conn.push_msg(
-        MultiMapInfoNotify::MSG_ID,
-        &MultiMapInfoNotify {
-            UnlockMultiMapId: multi_maps,
-            UnlockBlockId: map_blocks,
-        },
+    let multi_map_notify = sonoro_gamesv_logic::handlers::misc::build_multi_map_info_notify(
+        &state.assets,
+        &state.player_components.map,
+        &state.player_components.progress,
+        &state.player_components.quest,
+        cur_inst,
     );
+    let _ = state
+        .conn
+        .push_msg(MultiMapInfoNotify::MSG_ID, &multi_map_notify);
     Ok(MapUnlockFieldInfoResponse {
         ErrorCode: Some(ErrorCode::Success),
-        FieldId: map_info.unlocked_fogs.clone(),
+        FieldId: state.player_components.map.info.unlocked_fogs.clone(),
     })
 }
 

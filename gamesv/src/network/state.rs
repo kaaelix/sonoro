@@ -252,4 +252,15 @@ impl State {
             self_entity_config_id: 0,
         }
     }
+
+    pub fn dismount_active_vehicle(&mut self) {
+        sonoro_gamesv_logic::helpers::role::dismount_active_vehicle(
+            &mut self.conn,
+            self.scene.as_mut(),
+            &mut self.player_components.progress,
+            &self.assets,
+            &self.fs,
+            self.player_id,
+        );
+    }
 }

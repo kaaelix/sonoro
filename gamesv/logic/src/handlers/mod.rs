@@ -140,6 +140,7 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                 rt.quest_comp,
                 rt.mail_comp,
                 rt.progress_comp,
+                rt.scene_comp.last_scene_info.instance_id,
                 rt.activity_notify,
             )?;
         }

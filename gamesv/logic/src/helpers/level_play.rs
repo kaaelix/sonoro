@@ -4955,6 +4955,22 @@ fn reset_lp_entities_on_cleanup<S: PushSink + ?Sized>(
         })
         .map(|ent| ent.net_id)
         .collect();
+    let removing_occupied = sleep_net_ids.iter().any(|&nid| {
+        ctx.scene
+            .entity(nid)
+            .and_then(|s| s.vehicle.as_ref())
+            .is_some_and(|v| v.occupied)
+    });
+    if removing_occupied && let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        crate::helpers::role::dismount_active_vehicle(
+            ctx.sink,
+            Some(ctx.scene),
+            pc,
+            ctx.assets,
+            ctx.fs,
+            ctx.basic_comp.player_id,
+        );
+    }
     for nid in sleep_net_ids {
         remove_entity_from_scene_and_notify(ctx, nid);
     }
@@ -5568,16 +5584,40 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
     if (latest_ckpt_id == 0 || reason == FailReason::GiveUpFail) && reason != FailReason::DefaultFail {
         if reason == FailReason::GiveUpFail {
             ctx.scene.suppressed_auto_enter_lps.insert(lp_id);
-            ctx.sink.push(
-                BtRollbackNotify::MSG_ID,
-                &BtRollbackNotify {
-                    BtRollbackInfo: None,
-                    FailReason: Some(reason),
-                    TreeIncId: crate::helpers::quest_types::bt_tree_inc_id(BtType::BtTypeLevelPlay, lp_id),
-                    TreeOwnerId: lp_id,
-                    FailNodeId: fail_node_id,
-                },
-            );
+            if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                crate::helpers::role::dismount_active_vehicle(
+                    ctx.sink,
+                    Some(ctx.scene),
+                    pc,
+                    ctx.assets,
+                    ctx.fs,
+                    ctx.basic_comp.player_id,
+                );
+            }
+            for node in nodes.iter() {
+                if (!is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, node.id)
+                    && !is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node.id))
+                    || node.data.get("SaveConfig").is_none_or(Value::is_null)
+                {
+                    continue;
+                }
+                if let Some(acts) = node
+                    .data
+                    .get("SaveConfig")
+                    .and_then(|sc| sc.get("EnterActions"))
+                    .and_then(Value::as_array)
+                {
+                    let mut qctx = ctx.as_quest_ctx();
+                    let mut cbs = quest_engine::action_callbacks();
+                    let _ = quest_actions::execute_action_list(
+                        &mut qctx,
+                        &mut cbs,
+                        lp_id,
+                        node.id,
+                        acts,
+                    );
+                }
+            }
         }
         on_level_play_enabled(ctx, lp_id, false)?;
         return Ok(());
