@@ -4057,7 +4057,7 @@ pub fn on_give_up_quest<S: PushSink + ?Sized>(
             .contains(&quest_id)
         && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx)
     {
-        level_play::on_bt_rollback(&mut lp_ctx, quest_id, node_id, FailReason::GiveUpFail)?;
+        level_play::on_give_up_level_play(&mut lp_ctx, quest_id, node_id)?;
     }
     Ok(())
 }

@@ -8675,6 +8675,10 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                 .progress_comp
                 .as_deref()
                 .map_or(0, |pc| pc.info.get_key_int("vehicle:cur") as i32);
+            let motor_riding = ctx
+                .progress_comp
+                .as_deref()
+                .is_some_and(|pc| pc.info.get_key_int("motor:riding") > 0);
             let motor_eid = ctx
                 .progress_comp
                 .as_deref()
@@ -8696,6 +8700,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
             };
             if ctx.scene.is_some() {
                 let mut veh_nid = 0i64;
+                let mut was_occupied = false;
                 if let Some(scene) = ctx.scene.as_deref_mut() {
                     if vehicle_id > 0
                         && let Some(nid) = scene.find_entity_net_id_by_config_id(vehicle_id)
@@ -8714,19 +8719,22 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                         && let Some(vs) = scene.entity_mut(veh_nid)
                         && let Some(veh) = vs.vehicle.as_mut()
                     {
+                        was_occupied = veh.occupied;
                         veh.occupied = false;
                     }
                 }
-                ctx.sink.push(
-                    VehicleUpdateNotify::MSG_ID,
-                    &VehicleUpdateNotify {
-                        EntityId: veh_nid,
-                        PlayerId: ctx.basic_comp.player_id,
-                        SeatId: -1,
-                        ExitType: Some(exit_type),
-                        ..Default::default()
-                    },
-                );
+                if veh_nid != 0 || vehicle_id > 0 || motor_riding || was_occupied {
+                    ctx.sink.push(
+                        VehicleUpdateNotify::MSG_ID,
+                        &VehicleUpdateNotify {
+                            EntityId: veh_nid,
+                            PlayerId: ctx.basic_comp.player_id,
+                            SeatId: -1,
+                            ExitType: Some(exit_type),
+                            ..Default::default()
+                        },
+                    );
+                }
                 if params.get("DestroyVehicle").and_then(Value::as_bool) == Some(true)
                     && vehicle_id > 0
                 {

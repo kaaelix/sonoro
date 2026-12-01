@@ -4974,6 +4974,28 @@ fn reset_lp_entities_on_cleanup<S: PushSink + ?Sized>(
     for nid in sleep_net_ids {
         remove_entity_from_scene_and_notify(ctx, nid);
     }
+    if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        let matches_reset_cid = |key: &str| {
+            let is_lp_motion = key.starts_with("world_pos:")
+                || key.starts_with("quest_spline")
+                || key.starts_with("scene_item_spline")
+                || key.starts_with("vehicle:spline_active:")
+                || key.starts_with("scene_item_move_target_active:")
+                || key.starts_with(&format!("lp_interact:{lp_id}:"));
+            is_lp_motion
+                && despawn_cfg_ids.iter().any(|&cid| {
+                    let s = cid.to_string();
+                    key.ends_with(&format!(":{s}")) || key.contains(&format!(":{s}:"))
+                })
+        };
+        let prev_i = pc.info.dynamic.ints.len();
+        let prev_c = pc.info.dynamic.claims.len();
+        pc.info.dynamic.ints.retain(|e| !matches_reset_cid(&e.key));
+        pc.info.dynamic.claims.retain(|c| !matches_reset_cid(c));
+        if pc.info.dynamic.ints.len() != prev_i || pc.info.dynamic.claims.len() != prev_c {
+            let _ = pc.save(ctx.fs);
+        }
+    }
     Ok(())
 }
 
@@ -5507,6 +5529,54 @@ pub fn on_level_sequence_mark_reached<S: PushSink + ?Sized>(
     Ok(())
 }
 
+pub fn on_give_up_level_play<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp_id: i32,
+    node_id: i32,
+) -> io::Result<()> {
+    if lp_id <= 0 || ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
+        return Ok(());
+    }
+    if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        crate::helpers::role::dismount_active_vehicle(
+            ctx.sink,
+            Some(ctx.scene),
+            pc,
+            ctx.assets,
+            ctx.fs,
+            ctx.basic_comp.player_id,
+        );
+    }
+    let nodes = ctx
+        .assets
+        .level_play_nodes
+        .get_owner_nodes(lp_id)
+        .unwrap_or_default();
+    let fail_node = if node_id > 0 {
+        find_lp_node_by_id(&nodes, node_id)
+    } else {
+        nodes.iter().find(|n| {
+            n.node_type == "QuestFailed"
+                && is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, n.id)
+                && n.data
+                    .get("FailedCondition")
+                    .and_then(|fc| fc.get("CanGiveUp"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+        })
+    };
+    if let Some(fnode) = fail_node
+        && let Some(fa) = fnode.data.get("FinishActions")
+    {
+        run_level_play_actions(ctx, lp_id, fnode.id, Some(fa), None);
+        step_level_play_tree(ctx, lp_id, &nodes, true, current_player_pos(ctx))?;
+        if ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
+            return Ok(());
+        }
+    }
+    on_bt_rollback_with_select(ctx, lp_id, node_id, FailReason::GiveUpFail, 2)
+}
+
 pub fn on_bt_rollback<S: PushSink + ?Sized>(
     ctx: &mut LevelPlayContext<'_, S>,
     lp_id: i32,
@@ -5583,7 +5653,15 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
     }
     if (latest_ckpt_id == 0 || reason == FailReason::GiveUpFail) && reason != FailReason::DefaultFail {
         if reason == FailReason::GiveUpFail {
-            ctx.scene.suppressed_auto_enter_lps.insert(lp_id);
+            let is_quest_lp = ctx
+                .assets
+                .tables
+                .level_play_data
+                .get_data_by_id(&lp_id)
+                .is_some_and(|lp| lp.Data.Type == "Quest");
+            if !is_quest_lp {
+                ctx.scene.suppressed_auto_enter_lps.insert(lp_id);
+            }
             if let Some(pc) = ctx.progress_comp.as_deref_mut() {
                 crate::helpers::role::dismount_active_vehicle(
                     ctx.sink,
@@ -5617,6 +5695,23 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
                         acts,
                     );
                 }
+            }
+            let mut dirty_pc = false;
+            let mut reset_nodes = Vec::new();
+            for node in nodes.iter() {
+                set_lp_node_active(ctx, lp_id, node.id, false, &mut dirty_pc);
+                clear_lp_node_finished(ctx, lp_id, node.id, &mut dirty_pc);
+                reset_nodes.push(node);
+            }
+            let _ = reset_lp_entities_on_cleanup(
+                ctx,
+                lp_id,
+                &reset_nodes,
+                false,
+                &HashSet::new(),
+            );
+            if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                pc.save(ctx.fs)?;
             }
         }
         on_level_play_enabled(ctx, lp_id, false)?;

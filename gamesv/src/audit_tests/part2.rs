@@ -16019,8 +16019,9 @@ fn vehicle_teleport_dismount_and_lp_rollback_clean() {
     .expect("spline move missing entity");
     assert_eq!(move_resp.ErrorCode, Some(ErrorCode::ErrSceneEntityNotExist));
 
-    // 3. LevelPlay 145750001 GiveUp while riding 145750138: dismounts BEFORE EntityRemoveNotify
-    //    without ExitType=Launch, and never pushes orphaned BtRollbackNotify before LeaveLevelPlayNotify.
+    // 3. LevelPlay 145750001 GiveUp while riding 145750138: runs Node 278 FinishActions
+    //    (skip train -> Node 296 -> Node 3 QuestSucceed TeleportNotify), dismounts BEFORE
+    //    EntityRemoveNotify without ExitType=Launch, and emits LeaveLevelPlayNotify cleanly.
     h.state
         .player_components
         .quest
@@ -16028,6 +16029,28 @@ fn vehicle_teleport_dismount_and_lp_rollback_clean() {
         .progress
         .entered_level_plays
         .push(145_750_001);
+    for done_id in [405, 2] {
+        h.state
+            .player_components
+            .progress
+            .info
+            .mark_claim(&format!("lp_node:145750001:{done_id}"));
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int(&format!("lp_act:145750001:{done_id}"), 1);
+    }
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_node:145750001:263", 1);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_node:145750001:278", 1);
     {
         let mut qctx = h.state.quest_context(&mut events);
         sonoro_gamesv_logic::helpers::quest_actions::ensure_quest_entity_spawned(
@@ -16102,6 +16125,21 @@ fn vehicle_teleport_dismount_and_lp_rollback_clean() {
             .iter()
             .any(|(m, _)| *m == LeaveLevelPlayNotify::MSG_ID),
         "LeaveLevelPlayNotify emitted on GiveUp"
+    );
+    assert!(
+        lp_pkts
+            .iter()
+            .any(|(m, _)| *m == TeleportNotify::MSG_ID),
+        "Node 278 -> Node 296 -> Node 3 QuestSucceed must emit TeleportNotify to destination"
+    );
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .completed_level_plays
+            .contains(&145_750_001),
+        "LevelPlay 145750001 must complete via Node 296 skip path"
     );
     assert!(
         !lp_pkts
