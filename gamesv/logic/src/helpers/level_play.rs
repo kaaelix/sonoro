@@ -2862,6 +2862,12 @@ fn step_level_play_tree<S: PushSink + ?Sized>(
         return Ok(());
     }
     seed_unset_lp_score_targets(ctx, lp_id, nodes, push_updates);
+    let Some(_guard) = LpAdvanceGuard::try_enter(lp_id) else {
+        mark_lp_pending_readvance(lp_id);
+        return Ok(());
+    };
+    let _ = take_lp_pending_readvance(lp_id);
+
     if push_updates && !ctx.scene.sent_lp_bt_trees.contains(&lp_id) {
         ctx.sink.push(
             LevelPlayStateNotify::MSG_ID,
@@ -2881,12 +2887,6 @@ fn step_level_play_tree<S: PushSink + ?Sized>(
         );
         let _ = push_level_play_behavior_tree_info(ctx, lp_id, nodes);
     }
-
-    let Some(_guard) = LpAdvanceGuard::try_enter(lp_id) else {
-        mark_lp_pending_readvance(lp_id);
-        return Ok(());
-    };
-    let _ = take_lp_pending_readvance(lp_id);
 
     let Some(root) = find_lp_root_node(nodes).or_else(|| nodes.first()) else {
         return Ok(());
@@ -2949,22 +2949,25 @@ fn enter_and_start_level_play<S: PushSink + ?Sized>(
     if append_unique_int(&mut ctx.quest_comp.info.progress.entered_level_plays, lp_id) {
         *dirty_entered = true;
     }
-    ctx.sink.push(
-        LevelPlayStateNotify::MSG_ID,
-        &LevelPlayStateNotify {
-            State: 2,
-            CompleteNumber: 0,
-            Id: lp_id,
-        },
-    );
-    ctx.sink.push(
-        EnterLevelPlayNotify::MSG_ID,
-        &EnterLevelPlayNotify {
-            CanGetReward: can_get_level_play_reward(ctx, lp_id),
-            State: 2,
-            Id: lp_id,
-        },
-    );
+    let already_synced = ctx.scene.sent_lp_bt_trees.contains(&lp_id);
+    if !already_synced {
+        ctx.sink.push(
+            LevelPlayStateNotify::MSG_ID,
+            &LevelPlayStateNotify {
+                State: 2,
+                CompleteNumber: 0,
+                Id: lp_id,
+            },
+        );
+        ctx.sink.push(
+            EnterLevelPlayNotify::MSG_ID,
+            &EnterLevelPlayNotify {
+                CanGetReward: can_get_level_play_reward(ctx, lp_id),
+                State: 2,
+                Id: lp_id,
+            },
+        );
+    }
 
     let nodes = ctx
         .assets
@@ -2972,6 +2975,9 @@ fn enter_and_start_level_play<S: PushSink + ?Sized>(
         .get_owner_nodes(lp_id)
         .unwrap_or_default();
     if nodes.is_empty() {
+        if !already_synced {
+            ctx.scene.sent_lp_bt_trees.insert(lp_id);
+        }
         return Ok(());
     }
 
@@ -3008,7 +3014,9 @@ fn enter_and_start_level_play<S: PushSink + ?Sized>(
             pc.save(ctx.fs)?;
         }
 
-        let _ = push_level_play_behavior_tree_info(ctx, lp_id, &nodes);
+        if !already_synced && !ctx.scene.sent_lp_bt_trees.contains(&lp_id) {
+            let _ = push_level_play_behavior_tree_info(ctx, lp_id, &nodes);
+        }
 
         for dv in deferred_vars {
             ctx.sink.push(
@@ -3076,7 +3084,9 @@ fn enter_and_start_level_play<S: PushSink + ?Sized>(
         }
     } else {
         let _ = ensure_active_timers_scheduled(ctx);
-        let _ = push_level_play_behavior_tree_info(ctx, lp_id, &nodes);
+        if !already_synced && !ctx.scene.sent_lp_bt_trees.contains(&lp_id) {
+            let _ = push_level_play_behavior_tree_info(ctx, lp_id, &nodes);
+        }
         for node in nodes.iter() {
             if is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node.id) {
                 let mut qctx = ctx.as_quest_ctx();

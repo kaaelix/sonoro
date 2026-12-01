@@ -13,7 +13,7 @@ use sonoro_gamesv_fs::weapon_item::WeaponItem;
 use sonoro_proto::enums::{EAttributeType, ExitVehicleType, FavorItemStatus, LivingStatus};
 use sonoro_proto::pb::{
     CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof, CombatReceiveData,
-    CombatReceiveDataMessageOneof, CombatReceivePackNotify, EntityAddNotify,
+    CombatReceiveDataMessageOneof, EntityAddNotify,
     EntityLivingStatusNotify, EntityRemoveInfo, EntityRemoveNotify, FightRoleInfo, FightRoleInfos,
     GameplayAttributeData, GroupFormation, PlayerDeadNotify, PlayerReviveNotify,
     ReviveRoleInformation, RoleChangeUnlockNotify, RoleFavor, RoleFavorListNotify, RoleMotion,
@@ -983,19 +983,11 @@ pub fn revive_and_heal_formation<S: PushSink + ?Sized>(
         }
     }
 
-    if !pack_data.is_empty() {
-        sink.push(
-            CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify { Data: pack_data },
-        );
-    }
+    scene.push_combat_receive_pack(sink, pack_data);
     scene.force_battle_state(false);
     let mut battle_data = Vec::new();
     if scene.append_battle_state_notify(&mut battle_data) {
-        sink.push(
-            CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify { Data: battle_data },
-        );
+        scene.push_combat_receive_pack(sink, battle_data);
     }
     if any_revived {
         events.enqueue(Event::UpdateFormations {

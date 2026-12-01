@@ -140,6 +140,7 @@ pub fn handle_entity_active_request(
     } else {
         state.player_id
     };
+    scene.mark_entity_client_activated(req.EntityId);
     if scene.net_id_map.contains_key(&req.EntityId)
         && let Ok(entity_pb) = entity_proto::build(
             &state.assets,

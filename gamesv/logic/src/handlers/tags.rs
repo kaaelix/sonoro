@@ -1,7 +1,7 @@
 use sonoro_gamesv_data::Assets;
 use sonoro_proto::pb::{
     AnimationGameplayTagNotify, CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof,
-    CombatReceiveData, CombatReceiveDataMessageOneof, CombatReceivePackNotify, CommonTagData,
+    CombatReceiveData, CombatReceiveDataMessageOneof, CommonTagData,
     EntityCommonTagNotify,
 };
 
@@ -88,10 +88,7 @@ pub fn update_gameplay_tags<S: PushSink + ?Sized>(
         remove_before_add,
     );
     if !data.is_empty() {
-        sink.push(
-            CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify { Data: data },
-        );
+        scene.push_combat_receive_pack(sink, data);
     }
 }
 

@@ -15,8 +15,8 @@ use sonoro_gamesv_fs::scene_instance::SceneInstance;
 use sonoro_proto::enums::{BtType, ERemoveEntityType, MotionType, TimerSetType};
 use sonoro_proto::pb::{
     AiHateEntity, CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof,
-    CombatReceiveData, CombatReceiveDataMessageOneof, EntityIsVisibleNotify,
-    EntityRemoveInfo, FightBuffInformation, PlayerBattleStateChangeNotify,
+    CombatReceiveData, CombatReceiveDataMessageOneof, CombatReceivePackNotify,
+    EntityIsVisibleNotify, EntityRemoveInfo, FightBuffInformation, PlayerBattleStateChangeNotify,
     RemoveCombineRelationNotify, Rotator, TimerInfoPb, Vector, ActorVisibleNotify,
 };
 
@@ -31,6 +31,7 @@ use crate::helpers::gameplay_tags;
 use crate::scene_time::TimeInfo;
 use crate::schedulers::fsm_wake_scheduler::{FsmWakeScheduler, WakeEntry, WakeKind};
 use crate::schedulers::quest_timer_queue::QuestTimerQueue;
+use crate::sink::PushSink;
 
 pub fn now_millis() -> i64 {
     static EPOCH_ANCHOR: OnceLock<(i64, Instant)> = OnceLock::new();
@@ -339,6 +340,7 @@ pub struct Scene {
     pub movement: crate::schedulers::MovementScheduler,
     pub level_ai_active_states: HashMap<i32, i32>,
     pub voxel_env: i32,
+    pub client_tracks_entity_active: bool,
 }
 
 impl Scene {
@@ -460,6 +462,7 @@ impl Scene {
             movement: crate::schedulers::MovementScheduler::new(),
             level_ai_active_states: HashMap::new(),
             voxel_env: 0,
+            client_tracks_entity_active: false,
         }
     }
 
@@ -1162,6 +1165,81 @@ impl Scene {
             return;
         };
         sync_fsm_deadlines_with(&mut self.fsm_wakes, entity_id, fsm);
+    }
+
+    pub fn entity_requires_client_active(entity_type: EntityType) -> bool {
+        !matches!(
+            entity_type,
+            EntityType::SceneItem | EntityType::Custom | EntityType::Animal
+        )
+    }
+
+    pub fn mark_entity_client_activated(&mut self, entity_id: i64) {
+        self.client_tracks_entity_active = true;
+        if let Some(storage) = self.entity_mut(entity_id) {
+            storage.client_activated = true;
+        }
+    }
+
+    pub fn is_entity_client_ready(&self, entity_id: i64) -> bool {
+        if !self.client_tracks_entity_active || entity_id <= 0 {
+            return true;
+        }
+        match self.entity(entity_id) {
+            Some(storage) => {
+                storage.client_activated
+                    || !Self::entity_requires_client_active(storage.config.entity_type)
+            }
+            None => false,
+        }
+    }
+
+    fn combat_receive_data_entity_id(item: &CombatReceiveData) -> i64 {
+        match item.Message.as_ref() {
+            Some(CombatReceiveDataMessageOneof::CombatNotifyData(notify)) => {
+                notify.CombatCommon.as_ref().map_or(0, |c| c.EntityId)
+            }
+            Some(CombatReceiveDataMessageOneof::CombatResponseData(resp)) => {
+                resp.CombatCommon.as_ref().map_or(0, |c| c.EntityId)
+            }
+            None => 0,
+        }
+    }
+
+    pub fn push_combat_receive_pack<S: PushSink + ?Sized>(
+        &self,
+        sink: &mut S,
+        mut data: Vec<CombatReceiveData>,
+    ) {
+        if data.is_empty() {
+            return;
+        }
+        if self.client_tracks_entity_active {
+            data.retain(|item| {
+                self.is_entity_client_ready(Self::combat_receive_data_entity_id(item))
+            });
+        }
+        if !data.is_empty() {
+            sink.push(
+                CombatReceivePackNotify::MSG_ID,
+                &CombatReceivePackNotify { Data: data },
+            );
+        }
+    }
+
+    pub fn push_combat_receive_pack_opt<S: PushSink + ?Sized>(
+        scene: Option<&Self>,
+        sink: &mut S,
+        data: Vec<CombatReceiveData>,
+    ) {
+        if let Some(sc) = scene {
+            sc.push_combat_receive_pack(sink, data);
+        } else if !data.is_empty() {
+            sink.push(
+                CombatReceivePackNotify::MSG_ID,
+                &CombatReceivePackNotify { Data: data },
+            );
+        }
     }
 
     pub fn hate_targets_formation(&self, hate_list: &[AiHateEntity]) -> bool {

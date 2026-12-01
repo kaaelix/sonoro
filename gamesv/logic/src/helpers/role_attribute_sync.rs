@@ -71,7 +71,9 @@ pub fn refresh_role<S: PushSink + ?Sized>(
         && let Some(attr_comp) = scene.entities[idx].attribute.as_ref()
     {
         let net_id = scene.entities[idx].net_id;
-        push_attribute_change(sink, net_id, attr_comp);
+        if scene.is_entity_client_ready(net_id) {
+            push_attribute_change(sink, net_id, attr_comp);
+        }
     }
 
     push_role_info_notify(sink, assets, role_comp, weapon_comp, echo_comp, role_id);

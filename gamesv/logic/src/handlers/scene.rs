@@ -19,7 +19,7 @@ use sonoro_proto::enums::{
     EAttributeType, ERemoveEntityType, GravityFlipType, InfrStatusPb, MoveStatus, SceneMode,
 };
 use sonoro_proto::pb::{
-    AfterJoinSceneNotify, CombatReceivePackNotify, ElevatorMoveNotify, EntityRemoveInfo,
+    AfterJoinSceneNotify, ElevatorMoveNotify, EntityRemoveInfo,
     EntityRemoveNotify, ExploreSkillRoulette, ExploreSkillRouletteUpdateNotify,
     ExploreToolAllNotify, ExploreToolAuthorizationNotify,
     FightFormationNotifyInfo, FightRoleInfo, FightRoleInfos, FlowStartNotify, FormationAttr,
@@ -800,10 +800,7 @@ pub fn handle_scene_pending_updates<S: PushSink + ?Sized>(
         data.push(Scene::remove_combine_notify(*detach));
     }
     if !data.is_empty() {
-        sink.push(
-            CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify { Data: data },
-        );
+        scene.push_combat_receive_pack(sink, data);
         for detach in &combine_detaches {
             scene.signal_fsm_dissolve_combine(detach.combine_entity_id);
         }
@@ -1000,6 +997,9 @@ pub fn on_initial_scene_join(
     let preserve_client_black_screen = cur_scene
         .as_ref()
         .is_some_and(|scene| scene.client_black_screen_open);
+    let preserve_client_tracks_entity_active = cur_scene
+        .as_ref()
+        .is_some_and(|scene| scene.client_tracks_entity_active);
     if let Some(scene) = cur_scene.take() {
         scene.save_persistent(fs)?;
     }
@@ -1030,6 +1030,7 @@ pub fn on_initial_scene_join(
 
     let mut scene = Scene::init(fs, player_id, instance_dungeon.Id)?;
     scene.client_black_screen_open = preserve_client_black_screen;
+    scene.client_tracks_entity_active = preserve_client_tracks_entity_active;
     if sync_last_scene {
         scene.save_last_scene(scene_comp, fs)?;
     }

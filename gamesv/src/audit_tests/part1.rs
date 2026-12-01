@@ -865,6 +865,15 @@ fn audit_92b_level_play_145750001_and_quest_145000005_chain() {
         assert!(aq.is_node_active(441));
     }
 
+    // Complete 145750001 Node 2's Wait(0.5) + FadeInScreen(0.5) deferred actions before Node 299 activates.
+    let t_after_interact = quest_engine::tree::now_ms_pub();
+    quest_engine::tree::on_timers_due(
+        &mut h.state.quest_context(&mut events),
+        t_after_interact + 2_000,
+    )
+    .expect("complete node 2 deferred wait");
+    h.drain_count();
+
     quest_engine::events::on_player_move(
         &mut h.state.quest_context(&mut events),
         979_477.25,
@@ -874,13 +883,39 @@ fn audit_92b_level_play_145750001_and_quest_145000005_chain() {
     .expect("move 2");
     h.drain_count();
 
+    let var_val = h
+        .state
+        .player_components
+        .quest
+        .info
+        .get_var_int("LpSelf:145750001:列车变量");
+    let lp_ints: Vec<_> = h
+        .state
+        .player_components
+        .progress
+        .info
+        .dynamic
+        .ints
+        .iter()
+        .filter(|e| e.key.contains("145750001"))
+        .map(|e| format!("{}={}", e.key, e.val))
+        .collect();
+    let aq_dbg = h
+        .state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(145_000_005)
+        .cloned();
     assert!(
         h.state
             .player_components
             .quest
             .info
             .completed_level_plays
-            .contains(&145_750_001)
+            .contains(&145_750_001),
+        "145750001 not completed: var={var_val} lp_ints={lp_ints:?} entered={:?} aq={aq_dbg:?}",
+        h.state.player_components.quest.info.progress.entered_level_plays
     );
     assert_eq!(
         h.state
@@ -1513,4 +1548,431 @@ fn audit_97_morale_exp_gravity_hook_and_dragon_pool() {
     .unwrap();
     assert!(eval_single_inline_condition(&h.state.eval_context(), &fc_ge4));
     assert!(!eval_single_inline_condition(&h.state.eval_context(), &fc_ge5));
+}
+
+#[test]
+fn audit_92c_level_play_145750001_no_duplicate_enter_or_bt_info_on_node27() {
+    use sonoro_proto::pb::{BehaviorTreeInfoNotify, EnterLevelPlayNotify};
+
+    let mut h = TestHarness::new("audit92c", Some(8));
+    let mut events = EventQueue::new();
+
+    h.state
+        .player_components
+        .quest
+        .info
+        .finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+    {
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_or_add_active_quest(145_000_005)
+            .mark_node_active(27);
+        for pre_nid in [13, 190, 24, 45, 61] {
+            h.state
+                .player_components
+                .quest
+                .info
+                .mark_node_finished(145_000_005, pre_nid);
+        }
+    }
+    let _ = h.drain_push_msg_ids();
+
+    if let Some(mut lp_ctx) =
+        sonoro_gamesv_logic::helpers::level_play::LevelPlayContext::from_quest_ctx(
+            &mut h.state.quest_context(&mut events),
+        )
+    {
+        sonoro_gamesv_logic::helpers::level_play::on_level_play_enabled(
+            &mut lp_ctx,
+            145_750_001,
+            true,
+        )
+        .expect("enable lp");
+        // Calling on_level_play_enabled or on_player_move again while active must not re-push
+        // EnterLevelPlayNotify or BehaviorTreeInfoNotify for 145750001.
+        sonoro_gamesv_logic::helpers::level_play::on_level_play_enabled(
+            &mut lp_ctx,
+            145_750_001,
+            true,
+        )
+        .expect("re-enable lp");
+        sonoro_gamesv_logic::helpers::level_play::on_player_move(
+            &mut lp_ctx,
+            873_698.0,
+            707_443.0,
+            2967.0,
+        )
+        .expect("move at lp");
+    }
+
+    let mut lp_enters = Vec::new();
+    let mut lp_bt_count = 0usize;
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() < 3 {
+            continue;
+        }
+        if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+            if msg.header.message_id() == EnterLevelPlayNotify::MSG_ID
+                && let Ok(decoded) = <EnterLevelPlayNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+                && decoded.Id == 145_750_001
+            {
+                lp_enters.push(decoded);
+            } else if msg.header.message_id() == BehaviorTreeInfoNotify::MSG_ID
+                && let Ok(decoded) =
+                    <BehaviorTreeInfoNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+            {
+                lp_bt_count += decoded
+                    .TreeInfos
+                    .iter()
+                    .filter(|t| {
+                        t.BtType == Some(BtType::BtTypeLevelPlay) && t.BlackboardId == 145_750_001
+                    })
+                    .count();
+            }
+        }
+    }
+    assert_eq!(
+        lp_enters.len(),
+        1,
+        "145750001 must push EnterLevelPlayNotify exactly once, got: {lp_enters:?}"
+    );
+    assert_eq!(
+        lp_bt_count, 1,
+        "145750001 must push BehaviorTreeInfoNotify exactly once, got {lp_bt_count}"
+    );
+}
+
+#[test]
+fn audit_92d_preinit_entity_combat_notifies_gated_until_entity_active() {
+    use sonoro_gamesv_fs::role_info::RoleInfo;
+    use sonoro_gamesv_fs::weapon_item::WeaponItem;
+    use sonoro_gamesv_logic::component::entity::{
+        AttributeComponent, FightBuffComponent, TagComponent,
+    };
+    use sonoro_gamesv_logic::events::BuffAdditionEntry;
+    use sonoro_gamesv_logic::handlers::buff as buff_handler;
+    use sonoro_gamesv_logic::handlers::scene::on_initial_scene_join;
+    use sonoro_gamesv_logic::helpers::role_attribute_sync;
+    use sonoro_gamesv_logic::schedulers::DirtySaveQueue;
+    use sonoro_gamesv_logic::templates::role_entity_templates;
+    use sonoro_proto::enums::EAttributeType;
+    use sonoro_proto::pb::{
+        CombatReceivePackNotify, EntityActiveRequest, EntityComponentPbComponentPbOneof,
+    };
+
+    let mut h = TestHarness::new("audit_92d", Some(8));
+    let spawn_monster = |scene: &mut Scene, net_id: i64| {
+        let mut attr = AttributeComponent::default();
+        attr.set_prop(EAttributeType::Lv, 60);
+        attr.set_prop(EAttributeType::Life, 5000);
+        attr.set_prop(EAttributeType::LifeMax, 5000);
+        let mut s = EntityComponentStorage::new(
+            net_id,
+            ConfigComponent {
+                camp: 2,
+                config_id: 147_902_300,
+                config_type: ConfigType::Level,
+                entity_type: EntityType::Monster,
+                state: EntityState::Default,
+            },
+        );
+        s.attribute = Some(attr);
+        s.buffs = Some(FightBuffComponent::default());
+        s.tag = Some(TagComponent::default());
+        scene.spawn_with_net_id(net_id, s).unwrap()
+    };
+    let spawn_scene_item = |scene: &mut Scene, net_id: i64| {
+        let mut attr = AttributeComponent::default();
+        attr.set_prop(EAttributeType::Life, 100);
+        attr.set_prop(EAttributeType::LifeMax, 100);
+        let mut s = EntityComponentStorage::new(
+            net_id,
+            ConfigComponent {
+                camp: 0,
+                config_id: 1,
+                config_type: ConfigType::Level,
+                entity_type: EntityType::SceneItem,
+                state: EntityState::Default,
+            },
+        );
+        s.attribute = Some(attr);
+        s.buffs = Some(FightBuffComponent::default());
+        s.tag = Some(TagComponent::default());
+        scene.spawn_with_net_id(net_id, s).unwrap()
+    };
+
+    let (handle_a, handle_item) = {
+        let sc = h.state.scene.as_mut().unwrap();
+        assert!(!sc.client_tracks_entity_active);
+        (spawn_monster(sc, 920_001), spawn_scene_item(sc, 920_002))
+    };
+
+    // (a) Before any EntityActiveRequest arrives, existing tests/systems still emit normally.
+    let mut events = EventQueue::new();
+    let buff_entry = [BuffAdditionEntry {
+        id: 80_004_034,
+        is_active: true,
+        duration_seconds: Some(10.0),
+        ..Default::default()
+    }];
+    {
+        let assets = Arc::clone(&h.state.assets);
+        let buff_timers = &mut h.state.buff_timers;
+        let conn = &mut h.state.conn;
+        let sc = h.state.scene.as_mut().unwrap();
+        buff_handler::add_buff_to_entity(
+            conn,
+            &mut events,
+            sc,
+            buff_timers,
+            &assets,
+            handle_a,
+            handle_a,
+            &buff_entry,
+        );
+    }
+    let pre_packs: Vec<CombatReceivePackNotify> =
+        h.drain_decoded(CombatReceivePackNotify::MSG_ID);
+    assert!(
+        !pre_packs.is_empty(),
+        "before EntityActiveRequest, CombatReceivePackNotify must still emit"
+    );
+
+    // Activate entity A -> tracking turns on.
+    let resp_a = scene_handler::handle_entity_active_request(
+        &mut h.state,
+        EntityActiveRequest {
+            EntityId: handle_a.net_id,
+        },
+    )
+    .expect("activate A");
+    assert!(matches!(resp_a.ErrorCode, None | Some(ErrorCode::Success)));
+    assert!(!resp_a.ComponentPbs.is_empty());
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .client_tracks_entity_active
+    );
+    let _ = h.drain_count();
+
+    // (b) Spawn unactivated Monster B and unactivated Player Role R (Phoebe 1506).
+    let handle_b = spawn_monster(h.state.scene.as_mut().unwrap(), 920_003);
+    h.state.player_components.weapon.weapon_map.insert(
+        9001,
+        WeaponItem {
+            id: 21_050_046,
+            level: 60,
+            breach: 3,
+            reson_level: 1,
+            role_id: Some(1506),
+            ..Default::default()
+        },
+    );
+    let mut phoebe_info = RoleInfo::create_default(&h.state.assets, 1506).expect("phoebe");
+    phoebe_info.level = 60;
+    phoebe_info.breakthrough = 3;
+    phoebe_info.weapon = 9001;
+    let _ = phoebe_info.refresh_scaled_properties(&h.state.assets, 1506);
+    h.state
+        .player_components
+        .role
+        .role_map
+        .insert(1506, phoebe_info);
+    let inst_dungeon = h
+        .state
+        .assets
+        .tables
+        .instance_dungeon
+        .get_data_by_id(&8)
+        .unwrap()
+        .into_owned();
+    let handle_role = role_entity_templates::create_role_entity(
+        &h.state.fs,
+        h.state.scene.as_mut().unwrap(),
+        1,
+        &h.state.assets,
+        &mut h.state.player_components.role,
+        &h.state.player_components.weapon,
+        &h.state.player_components.echo,
+        &inst_dungeon,
+        1506,
+    )
+    .expect("create phoebe role entity");
+    let _ = h.drain_count();
+
+    // Mutate buff on B and refresh attributes on Role R: both are unactivated -> suppressed!
+    {
+        let assets = Arc::clone(&h.state.assets);
+        let buff_timers = &mut h.state.buff_timers;
+        let conn = &mut h.state.conn;
+        let sc = h.state.scene.as_mut().unwrap();
+        buff_handler::add_buff_to_entity(
+            conn,
+            &mut events,
+            sc,
+            buff_timers,
+            &assets,
+            handle_b,
+            handle_b,
+            &buff_entry,
+        );
+        role_attribute_sync::refresh_role(
+            conn,
+            &h.state.fs,
+            sc,
+            &assets,
+            &mut h.state.player_components.role,
+            &h.state.player_components.weapon,
+            &h.state.player_components.echo,
+            1506,
+        )
+        .expect("refresh role");
+    }
+    let gated_packs: Vec<CombatReceivePackNotify> =
+        h.drain_decoded(CombatReceivePackNotify::MSG_ID);
+    assert!(
+        gated_packs.is_empty(),
+        "unactivated Monster/Player must NOT emit CombatReceivePackNotify, got {gated_packs:?}"
+    );
+    // Buff state must still be stored on B despite wire suppression.
+    assert!(
+        !h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(handle_b.net_id)
+            .unwrap()
+            .buffs
+            .as_ref()
+            .unwrap()
+            .buffs
+            .is_empty(),
+        "suppressed buff notify must still persist buff on B"
+    );
+
+    // SceneItem skips EntityActiveRequest on client -> emits immediately without EntityActiveRequest!
+    {
+        let assets = Arc::clone(&h.state.assets);
+        let buff_timers = &mut h.state.buff_timers;
+        let conn = &mut h.state.conn;
+        let sc = h.state.scene.as_mut().unwrap();
+        buff_handler::add_buff_to_entity(
+            conn,
+            &mut events,
+            sc,
+            buff_timers,
+            &assets,
+            handle_item,
+            handle_item,
+            &buff_entry,
+        );
+    }
+    let item_packs: Vec<CombatReceivePackNotify> =
+        h.drain_decoded(CombatReceivePackNotify::MSG_ID);
+    assert!(
+        !item_packs.is_empty(),
+        "SceneItem must still emit CombatReceivePackNotify without EntityActiveRequest"
+    );
+
+    // (c) EntityActiveRequest(B) marks B activated and returns full ComponentPbs incl. B's buff.
+    let resp_b = scene_handler::handle_entity_active_request(
+        &mut h.state,
+        EntityActiveRequest {
+            EntityId: handle_b.net_id,
+        },
+    )
+    .expect("activate B");
+    assert!(matches!(resp_b.ErrorCode, None | Some(ErrorCode::Success)));
+    let has_buff_comp = resp_b.ComponentPbs.iter().any(|c| {
+        matches!(
+            &c.ComponentPb,
+            Some(EntityComponentPbComponentPbOneof::FightBuffComponent(fb))
+                if !fb.FightBuffInfos.is_empty()
+        )
+    });
+    assert!(
+        has_buff_comp,
+        "EntityActiveResponse(B) must deliver stored Buffs in ComponentPbs"
+    );
+
+    // Once B and Role R are activated, subsequent notifies resume normally.
+    let resp_role = scene_handler::handle_entity_active_request(
+        &mut h.state,
+        EntityActiveRequest {
+            EntityId: handle_role.net_id,
+        },
+    )
+    .expect("activate R");
+    assert!(matches!(resp_role.ErrorCode, None | Some(ErrorCode::Success)));
+    let _ = h.drain_count();
+
+    {
+        let assets = Arc::clone(&h.state.assets);
+        let buff_timers = &mut h.state.buff_timers;
+        let conn = &mut h.state.conn;
+        let sc = h.state.scene.as_mut().unwrap();
+        buff_handler::add_buff_to_entity(
+            conn,
+            &mut events,
+            sc,
+            buff_timers,
+            &assets,
+            handle_b,
+            handle_b,
+            &buff_entry,
+        );
+        role_attribute_sync::refresh_role(
+            conn,
+            &h.state.fs,
+            sc,
+            &assets,
+            &mut h.state.player_components.role,
+            &h.state.player_components.weapon,
+            &h.state.player_components.echo,
+            1506,
+        )
+        .expect("refresh role after active");
+    }
+    let post_packs: Vec<CombatReceivePackNotify> =
+        h.drain_decoded(CombatReceivePackNotify::MSG_ID);
+    assert!(
+        !post_packs.is_empty(),
+        "notifies must resume immediately once B and R finish EntityActiveRequest"
+    );
+
+    // (d) Scene transition via on_initial_scene_join preserves client_tracks_entity_active = true.
+    {
+        let mut dirty_saves = DirtySaveQueue::default();
+        on_initial_scene_join(
+            Some(903),
+            None,
+            None,
+            None,
+            &mut events,
+            &h.state.fs,
+            1,
+            &h.state.assets,
+            &mut h.state.player_components.scene,
+            &h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &h.state.player_components.quest,
+            &mut h.state.scene,
+            &mut h.state.buff_timers,
+            &mut dirty_saves,
+        )
+        .expect("join scene 903");
+    }
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .client_tracks_entity_active
+    );
 }

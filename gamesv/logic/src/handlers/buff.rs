@@ -105,12 +105,7 @@ pub fn remove_buff_from_entity<S: PushSink + ?Sized>(
         buff_helper::sync_continuous_buff_modifiers(&mut notify_data, scene, entity.net_id, assets);
     }
 
-    if !notify_data.is_empty() {
-        sink.push(
-            CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify { Data: notify_data },
-        );
-    }
+    scene.push_combat_receive_pack(sink, notify_data);
     tracing::debug!(target: "buff_removal", "removed buffs from {}: {:?}", entity.net_id, handle_ids);
 }
 
@@ -325,10 +320,7 @@ pub fn remove_buff_handles_with_sync<S: PushSink + ?Sized>(
     {
         buff_helper::sync_continuous_buff_modifiers(&mut notify_data, scene, entity.net_id, assets);
     }
-    sink.push(
-        CombatReceivePackNotify::MSG_ID,
-        &CombatReceivePackNotify { Data: notify_data },
-    );
+    scene.push_combat_receive_pack(sink, notify_data);
     events.enqueue(Event::BuffChange {
         player_id: scene.player_id,
         entity,
@@ -709,12 +701,7 @@ pub fn add_buff_to_entity<S: PushSink + ?Sized>(
         buff_helper::sync_continuous_buff_modifiers(&mut notify_data, scene, target.net_id, assets);
     }
 
-    if !notify_data.is_empty() {
-        sink.push(
-            CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify { Data: notify_data },
-        );
-    }
+    scene.push_combat_receive_pack(sink, notify_data);
     tracing::debug!(
         target: "buff_addition",
         "eid {}: added {} buffs to {}",
@@ -941,14 +928,7 @@ pub fn handle_buff_timers_due<S: PushSink + ?Sized>(
 ) -> Result<(), &'static str> {
     let mut combat_receive_pack = Vec::new();
     buff_timers.drain_one_due(now_ms, events, scene, assets, &mut combat_receive_pack)?;
-    if !combat_receive_pack.is_empty() {
-        sink.push(
-            CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify {
-                Data: combat_receive_pack,
-            },
-        );
-    }
+    scene.push_combat_receive_pack(sink, combat_receive_pack);
     Ok(())
 }
 

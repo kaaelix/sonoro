@@ -812,6 +812,7 @@ fn manual_sequence_order(owner_id: i32, parent_id: i32) -> Option<&'static [i32]
         (145000005 | 251700000, 4) => Some(&[92, 485, 237, 490, 97]),
         (145000005 | 251700000, 5) => Some(&[16, 241, 494, 242, 499, 114, 120, 658]),
         (145000005 | 251700000, 24) => Some(&[36, 585, 37, 304, 414, 501, 349, 306, 361]),
+        (145000005 | 251700000, 44) => Some(&[143, 51, 520]),
         (145000005 | 251700000, 61) => Some(&[465, 60]),
         (145000005 | 251700000, 67) => Some(&[247, 445, 472]),
         (145000005 | 251700000, 120) => Some(&[460, 563]),
@@ -829,7 +830,7 @@ fn manual_sequence_order(owner_id: i32, parent_id: i32) -> Option<&'static [i32]
             Some(&[604, 289, 290, 673, 650, 116, 117, 118, 659, 464])
         }
         (145000005 | 251700000, 123) => Some(&[127, 442, 443, 661]),
-        (145000005 | 251700000, 143) => Some(&[423, 49, 50]),
+        (145000005 | 251700000, 143) => Some(&[49, 423, 50]),
         (145000005 | 251700000, 144) => Some(&[213, 424, 46, 425]),
         (145000005 | 251700000, 196) => Some(&[38, 516, 416]),
         (145000005 | 251700000, 293) => Some(&[324, 148]),
@@ -1349,18 +1350,22 @@ pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
                             candidates.push((5, j, i));
                         }
 
-                        // Priority 6: AwakeEntity(FinishActions, j) -> Condition(i)
-                        if not_rev_tid
-                            && !sj.awake_finish_entities.is_empty()
-                            && subtree_condition_references_any(
-                                nodes,
-                                non_term[i].entry.id,
-                                &sj.awake_finish_entities,
-                            )
-                            && !sj.awake_finish_entities.iter().any(|e| {
-                                si.awake_entities.contains(e) || si.awake_finish_entities.contains(e)
-                            })
-                        {
+                        // Priority 6: AwakeEntity(FinishActions, j) -> live Condition(i)
+                        // Applies even across reversed TidTips when i neither spawns e itself nor
+                        // receives e from an earlier sibling (k < i).
+                        if sj.awake_finish_entities.iter().any(|&e| {
+                            !si.awake_entities.contains(&e)
+                                && !si.awake_finish_entities.contains(&e)
+                                && !(0..i).any(|k| {
+                                    sems[k].awake_entities.contains(&e)
+                                        || sems[k].awake_finish_entities.contains(&e)
+                                })
+                                && subtree_condition_references_live_entity(
+                                    nodes,
+                                    non_term[i].entry.id,
+                                    &[e],
+                                )
+                        }) {
                             candidates.push((6, j, i));
                         }
 
@@ -1651,6 +1656,8 @@ mod tests {
                 r#"{"Type":"Action","Id":37,"ParentNodeId":1,"Actions":[{"Name":"UnlockEntity","Params":{"EntityIds":[99001]}}]}"#,
                 r#"{"Type":"ChildQuest","Id":50,"ParentNodeId":1,"TidTip":"Quest_115750000_ChildQuestTip_115_44","Condition":{"Type":"Kill","ExistTargets":[99002]}}"#,
                 r#"{"Type":"ChildQuest","Id":423,"ParentNodeId":1,"FinishActions":[{"Name":"AwakeEntity","Params":{"EntityIds":[99002]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":529,"ParentNodeId":1,"TidTip":"Quest_115750000_ChildQuestTip_115_45","Condition":{"Type":"Kill","ExistTargets":[99003]}}"#,
+                r#"{"Type":"ChildQuest","Id":538,"ParentNodeId":1,"TidTip":"Quest_115750000_ChildQuestTip_115_62","FinishActions":[{"Name":"AwakeEntity","Params":{"EntityIds":[99003]}}]}"#,
             ],
         );
         let order = children_ids(&producers, 1);
@@ -1659,6 +1666,7 @@ mod tests {
         assert!(pos(39) < pos(35));
         assert!(pos(37) < pos(17));
         assert!(pos(423) < pos(50));
+        assert!(pos(538) < pos(529));
     }
 
     #[test]
@@ -1689,11 +1697,21 @@ mod tests {
                 vec![531, 67, 426, 477, 234, 478, 395, 481, 78, 80]
             );
             assert_eq!(children_ids(&nodes, 4), vec![92, 485, 237, 490, 97]);
+            assert_eq!(children_ids(&nodes, 44), vec![143, 51, 520]);
+            assert_eq!(children_ids(&nodes, 143), vec![49, 423, 50]);
             assert_eq!(children_ids(&nodes, 144), vec![213, 424, 46, 425]);
             assert_eq!(children_ids(&nodes, 123), vec![127, 442, 443, 661]);
         }
 
         // Major Story & Companion quests verified in audit
+        check_before(&quests, 151000000, 47, 38, 29);
+        check_before(&quests, 146000002, 33, 34, 32);
+        check_before(&quests, 145000004, 183, 244, 176);
+        check_before(&quests, 147000002, 72, 70, 43);
+        check_before(&quests, 147000002, 72, 71, 43);
+        check_before(&quests, 915000004, 94, 109, 30);
+        check_before(&quests, 936000003, 167, 194, 142);
+        check_before(&quests, 936000003, 167, 194, 169);
         check_before(&quests, 175000000, 1, 2, 71);
         check_before(&quests, 175000000, 1, 105, 12);
         check_before(&quests, 168800009, 85, 244, 88);

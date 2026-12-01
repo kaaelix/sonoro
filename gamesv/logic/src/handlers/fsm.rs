@@ -168,9 +168,10 @@ pub fn handle_fsm_wake_qctx<S: PushSink + ?Sized>(
                 };
 
                 if !death_data.is_empty() {
-                    qctx.sink.push(
-                        CombatReceivePackNotify::MSG_ID,
-                        &CombatReceivePackNotify { Data: death_data },
+                    crate::scene::Scene::push_combat_receive_pack_opt(
+                        qctx.scene.as_deref(),
+                        qctx.sink,
+                        death_data,
                     );
                 }
 
@@ -320,10 +321,7 @@ pub fn handle_fsm_wake_qctx<S: PushSink + ?Sized>(
     }
 
     if !data.is_empty() {
-        qctx.sink.push(
-            CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify { Data: data },
-        );
+        crate::scene::Scene::push_combat_receive_pack_opt(qctx.scene.as_deref(), qctx.sink, data);
     }
 }
 
@@ -409,6 +407,7 @@ pub fn handle_fsm_server_action<S: PushSink + ?Sized>(
             scene.mark_fsm_dirty(entity.net_id, wake_reason::TAG);
         }
         FsmServerActionKind::ActivatePart { name, activate } => {
+            let notify_ready = scene.is_entity_client_ready(entity.net_id);
             let mut changed = Vec::new();
             {
                 let storage = &mut scene.entities[handle.index];
@@ -417,7 +416,9 @@ pub fn handle_fsm_server_action<S: PushSink + ?Sized>(
                     if let Some(idx) = part.activate(name, *activate, tag_opt) {
                         changed.push(idx);
                     }
-                    push_part_changes(entity.net_id, part, &changed, sink);
+                    if notify_ready {
+                        push_part_changes(entity.net_id, part, &changed, sink);
+                    }
                 }
             }
             if !changed.is_empty() {
@@ -429,13 +430,16 @@ pub fn handle_fsm_server_action<S: PushSink + ?Sized>(
             reset_activate,
             reset_life,
         } => {
+            let notify_ready = scene.is_entity_client_ready(entity.net_id);
             let mut changed = Vec::new();
             {
                 let storage = &mut scene.entities[handle.index];
                 let tag_opt = storage.tag.as_mut();
                 if let Some(part) = storage.part.as_mut() {
                     changed = part.reset(name, *reset_activate, *reset_life, tag_opt);
-                    push_part_changes(entity.net_id, part, &changed, sink);
+                    if notify_ready {
+                        push_part_changes(entity.net_id, part, &changed, sink);
+                    }
                 }
             }
             if !changed.is_empty() {
@@ -552,12 +556,7 @@ pub fn handle_fsm_lifecycle_complete<S: PushSink + ?Sized>(
             let _ = fsm_lifecycle::enqueue_effects_without_recheck(handle, fsm, events, now_ms);
         }
     }
-    if !data.is_empty() {
-        sink.push(
-            CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify { Data: data },
-        );
-    }
+    scene.push_combat_receive_pack(sink, data);
     scene.sync_fsm_deadlines_for_entity(entity.net_id);
 }
 

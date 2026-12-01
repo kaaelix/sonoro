@@ -13,7 +13,7 @@ use sonoro_gamesv_logic::scene::now_millis;
 use sonoro_gamesv_logic::sink::PushSink;
 use sonoro_proto::enums::{ErrorCode, WorldEnterPermission};
 use sonoro_proto::pb::{
-    HeartbeatResponse, JoinSceneNotify, LeaveSceneNotify, ReconnectResponse,
+    HeartbeatRequest, HeartbeatResponse, JoinSceneNotify, LeaveSceneNotify, ReconnectResponse,
 };
 use sonoro_proto::registry::{msg_name, response_id_for};
 use sonoro_proto::{PbEnum, PbMessage};
@@ -754,6 +754,78 @@ fn dispatch_state_batch(
     (st, true)
 }
 
+fn try_handle_preinit_heartbeat(
+    conn: &Connection,
+    raw_bytes: &[u8],
+) -> Result<bool, &'static str> {
+    let mut ready_message = Message::decode(raw_bytes).map_err(|_| "decode error")?;
+    if let Some(key) = conn.session_key() {
+        ready_message.decrypt(&key).map_err(|_| "decrypt error")?;
+    }
+    if ready_message.header.message_id() != HeartbeatRequest::MSG_ID {
+        return Ok(false);
+    }
+    let rpc_id = match ready_message.header {
+        Header::Request(h) => h.rpc_id,
+        _ => return Ok(false),
+    };
+    HeartbeatRequest::decode(&ready_message.payload).map_err(|_| "decode heartbeat")?;
+    conn.respond(rpc_id, &HeartbeatResponse {})?;
+    conn.record_client_seq_no(&ready_message.header);
+    Ok(true)
+}
+
+async fn await_init_servicing_heartbeats<F>(
+    handle: &Arc<ConnectionHandle>,
+    inbound_rx: &mut mpsc::Receiver<Vec<u8>>,
+    conn: &Connection,
+    deferred_inbound: &mut Vec<Vec<u8>>,
+    init_task: F,
+) -> Option<State>
+where
+    F: std::future::Future<Output = Result<Option<State>, tokio::task::JoinError>>,
+{
+    tokio::pin!(init_task);
+    loop {
+        tokio::select! {
+            res = &mut init_task => return res.ok().flatten(),
+            _ = handle.closed_notify.notified() => {
+                if let Ok(Some(mut st)) = init_task.await {
+                    st.cleanup();
+                }
+                return None;
+            }
+            maybe_msg = inbound_rx.recv() => {
+                match maybe_msg {
+                    Some(next_bytes) => {
+                        handle.transport_work.notify_one();
+                        match try_handle_preinit_heartbeat(conn, &next_bytes) {
+                            Ok(true) => {}
+                            Ok(false) => deferred_inbound.push(next_bytes),
+                            Err(err) => {
+                                tracing::error!(
+                                    "failed to handle pre-init message: {}, disconnecting",
+                                    err
+                                );
+                                if let Ok(Some(mut st)) = init_task.await {
+                                    st.cleanup();
+                                }
+                                return None;
+                            }
+                        }
+                    }
+                    None => {
+                        if let Ok(Some(mut st)) = init_task.await {
+                            st.cleanup();
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn process_auth_inbound_message(
     handle: &Arc<ConnectionHandle>,
     session_manager: &Arc<SessionManager>,
@@ -761,6 +833,8 @@ async fn process_auth_inbound_message(
     assets: &Arc<Assets>,
     gameplay: &mut GameplayState,
     auth: &mut AuthSessionState,
+    inbound_rx: &mut mpsc::Receiver<Vec<u8>>,
+    deferred_inbound: &mut Vec<Vec<u8>>,
     owned_bytes: Vec<u8>,
 ) -> bool {
     let mut conn = gameplay.connection.clone();
@@ -894,7 +968,7 @@ async fn process_auth_inbound_message(
         let sm_clone = Arc::clone(session_manager);
         let fs_clone = Arc::clone(fs);
         let assets_clone = Arc::clone(assets);
-        let Ok(st_opt) = tokio::task::spawn_blocking(move || -> Option<State> {
+        let init_task = tokio::task::spawn_blocking(move || -> Option<State> {
             if is_reconnect {
                 let mut handoff = maybe_handoff.expect("checked permit_silent_login above");
                 handoff.state.conn = conn_clone;
@@ -956,13 +1030,16 @@ async fn process_auth_inbound_message(
                 }
                 Some(st)
             }
-        })
+        });
+        let Some(st) = await_init_servicing_heartbeats(
+            handle,
+            inbound_rx,
+            &gameplay.connection,
+            deferred_inbound,
+            init_task,
+        )
         .await
         else {
-            return false;
-        };
-
-        let Some(st) = st_opt else {
             return false;
         };
         gameplay.state = Some(st);
@@ -1044,6 +1121,7 @@ pub async fn run_gameplay(
         enter: false,
         pending_reconnect: None,
     };
+    let mut deferred_inbound: Vec<Vec<u8>> = Vec::new();
 
     loop {
         if handle.close_reason() != CloseReason::Active {
@@ -1060,6 +1138,10 @@ pub async fn run_gameplay(
 
         if gameplay.state.is_some() {
             let mut batch = Vec::new();
+            if !deferred_inbound.is_empty() {
+                let take_n = deferred_inbound.len().min(INBOUND_BATCH_LIMIT);
+                batch.extend(deferred_inbound.drain(..take_n));
+            }
             while batch.len() < INBOUND_BATCH_LIMIT {
                 match inbound_rx.try_recv() {
                     Ok(msg) => {
@@ -1091,6 +1173,8 @@ pub async fn run_gameplay(
                 assets,
                 gameplay,
                 &mut auth,
+                inbound_rx,
+                &mut deferred_inbound,
                 msg,
             )
             .await
@@ -1159,6 +1243,8 @@ pub async fn run_gameplay(
                             assets,
                             gameplay,
                             &mut auth,
+                            inbound_rx,
+                            &mut deferred_inbound,
                             msg,
                         )
                         .await
@@ -1312,5 +1398,99 @@ mod tests {
             Connection::resolve_reconnect_last_recv_seq_no(u32::MAX, 1),
             i32::MAX
         );
+    }
+
+    #[tokio::test]
+    async fn await_init_servicing_heartbeats_replies_while_init_runs() {
+        let transport_work = Arc::new(Notify::new());
+        let channels = ConnectionHandle::open(
+            1,
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::clone(&transport_work),
+        );
+        let inbound_tx = channels.handle.inbound_tx.clone();
+        let handle = Arc::new(channels.handle);
+        let mut inbound_rx = channels.inbound_rx;
+        let mut conn = Connection::new(channels.outbound_tx, transport_work);
+        let mut rx = channels.outbound_rx;
+        let key = [0x42u8; 32];
+        conn.set_session_key(key);
+
+        let mut deferred = Vec::new();
+
+        // Send a non-heartbeat frame first so FIFO guarantees it is buffered in `deferred`
+        // before the HeartbeatResponse is emitted.
+        let other_frame = encode_alloc(
+            Header::Request(crate::network::message::RequestHeader {
+                seq_no: 7,
+                rpc_id: 3,
+                msg_id: 9999,
+            }),
+            &HeartbeatRequest::default(),
+            Some(&key),
+        );
+        inbound_tx
+            .send(other_frame[3..].to_vec())
+            .await
+            .unwrap();
+
+        let hb_frame = encode_alloc(
+            Header::Request(crate::network::message::RequestHeader {
+                seq_no: 8,
+                rpc_id: 4,
+                msg_id: HeartbeatRequest::MSG_ID,
+            }),
+            &HeartbeatRequest::default(),
+            Some(&key),
+        );
+        inbound_tx
+            .send(hb_frame[3..].to_vec())
+            .await
+            .unwrap();
+
+        let (init_done_tx, init_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let init_task = tokio::spawn(async move {
+            let _ = init_done_rx.await;
+            None
+        });
+
+        let mut got_hb = false;
+        let init_res = {
+            let hb_fut = await_init_servicing_heartbeats(
+                &handle,
+                &mut inbound_rx,
+                &conn,
+                &mut deferred,
+                init_task,
+            );
+            tokio::pin!(hb_fut);
+
+            for _ in 0..16 {
+                tokio::select! {
+                    _ = &mut hb_fut => panic!("init_task should still be pending"),
+                    maybe_out = rx.recv() => {
+                        let frame = maybe_out.expect("heartbeat response frame");
+                        let mut msg = Message::decode(&frame[3..]).unwrap();
+                        msg.decrypt(&key).unwrap();
+                        assert_eq!(msg.header.message_id(), HeartbeatResponse::MSG_ID);
+                        if let Header::Response(resp) = msg.header {
+                            assert_eq!(resp.rpc_id, 4);
+                        } else {
+                            panic!("expected response header");
+                        }
+                        got_hb = true;
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+            let _ = init_done_tx.send(());
+            hb_fut.await
+        };
+
+        assert!(got_hb);
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(conn.last_client_seq_no(), 8);
+        assert!(init_res.is_none());
     }
 }
