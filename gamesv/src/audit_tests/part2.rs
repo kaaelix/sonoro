@@ -17397,3 +17397,412 @@ fn audit_247_quest_camera_phaom_rollback_trial_stashing_and_log_fixes() {
         "JoinSceneNotify must precede MoveSplineStatusNotify: {join_push_ids:?}"
     );
 }
+
+#[test]
+fn audit_260_client_compat_and_permanent_events() {
+    use sonoro_gamesv_logic::helpers::{client_compat, phantom_projector};
+    use sonoro_proto::enums::{ActivityOpenType, SkinRewardActivityRewardState};
+    use sonoro_proto::pb::{
+        AchievementInfoRequest, ActivityDataDataOneof, MonsterDetectionInfoRequest,
+        PlayerHeadDataRequest, PlayerTitleRequest, SkinRewardInfoUpdateNotify, SkinRewardRequest,
+        SlashAndTowerInfoRequest,
+    };
+
+    let mut h = TestHarness::new("audit_260_compat_perm_events", Some(8));
+    let pid = h.state.player_id;
+    struct CompatGuard(i32);
+    impl Drop for CompatGuard {
+        fn drop(&mut self) {
+            sonoro_gamesv_logic::helpers::client_compat::clear_player_compat(self.0);
+        }
+    }
+    let _guard = CompatGuard(pid);
+
+    h.state
+        .player_components
+        .quest
+        .info
+        .finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+    h.state.player_components.basic.info.attributes.level = 36;
+    h.state.player_components.quest.info.unlock_system(10053);
+
+    // 4.0 mode preserves 4.0-only records
+    client_compat::set_player_pre_4_0(pid, false);
+    let eval_4_0 = h.state.eval_context();
+    let acts_4_0 = crate::network::handlers::activity::build_activity_list(
+        &h.state.assets,
+        &h.state.player_components.progress,
+        Some(&eval_4_0),
+    );
+    assert!(acts_4_0.iter().any(|a| a.Id == 101_200_011));
+    assert!(acts_4_0.iter().any(|a| a.Id == 103_400_017));
+    let pg_4_0 = crate::network::handlers::qol::build_pay_gift_shop_info(&h.state, Vec::new());
+    assert!(pg_4_0.Gifts.iter().any(|g| g.Id == 107_100_109));
+
+    // Pre-4.0 (3.8.0) mode gates 4.0-only items across all endpoints
+    client_compat::set_player_pre_4_0(pid, true);
+    let eval_3_8 = h.state.eval_context();
+    let acts_3_8 = crate::network::handlers::activity::build_activity_list(
+        &h.state.assets,
+        &h.state.player_components.progress,
+        Some(&eval_3_8),
+    );
+    for v4_id in [
+        100_700_047,
+        101_200_011,
+        103_400_017,
+        112_100_001,
+        112_200_001,
+        112_300_001,
+    ] {
+        assert!(
+            !acts_3_8.iter().any(|a| a.Id == v4_id),
+            "4.0 activity {v4_id} must be hidden for 3.8 client"
+        );
+    }
+    for bad_id in [
+        100_100_017,
+        100_100_018,
+        103_800_001,
+        104_000_001,
+        104_000_002,
+        105_500_002,
+        106_300_001,
+        110_500_002,
+    ] {
+        assert!(
+            !acts_3_8.iter().any(|a| a.Id == bad_id),
+            "stripped legacy limited activity {bad_id} must be excluded"
+        );
+    }
+
+    // All 26 3.8 permanent events are unlocked with ActivityOpenType::Permanent
+    for perm_id in [
+        104_500_001,
+        105_500_001,
+        105_800_001,
+        106_200_001,
+        107_000_001,
+        107_100_001,
+        107_200_001,
+        107_500_002,
+        107_500_003,
+        107_600_001,
+        109_400_001,
+        109_500_001,
+        110_500_001,
+        111_700_001,
+    ] {
+        let entry = acts_3_8
+            .iter()
+            .find(|a| a.Id == perm_id)
+            .unwrap_or_else(|| panic!("permanent activity {perm_id} missing from 3.8 list"));
+        assert_eq!(entry.ActivityOpenType, Some(ActivityOpenType::Permanent));
+    }
+
+    // Check critical minigame sub-payloads
+    let rogue_res = acts_3_8
+        .iter()
+        .find_map(|a| match &a.Data {
+            Some(ActivityDataDataOneof::ActivityPermanentRogueData(d)) if a.Id == 104_500_001 => Some(d),
+            _ => None,
+        })
+        .expect("RogueRes payload");
+    assert!(
+        rogue_res
+            .RogueResTaskData
+            .as_ref()
+            .and_then(|t| t.PermanentRogueData.as_ref())
+            .is_some()
+    );
+
+    let floro = acts_3_8
+        .iter()
+        .find_map(|a| match &a.Data {
+            Some(ActivityDataDataOneof::FloroRanchActivityData(d)) => Some(d),
+            _ => None,
+        })
+        .expect("FloroRanch payload");
+    let fd = floro.FloroRangeData.as_ref().expect("FloroRangeData");
+    assert!(!fd.ConditionTask.is_empty());
+    assert!(!fd.FloroRanchCardData.is_empty());
+    assert!(!fd.FloroRanchToyData.is_empty());
+    assert!(!fd.FloroRanchSkillData.is_empty());
+    assert!(!fd.FloroRanchSubDungeonData.is_empty());
+
+    let trap = acts_3_8
+        .iter()
+        .find_map(|a| match &a.Data {
+            Some(ActivityDataDataOneof::ActivityTrapDefenseData(d)) => Some(d),
+            _ => None,
+        })
+        .expect("TrapDefense payload");
+    assert!(!trap.SpecialReward.is_empty());
+
+    let honami = acts_3_8
+        .iter()
+        .find_map(|a| match &a.Data {
+            Some(ActivityDataDataOneof::HonamiStoryActivityData(d)) => Some(d),
+            _ => None,
+        })
+        .expect("HonamiStory payload");
+    assert!(
+        honami
+            .PlayerBagInfo
+            .as_ref()
+            .and_then(|b| b.Warehouse.as_ref())
+            .is_some()
+    );
+    assert!(!honami.PermanentTaskData.is_empty());
+    assert!(!honami.LimitTaskData.is_empty());
+    assert!(!honami.ItemCollectionInfos.is_empty());
+
+    let pb_guide = acts_3_8
+        .iter()
+        .find_map(|a| match &a.Data {
+            Some(ActivityDataDataOneof::PhantomBattleGuideActivity(d)) => Some(d),
+            _ => None,
+        })
+        .expect("PhantomBattleGuideActivity payload");
+    assert_eq!(pb_guide.RecordActId, 107_000_001);
+
+    let kurotato = acts_3_8
+        .iter()
+        .find_map(|a| match &a.Data {
+            Some(ActivityDataDataOneof::KurotatoActivityData(d)) => Some(d),
+            _ => None,
+        })
+        .expect("Kurotato payload");
+    assert!(!kurotato.KurotatoLevelInfos.is_empty());
+    assert!(!kurotato.KurotatoRoleInfos.is_empty());
+    assert!(!kurotato.UnlockWeapons.is_empty());
+    assert!(!kurotato.LimitTasks.is_empty());
+
+    let pinball = acts_3_8
+        .iter()
+        .find_map(|a| match &a.Data {
+            Some(ActivityDataDataOneof::PinballActivityData(d)) => Some(d),
+            _ => None,
+        })
+        .expect("Pinball payload");
+    assert!(!pinball.Roles.as_ref().expect("Pinball roles").Roles.is_empty());
+    assert!(
+        !pinball
+            .Weapons
+            .as_ref()
+            .expect("Pinball weapons")
+            .PinballWeaponList
+            .is_empty()
+    );
+
+    let realm = acts_3_8
+        .iter()
+        .find_map(|a| match &a.Data {
+            Some(ActivityDataDataOneof::RealmBetweenActivityInfo(d)) => Some(d),
+            _ => None,
+        })
+        .expect("RealmBetween payload");
+    assert!(!realm.ActivityTasks.is_empty());
+    assert!(!realm.UnLockAreas.is_empty());
+
+    let roadbook = acts_3_8
+        .iter()
+        .find_map(|a| match &a.Data {
+            Some(ActivityDataDataOneof::RoadBookActivityInfo(d)) => Some(d),
+            _ => None,
+        })
+        .expect("RoadBook payload");
+    assert!(!roadbook.ActivityTasks.is_empty());
+
+    let solar = acts_3_8
+        .iter()
+        .find_map(|a| match &a.Data {
+            Some(ActivityDataDataOneof::SolarSchoolActivityPb(d)) => Some(d),
+            _ => None,
+        })
+        .expect("SolarSchool payload");
+    assert!(!solar.TaskType.is_empty());
+    assert!(!solar.Gallery.is_empty());
+
+    // SkinRewardRequest with SkinRewardActivityReward Id=1
+    let _ = h.drain_count();
+    let sr = crate::network::handlers::skin::handle_skin_reward_request(
+        &mut h.state,
+        SkinRewardRequest { RewardId: 1 },
+    )
+    .expect("skin reward req");
+    assert_eq!(sr.ErrorCode, Some(ErrorCode::Success));
+    let sr_pushes = h.drain_push_msg_ids();
+    assert!(sr_pushes.contains(&SkinRewardInfoUpdateNotify::MSG_ID));
+    let acts_after_skin = crate::network::handlers::activity::build_activity_list(
+        &h.state.assets,
+        &h.state.player_components.progress,
+        Some(&h.state.eval_context()),
+    );
+    let skin_act = acts_after_skin
+        .iter()
+        .find_map(|a| match &a.Data {
+            Some(ActivityDataDataOneof::SkinRewardActivityData(d)) => Some(d),
+            _ => None,
+        })
+        .expect("SkinRewardActivityData");
+    assert_eq!(
+        skin_act.RewardInfos[0].State,
+        Some(SkinRewardActivityRewardState::TaskRewarded)
+    );
+
+    // Other pre-4.0 data filters
+    let pg_3_8 = crate::network::handlers::qol::build_pay_gift_shop_info(&h.state, Vec::new());
+    assert!(!pg_3_8.Gifts.iter().any(|g| g.Id == 107_100_109));
+    let ach_3_8 = crate::network::handlers::achievement::handle_achievement_info_request(
+        &mut h.state,
+        AchievementInfoRequest::default(),
+    )
+    .expect("ach info");
+    assert!(
+        !ach_3_8
+            .AchievementGroupInfoList
+            .iter()
+            .flat_map(|g| &g.AchievementEntryList)
+            .any(|e| client_compat::is_v4_only_achievement(e.Id))
+    );
+    let head_3_8 = crate::network::handlers::profile::handle_player_head_data_request(
+        &mut h.state,
+        PlayerHeadDataRequest::default(),
+    )
+    .expect("head info");
+    assert!(!head_3_8.PlayerHeadDataIds.contains(&82_000_021));
+    let title_3_8 = crate::network::handlers::profile::handle_player_title_request(
+        &mut h.state,
+        PlayerTitleRequest::default(),
+    )
+    .expect("title info");
+    assert!(
+        !title_3_8
+            .PlayerTitleInfo
+            .iter()
+            .any(|t| t.PlayerTitleId == 100_075)
+    );
+    let slash_3_8 = crate::network::handlers::endgame::handle_slash_and_tower_info_request(
+        &mut h.state,
+        SlashAndTowerInfoRequest::default(),
+    )
+    .expect("slash info");
+    assert!(
+        !slash_3_8
+            .SlashLevelPlayInfo
+            .iter()
+            .any(|p| p.Id == 157)
+    );
+    let det_3_8 = crate::network::handlers::minimal::handle_monster_detection_info_request(
+        &mut h.state,
+        MonsterDetectionInfoRequest::default(),
+    )
+    .expect("detection info");
+    assert!(
+        !det_3_8
+            .DetectionTarget
+            .iter()
+            .any(|d| d.Id == 310_001_050 || d.Id == 20_010_701 || d.Id == 30_020_025)
+    );
+    let proj = phantom_projector::build_unlock_notify_for_player(
+        &h.state.assets,
+        pid,
+        &h.state.player_components.echo.calabash_info,
+        &h.state.player_components.cosmetic.info,
+    );
+    assert!(
+        !proj
+            .UnlockIllustratedPhantoms
+            .iter()
+            .any(|p| client_compat::is_v4_only_calabash_monster(p.MonsterId))
+    );
+}
+
+#[test]
+fn audit_261_guest_cleanup_and_untracked_coop_disable_online() {
+    use sonoro_proto::pb::RemoveGuestNotify;
+
+    let mut h = TestHarness::new("audit_261_guest_coop", Some(8));
+    let mut events = EventQueue::new();
+
+    // 1) Stuck guest 1001 must be removed when 145000005 is only at node 12 (unreached future 365/369)
+    h.state
+        .player_components
+        .quest
+        .info
+        .get_or_add_active_quest(145_000_005)
+        .mark_node_active(12);
+    h.state
+        .player_components
+        .quest
+        .info
+        .world
+        .active_guests
+        .push(1001);
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::cleanup_orphaned_quest_environment(&mut qctx, false)
+            .expect("cleanup orphaned guest");
+    }
+    assert!(
+        !h.state
+            .player_components
+            .quest
+            .info
+            .world
+            .active_guests
+            .contains(&1001),
+        "guest 1001 from unreached future nodes must be cleared"
+    );
+    let pushes = h.drain_push_msg_ids();
+    assert!(pushes.contains(&RemoveGuestNotify::MSG_ID));
+
+    // 2) Untracked quest 143000000 at node 64 must NOT emit DisableOnline ancestor container 17
+    {
+        let aq = h
+            .state
+            .player_components
+            .quest
+            .info
+            .get_or_add_active_quest(143_000_000);
+        aq.active_nodes.clear();
+        aq.mark_node_active(64);
+    }
+    h.state.player_components.quest.info.tracked_quest_id = 145_000_005;
+    {
+        let aq_snap = h
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(143_000_000)
+            .unwrap()
+            .clone();
+        let qctx = h.state.quest_context(&mut events);
+        let tree_untracked = quest_engine::triggers::build_tree_info(&qctx, &aq_snap);
+        assert!(
+            !tree_untracked.Nodes.contains_key(&17),
+            "untracked 143000000 must skip DisableOnline ancestor node 17: {:?}",
+            tree_untracked.Nodes.keys().collect::<Vec<_>>()
+        );
+    }
+    h.state.player_components.quest.info.tracked_quest_id = 143_000_000;
+    {
+        let aq_snap = h
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(143_000_000)
+            .unwrap()
+            .clone();
+        let qctx = h.state.quest_context(&mut events);
+        let tree_tracked = quest_engine::triggers::build_tree_info(&qctx, &aq_snap);
+        assert!(
+            tree_tracked.Nodes.contains_key(&17),
+            "tracked 143000000 keeps ancestor node 17"
+        );
+    }
+}

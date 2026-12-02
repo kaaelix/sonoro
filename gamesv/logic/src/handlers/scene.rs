@@ -1242,12 +1242,14 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
         }
     };
 
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(basic_comp.player_id);
     let join_map_id = assets.resolve_map_config_id(instance_dungeon.Id);
     for dl_cfg in &assets.tables.data_layer_config.items {
         if dl_cfg.InitLoad
             && !dl_cfg.DataLayer.is_empty()
             && (dl_cfg.LevelId == instance_dungeon.Id || dl_cfg.LevelId == join_map_id)
             && !quest_comp.info.world.unloaded_datalayers.contains(&dl_cfg.Id)
+            && (!pre_4_0 || !crate::helpers::client_compat::is_v4_only_data_layer(dl_cfg.Id))
         {
             append_unique_i32(&mut scene_info.DataLayers, dl_cfg.Id);
         }
@@ -1255,6 +1257,7 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
     for &dl in &quest_comp.info.world.loaded_datalayers {
         if dl > 0
             && !quest_comp.info.world.unloaded_datalayers.contains(&dl)
+            && (!pre_4_0 || !crate::helpers::client_compat::is_v4_only_data_layer(dl))
             && let Some(dl_cfg) = assets.tables.data_layer_config.get_data_by_id(&dl)
             && !dl_cfg.DataLayer.is_empty()
             && (dl_cfg.LevelId == 0
@@ -1266,6 +1269,11 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
     }
     if instance_dungeon.Id == LAHAI_ROI_DUNGEON_ID {
         append_completed_road_data_layers(&mut scene_info, assets, &progress_comp.info);
+    }
+    if pre_4_0 {
+        scene_info
+            .DataLayers
+            .retain(|&id| !crate::helpers::client_compat::is_v4_only_data_layer(id));
     }
     scene_info.LoadedSubLevels = quest_comp
         .info
@@ -1491,7 +1499,13 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
             );
             if !should_remove
                 && let Some(lcfg) = assets.find_level_entity(scene.instance_id, i64::from(config_id))
-                && (is_blocked_world_entity_config(
+                && ((scene.instance_id == 8
+                    && crate::helpers::client_compat::is_player_pre_4_0(scene.player_id)
+                    && crate::helpers::client_compat::is_v4_only_map8_entity(
+                        lcfg.AreaId,
+                        &lcfg.BlueprintType,
+                    ))
+                    || is_blocked_world_entity_config(
                     assets,
                     &quest_comp.info,
                     scene.instance_id,
@@ -2603,6 +2617,12 @@ fn collect_nearby_passerby_spawners(
         let Some(cfg) = assets.get_level_entity_by_idx(cfg_idx) else {
             continue;
         };
+        if scene.instance_id == 8
+            && crate::helpers::client_compat::is_player_pre_4_0(scene.player_id)
+            && crate::helpers::client_compat::is_v4_only_map8_entity(cfg.AreaId, &cfg.BlueprintType)
+        {
+            continue;
+        }
         if !quest_actions::entity_data_layers_active(assets, quest_info, scene.instance_id, &cfg) {
             continue;
         }
@@ -2726,6 +2746,12 @@ fn consider_spawn_candidates(
         let Some(cfg) = assets.get_level_entity_by_idx(cfg_idx) else {
             continue;
         };
+        if scene.instance_id == 8
+            && crate::helpers::client_compat::is_player_pre_4_0(scene.player_id)
+            && crate::helpers::client_compat::is_v4_only_map8_entity(cfg.AreaId, &cfg.BlueprintType)
+        {
+            continue;
+        }
         if !quest_actions::entity_data_layers_active(assets, quest_info, scene.instance_id, &cfg) {
             continue;
         }

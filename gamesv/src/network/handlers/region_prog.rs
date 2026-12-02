@@ -447,7 +447,7 @@ pub fn handle_solar_school_one_key_gallery_reward_request(
     state: &mut State,
     req: SolarSchoolOneKeyGalleryRewardRequest,
 ) -> Result<SolarSchoolOneKeyGalleryRewardResponse, String> {
-    claim_ids(state, "solar:gallery", "SolarSchoolEnding", &req.Id)?;
+    claim_ids(state, "solar:gallery", "SolarSchoolGallery", &req.Id)?;
     Ok(SolarSchoolOneKeyGalleryRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1184,7 +1184,12 @@ pub fn handle_realm_between_motor_reward_request(
     state: &mut State,
     req: RealmBetweenMotorRewardRequest,
 ) -> Result<RealmBetweenMotorRewardResponse, String> {
-    let claimed = claim_ids(state, "realmbetween:motor", "RoadBookTask", &req.TaskIds)?;
+    let claimed = claim_ids(
+        state,
+        "realmbetween:motor",
+        "RealmBetweenChallenge",
+        &req.TaskIds,
+    )?;
     Ok(RealmBetweenMotorRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
         TaskIds: claimed,
@@ -1195,7 +1200,7 @@ pub fn handle_realm_between_task_reward_request(
     state: &mut State,
     req: RealmBetweenTaskRewardRequest,
 ) -> Result<RealmBetweenTaskRewardResponse, String> {
-    let claimed = claim_ids(state, "realm:task", "RoadBookTask", &req.TaskIds)?;
+    let claimed = claim_ids(state, "realm:task", "RealmBetweenTask", &req.TaskIds)?;
     Ok(RealmBetweenTaskRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
         TaskIds: claimed,

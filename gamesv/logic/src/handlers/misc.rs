@@ -103,8 +103,9 @@ pub fn push_data<S: PushSink + ?Sized>(
     );
     let calabash_notify = calabash::build_msg_notify(assets, basic_comp, echo_comp);
     sink.push(sonoro_proto::pb::CalabashMsgNotify::MSG_ID, &calabash_notify);
-    let projector_notify = phantom_projector::build_unlock_notify(
+    let projector_notify = phantom_projector::build_unlock_notify_for_player(
         assets,
+        basic_comp.player_id,
         &echo_comp.calabash_info,
         &cosmetic_comp.info,
     );
@@ -722,8 +723,12 @@ pub fn build_level_play_info_notify_with_progress(
     eval_ctx.progress_comp = progress_comp;
     let mut seen = HashSet::new();
     let mut infos = Vec::new();
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(basic_comp.player_id);
     for mark in &assets.tables.map_mark.items {
         if mark.RelativeType != 1 || mark.RelativeId <= 0 {
+            continue;
+        }
+        if pre_4_0 && crate::helpers::client_compat::is_v4_only_level_play(mark.RelativeId) {
             continue;
         }
         if mark.ObjectType != 19 && mark.ObjectType != 28 && mark.ObjectType != 29 {

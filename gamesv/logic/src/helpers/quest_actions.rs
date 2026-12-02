@@ -5,6 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value};
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::asset_indexes;
+
+use crate::helpers::client_compat;
 use sonoro_gamesv_data::tables::entity_components::range::ShapeConfig;
 use sonoro_gamesv_data::tables::level_entity_config::LevelEntityConfig;
 use sonoro_gamesv_fs::cosmetic_info::CosmeticInfo;
@@ -1518,6 +1520,7 @@ pub fn apply_data_layer_change_with_notify<S: PushSink + ?Sized>(
 
     let mut notify = SceneChangeDataLayerNotify::default();
     let mut state_changed = false;
+    let pre_4_0 = client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
     for &dl in load_layers {
         if dl <= 0 {
             continue;
@@ -1527,7 +1530,9 @@ pub fn apply_data_layer_change_with_notify<S: PushSink + ?Sized>(
         if !already_loaded {
             append_unique_int(&mut ctx.quest_comp.info.world.loaded_datalayers, dl);
             remove_int_value(&mut ctx.quest_comp.info.world.unloaded_datalayers, dl);
-            notify.LoadDataLayers.push(dl);
+            if !pre_4_0 || !client_compat::is_v4_only_data_layer(dl) {
+                notify.LoadDataLayers.push(dl);
+            }
             state_changed = true;
         }
     }
@@ -1540,7 +1545,9 @@ pub fn apply_data_layer_change_with_notify<S: PushSink + ?Sized>(
         if !already_unloaded {
             remove_int_value(&mut ctx.quest_comp.info.world.loaded_datalayers, dl);
             append_unique_int(&mut ctx.quest_comp.info.world.unloaded_datalayers, dl);
-            notify.UnloadDataLayers.push(dl);
+            if !pre_4_0 || !client_compat::is_v4_only_data_layer(dl) {
+                notify.UnloadDataLayers.push(dl);
+            }
             state_changed = true;
         }
     }

@@ -1,7 +1,7 @@
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_logic::component::player::PlayerProgressComponent;
 use sonoro_gamesv_logic::helpers::condition::{self, EvalContext};
-use sonoro_gamesv_logic::helpers::{energy, pb_kv};
+use sonoro_gamesv_logic::helpers::{client_compat, energy, pb_kv};
 use sonoro_gamesv_logic::sink::PushSink;
 use sonoro_proto::PbMessage;
 use sonoro_proto::enums::{
@@ -26,20 +26,23 @@ use super::{DispatchError, State, deliver_aki_response};
 fn has_missing_build_asset(act_id: i32) -> bool {
     matches!(
         act_id,
-        100100019
+        100100017
+            | 100100018
+            | 100100019
             | 100100020
             | 100100021
             | 100200001
-            | 107100001
-            | 107500003
+            | 103800001
+            | 104000001
+            | 104000002
+            | 105500002
+            | 106300001
             | 108000001
             | 108200002
             | 108400002
             | 109000001
             | 109100001
             | 109100002
-            | 109400001
-            | 109500001
             | 109600001
             | 109900001
             | 110000001
@@ -47,6 +50,7 @@ fn has_missing_build_asset(act_id: i32) -> bool {
             | 110100002
             | 110300001
             | 110400001
+            | 110500002
             | 110800001
             | 110900001
             | 111000001
@@ -89,6 +93,8 @@ fn has_unsupported_build_activity(assets: &Assets, act_id: i32) -> bool {
         return false;
     };
     def.Type == ActivityType::ConsumptiveActivity as i32
+        || def.Type == ActivityType::CircumFluence as i32
+        || def.Type == ActivityType::FirstPersonParkour as i32
         || (def.Type == ActivityType::RoleTrialActivity as i32
             && !has_valid_role_trial_config(assets, act_id))
 }
@@ -104,12 +110,20 @@ pub fn is_activity_unlocked(
     let Some(cond_ctx) = cond_ctx_opt else {
         return true;
     };
+    if client_compat::is_player_pre_4_0(cond_ctx.basic_comp.player_id)
+        && client_compat::is_v4_only_activity(act_id)
+    {
+        return false;
+    }
     if !condition::is_function_open(cond_ctx, 10053) {
         return false;
     }
     let Some(def) = assets.tables.activity.get_data_by_id(&act_id) else {
         return false;
     };
+    if def.OpenType == 1 || def.OpenType == 2 {
+        return true;
+    }
     if def.PreConditionGroupId <= 0 {
         return true;
     }
@@ -121,6 +135,24 @@ pub fn build_activity_entry(
     raw_type: i32,
     now_s: i64,
     is_unlock: bool,
+    data: Option<ActivityDataDataOneof>,
+) -> Option<ActivityData> {
+    build_activity_entry_with_open_type(
+        id,
+        raw_type,
+        now_s,
+        is_unlock,
+        ActivityOpenType::Permanent,
+        data,
+    )
+}
+
+pub fn build_activity_entry_with_open_type(
+    id: i32,
+    raw_type: i32,
+    now_s: i64,
+    is_unlock: bool,
+    open_type: ActivityOpenType,
     data: Option<ActivityDataDataOneof>,
 ) -> Option<ActivityData> {
     let act_type = ActivityType::from_i32_or_default(raw_type);
@@ -138,7 +170,7 @@ pub fn build_activity_entry(
         EndOpenTime: end_s,
         IsUnlock: is_unlock,
         IsFirstOpen: false,
-        ActivityOpenType: Some(ActivityOpenType::Permanent),
+        ActivityOpenType: Some(open_type),
         IsPreOpen: false,
         StartTime: begin_s,
         EndTime: end_s,
@@ -339,7 +371,10 @@ fn default_data_for_type(
             })
         }
         ActivityType::PhantomBattleRecordGuide => {
-            ActivityDataDataOneof::PhantomBattleGuideActivity(PhantomBattleGuideActivity::default())
+            ActivityDataDataOneof::PhantomBattleGuideActivity(PhantomBattleGuideActivity {
+                RecordActId: 107000001,
+                ..Default::default()
+            })
         }
         ActivityType::AdvanceNoticeActivity => {
             ActivityDataDataOneof::AdvertisingPageInfo(AdvertisingPageInfo::default())
@@ -396,7 +431,6 @@ fn supports_base_only(act_type: ActivityType) -> bool {
             | ActivityType::PurePreviewActivity
             | ActivityType::TowerGuide
             | ActivityType::TowerGuideNew
-            | ActivityType::FirstPersonParkour
             | ActivityType::PureUiactivity
     )
 }
@@ -552,19 +586,17 @@ pub fn build_activity_list(
             13 | 18
                 | 22
                 | 30
+                | 38
+                | 40
                 | 41
                 | 42
-                | 45
                 | 50
                 | 51
-                | 55
-                | 57
                 | 58
                 | 61
-                | 62
+                | 63
+                | 66
                 | 69
-                | 72
-                | 76
                 | 80
                 | 82
                 | 83
@@ -578,7 +610,6 @@ pub fn build_activity_list(
                 | 110
                 | 111
                 | 113
-                | 117
         ) {
             continue;
         }
@@ -630,7 +661,14 @@ pub fn build_activity_list(
         if !is_activity_unlocked(cond_ctx, assets, def.Id) {
             continue;
         }
-        if let Some(entry) = build_activity_entry(def.Id, def.Type, now_s, true, act_data) {
+        let open_type = if def.OpenType == 1 || def.OpenType == 2 {
+            ActivityOpenType::Permanent
+        } else {
+            ActivityOpenType::TimeLimited
+        };
+        if let Some(entry) =
+            build_activity_entry_with_open_type(def.Id, def.Type, now_s, true, open_type, act_data)
+        {
             activities.push(entry);
         }
     }

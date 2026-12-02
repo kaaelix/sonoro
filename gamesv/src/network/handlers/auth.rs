@@ -5,6 +5,7 @@ use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_fs::account::{self, Account};
 use sonoro_gamesv_fs::basic_info::BasicInfo;
 use sonoro_gamesv_fs::file_util::serialize_zon;
+use sonoro_gamesv_logic::helpers::client_compat;
 use sonoro_proto::PbMessage;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
@@ -163,6 +164,25 @@ fn handle_login(
 
     let acc = Account::load_or_create(fs, &account_str).map_err(|e| e.to_string())?;
     auth.player_id = Some(acc.player_id);
+    if let Some(pre_4_0) = client_compat::parse_is_pre_4_0(&req.AppVersion, &req.ResourceVersion) {
+        client_compat::set_player_pre_4_0(acc.player_id, pre_4_0);
+        let ver_bytes = if !req.AppVersion.is_empty() {
+            &req.AppVersion
+        } else {
+            &req.ResourceVersion
+        };
+        let _ = fs.write_file(
+            &format!("player/{}/client_app_version", acc.player_id),
+            ver_bytes,
+        );
+        tracing::info!(
+            target: "login",
+            "player {} client_version={} pre_4_0={}",
+            acc.player_id,
+            String::from_utf8_lossy(ver_bytes),
+            pre_4_0
+        );
+    }
 
     let basic_info_path = format!("player/{}/basic_info", acc.player_id);
     let has_character = fs
@@ -372,6 +392,12 @@ fn handle_reconnect(
     }
 
     auth.player_id = Some(resolved_player_id);
+    if let Ok(Some(ver_bytes)) =
+        fs.read_file(&format!("player/{resolved_player_id}/client_app_version"))
+        && let Some(pre_4_0) = client_compat::parse_is_pre_4_0(&ver_bytes, &[])
+    {
+        client_compat::set_player_pre_4_0(resolved_player_id, pre_4_0);
+    }
     auth.enter = true;
     auth.pending_reconnect = Some(PendingReconnect {
         rpc_id,

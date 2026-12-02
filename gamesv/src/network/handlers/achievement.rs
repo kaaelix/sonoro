@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use sonoro_gamesv_fs::progress_info::ProgressInfo;
-use sonoro_gamesv_logic::helpers::{craft, energy};
+use sonoro_gamesv_logic::helpers::{client_compat, craft, energy};
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
     AchievementCountChangeNotify, AchievementEntry, AchievementFinishRequest,
@@ -15,10 +15,14 @@ use sonoro_proto::pb::{
 use super::State;
 
 fn compute_achievement_totals(state: &State) -> (i32, i32) {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let mut finish_count = 0i32;
     let mut star_count = 0i32;
     for rec in &state.player_components.progress.info.achievement.entries {
         if rec.finish_time == 0 {
+            continue;
+        }
+        if pre_4_0 && client_compat::is_v4_only_achievement(rec.id) {
             continue;
         }
         finish_count += 1;
@@ -45,6 +49,7 @@ pub fn handle_achievement_info_request(
     state: &mut State,
     _req: AchievementInfoRequest,
 ) -> Result<AchievementInfoResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let mut groups = Vec::new();
     let progress = &state.player_components.progress.info;
     for grp in &state.assets.tables.achievement_group.items {
@@ -57,6 +62,9 @@ pub fn handle_achievement_info_request(
         let mut max_finish_time = 0u32;
         for ach in &state.assets.tables.achievement.items {
             if ach.GroupId != grp.Id {
+                continue;
+            }
+            if pre_4_0 && client_compat::is_v4_only_achievement(ach.Id) {
                 continue;
             }
             has_any = true;

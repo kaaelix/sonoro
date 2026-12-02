@@ -13,8 +13,9 @@ use sonoro_gamesv_logic::component::player::PlayerRoleComponent;
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::events::{BuffAdditionEntry, EntityHandle, Event};
 use sonoro_gamesv_logic::handlers::buff;
+use sonoro_gamesv_logic::component::player::PlayerCosmeticComponent;
 use sonoro_gamesv_logic::helpers::{cosmetics, quest_engine, reward, role as role_helper};
-use sonoro_proto::enums::{EquipPos, ErrorCode};
+use sonoro_proto::enums::{EquipPos, ErrorCode, SkinRewardActivityRewardState};
 use sonoro_proto::pb::{
     CalabashSkinComponentPb,
     CalabashSkinTakeOnRequest, CalabashSkinTakeOnResponse, ChangeOrnamentRequest,
@@ -28,10 +29,10 @@ use sonoro_proto::pb::{
     LoadEquipInfoRequest, LoadEquipInfoResponse, OrnamentDressInfoUpdateNotify,
     PhantomMusicSaveRequest, PhantomMusicSaveResponse, PhantomMusicSwitchRequest,
     PhantomMusicSwitchResponse, PhantomMusicUnlockRequest, PhantomMusicUnlockResponse,
-    RoleLoadEquipData, RoleSkinChangeRequest, RoleSkinChangeResponse, RoleSkinEquipData,
-    RoleSkinRequest, RoleSkinResponse,
-    SkinRewardRequest, SkinRewardResponse, SoarWingOrParaglidingSkinChangeNotify,
-    WeaponSkinComponentPb, WeaponSkinUnLoadNotify,
+    RoleLoadEquipData, RoleSkinAddNotify, RoleSkinChangeRequest, RoleSkinChangeResponse,
+    RoleSkinEquipData, RoleSkinRequest, RoleSkinResponse, SkinRewardActivityRewardInfo,
+    SkinRewardInfoUpdateNotify, SkinRewardRequest, SkinRewardResponse,
+    SoarWingOrParaglidingSkinChangeNotify, WeaponSkinComponentPb, WeaponSkinUnLoadNotify,
 };
 
 use super::State;
@@ -905,13 +906,85 @@ pub fn handle_skin_reward_request(
     state: &mut State,
     req: SkinRewardRequest,
 ) -> Result<SkinRewardResponse, String> {
-    if req.RewardId <= 0
-        || state
-            .assets
-            .tables
-            .role_skin
-            .get_data_by_id(&req.RewardId)
-            .is_none()
+    if req.RewardId <= 0 {
+        return Ok(SkinRewardResponse {
+            ErrorCode: Some(ErrorCode::ErrSkinRewardNotFound),
+        });
+    }
+
+    if let Some(act_row) = state
+        .assets
+        .raw_json_cached("SkinRewardActivityReward")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| o.get("Id").and_then(|v| v.as_i64()) == Some(i64::from(req.RewardId)))
+        .cloned()
+    {
+        let mut added_skins = Vec::new();
+        for key in ["MaleSkinId", "FemaleSkinId"] {
+            if let Some(skin_id) = act_row
+                .get(key)
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok())
+                && skin_id > 0
+                && !state
+                    .player_components
+                    .cosmetic
+                    .info
+                    .role_skins
+                    .contains(&skin_id)
+            {
+                state
+                    .player_components
+                    .cosmetic
+                    .info
+                    .role_skins
+                    .push(skin_id);
+                added_skins.push(skin_id);
+            }
+        }
+        if !added_skins.is_empty() {
+            PlayerCosmeticComponent::save(
+                &state.fs,
+                state.player_id,
+                &state.player_components.cosmetic.info,
+            )
+            .map_err(|e| e.to_string())?;
+            state.conn.push(
+                RoleSkinAddNotify::MSG_ID,
+                &RoleSkinAddNotify {
+                    SkinIds: added_skins,
+                },
+            );
+        }
+        let claim_key = format!("skin_reward_act:{}", req.RewardId);
+        if state.player_components.progress.info.mark_claim(&claim_key) {
+            state
+                .player_components
+                .progress
+                .save(&state.fs)
+                .map_err(|e| e.to_string())?;
+        }
+        state.conn.push(
+            SkinRewardInfoUpdateNotify::MSG_ID,
+            &SkinRewardInfoUpdateNotify {
+                RewardInfo: Some(SkinRewardActivityRewardInfo {
+                    ConfigId: req.RewardId,
+                    State: Some(SkinRewardActivityRewardState::TaskRewarded),
+                }),
+            },
+        );
+        return Ok(SkinRewardResponse {
+            ErrorCode: Some(ErrorCode::Success),
+        });
+    }
+
+    if state
+        .assets
+        .tables
+        .role_skin
+        .get_data_by_id(&req.RewardId)
+        .is_none()
         || !CosmeticInfo::has(&state.player_components.cosmetic.info.role_skins, req.RewardId)
     {
         return Ok(SkinRewardResponse {

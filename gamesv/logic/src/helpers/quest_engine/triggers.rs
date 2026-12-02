@@ -1621,6 +1621,25 @@ pub(super) fn push_bt_timer_info<S: PushSink + ?Sized>(
     );
 }
 
+fn node_disables_online(node: &NodeEntry) -> bool {
+    node.data
+        .get("DisableOnline")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn should_skip_untracked_disable_online_ancestor<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    quest_id: i32,
+    node_opt: Option<&NodeEntry>,
+) -> bool {
+    let in_overworld = ctx.scene.as_deref().is_none_or(|s| s.instance_id == 8);
+    if !in_overworld || quest_id == ctx.quest_comp.info.tracked_quest_id {
+        return false;
+    }
+    node_opt.is_some_and(|n| n.node_type != "ChildQuest" && node_disables_online(n))
+}
+
 pub fn build_tree_info<S: PushSink + ?Sized>(
     ctx: &QuestContext<'_, S>,
     aq: &ActiveQuest,
@@ -1672,6 +1691,9 @@ pub fn build_tree_info<S: PushSink + ?Sized>(
 
     for aid in ancestors {
         if !seen.insert(aid) {
+            continue;
+        }
+        if should_skip_untracked_disable_online_ancestor(ctx, aq.quest_id, find_node_by_id(&nodes, aid)) {
             continue;
         }
         tree_nodes.insert(
@@ -1797,10 +1819,14 @@ pub fn build_pre_show_quest_list<S: PushSink + ?Sized>(ctx: &QuestContext<'_, S>
     if !ctx.quest_comp.info.has_finished_quest(PROLOGUE_QUEST_ID) {
         return Vec::new();
     }
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
     let eval_ctx = ctx.make_eval_context();
     let mut list = Vec::new();
     for q in &ctx.assets.tables.quest_data.items {
         let d = &q.Data;
+        if pre_4_0 && crate::helpers::client_compat::is_v4_only_quest(d.Id) {
+            continue;
+        }
         if !tree::is_eligible_quest(ctx, d, false) {
             continue;
         }
@@ -1830,10 +1856,14 @@ pub fn build_ready_quest_list<S: PushSink + ?Sized>(ctx: &QuestContext<'_, S>) -
         .map(|s| s.instance_id)
         .or_else(|| ctx.scene_comp.as_deref().map(|sc| sc.last_scene_info.instance_id))
         .unwrap_or(8);
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
     let eval_ctx = ctx.make_eval_context();
     let mut list = Vec::new();
     for q in &ctx.assets.tables.quest_data.items {
         let d = &q.Data;
+        if pre_4_0 && crate::helpers::client_compat::is_v4_only_quest(d.Id) {
+            continue;
+        }
         if d.DistributeType != "Interact" {
             continue;
         }
@@ -1937,9 +1967,13 @@ pub fn push_quest_state_notifies_with_enter<S: PushSink + ?Sized>(
     send_enter: bool,
     send_trees: bool,
 ) -> io::Result<()> {
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
     let mut quest_list = Vec::new();
     let mut tree_infos = Vec::new();
     for aq in &ctx.quest_comp.info.active_quests {
+        if pre_4_0 && crate::helpers::client_compat::is_v4_only_quest(aq.quest_id) {
+            continue;
+        }
         quest_list.push(PbQuestInfo {
             QuestId: aq.quest_id,
             Status: Some(QuestState::InProgress),
@@ -1948,7 +1982,10 @@ pub fn push_quest_state_notifies_with_enter<S: PushSink + ?Sized>(
             tree_infos.push(build_tree_info(ctx, aq));
         }
     }
-    let finish_list = ctx.quest_comp.info.finished_quests.clone();
+    let mut finish_list = ctx.quest_comp.info.finished_quests.clone();
+    if pre_4_0 {
+        finish_list.retain(|&qid| !crate::helpers::client_compat::is_v4_only_quest(qid));
+    }
     let show_list = build_pre_show_quest_list(ctx);
 
     ctx.sink
@@ -1976,6 +2013,9 @@ pub fn push_quest_state_notifies_with_enter<S: PushSink + ?Sized>(
     if !send_trees {
         let active_snap = ctx.quest_comp.info.active_quests.clone();
         for aq in &active_snap {
+            if pre_4_0 && crate::helpers::client_compat::is_v4_only_quest(aq.quest_id) {
+                continue;
+            }
             let nodes = ctx
                 .assets
                 .quest_nodes
@@ -1983,6 +2023,13 @@ pub fn push_quest_state_notifies_with_enter<S: PushSink + ?Sized>(
                 .unwrap_or_default();
             let ancestors = collect_active_ancestors(&nodes, &aq.active_nodes, &aq.finished_nodes);
             for aid in ancestors {
+                if should_skip_untracked_disable_online_ancestor(
+                    ctx,
+                    aq.quest_id,
+                    find_node_by_id(&nodes, aid),
+                ) {
+                    continue;
+                }
                 ctx.sink.push(
                     UpdateNodeStatusNotify::MSG_ID,
                     &UpdateNodeStatusNotify {

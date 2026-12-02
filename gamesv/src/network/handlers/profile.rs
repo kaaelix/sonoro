@@ -1,5 +1,5 @@
 use sonoro_gamesv_fs::file_util::serialize_zon;
-use sonoro_gamesv_logic::helpers::{energy, pb_kv};
+use sonoro_gamesv_logic::helpers::{client_compat, energy, pb_kv};
 use sonoro_proto::enums::{ErrorCode, PlayerAttrKey, PlayerAttrType};
 use sonoro_proto::pb::{
     BirthdayInfoUpdateNotify, BirthdayInitRequest, BirthdayInitResponse, BirthdayShowSetRequest,
@@ -31,12 +31,14 @@ pub fn handle_player_head_data_request(
     state: &mut State,
     _req: PlayerHeadDataRequest,
 ) -> Result<PlayerHeadDataResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let ids = state
         .assets
         .tables
         .player_head_re
         .items
         .iter()
+        .filter(|h| !pre_4_0 || !client_compat::is_v4_only_player_head(h.Id))
         .map(|h| h.Id)
         .collect();
     Ok(PlayerHeadDataResponse {
@@ -48,6 +50,7 @@ pub fn handle_player_title_request(
     state: &mut State,
     _req: PlayerTitleRequest,
 ) -> Result<PlayerTitleResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let unlock_time = energy::now_seconds();
     let infos = state
         .assets
@@ -55,6 +58,7 @@ pub fn handle_player_title_request(
         .player_title
         .items
         .iter()
+        .filter(|title| !pre_4_0 || !client_compat::is_v4_only_player_title(title.Id))
         .map(|title| PlayerTitleInfo {
             PlayerTitleId: title.Id,
             IsUnlock: true,

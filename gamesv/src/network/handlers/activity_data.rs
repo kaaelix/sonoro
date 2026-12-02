@@ -4,11 +4,13 @@ use serde_json::Value;
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_logic::component::player::PlayerProgressComponent;
 use sonoro_gamesv_logic::helpers::condition::{self, EvalContext};
+use sonoro_gamesv_logic::helpers::pb_kv;
 use sonoro_proto::enums::{
     ActivityTaskState, ActivityType, BossRushRewardClaimStatus, ChallengeState,
     ConditionTaskState, DailyAdventureTaskState, DangoBrawlChallengeState,
     DangoMonopolyTaskState, GatherActivityTaskState, MotorParkourRewardState,
     MowTowerRewardStatus, PhantomCollectRewardType, RhythmTaskTypePb, RoverRogueGrade, SignState,
+    SkinRewardActivityRewardState,
 };
 use sonoro_proto::pb::*;
 
@@ -123,7 +125,10 @@ fn claim_matches_id(claims: &[String], prefix: &str, id: i32) -> bool {
         "dango_mono:task:" => &["dango_mono:task:", "dmono_task_rw:"],
         "avignon:task:" => &["avignon:task:", "avignon_rw:"],
         "floro:task:" => &["floro:task:", "fr_task:"],
-        "trapdef:rw:" => &["trapdef:rw:", "trap_rw:", "trap_sp_rw:"],
+        "fr_ms:" => &["fr_ms:", "floro:ms:"],
+        "trapdef:rw:" => &["trapdef:rw:", "trap_rw:"],
+        "trap_sp_rw:" => &["trap_sp_rw:"],
+        "honami_mascot:" => &["honami_mascot:", "honami:mascot:"],
         "moon_phase:" => &["moon_phase:", "moon_phase_rw:"],
         "honami:col:" => &["honami:col:", "honami_col:"],
         "honami:perm:" => &["honami:perm:", "honami_rt:"],
@@ -138,6 +143,7 @@ fn claim_matches_id(claims: &[String], prefix: &str, id: i32) -> bool {
         "kurotato:lim:" => &["kurotato:lim:", "kurotato_lt:"],
         "kurotato:res:" => &["kurotato:res:", "kurotato_rt:"],
         "pinball:task:" => &["pinball:task:", "pinball_task:"],
+        "kurotato:score:" => &["kurotato:score:", "kurotato_st:"],
         "edge:rw:" => &["edge:rw:", "er_task:"],
         "linkage:norm:" => &["linkage:norm:", "link_rw:", "link_ci:"],
         "role_gift:" => &["role_gift:", "role_gift_clm:"],
@@ -1318,7 +1324,10 @@ pub fn build_activity_data(
                 .collect();
             ActivityDataDataOneof::ActivityPermanentRogueData(ActivityPermanentRogueData {
                 PermanentSeasonData: seasons,
-                RogueResTaskData: None,
+                RogueResTaskData: Some(RogueResTaskData {
+                    PermanentRogueData: Some(PermanentRogueData::default()),
+                    RogueResCollectionState: BTreeMap::new(),
+                }),
             })
         }
         ActivityType::DangoMonopoly => {
@@ -1534,22 +1543,135 @@ pub fn build_activity_data(
         }
         ActivityType::FloroRanchActivity => {
             let tasks = cond_task_list_from_rows(
-                &rows_for_activity(assets, "FloroRanchReward", id),
+                &rows_for_activity(assets, "FloroRanchTask", id),
                 progress_comp,
                 cond_ctx,
                 "floro:task:",
             );
+            let cards = assets
+                .raw_json_cached("FloroRanchCard")
+                .iter()
+                .filter_map(|v| v.as_object())
+                .filter_map(|o| {
+                    let cid = j_i32(o, "Id");
+                    (cid > 0).then_some(FloroRanchCommonData {
+                        DataId: cid,
+                        ConditionId: 0,
+                        IsLocked: false,
+                    })
+                })
+                .collect();
+            let toys = assets
+                .raw_json_cached("FloroRanchToy")
+                .iter()
+                .filter_map(|v| v.as_object())
+                .filter_map(|o| {
+                    let tid = j_i32(o, "Id");
+                    (tid > 0).then_some(FloroRanchCommonData {
+                        DataId: tid,
+                        ConditionId: 0,
+                        IsLocked: false,
+                    })
+                })
+                .collect();
+            let skills = assets
+                .raw_json_cached("FloroRanchSkill")
+                .iter()
+                .filter_map(|v| v.as_object())
+                .filter_map(|o| {
+                    let sid = j_i32(o, "Id");
+                    (sid > 0).then_some(FloroRanchCommonData {
+                        DataId: sid,
+                        ConditionId: 0,
+                        IsLocked: false,
+                    })
+                })
+                .collect();
+            let sub_dungeons = rows_for_activity(assets, "FloroRanchSubIns", id)
+                .iter()
+                .filter_map(|o| {
+                    let sid = j_i32(o, "Id");
+                    (sid > 0).then_some(FloroRanchSubDungeonData {
+                        DataId: sid,
+                        ConditionId: 0,
+                        IsLocked: false,
+                        IsFinished: info.get_key_int(&format!("floro:sub_fin:{sid}")) > 0,
+                    })
+                })
+                .collect();
+            let techs = rows_for_activity(assets, "FloroRanchTech", id)
+                .iter()
+                .filter_map(|o| {
+                    let tid = j_i32(o, "Id");
+                    (tid > 0
+                        && claims
+                            .iter()
+                            .any(|c| c == &format!("fr:tech:{tid}") || c == &format!("floro:tech:{tid}")))
+                        .then_some(tid)
+                })
+                .collect();
+            let milestones = rows_for_activity(assets, "FloroRanchReward", id)
+                .iter()
+                .filter_map(|o| {
+                    let rid = j_i32(o, "Id");
+                    (rid > 0 && claim_matches_id(claims, "fr_ms:", rid)).then_some(rid)
+                })
+                .collect();
             ActivityDataDataOneof::FloroRanchActivityData(FloroRanchActivityData {
                 FloroRangeData: Some(FloroRangeData {
+                    FloroRanchCardData: cards,
+                    FloroRanchUnlockedTechDataIds: techs,
+                    FloroRanchToyData: toys,
+                    FloroRanchSkillData: skills,
+                    FloroRanchMilestoneData: milestones,
+                    FloroRanchSubDungeonData: sub_dungeons,
                     ConditionTask: tasks,
+                    IsReadComic: info.get_key_int("floro:anim") > 0,
                     FloroRangeUnlockTime: begin_s,
                     FloroRangeEndTime: end_s,
                     ..Default::default()
                 }),
+                UnFinishedSubIns: info.get_key_int("fr:cur_sub_ins").max(0) as i32,
                 ..Default::default()
             })
         }
         ActivityType::TrapDefense => {
+            let mut sp_rws: Vec<TrapDefenseRewardData> =
+                rows_for_activity(assets, "TrapDefenseSpecialReward", id)
+                    .iter()
+                    .filter_map(|o| {
+                        let rid = j_i32(o, "Id");
+                        if rid <= 0 {
+                            return None;
+                        }
+                        let taken = claim_matches_id(claims, "trap_sp_rw:", rid);
+                        Some(TrapDefenseRewardData {
+                            ActivityServerRewardItemData: Some(make_cond_task(
+                                rid,
+                                taken,
+                                taken,
+                                i32::from(taken),
+                                1,
+                            )),
+                            StartTime: begin_s,
+                            EndTime: end_s,
+                        })
+                    })
+                    .collect();
+            if sp_rws.is_empty() {
+                let taken = claim_matches_id(claims, "trap_sp_rw:", 1001);
+                sp_rws.push(TrapDefenseRewardData {
+                    ActivityServerRewardItemData: Some(make_cond_task(
+                        1001,
+                        taken,
+                        taken,
+                        i32::from(taken),
+                        1,
+                    )),
+                    StartTime: begin_s,
+                    EndTime: end_s,
+                });
+            }
             let rws = rows_for_activity(assets, "TrapDefenseReward", id)
                 .iter()
                 .filter_map(|o| {
@@ -1571,10 +1693,10 @@ pub fn build_activity_data(
                 .iter()
                 .filter_map(|o| {
                     let aid = j_i32(o, "Id");
-                    (aid > 0).then_some(TrapDefenseAuxiliaryData {
+                    (aid > 0).then(|| TrapDefenseAuxiliaryData {
                         Id: aid,
-                        Level: 1,
-                        Branch: 0,
+                        Level: (info.get_key_int(&format!("trap:aux_lv:{aid}")) as i32).max(1),
+                        Branch: info.get_key_int(&format!("trap:aux_br:{aid}")) as i32,
                         MaxLevel: j_i32(o, "MaxLevel").max(1),
                     })
                 })
@@ -1583,10 +1705,10 @@ pub fn build_activity_data(
                 .iter()
                 .filter_map(|o| {
                     let bid = j_i32(o, "Id");
-                    (bid > 0).then_some(TrapDefenseBuildingData {
+                    (bid > 0).then(|| TrapDefenseBuildingData {
                         Id: bid,
-                        Level: 1,
-                        Branch: 0,
+                        Level: (info.get_key_int(&format!("trap:bld_lv:{bid}")) as i32).max(1),
+                        Branch: info.get_key_int(&format!("trap:bld_br:{bid}")) as i32,
                         MaxLevel: j_i32(o, "MaxLevel").max(1),
                         ..Default::default()
                     })
@@ -1604,7 +1726,18 @@ pub fn build_activity_data(
                     })
                 })
                 .collect();
+            let tech_ids = claims
+                .iter()
+                .filter_map(|c| {
+                    c.strip_prefix("trap:tech:")
+                        .or_else(|| c.strip_prefix("trapdef:tech:"))?
+                        .parse::<i32>()
+                        .ok()
+                })
+                .collect();
             ActivityDataDataOneof::ActivityTrapDefenseData(ActivityTrapDefenseData {
+                TrapDefenseTalentNodeIds: tech_ids,
+                SpecialReward: sp_rws,
                 Rewards: rws,
                 Auxiliaries: aux,
                 Buildings: blds,
@@ -1678,6 +1811,20 @@ pub fn build_activity_data(
                     })
                 })
                 .collect();
+            let mascots = rows_for_activity(assets, "HonamiStoryMascot", id)
+                .iter()
+                .filter_map(|o| {
+                    let mid = j_i32(o, "Id");
+                    (mid > 0).then_some(HonamiStoryMascotConfig {
+                        MascotId: mid,
+                        State: if claim_matches_id(claims, "honami_mascot:", mid) {
+                            2
+                        } else {
+                            0
+                        },
+                    })
+                })
+                .collect();
             let items = rows_for_activity(assets, "HonamiStoryItemCollection", id)
                 .iter()
                 .filter_map(|o| {
@@ -1688,18 +1835,41 @@ pub fn build_activity_data(
                     })
                 })
                 .collect();
-            let perm_tasks = cond_task_list_from_rows(
-                &rows_for_activity(assets, "HonamiStoryResidentTask", id),
-                progress_comp,
-                cond_ctx,
-                "honami:perm:",
-            );
+            // 3.8 HonamiStoryActivityInfo wire tags: 6=LimitTask, 7=AreaTask, 14=ResidentTask.
             let lim_tasks = cond_task_list_from_rows(
                 &rows_for_activity(assets, "HonamiStoryLimitTask", id),
                 progress_comp,
                 cond_ctx,
                 "honami:lim:",
             );
+            let area_tasks = cond_task_list_from_rows(
+                &rows_for_activity(assets, "HonamiStoryAreaTask", id),
+                progress_comp,
+                cond_ctx,
+                "honami:area_task:",
+            );
+            let res_tasks = cond_task_list_from_rows(
+                &rows_for_activity(assets, "HonamiStoryResidentTask", id),
+                progress_comp,
+                cond_ctx,
+                "honami:perm:",
+            );
+            let mut activated_talents = Vec::new();
+            let mut talent_infos = Vec::new();
+            for o in rows_for_activity(assets, "HonamiStoryTalent", id) {
+                let tid = j_i32(&o, "Id");
+                if tid <= 0 {
+                    continue;
+                }
+                let unlocked = claims.iter().any(|c| c == &format!("honami:talent:{tid}"));
+                if unlocked {
+                    activated_talents.push(tid);
+                }
+                talent_infos.push(TalentInfoData {
+                    TalentId: tid,
+                    State: i32::from(unlocked),
+                });
+            }
             let scores = rows_for_activity(assets, "HonamiStoryScoreReward", id)
                 .iter()
                 .filter_map(|o| {
@@ -1711,15 +1881,35 @@ pub fn build_activity_data(
                 })
                 .collect();
             ActivityDataDataOneof::HonamiStoryActivityData(HonamiStoryActivityData {
-                AreaConfigList: areas,
+                PlayerBagInfo: Some(HonamiStoryPlayerBagInfo {
+                    Warehouse: Some(HonamiStoryBackpack {
+                        BackpackId: 1,
+                        Width: 7,
+                        Capacity: 385,
+                        Items: Vec::new(),
+                    }),
+                    EquipRack: Some(HonamiStoryBackpack {
+                        BackpackId: 2,
+                        Width: 7,
+                        Capacity: 63,
+                        Items: Vec::new(),
+                    }),
+                    RoleEquipList: Vec::new(),
+                    UnlockedWeaponIds: Vec::new(),
+                }),
+                ActivatedTalentId: activated_talents,
                 ItemCollectionList: items,
-                PermanentTaskData: perm_tasks,
-                LimitTaskData: lim_tasks,
+                MascotConfigList: mascots,
+                AreaConfigList: areas,
+                PermanentTaskData: lim_tasks,
+                LimitTaskData: area_tasks,
                 ScoreRewardInfo: scores,
                 LifeSupportLevel: info
                     .get_key_int("honami:life")
                     .max(info.get_key_int("honami:ls_lv"))
                     .max(1) as i32,
+                TalentInfos: talent_infos,
+                ItemCollectionInfos: res_tasks,
                 TotalRevenue: info.get_key_int("honami:revenue").max(0) as i32,
                 ..Default::default()
             })
@@ -2114,7 +2304,15 @@ pub fn build_activity_data(
             })
         }
         ActivityType::Kurotato => {
-            let lvs = rows_for_activity(assets, "KurotatoLevel", id)
+            let cfg_id = assets
+                .raw_json_cached("KurotatoActivityConfig")
+                .iter()
+                .filter_map(|v| v.as_object())
+                .find(|o| j_i32(o, "ActivityId") == id)
+                .map(|o| j_i32(o, "Id"))
+                .filter(|&cid| cid > 0)
+                .unwrap_or(id);
+            let lvs = rows_for_activity(assets, "KurotatoLevel", cfg_id)
                 .iter()
                 .filter_map(|o| {
                     let lid = j_i32(o, "Id");
@@ -2128,23 +2326,60 @@ pub fn build_activity_data(
                     })
                 })
                 .collect();
+            let role_infos = rows_for_activity(assets, "KurotatoCharacter", cfg_id)
+                .iter()
+                .filter_map(|o| {
+                    let cid = j_i32(o, "Id");
+                    (cid > 0).then_some(KurotatoRoleInfo {
+                        roleId: cid,
+                        IsUnlock: true,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let unlock_weapons = assets
+                .raw_json_cached("KurotatoWeapon")
+                .iter()
+                .filter_map(|v| v.as_object())
+                .filter_map(|o| {
+                    let wid = j_i32(o, "Id");
+                    (wid > 0).then_some(wid)
+                })
+                .collect();
+            let unlock_items = rows_for_activity(assets, "KurotatoItem", cfg_id)
+                .iter()
+                .filter_map(|o| {
+                    let iid = j_i32(o, "Id");
+                    (iid > 0).then_some(iid)
+                })
+                .collect();
+            let score_tasks = rows_for_activity(assets, "KurotatoScoreAward", cfg_id)
+                .iter()
+                .filter_map(|o| {
+                    let sid = j_i32(o, "Id");
+                    (sid > 0 && claim_matches_id(claims, "kurotato:score:", sid)).then_some(sid)
+                })
+                .collect();
             let lim = cond_task_list_from_rows(
-                &rows_for_activity(assets, "KurotatoLimitAward", id),
+                &rows_for_activity(assets, "KurotatoLimitAward", cfg_id),
                 progress_comp,
                 cond_ctx,
                 "kurotato:lim:",
             );
             let res = cond_task_list_from_rows(
-                &rows_for_activity(assets, "KurotatoResAward", id),
+                &rows_for_activity(assets, "KurotatoResAward", cfg_id),
                 progress_comp,
                 cond_ctx,
                 "kurotato:res:",
             );
             ActivityDataDataOneof::KurotatoActivityData(KurotatoActivityData {
                 KurotatoLevelInfos: lvs,
+                KurotatoRoleInfos: role_infos,
+                UnlockWeapons: unlock_weapons,
+                UnlockItems: unlock_items,
+                ScoreTasks: score_tasks,
                 ResTasks: res,
                 LimitTasks: lim,
-                ..Default::default()
             })
         }
         ActivityType::PinballActivity => {
@@ -2170,6 +2405,28 @@ pub fn build_activity_data(
                     })
                 })
                 .collect();
+            let roles = rows_for_activity(assets, "PinballRoleConfig", id)
+                .iter()
+                .filter_map(|o| {
+                    let rid = j_i32(o, "Id");
+                    (rid > 0).then(|| PinballRoleData {
+                        ConfigId: rid,
+                        RoleLevel: (info.get_key_int(&format!("pinball:role_lv:{rid}")) as i32).max(1),
+                    })
+                })
+                .collect();
+            let weapons = rows_for_activity(assets, "PinballWeaponConfig", id)
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, o)| {
+                    let wid = j_i32(o, "Id");
+                    (wid > 0).then_some(PinballWeapon {
+                        ConfigId: wid,
+                        IncrId: idx as i32 + 1,
+                        ..Default::default()
+                    })
+                })
+                .collect();
             let tasks = cond_task_list_from_rows(
                 &rows_for_activity(assets, "PinballTask", id),
                 progress_comp,
@@ -2179,8 +2436,12 @@ pub fn build_activity_data(
             ActivityDataDataOneof::PinballActivityData(PinballActivityData {
                 Chapters: chaps,
                 Levels: lvs,
+                Weapons: Some(PinballWeapons {
+                    PinballWeaponList: weapons,
+                }),
+                Roles: Some(PinballRoles { Roles: roles }),
                 ConditionTasks: tasks,
-                ..Default::default()
+                GroupFormations: Vec::new(),
             })
         }
         ActivityType::BossPiling => {
@@ -2283,15 +2544,144 @@ pub fn build_activity_data(
         }
         ActivityType::RealmBetween => {
             let tasks = cond_task_list_from_rows(
-                &rows_for_activity(assets, "TravelTask", id),
+                &rows_for_activity(assets, "RealmBetweenTask", id),
                 progress_comp,
                 cond_ctx,
                 "realm:task:",
             );
+            let unlock_areas = rows_for_activity(assets, "RealmBetweenArea", id)
+                .iter()
+                .filter_map(|o| {
+                    let aid = j_i32(o, "Id");
+                    (aid > 0).then_some(aid)
+                })
+                .collect();
+            let monster_gain = rows_for_activity(assets, "RealmBetweenPhantomGain", id)
+                .iter()
+                .filter_map(|o| {
+                    let mid = j_i32(o, "Id");
+                    (mid > 0).then_some(mid)
+                })
+                .collect();
+            let soar_levels = rows_for_activity(assets, "RealmBetweenChallenge", id)
+                .iter()
+                .filter_map(|o| {
+                    let cid = j_i32(o, "Id");
+                    (cid > 0).then(|| RealmBetweenMotorcycleInfo {
+                        MotorcyclePlayId: cid,
+                        HistorySoarScore: info
+                            .get_key_int(&format!("realmbetween:soar:{cid}"))
+                            .max(0) as i32,
+                        ReceiveIds: if claim_matches_id(claims, "realmbetween:motor:", cid) {
+                            vec![cid]
+                        } else {
+                            Vec::new()
+                        },
+                    })
+                })
+                .collect();
             ActivityDataDataOneof::RealmBetweenActivityInfo(RealmBetweenActivityInfo {
                 ActivityTasks: tasks,
+                MonsterGain: monster_gain,
+                GetFullReward: info.has_claim("realmbetween:full"),
                 RealmBetweenLevel: info.get_key_int("realmbetween:lvl").max(1) as i32,
-                ..Default::default()
+                UnLockAreas: unlock_areas,
+                SoarLevels: soar_levels,
+            })
+        }
+        ActivityType::SkinRewardActivity => {
+            let reward_infos = rows_for_activity(assets, "SkinRewardActivityReward", id)
+                .iter()
+                .filter_map(|o| {
+                    let rid = j_i32(o, "Id");
+                    if rid <= 0 {
+                        return None;
+                    }
+                    let claimed = claims
+                        .iter()
+                        .any(|c| c == &format!("skin_reward_act:{rid}") || c == &format!("skin_reward:{rid}"));
+                    Some(SkinRewardActivityRewardInfo {
+                        ConfigId: rid,
+                        State: Some(if claimed {
+                            SkinRewardActivityRewardState::TaskRewarded
+                        } else {
+                            SkinRewardActivityRewardState::TaskComplete
+                        }),
+                    })
+                })
+                .collect();
+            ActivityDataDataOneof::SkinRewardActivityData(SkinRewardActivityData {
+                RewardInfos: reward_infos,
+            })
+        }
+        ActivityType::RoadBookActivity => {
+            let tasks = cond_task_list_from_rows(
+                &rows_for_activity(assets, "RoadBookTask", id),
+                progress_comp,
+                cond_ctx,
+                "roadbook:task:",
+            );
+            let unlock_areas = rows_for_activity(assets, "RoadBookArea", id)
+                .iter()
+                .filter_map(|o| {
+                    let aid = j_i32(o, "Id");
+                    (aid > 0).then_some(aid)
+                })
+                .collect();
+            let monster_gain = rows_for_activity(assets, "RoadBookPhantomGain", id)
+                .iter()
+                .filter_map(|o| {
+                    let mid = j_i32(o, "Id");
+                    (mid > 0).then_some(mid)
+                })
+                .collect();
+            ActivityDataDataOneof::RoadBookActivityInfo(RoadBookActivityInfo {
+                ActivityTasks: tasks,
+                MonsterGain: monster_gain,
+                GetFullReward: info.has_claim("roadbook:full"),
+                RoadBookLevel: info.get_key_int("roadbook:lvl").max(1) as i32,
+                UnLockAreas: unlock_areas,
+                SoarLevels: Vec::new(),
+            })
+        }
+        ActivityType::SolarSchool => {
+            let mut by_type: BTreeMap<i32, Vec<serde_json::Map<String, Value>>> = BTreeMap::new();
+            for row in rows_for_activity(assets, "SolarSchoolTask", id) {
+                let tt = j_i32(&row, "TaskType");
+                by_type.entry(tt).or_default().push(row);
+            }
+            let task_types = by_type
+                .into_iter()
+                .map(|(tt, rows)| SolarSchoolTaskTypePb {
+                    TaskType: tt,
+                    Task: cond_task_list_from_rows(&rows, progress_comp, cond_ctx, "solar:task:"),
+                })
+                .collect();
+            let gallery = rows_for_activity(assets, "SolarSchoolGallery", id)
+                .iter()
+                .filter_map(|o| {
+                    let gid = j_i32(o, "Id");
+                    (gid > 0).then_some(SolarSchoolGalleryPb {
+                        Id: gid,
+                        IsReward: claims.iter().any(|c| c == &format!("solar:gallery:{gid}")),
+                    })
+                })
+                .collect();
+            let mut save_previews = Vec::new();
+            for slot in 0..8 {
+                if let Some(saved) =
+                    pb_kv::load_msg::<SolarSchoolSavePb>(progress_comp, &format!("solar:save:{id}:{slot}"))
+                    && let Some(preview) = saved.Preview
+                {
+                    save_previews.push(preview);
+                }
+            }
+            ActivityDataDataOneof::SolarSchoolActivityPb(SolarSchoolActivityPb {
+                TaskType: task_types,
+                Gallery: gallery,
+                SavePreview: save_previews,
+                GalleryEntryUnlocked: true,
+                LimitTaskProgressRewarded: info.has_claim("solar:prog"),
             })
         }
         ActivityType::RoverRogue => {

@@ -1155,6 +1155,27 @@ pub fn destroy_quest<S: PushSink + ?Sized>(
         return Ok(());
     }
     ctx.quest_comp.info.remove_active_quest(quest_id);
+    if !ctx.quest_comp.info.world.active_guests.is_empty() {
+        let reached = collect_reached_active_guest_ids(ctx);
+        let removed: Vec<i32> = ctx
+            .quest_comp
+            .info
+            .world
+            .active_guests
+            .iter()
+            .copied()
+            .filter(|gid| !reached.contains(gid))
+            .collect();
+        ctx.quest_comp
+            .info
+            .world
+            .active_guests
+            .retain(|gid| reached.contains(gid));
+        for gid in removed {
+            ctx.sink
+                .push(RemoveGuestNotify::MSG_ID, &RemoveGuestNotify { GuestId: gid });
+        }
+    }
 
     ctx.sink.push(
         DestroyQuestsNotify::MSG_ID,
@@ -1578,6 +1599,94 @@ fn collect_quest_skip_traversal(nodes: &[NodeEntry]) -> Vec<NodeEntry> {
     out
 }
 
+fn extract_guest_id_from_action(act: &Value) -> Option<i32> {
+    let params = act.get("Params")?.as_object()?;
+    let gid = json_int(params.get("GuestCharacterId"))
+        .or_else(|| json_int(params.get("GuestId")))?;
+    (gid > 0).then_some(gid)
+}
+
+fn collect_node_guest_actions(node_val: &Value, q_guests: &mut HashSet<i32>, include_remove: bool) {
+    let Some(obj) = node_val.as_object() else {
+        return;
+    };
+    let mut add_acts = Vec::new();
+    for (k, v) in obj {
+        if k == "FinishActions" || k == "FailedCondition" {
+            continue;
+        }
+        collect_quest_actions_recursive(&mut add_acts, v, 0);
+    }
+    for act in &add_acts {
+        if json_str(act.get("Name")) == Some("AddGuestCharacter")
+            && let Some(gid) = extract_guest_id_from_action(act)
+        {
+            q_guests.insert(gid);
+        }
+        if include_remove
+            && json_str(act.get("Name")) == Some("RemoveGuestCharacter")
+            && let Some(gid) = extract_guest_id_from_action(act)
+        {
+            q_guests.remove(&gid);
+        }
+    }
+    if include_remove && let Some(fin) = obj.get("FinishActions") {
+        let mut fin_acts = Vec::new();
+        collect_quest_actions_recursive(&mut fin_acts, fin, 0);
+        for act in &fin_acts {
+            if json_str(act.get("Name")) == Some("AddGuestCharacter")
+                && let Some(gid) = extract_guest_id_from_action(act)
+            {
+                q_guests.insert(gid);
+            } else if json_str(act.get("Name")) == Some("RemoveGuestCharacter")
+                && let Some(gid) = extract_guest_id_from_action(act)
+            {
+                q_guests.remove(&gid);
+            }
+        }
+    }
+}
+
+fn collect_reached_active_guest_ids<S: PushSink + ?Sized>(ctx: &QuestContext<'_, S>) -> HashSet<i32> {
+    let mut reached = HashSet::new();
+    for aq in &ctx.quest_comp.info.active_quests {
+        let mut q_guests = HashSet::new();
+        if let Some(q) = ctx.assets.tables.quest_data.get_data_by_id(&aq.quest_id) {
+            for act_slice in [&q.Data.ActiveActions, &q.Data.AcceptActions] {
+                let mut acts = Vec::new();
+                for item in act_slice {
+                    collect_quest_actions_recursive(&mut acts, item, 0);
+                }
+                for act in &acts {
+                    if json_str(act.get("Name")) == Some("AddGuestCharacter")
+                        && let Some(gid) = extract_guest_id_from_action(act)
+                    {
+                        q_guests.insert(gid);
+                    } else if json_str(act.get("Name")) == Some("RemoveGuestCharacter")
+                        && let Some(gid) = extract_guest_id_from_action(act)
+                    {
+                        q_guests.remove(&gid);
+                    }
+                }
+            }
+        }
+        if let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(aq.quest_id) {
+            for &fid in &aq.finished_nodes {
+                if let Some(node) = triggers::find_node_by_id(&nodes, fid) {
+                    collect_node_guest_actions(&node.data, &mut q_guests, true);
+                }
+            }
+            for &nid in &aq.active_nodes {
+                if let Some(node) = triggers::find_node_by_id(&nodes, nid) {
+                    collect_node_guest_actions(&node.data, &mut q_guests, false);
+                }
+            }
+        }
+        reached.extend(q_guests);
+    }
+    reached
+}
+
 fn active_quests_reference_action<S: PushSink + ?Sized>(
     ctx: &QuestContext<'_, S>,
     target_names: &[&str],
@@ -1653,16 +1762,34 @@ pub fn cleanup_orphaned_quest_environment<S: PushSink + ?Sized>(
         quest_dirty = true;
     }
 
-    if !ctx.quest_comp.info.world.active_guests.is_empty()
-        && (force_trials || !active_quests_reference_action(ctx, &["AddGuestCharacter"]))
-    {
-        let guests: Vec<i32> = std::mem::take(&mut ctx.quest_comp.info.world.active_guests);
-        for gid in guests {
-            ctx.sink
-                .push(RemoveGuestNotify::MSG_ID, &RemoveGuestNotify { GuestId: gid });
+    if !ctx.quest_comp.info.world.active_guests.is_empty() {
+        let reached = if force_trials {
+            HashSet::new()
+        } else {
+            collect_reached_active_guest_ids(ctx)
+        };
+        let removed: Vec<i32> = ctx
+            .quest_comp
+            .info
+            .world
+            .active_guests
+            .iter()
+            .copied()
+            .filter(|gid| !reached.contains(gid))
+            .collect();
+        if !removed.is_empty() {
+            ctx.quest_comp
+                .info
+                .world
+                .active_guests
+                .retain(|gid| reached.contains(gid));
+            for gid in removed {
+                ctx.sink
+                    .push(RemoveGuestNotify::MSG_ID, &RemoveGuestNotify { GuestId: gid });
+            }
+            report.unlocked_locks += 1;
+            quest_dirty = true;
         }
-        report.unlocked_locks += 1;
-        quest_dirty = true;
     }
 
     if quest_dirty {

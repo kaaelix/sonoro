@@ -4,6 +4,7 @@ use sonoro_proto::pb::{
 };
 
 use crate::component::player::{PlayerBasicComponent, PlayerRoleComponent};
+use crate::helpers::client_compat;
 use crate::sink::PushSink;
 
 pub fn push_data<S: PushSink + ?Sized>(
@@ -17,7 +18,7 @@ pub fn push_data<S: PushSink + ?Sized>(
         Id: player_id,
         Attributes: basic_comp.info.attributes.to_proto().to_vec(),
         RoleShowList: build_role_show_list(&basic_comp.info.role_show_list, role_comp),
-        CardUnlockList: build_card_unlock_list(assets),
+        CardUnlockList: build_card_unlock_list(assets, player_id),
         CurCardId: basic_comp.info.cur_card_id,
         Birthday: basic_comp.info.birthday,
         DisplayBirthDay: basic_comp.info.display_birthday,
@@ -52,12 +53,14 @@ fn build_role_show_list(role_ids: &[i32], role_comp: &PlayerRoleComponent) -> Ve
         .collect()
 }
 
-fn build_card_unlock_list(assets: &Assets) -> Vec<CardShowEntry> {
+fn build_card_unlock_list(assets: &Assets, player_id: i32) -> Vec<CardShowEntry> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(player_id);
     assets
         .tables
         .background_card
         .items
         .iter()
+        .filter(|card| !pre_4_0 || !client_compat::is_v4_only_background_card(card.Id))
         .map(|card| CardShowEntry {
             CardId: card.Id,
             IsRead: true,

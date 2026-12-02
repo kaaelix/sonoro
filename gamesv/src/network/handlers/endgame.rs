@@ -7,7 +7,9 @@ use sonoro_gamesv_logic::component::entity::small::EntityType;
 use sonoro_gamesv_logic::coop_service::CoopService;
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::helpers::level_play::LevelPlayEventKind;
-use sonoro_gamesv_logic::helpers::{attributes, energy, level_play, pb_kv, quest_engine, reward, role_stats};
+use sonoro_gamesv_logic::helpers::{
+    attributes, client_compat, energy, level_play, pb_kv, quest_engine, reward, role_stats,
+};
 use sonoro_proto::enums::{ActivityTaskState, BossRushRewardType, EAttributeType, ErrorCode};
 use sonoro_proto::pb::{
     AbyssChallengeGotoNextRoomRequest, AbyssChallengeGotoNextRoomResponse, AbyssChallengeInfo,
@@ -173,10 +175,11 @@ pub fn handle_slash_and_tower_info_request(
     let now_s = energy::now_seconds();
     let rows = state.assets.reward_index.get_rows("SlashAndTowerCfg");
     let pc = &state.player_components.progress.info;
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let mut plays = Vec::new();
     for row in rows.iter() {
         let id = row.key as i32;
-        if id <= 0 {
+        if id <= 0 || (pre_4_0 && client_compat::is_v4_only_slash_tower(id)) {
             continue;
         }
         let s1 = pc.get_key_int(&format!("slash:s1:{id}")) as i32;

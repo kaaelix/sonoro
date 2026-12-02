@@ -4431,7 +4431,14 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
         .info
         .has_finished_quest(crate::helpers::quest_engine::PROLOGUE_QUEST_ID);
     let mut dirty_entered = false;
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
     for lp_id in entered_snap {
+        if pre_4_0 && crate::helpers::client_compat::is_v4_only_level_play(lp_id) {
+            if remove_int_value(&mut ctx.quest_comp.info.progress.entered_level_plays, lp_id) {
+                dirty_entered = true;
+            }
+            continue;
+        }
         if ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
             continue;
         }
@@ -4440,6 +4447,36 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
         };
         if !matches_scene_instance(ctx.assets, &lp, ctx.scene.instance_id) {
             continue;
+        }
+        if target_inst_id == 8
+            && lp.Data.Type != "Challenge"
+            && lp.Data.Type != "Dungeon"
+            && lp.Data.Type != "Quest"
+            && let Some(player_pos) = pos
+            && let Some(anchor) = resolve_level_play_anchor_pos(ctx, &lp)
+        {
+            let enter_r = if lp.Data.EnterRadius > 0 {
+                lp.Data.EnterRadius as f32
+            } else {
+                3000.0
+            };
+            let leave_r = if lp.Data.LeaveRadius > 0 {
+                lp.Data.LeaveRadius as f32
+            } else {
+                enter_r + 1500.0
+            };
+            let dx = player_pos[0] - anchor[0];
+            let dy = player_pos[1] - anchor[1];
+            let dz = player_pos[2] - anchor[2];
+            if (dx * dx + dy * dy + dz * dz) > (leave_r * leave_r) {
+                ctx.scene.lp_fail_timers.cancel_quest(lp_id);
+                let removed = clear_lp_scene_runtime_state(ctx.scene, lp_id);
+                push_removed_dynamic_interacts(ctx.sink, removed);
+                if remove_int_value(&mut ctx.quest_comp.info.progress.entered_level_plays, lp_id) {
+                    dirty_entered = true;
+                }
+                continue;
+            }
         }
         if !prologue_done
             && matches!(
@@ -4517,7 +4554,14 @@ pub fn on_player_move<S: PushSink + ?Sized>(
 
     let mut remaining_entered = Vec::new();
     let entered_snap = ctx.quest_comp.info.progress.entered_level_plays.clone();
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
     for lp_id in entered_snap {
+        if pre_4_0 && crate::helpers::client_compat::is_v4_only_level_play(lp_id) {
+            if remove_int_value(&mut ctx.quest_comp.info.progress.entered_level_plays, lp_id) {
+                dirty_entered = true;
+            }
+            continue;
+        }
         if ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
             dirty_entered = true;
             continue;
@@ -4620,7 +4664,11 @@ pub fn on_player_move<S: PushSink + ?Sized>(
         }
     }
 
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
     for &lp_id in &candidate_lps {
+        if pre_4_0 && crate::helpers::client_compat::is_v4_only_level_play(lp_id) {
+            continue;
+        }
         let Some(lp) = ctx
             .assets
             .tables
@@ -4697,6 +4745,9 @@ pub fn on_player_move<S: PushSink + ?Sized>(
         .collect();
     for lp_idx in non_spawnable_indices {
         let lp = ctx.assets.tables.level_play_data.items[lp_idx].clone();
+        if pre_4_0 && crate::helpers::client_compat::is_v4_only_level_play(lp.LevelPlayId) {
+            continue;
+        }
         if !can_enter_level_play(ctx, &lp, Some(player_pos)) {
             continue;
         }

@@ -4,6 +4,8 @@ use sonoro_gamesv_fs::cosmetic_info::CosmeticInfo;
 use sonoro_gamesv_fs::echo_info::{CalabashInfo, ProjectorSkin};
 use sonoro_proto::pb::{PhantomInteractionUnlockNotify, UnlockIllustratedPhantom};
 
+use crate::helpers::client_compat;
+
 pub const SLOT_COUNT: usize = 8;
 
 pub fn build_unlock_notify(
@@ -11,13 +13,36 @@ pub fn build_unlock_notify(
     calabash_info: &CalabashInfo,
     cosmetic_info: &CosmeticInfo,
 ) -> PhantomInteractionUnlockNotify {
+    build_unlock_notify_for_player(assets, 0, calabash_info, cosmetic_info)
+}
+
+pub fn build_unlock_notify_for_player(
+    assets: &Assets,
+    player_id: i32,
+    calabash_info: &CalabashInfo,
+    cosmetic_info: &CosmeticInfo,
+) -> PhantomInteractionUnlockNotify {
     PhantomInteractionUnlockNotify {
-        UnlockIllustratedPhantoms: unlock_list(assets, calabash_info, cosmetic_info),
-        EquipedMonsterIds: equipped_monster_list(assets, calabash_info),
+        UnlockIllustratedPhantoms: unlock_list_for_player(
+            assets,
+            player_id,
+            calabash_info,
+            cosmetic_info,
+        ),
+        EquipedMonsterIds: equipped_monster_list_for_player(assets, player_id, calabash_info),
     }
 }
 
 pub fn equipped_monster_list(assets: &Assets, calabash_info: &CalabashInfo) -> Vec<i32> {
+    equipped_monster_list_for_player(assets, 0, calabash_info)
+}
+
+pub fn equipped_monster_list_for_player(
+    assets: &Assets,
+    player_id: i32,
+    calabash_info: &CalabashInfo,
+) -> Vec<i32> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(player_id);
     (0..SLOT_COUNT)
         .map(|idx| {
             let monster_id = calabash_info
@@ -25,7 +50,10 @@ pub fn equipped_monster_list(assets: &Assets, calabash_info: &CalabashInfo) -> V
                 .get(idx)
                 .copied()
                 .unwrap_or(0);
-            if monster_id == 0 || is_unlocked_monster(assets, monster_id) {
+            if monster_id == 0
+                || ((!pre_4_0 || !client_compat::is_v4_only_calabash_monster(monster_id))
+                    && is_unlocked_monster(assets, monster_id))
+            {
                 monster_id
             } else {
                 0
@@ -100,14 +128,17 @@ pub fn displayed_phantom_item(
     Some(base_item)
 }
 
-fn unlock_list(
+fn unlock_list_for_player(
     assets: &Assets,
+    player_id: i32,
     calabash_info: &CalabashInfo,
     cosmetic_info: &CosmeticInfo,
 ) -> Vec<UnlockIllustratedPhantom> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(player_id);
     let mut list = Vec::new();
     for reward in &assets.tables.calabash_develop_reward.items {
-        if !reward.IsShow
+        if (pre_4_0 && client_compat::is_v4_only_calabash_monster(reward.MonsterId))
+            || !reward.IsShow
             || !reward.AllowVision
             || phantom_item_by_monster_id(assets, reward.MonsterId).is_none()
         {

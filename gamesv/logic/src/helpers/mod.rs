@@ -4,6 +4,7 @@ pub mod buff;
 pub mod alert;
 pub mod roll_block;
 pub mod calabash;
+pub mod client_compat;
 pub mod condition;
 pub mod consume;
 pub mod cosmetics;

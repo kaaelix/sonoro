@@ -6,7 +6,9 @@ use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_fs::progress_info::ProgressInfo;
 use sonoro_gamesv_logic::component::player::PlayerProgressComponent;
 use sonoro_gamesv_logic::event_queue::EventQueue;
-use sonoro_gamesv_logic::helpers::{condition, consume, energy, pb_kv, quest_engine, reward};
+use sonoro_gamesv_logic::helpers::{
+    client_compat, condition, consume, energy, pb_kv, quest_engine, reward,
+};
 use sonoro_proto::enums::{BattlePassPayStatus, BattlePassType, ErrorCode, PayUpdateType};
 use sonoro_proto::pb::{
     BattlePassEnterPush, BattlePassExpUpdateNotify, BattlePassLevelUpRequest,
@@ -1618,7 +1620,15 @@ fn build_pay_gift_info(state: &State, cfg: &PayGiftCfg, sort: i32) -> PayGiftInf
 
 /// Builds the full `PayGiftShopInfo` list embedded in `PayShopInfoResponse` and `PayGiftInfoResponse`.
 pub fn build_pay_gift_shop_info(state: &State, version: Vec<u8>) -> PayGiftShopInfo {
-    let mut rows: Vec<&PayGiftCfg> = state.assets.tables.pay_gift.items.iter().collect();
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
+    let mut rows: Vec<&PayGiftCfg> = state
+        .assets
+        .tables
+        .pay_gift
+        .items
+        .iter()
+        .filter(|cfg| !pre_4_0 || !client_compat::is_v4_only_pay_gift(cfg.Id))
+        .collect();
     rows.sort_by_key(|cfg| cfg.Id);
     let infos = rows
         .into_iter()

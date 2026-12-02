@@ -9,8 +9,8 @@ use sonoro_gamesv_logic::events::Event;
 use sonoro_gamesv_logic::fsm::types::wake_reason;
 use sonoro_gamesv_logic::helpers::reward::RewardItem;
 use sonoro_gamesv_logic::helpers::{
-    attributes as attributes_helper, condition, pb_kv, quest_actions, quest_engine, reward,
-    role as role_helper,
+    attributes as attributes_helper, client_compat, condition, pb_kv, quest_actions, quest_engine,
+    reward, role as role_helper,
 };
 use sonoro_proto::enums::{
     DetectionType, EAttributeType, ErrorCode, LivingStatus, PhantomFuncValue, PhantomSettingType,
@@ -474,8 +474,12 @@ pub fn handle_monster_detection_info_request(
     state: &mut State,
     _req: MonsterDetectionInfoRequest,
 ) -> Result<MonsterDetectionInfoResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let mut targets = Vec::new();
     for m in &state.assets.tables.monster_detection.items {
+        if pre_4_0 && client_compat::is_v4_only_monster_detection(m.Id) {
+            continue;
+        }
         targets.push(DetectionTarget {
             Id: m.Id,
             Type: Some(DetectionType::NormalMonster),
@@ -486,6 +490,9 @@ pub fn handle_monster_detection_info_request(
         });
     }
     for d in &state.assets.tables.dungeon_detection.items {
+        if pre_4_0 && client_compat::is_v4_only_dungeon_detection(d.Id) {
+            continue;
+        }
         targets.push(DetectionTarget {
             Id: d.Id,
             Type: Some(DetectionType::Dungeon),
@@ -496,6 +503,9 @@ pub fn handle_monster_detection_info_request(
         });
     }
     for s in &state.assets.tables.silent_area_detection.items {
+        if pre_4_0 && client_compat::is_v4_only_silent_area_detection(s.Id) {
+            continue;
+        }
         targets.push(DetectionTarget {
             Id: s.Id,
             Type: Some(DetectionType::SilentArea),

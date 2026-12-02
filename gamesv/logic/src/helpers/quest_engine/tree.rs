@@ -587,10 +587,14 @@ fn refresh_available_quests_pass<S: PushSink + ?Sized>(
     push_updates: bool,
 ) -> io::Result<bool> {
     let prologue_done = ctx.quest_comp.info.has_finished_quest(PROLOGUE_QUEST_ID);
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
     let mut eligible_ids = Vec::new();
     let eval_ctx = ctx.make_eval_context();
     for q in &ctx.assets.tables.quest_data.items {
         let d = &q.Data;
+        if pre_4_0 && crate::helpers::client_compat::is_v4_only_quest(d.Id) {
+            continue;
+        }
         if !prologue_done && d.Id != PROLOGUE_QUEST_ID {
             continue;
         }
@@ -763,6 +767,11 @@ fn activate_quest_with_list_push<S: PushSink + ?Sized>(
     push_updates: bool,
     push_global_lists: bool,
 ) -> io::Result<bool> {
+    if crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id)
+        && crate::helpers::client_compat::is_v4_only_quest(quest_id)
+    {
+        return Ok(false);
+    }
     let Some(_guard) = TransitionDepthGuard::try_enter() else {
         return Ok(false);
     };
