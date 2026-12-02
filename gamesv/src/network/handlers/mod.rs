@@ -129,12 +129,76 @@ pub(crate) fn deliver_aki_response(
 
 fn spatial_defer_delay_ms(msg_id: u16) -> Option<i64> {
     if msg_id == pb::SceneLoadingFinishRequest::MSG_ID {
-        Some(350)
+        Some(1_200)
     } else if msg_id == pb::FlowEndRequest::MSG_ID {
         Some(80)
     } else {
         None
     }
+}
+
+fn handle_live_scene_loading_finish(
+    state: &mut State,
+    rpc_id: u16,
+    msg_id: u16,
+    payload: &[u8],
+) -> Result<(), DispatchError> {
+    if let Err(err) = pb::SceneLoadingFinishRequest::decode(payload) {
+        tracing::error!("failed to decode request msg_id={msg_id}: {err}");
+        if rpc_id != 0
+            && let Some(resp_id) = response_id_for(msg_id)
+        {
+            let _ = state.conn.respond_with_msg_id(
+                rpc_id,
+                resp_id,
+                &pb::SceneLoadingFinishResponse {
+                    ErrorCode: Some(sonoro_proto::enums::ErrorCode::Success),
+                },
+            );
+        }
+        return Ok(());
+    }
+
+    let plan = scene::begin_scene_loading_finish(state);
+    if let Some(resp_id) = response_id_for(msg_id) {
+        state
+            .conn
+            .respond_with_msg_id(
+                rpc_id,
+                resp_id,
+                &pb::SceneLoadingFinishResponse {
+                    ErrorCode: Some(sonoro_proto::enums::ErrorCode::Success),
+                },
+            )
+            .map_err(|_| DispatchError::Closed)?;
+    }
+
+    flow::clear_client_black_screen_if_idle(state);
+    if let Some(plan) = plan {
+        if plan.inst_id == 8
+            && plan.deferred_flow.is_none()
+            && plan.deferred_teleport.is_none()
+        {
+            let now_ms = sonoro_gamesv_logic::scene::now_millis();
+            if let Some(sc) = state.scene.as_mut() {
+                sc.schedule_deferred_post_load_sync(
+                    now_ms + 900,
+                    plan.run_world_sync,
+                    plan.skip_initial_map_push,
+                );
+                if plan.player_loc.is_some() {
+                    sc.schedule_deferred_spatial_spawns(now_ms + 1_200);
+                }
+            }
+            return Ok(());
+        }
+        let mut events = EventQueue::new();
+        if let Err(err) = scene::complete_scene_loading_finish(state, &mut events, plan, true) {
+            tracing::error!("handler failed for msg_id={msg_id}: {err}");
+        }
+        drain_events_for_request(msg_id, &mut events, state);
+    }
+    Ok(())
 }
 
 fn drain_events_for_request(msg_id: u16, events: &mut EventQueue, state: &mut State) {
@@ -155,47 +219,6 @@ fn drain_events_for_request(msg_id: u16, events: &mut EventQueue, state: &mut St
     } else {
         drain_event_queue_best_effort(events, state);
     }
-}
-
-fn run_req_respond_first<Req, Resp, F>(
-    state: &mut State,
-    rpc_id: u16,
-    msg_id: u16,
-    payload: &[u8],
-    early_resp: Resp,
-    f: F,
-) -> Result<(), DispatchError>
-where
-    Req: PbMessage,
-    Resp: PbMessage,
-    F: FnOnce(&mut State, &mut EventQueue, Req) -> Result<Resp, String>,
-{
-    let req = match Req::decode(payload) {
-        Ok(r) => r,
-        Err(err) => {
-            tracing::error!("failed to decode request msg_id={msg_id}: {err}");
-            if rpc_id != 0
-                && let Some(resp_id) = response_id_for(msg_id)
-            {
-                let _ = state.conn.respond_with_msg_id(rpc_id, resp_id, &early_resp);
-            }
-            return Ok(());
-        }
-    };
-
-    if let Some(resp_id) = response_id_for(msg_id) {
-        state
-            .conn
-            .respond_with_msg_id(rpc_id, resp_id, &early_resp)
-            .map_err(|_| DispatchError::Closed)?;
-    }
-
-    let mut events = EventQueue::new();
-    if let Err(err) = f(state, &mut events, req) {
-        tracing::error!("handler failed for msg_id={msg_id}: {err}");
-    }
-    drain_events_for_request(msg_id, &mut events, state);
-    Ok(())
 }
 
 fn run_req<Req, Resp, F>(
@@ -3306,16 +3329,9 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::EntityPositionResponse,
             scene::handle_entity_position_request
         ),
-        pb::SceneLoadingFinishRequest::MSG_ID => run_req_respond_first(
-            state,
-            rpc_id,
-            msg_id,
-            payload,
-            pb::SceneLoadingFinishResponse {
-                ErrorCode: Some(sonoro_proto::enums::ErrorCode::Success),
-            },
-            scene::handle_scene_loading_finish_request,
-        ),
+        pb::SceneLoadingFinishRequest::MSG_ID => {
+            handle_live_scene_loading_finish(state, rpc_id, msg_id, payload)
+        }
         pb::VehicleRequest::MSG_ID => req_ev!(
             state,
             rpc_id,

@@ -104,7 +104,10 @@ pub fn is_v4_only_calabash_monster(monster_id: i32) -> bool {
 }
 
 pub fn is_v4_only_pay_gift(id: i32) -> bool {
-    id == 107100109
+    matches!(
+        id,
+        103103034 | 103103063..=103103068 | 103103080..=103103083 | 107100109
+    )
 }
 
 pub fn is_v4_only_slash_tower(id: i32) -> bool {
@@ -258,7 +261,12 @@ mod tests {
         assert!(is_v4_only_player_head(82000021));
         assert!(is_v4_only_player_title(100075));
         assert!(is_v4_only_calabash_monster(6000226));
+        assert!(is_v4_only_pay_gift(103103034));
+        assert!(is_v4_only_pay_gift(103103063));
+        assert!(is_v4_only_pay_gift(103103080));
         assert!(is_v4_only_pay_gift(107100109));
+        assert!(!is_v4_only_pay_gift(103103090));
+        assert!(!is_v4_only_pay_gift(107100108));
         assert!(is_v4_only_slash_tower(157));
         assert!(is_v4_only_data_layer(750110));
         assert!(is_v4_only_monster_detection(310001050));

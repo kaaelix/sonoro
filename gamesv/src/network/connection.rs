@@ -371,6 +371,33 @@ fn drain_gameplay_deadlines(state: &mut State, now_ms: i64) -> bool {
             }
         }
 
+        let post_load_due = state
+            .scene
+            .as_mut()
+            .and_then(|s| s.take_due_deferred_post_load_sync(now_ms));
+        if let Some((run_world_sync, skip_initial_map_push)) = post_load_due {
+            let mut events = EventQueue::new();
+            if let Err(err) = super::handlers::scene::run_deferred_post_load_sync(
+                state,
+                &mut events,
+                run_world_sync,
+                skip_initial_map_push,
+            ) {
+                tracing::error!(target: "connection", "deferred post-load sync error: {err}");
+            }
+            drain_event_queue_best_effort(&mut events, state);
+            budget.complete();
+            scheduled_changed = true;
+        }
+
+        if state
+            .scene
+            .as_ref()
+            .is_some_and(|s| s.is_post_load_sync_pending(now_ms))
+        {
+            return scheduled_changed;
+        }
+
         let buff_due = state
             .buff_timers
             .peek_due_ms()
@@ -472,16 +499,24 @@ fn drain_gameplay_deadlines(state: &mut State, now_ms: i64) -> bool {
 fn next_gameplay_wake_delay_ms(state: Option<&State>, now_ms: i64) -> Option<i64> {
     let s = state?;
     let scene = s.scene.as_ref();
+    let dirty = s.dirty_saves.next_wake_delay_ms(now_ms);
+    let post_load = scene.and_then(|sc| sc.next_deferred_post_load_sync_delay_ms(now_ms));
+    if scene.is_some_and(|sc| sc.is_post_load_sync_pending(now_ms)) {
+        return [post_load, dirty].into_iter().flatten().min();
+    }
     let base = gameplay_wake_delay_ms(
         scene.and_then(|_| s.buff_timers.next_wake_delay_ms(now_ms)),
         scene.and_then(|sc| sc.fsm_wakes.next_wake_delay_ms(now_ms)),
         scene.and_then(|sc| sc.next_quest_wake_delay_ms(now_ms)),
         scene.and_then(|sc| sc.pending_update_wake_delay_ms(now_ms)),
-        s.dirty_saves.next_wake_delay_ms(now_ms),
+        dirty,
     );
     let spatial = scene.and_then(|sc| sc.next_deferred_spatial_spawns_delay_ms(now_ms));
     let motion = scene.and_then(|sc| sc.next_movement_wake_delay_ms(now_ms));
-    [base, spatial, motion].into_iter().flatten().min()
+    [base, spatial, post_load, motion]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 pub fn gameplay_wake_delay_ms(
@@ -1368,6 +1403,41 @@ mod tests {
         assert_eq!(normalize_wait_delay_ms(Some(-50)), Some(1));
         assert_eq!(normalize_wait_delay_ms(Some(0)), Some(1));
         assert_eq!(normalize_wait_delay_ms(Some(25)), Some(25));
+    }
+
+    #[test]
+    fn post_load_quiet_window_suppresses_busy_wake_until_due() {
+        let mut sc = sonoro_gamesv_logic::scene::Scene::from_parts(
+            1,
+            8,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let now_ms = 10_000;
+        sc.fsm_wakes.upsert(
+            sonoro_gamesv_logic::schedulers::fsm_wake_scheduler::WakeEntry {
+                entity_id: 1,
+                fsm_id: 1,
+                kind: sonoro_gamesv_logic::schedulers::fsm_wake_scheduler::WakeKind::RootTimer,
+                due_ms: 5_000,
+            },
+        );
+        assert_eq!(sc.fsm_wakes.next_wake_delay_ms(now_ms), Some(0));
+
+        sc.schedule_deferred_post_load_sync(now_ms + 900, true, true);
+        assert!(sc.is_post_load_sync_pending(now_ms));
+        assert_eq!(sc.next_deferred_post_load_sync_delay_ms(now_ms), Some(900));
+        assert_eq!(
+            sc.take_due_deferred_post_load_sync(now_ms + 899),
+            None
+        );
+        assert!(!sc.is_post_load_sync_pending(now_ms + 900));
+        assert_eq!(
+            sc.take_due_deferred_post_load_sync(now_ms + 900),
+            Some((true, true))
+        );
+        assert!(!sc.is_post_load_sync_pending(now_ms + 900));
     }
 
     #[test]

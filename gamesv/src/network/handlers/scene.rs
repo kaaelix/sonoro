@@ -255,28 +255,52 @@ pub fn handle_entity_position_request(
     })
 }
 
-pub fn handle_scene_loading_finish_request(
+pub struct PostLoadSyncPlan {
+    pub inst_id: i32,
+    pub run_world_sync: bool,
+    pub skip_initial_map_push: bool,
+    pub player_loc: Option<[f32; 3]>,
+    pub deferred_flow: Option<sonoro_gamesv_logic::scene::DeferredJoinFlow>,
+    pub deferred_teleport: Option<sonoro_proto::pb::TeleportNotify>,
+}
+
+pub fn begin_scene_loading_finish(state: &mut State) -> Option<PostLoadSyncPlan> {
+    let scene = state.scene.as_mut()?;
+    scene.scene_loading_finished = true;
+    scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
+    let run_deferred = scene.deferred_join_sync_pending;
+    scene.deferred_join_sync_pending = false;
+    let already_login_synced = std::mem::take(&mut scene.login_world_synced);
+    let skip_initial_map_push = std::mem::take(&mut scene.initial_login_map_synced);
+    let inst_id = scene.instance_id;
+    let already_instance_synced = scene.synced_world_instance_id == Some(inst_id);
+    let player_loc = scene.instance.players.first().map(|p| p.location);
+    if let Some(loc) = player_loc {
+        scene.last_spatial_check_loc = loc;
+    }
+    let deferred_flow = scene.deferred_join_flow.take();
+    let deferred_teleport = scene.deferred_teleport_notify.take();
+    let run_world_sync = run_deferred && !already_login_synced && !already_instance_synced;
+
+    Some(PostLoadSyncPlan {
+        inst_id,
+        run_world_sync,
+        skip_initial_map_push,
+        player_loc,
+        deferred_flow,
+        deferred_teleport,
+    })
+}
+
+pub fn complete_scene_loading_finish(
     state: &mut State,
     events: &mut EventQueue,
-    _req: SceneLoadingFinishRequest,
-) -> Result<SceneLoadingFinishResponse, String> {
-    if let Some(scene) = state.scene.as_mut() {
-        scene.scene_loading_finished = true;
-        scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
-        let run_deferred = scene.deferred_join_sync_pending;
-        scene.deferred_join_sync_pending = false;
-        let already_login_synced = std::mem::take(&mut scene.login_world_synced);
-        let inst_id = scene.instance_id;
-        let already_instance_synced = scene.synced_world_instance_id == Some(inst_id);
-        let player_loc = scene.instance.players.first().map(|p| p.location);
-        if let Some(loc) = player_loc {
-            scene.last_spatial_check_loc = loc;
-        }
-        let deferred_flow = scene.deferred_join_flow.take();
-        let deferred_teleport = scene.deferred_teleport_notify.take();
-
-        super::flow::clear_client_black_screen_if_idle(state);
-        if run_deferred && !already_login_synced && !already_instance_synced {
+    plan: PostLoadSyncPlan,
+    enqueue_spatial: bool,
+) -> Result<(), String> {
+    if state.scene.is_some() {
+        let inst_id = plan.inst_id;
+        if plan.run_world_sync {
             if let Some(sc) = state.scene.as_mut() {
                 sc.synced_world_instance_id = Some(inst_id);
             }
@@ -287,7 +311,7 @@ pub fn handle_scene_loading_finish_request(
                     level_play::sync_on_login(&mut lp_ctx).map_err(|e| e.to_string())?;
                 }
             }
-            if inst_id == 8 {
+            if inst_id == 8 && !plan.skip_initial_map_push {
                 let _ = state.conn.push_msg(
                     sonoro_proto::pb::LevelPlayInfoNotify::MSG_ID,
                     &sonoro_gamesv_logic::handlers::misc::build_level_play_info_notify_with_progress(
@@ -321,7 +345,7 @@ pub fn handle_scene_loading_finish_request(
                 level_play::sync_dungeon_level_plays(&mut lp_ctx).map_err(|e| e.to_string())?;
             }
         }
-        if player_loc.is_some() {
+        if enqueue_spatial && plan.player_loc.is_some() {
             events.enqueue(Event::SpatialSpawnsCheck {
                 player_id: state.player_id,
             });
@@ -334,7 +358,7 @@ pub fn handle_scene_loading_finish_request(
                     .map_err(|e| e.to_string())?;
             }
         }
-        if let Some(tp) = deferred_teleport {
+        if let Some(tp) = plan.deferred_teleport {
             if let Some(sc) = state.scene.as_mut() {
                 sc.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
             }
@@ -342,7 +366,7 @@ pub fn handle_scene_loading_finish_request(
                 .conn
                 .push_msg(sonoro_proto::pb::TeleportNotify::MSG_ID, &tp);
         }
-        if let Some(flow) = deferred_flow {
+        if let Some(flow) = plan.deferred_flow {
             let _ = state.conn.push_msg(
                 FlowStartNotify::MSG_ID,
                 &FlowStartNotify {
@@ -356,6 +380,41 @@ pub fn handle_scene_loading_finish_request(
         }
     }
     super::flow::clear_client_black_screen_if_idle(state);
+    Ok(())
+}
+
+pub fn run_deferred_post_load_sync(
+    state: &mut State,
+    events: &mut EventQueue,
+    run_world_sync: bool,
+    skip_initial_map_push: bool,
+) -> Result<(), String> {
+    let Some(scene) = state.scene.as_ref() else {
+        return Ok(());
+    };
+    let plan = PostLoadSyncPlan {
+        inst_id: scene.instance_id,
+        run_world_sync,
+        skip_initial_map_push,
+        player_loc: scene.instance.players.first().map(|p| p.location),
+        deferred_flow: None,
+        deferred_teleport: None,
+    };
+    complete_scene_loading_finish(state, events, plan, false)
+}
+
+pub fn handle_scene_loading_finish_request(
+    state: &mut State,
+    events: &mut EventQueue,
+    _req: SceneLoadingFinishRequest,
+) -> Result<SceneLoadingFinishResponse, String> {
+    let plan = begin_scene_loading_finish(state);
+    super::flow::clear_client_black_screen_if_idle(state);
+    if let Some(plan) = plan {
+        complete_scene_loading_finish(state, events, plan, true)?;
+    } else {
+        super::flow::clear_client_black_screen_if_idle(state);
+    }
     Ok(SceneLoadingFinishResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

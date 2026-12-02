@@ -1133,6 +1133,7 @@ class Socks5UdpRelay:
                 if session is None:
                     out_sock = socket.socket(family, socket.SOCK_DGRAM)
                     _configure_udp_socket(out_sock)
+                    out_sock.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", 0))
                     out_sock.settimeout(UDP_IDLE_TIMEOUT_SECS)
                     session = _UdpSession(out_sock, orig_host, orig_port, now)
                     self._sessions[session_key] = session

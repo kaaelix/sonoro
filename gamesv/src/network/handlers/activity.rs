@@ -32,9 +32,13 @@ fn has_missing_build_asset(act_id: i32) -> bool {
             | 100100020
             | 100100021
             | 100200001
+            | 100600001
+            | 101200001
+            | 102000005
             | 103800001
             | 104000001
             | 104000002
+            | 104200002
             | 105500002
             | 106300001
             | 108000001
@@ -95,6 +99,8 @@ fn has_unsupported_build_activity(assets: &Assets, act_id: i32) -> bool {
     def.Type == ActivityType::ConsumptiveActivity as i32
         || def.Type == ActivityType::CircumFluence as i32
         || def.Type == ActivityType::FirstPersonParkour as i32
+        || def.Type == ActivityType::PhotoFight as i32
+        || def.Type == ActivityType::NewRoleGuideActivity as i32
         || (def.Type == ActivityType::RoleTrialActivity as i32
             && !has_valid_role_trial_config(assets, act_id))
 }

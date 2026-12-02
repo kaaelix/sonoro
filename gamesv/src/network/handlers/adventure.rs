@@ -6,7 +6,7 @@ use sonoro_gamesv_logic::component::player::{
     PlayerBasicComponent, PlayerEchoComponent, PlayerMapComponent, PlayerProgressComponent,
     PlayerQuestComponent, PlayerRoleComponent, PlayerWeaponComponent,
 };
-use sonoro_gamesv_logic::helpers::{calabash, condition, quest_engine, reward};
+use sonoro_gamesv_logic::helpers::{calabash, client_compat, condition, quest_engine, reward};
 use sonoro_proto::enums::{AdventreTaskState, DetectionType, ErrorCode, SlientFirstAwardState};
 use sonoro_proto::pb::{
     AddChapterResultRequest, AddChapterResultResponse, AdventreTask, AdventureDetectionConfig,
@@ -540,6 +540,7 @@ pub fn handle_adventure_manual_request(
     state: &mut State,
     _req: AdventureManualRequest,
 ) -> Result<AdventureManualResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let eval_ctx = state.eval_context();
     let snap = AdventureSnapshot::from_state(state);
     let monster_gates = load_detection_gates(snap.assets, "MonsterDetection");
@@ -562,6 +563,9 @@ pub fn handle_adventure_manual_request(
     }
 
     for md in &snap.assets.tables.monster_detection.items {
+        if pre_4_0 && client_compat::is_v4_only_monster_detection(md.Id) {
+            continue;
+        }
         let unlocked = is_detection_unlocked(&eval_ctx, &monster_gates, md.Id, false)
             || (md.MonsterInfoId > 0
                 && snap
@@ -580,6 +584,9 @@ pub fn handle_adventure_manual_request(
         });
     }
     for dd in &snap.assets.tables.dungeon_detection.items {
+        if pre_4_0 && client_compat::is_v4_only_dungeon_detection(dd.Id) {
+            continue;
+        }
         let completed = dd.DungeonId > 0
             && snap
                 .quest_comp
@@ -604,6 +611,9 @@ pub fn handle_adventure_manual_request(
         });
     }
     for sd in &snap.assets.tables.silent_area_detection.items {
+        if pre_4_0 && client_compat::is_v4_only_silent_area_detection(sd.Id) {
+            continue;
+        }
         let done = has_silent_area_done(&snap, sd);
         let unlocked = is_detection_unlocked(&eval_ctx, &silent_gates, sd.Id, done);
         if unlocked {

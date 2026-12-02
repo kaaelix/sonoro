@@ -5854,10 +5854,23 @@ pub fn spawn_default_passengers_for_vehicle<S: PushSink + ?Sized>(
         }
     }
 
+    let mut occupied_seats: std::collections::BTreeSet<i32> = scene
+        .entities
+        .iter()
+        .filter_map(|e| {
+            e.npc_drive_vehicle
+                .filter(|nd| nd.vehicle_entity_id == veh_net_id)
+                .map(|nd| nd.seat)
+        })
+        .collect();
+
     for (npc_id, seat) in passengers {
         let Ok(npc_cid32) = i32::try_from(npc_id) else {
             continue;
         };
+        if occupied_seats.contains(&seat) {
+            continue;
+        }
         if quest_info.is_entity_hidden_in_map(
             scene.instance_id,
             npc_cid32,
@@ -5894,6 +5907,7 @@ pub fn spawn_default_passengers_for_vehicle<S: PushSink + ?Sized>(
                 seat,
             });
         }
+        occupied_seats.insert(seat);
         sink.push(
             VehicleUpdateEntityNotify::MSG_ID,
             &VehicleUpdateEntityNotify {

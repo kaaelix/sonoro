@@ -1001,6 +1001,7 @@ pub fn on_initial_scene_join(
     let preserve_client_tracks_entity_active = cur_scene
         .as_ref()
         .is_some_and(|scene| scene.client_tracks_entity_active);
+    let is_fresh_login = cur_scene.is_none();
     if let Some(scene) = cur_scene.take() {
         scene.save_persistent(fs)?;
     }
@@ -1032,6 +1033,7 @@ pub fn on_initial_scene_join(
     let mut scene = Scene::init(fs, player_id, instance_dungeon.Id)?;
     scene.client_black_screen_open = preserve_client_black_screen;
     scene.client_tracks_entity_active = preserve_client_tracks_entity_active;
+    scene.initial_login_map_synced = is_fresh_login && instance_dungeon.Id == 8;
     if sync_last_scene {
         scene.save_last_scene(scene_comp, fs)?;
     }
@@ -1384,7 +1386,11 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
             Y: g[1],
             Z: g[2],
         })
-        .unwrap_or_default();
+        .unwrap_or(Vector {
+            X: 0.0,
+            Y: 0.0,
+            Z: -1.0,
+        });
 
     let vehicle_player_data = {
         let veh_cid = progress_comp.info.get_key_int("vehicle:cur");

@@ -287,8 +287,12 @@ pub struct Scene {
     pub scene_loading_finished: bool,
     pub deferred_join_sync_pending: bool,
     pub login_world_synced: bool,
+    pub initial_login_map_synced: bool,
     pub synced_world_instance_id: Option<i32>,
     pub deferred_spatial_spawns_at_ms: Option<i64>,
+    pub deferred_post_load_sync_at_ms: Option<i64>,
+    pub deferred_post_load_run_world_sync: bool,
+    pub deferred_post_load_skip_initial_map_push: bool,
     pub deferred_join_flow: Option<DeferredJoinFlow>,
     pub deferred_teleport_notify: Option<sonoro_proto::pb::TeleportNotify>,
     pub next_entity_id: i64,
@@ -414,8 +418,12 @@ impl Scene {
             scene_loading_finished: false,
             deferred_join_sync_pending: false,
             login_world_synced: false,
+            initial_login_map_synced: false,
             synced_world_instance_id: None,
             deferred_spatial_spawns_at_ms: None,
+            deferred_post_load_sync_at_ms: None,
+            deferred_post_load_run_world_sync: false,
+            deferred_post_load_skip_initial_map_push: false,
             deferred_join_flow: None,
             deferred_teleport_notify: None,
             next_entity_id: 1,
@@ -1444,6 +1452,45 @@ impl Scene {
             true
         } else {
             false
+        }
+    }
+
+    pub fn schedule_deferred_post_load_sync(
+        &mut self,
+        due_ms: i64,
+        run_world_sync: bool,
+        skip_initial_map_push: bool,
+    ) {
+        self.deferred_post_load_sync_at_ms = Some(match self.deferred_post_load_sync_at_ms {
+            Some(cur) => cur.min(due_ms),
+            None => due_ms,
+        });
+        self.deferred_post_load_run_world_sync |= run_world_sync;
+        self.deferred_post_load_skip_initial_map_push = skip_initial_map_push;
+    }
+
+    pub fn is_post_load_sync_pending(&self, now_ms: i64) -> bool {
+        self.deferred_post_load_sync_at_ms
+            .is_some_and(|due| due > now_ms)
+    }
+
+    pub fn next_deferred_post_load_sync_delay_ms(&self, now_ms: i64) -> Option<i64> {
+        self.deferred_post_load_sync_at_ms
+            .map(|due| (due - now_ms).max(0))
+    }
+
+    pub fn take_due_deferred_post_load_sync(&mut self, now_ms: i64) -> Option<(bool, bool)> {
+        if self
+            .deferred_post_load_sync_at_ms
+            .is_some_and(|due| due <= now_ms)
+        {
+            self.deferred_post_load_sync_at_ms = None;
+            let run_world_sync = std::mem::take(&mut self.deferred_post_load_run_world_sync);
+            let skip_initial_map_push =
+                std::mem::take(&mut self.deferred_post_load_skip_initial_map_push);
+            Some((run_world_sync, skip_initial_map_push))
+        } else {
+            None
         }
     }
 

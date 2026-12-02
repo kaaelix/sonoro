@@ -4194,9 +4194,15 @@ fn audit_117_scene_loading_finish_defers_spatial_spawns_and_skips_duplicate_logi
     let now_ms = sonoro_gamesv_logic::scene::now_millis();
     let sc = h.state.scene.as_mut().unwrap();
     assert!(!sc.login_world_synced);
+    assert!(sc.deferred_post_load_sync_at_ms.is_some());
+    assert!(sc.is_post_load_sync_pending(now_ms));
+    assert_eq!(sc.take_due_deferred_post_load_sync(now_ms), None);
+    assert!(sc.take_due_deferred_post_load_sync(now_ms + 1_000).is_some());
+    assert!(sc.deferred_post_load_sync_at_ms.is_none());
     assert!(sc.deferred_spatial_spawns_at_ms.is_some());
     assert!(!sc.take_due_deferred_spatial_spawns(now_ms));
-    assert!(sc.take_due_deferred_spatial_spawns(now_ms + 500));
+    assert!(!sc.take_due_deferred_spatial_spawns(now_ms + 500));
+    assert!(sc.take_due_deferred_spatial_spawns(now_ms + 1_500));
     assert!(sc.deferred_spatial_spawns_at_ms.is_none());
 }
 
@@ -17805,4 +17811,251 @@ fn audit_261_guest_cleanup_and_untracked_coop_disable_online() {
             "tracked 143000000 keeps ancestor node 17"
         );
     }
+}
+
+#[test]
+fn audit_262_coop_gravity_broken_activities_pre4_manual_vehicle_and_post_load() {
+    use sonoro_gamesv_logic::component::entity::small::VehicleComponent;
+    use sonoro_gamesv_logic::helpers::{client_compat, quest_actions};
+    use sonoro_proto::pb::{
+        AdventureManualRequest, LevelPlayInfoNotify, Vector, VehicleUpdateEntityNotify,
+    };
+
+    let mut h = TestHarness::new("audit_262_fixes", Some(8));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+    struct CompatGuard(i32);
+    impl Drop for CompatGuard {
+        fn drop(&mut self) {
+            client_compat::clear_player_compat(self.0);
+        }
+    }
+    let _guard = CompatGuard(pid);
+    client_compat::set_player_pre_4_0(pid, true);
+    h.state.player_components.quest.info.unlock_system(10053);
+
+    // 1. Upright player in JoinSceneNotify receives normal gravity (0, 0, -1), not (0, 0, 0)
+    sonoro_gamesv_logic::handlers::weapon::ensure_role_weapons(
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+    )
+    .expect("ensure starter role weapons");
+    if let Some(sc) = h.state.scene.as_mut() {
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.rotation = [0.0, 0.0, 45.0];
+        } else {
+            sc.instance.players.push(ScenePlayer {
+                id: pid,
+                group_type: 1,
+                location: [0.0; 3],
+                rotation: [0.0, 0.0, 45.0],
+            });
+        }
+    }
+    let _ = h.drain_count();
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &h.state.player_components.quest,
+        &h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("notify_join_scene upright gravity");
+    let joins: Vec<JoinSceneNotify> = h.drain_decoded(JoinSceneNotify::MSG_ID);
+    let grav = joins
+        .last()
+        .and_then(|j| j.SceneInfo.as_ref())
+        .and_then(|s| s.PlayerInfos.first())
+        .and_then(|p| p.Gravity.clone())
+        .expect("PlayerInfo Gravity present");
+    assert_eq!(
+        grav,
+        Vector {
+            X: 0.0,
+            Y: 0.0,
+            Z: -1.0,
+        },
+        "upright player must receive normal (0, 0, -1) gravity for co-op"
+    );
+
+    // 2. PhotoFight & broken legacy OpenType=0 UI activities are filtered while permanent events stay
+    {
+        let eval_ctx = h.state.eval_context();
+        for broken in [
+            106_400_001,
+            106_400_002,
+            100_600_001,
+            101_000_001,
+            101_000_002,
+            101_200_001,
+            102_000_005,
+            104_200_002,
+        ] {
+            assert!(
+                !activity::is_activity_unlocked(Some(&eval_ctx), &h.state.assets, broken),
+                "broken legacy activity {broken} must be filtered"
+            );
+        }
+        for perm in [102_600_001, 109_500_001, 111_800_001] {
+            assert!(
+                activity::is_activity_unlocked(Some(&eval_ctx), &h.state.assets, perm),
+                "permanent OpenType 1/2 activity {perm} must remain unlocked"
+            );
+        }
+    }
+
+    // 3. PayGift v4.0 items and AdventureManualRequest pre-4.0 detection filtering
+    let pg = qol::build_pay_gift_shop_info(&h.state, Vec::new());
+    for bad_gift in [103_103_034, 103_103_063, 103_103_080, 107_100_109] {
+        assert!(
+            !pg.Gifts.iter().any(|g| g.Id == bad_gift),
+            "v4-only PayGift {bad_gift} must be omitted for pre-4.0 client"
+        );
+    }
+    assert!(
+        pg.Gifts.iter().any(|g| g.Id == 103_103_090)
+            && pg.Gifts.iter().any(|g| g.Id == 107_100_108),
+        "pre-4.0 PayGift entries 103103090/107100108 must stay"
+    );
+
+    let adv = crate::network::handlers::adventure::handle_adventure_manual_request(
+        &mut h.state,
+        AdventureManualRequest::default(),
+    )
+    .expect("AdventureManualRequest");
+    assert!(
+        !adv.DetectionTarget
+            .iter()
+            .any(|d| matches!(d.DetectionId, 310_001_050 | 20_010_701 | 30_020_025)),
+        "v4-only DetectionTarget IDs must be omitted from AdventureManualResponse"
+    );
+    assert!(
+        !adv.DungeonDetections
+            .iter()
+            .any(|d| client_compat::is_v4_only_dungeon_detection(d.Id))
+            && !adv
+                .SilenceAreaConfigs
+                .iter()
+                .any(|s| client_compat::is_v4_only_silent_area_detection(s.Id)),
+        "v4-only DungeonDetections and SilenceAreaConfigs must be omitted"
+    );
+
+    // 4. Vehicle 159900142 dedupes duplicate Seat 0 default passengers
+    let _ = h.drain_count();
+    let veh_net_id = {
+        let sc = h.state.scene.as_mut().unwrap();
+        let mut veh = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 0,
+                config_id: 159_900_142,
+                config_type: ConfigType::Level,
+                entity_type: EntityType::SceneItem,
+                state: EntityState::Default,
+            },
+        );
+        veh.vehicle = Some(VehicleComponent {
+            source: None,
+            occupied: false,
+        });
+        let vh = sc.spawn(veh);
+        quest_actions::spawn_default_passengers_for_vehicle(
+            &mut events,
+            sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            &h.state.player_components.quest.info,
+            159_900_142,
+            vh.net_id,
+            Some(8),
+        );
+        vh.net_id
+    };
+    let veh_updates: Vec<VehicleUpdateEntityNotify> =
+        h.drain_decoded(VehicleUpdateEntityNotify::MSG_ID);
+    let seat0_updates: Vec<_> = veh_updates
+        .iter()
+        .filter(|u| u.VehicleCreatureId == veh_net_id && u.Seat == 0 && u.IsEntering)
+        .collect();
+    assert_eq!(
+        seat0_updates.len(),
+        1,
+        "vehicle 159900142 must seat at most one default NPC in Seat 0: {seat0_updates:?}"
+    );
+
+    // 5. Fresh login InitialSceneJoin -> SceneLoadingFinishRequest skips duplicate map sync & defers world sync
+    h.state.scene = None;
+    events.clear();
+    events.enqueue(Event::InitialSceneJoin {
+        player_id: pid,
+        map_config_id: 8,
+        instance_id: 8,
+        location: None,
+        rotation: None,
+        pending_flow: None,
+    });
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .is_some_and(|s| s.initial_login_map_synced),
+        "fresh login to Map 8 must set initial_login_map_synced"
+    );
+    let _ = h.drain_count();
+    let slf_msg = crate::network::message::Message {
+        header: crate::network::message::Header::Request(crate::network::message::RequestHeader {
+            seq_no: 10,
+            rpc_id: 88,
+            msg_id: SceneLoadingFinishRequest::MSG_ID,
+        }),
+        payload: sonoro_proto::PbMessage::encode_to_vec(&SceneLoadingFinishRequest::default()),
+    };
+    crate::network::handlers::dispatch_message(&mut h.state, &slf_msg)
+        .expect("fresh login SceneLoadingFinishRequest");
+    let push_ids = h.drain_push_msg_ids();
+    assert!(
+        !push_ids.contains(&LevelPlayInfoNotify::MSG_ID)
+            && !push_ids.contains(&EntityAddNotify::MSG_ID),
+        "fresh login SceneLoadingFinishRequest must not push LevelPlayInfoNotify/EntityAddNotify ahead of mask4 RPCs: {push_ids:?}"
+    );
+    let now_ms = sonoro_gamesv_logic::scene::now_millis();
+    let (run_ws, skip_map) = h
+        .state
+        .scene
+        .as_mut()
+        .unwrap()
+        .take_due_deferred_post_load_sync(now_ms + 1_000)
+        .expect("deferred post-load sync scheduled");
+    assert!(run_ws && skip_map);
+    crate::network::handlers::scene::run_deferred_post_load_sync(
+        &mut h.state,
+        &mut events,
+        run_ws,
+        skip_map,
+    )
+    .expect("run_deferred_post_load_sync");
+    let post_push_ids = h.drain_push_msg_ids();
+    assert!(
+        !post_push_ids.contains(&LevelPlayInfoNotify::MSG_ID),
+        "initial login post-load sync must skip duplicate LevelPlayInfoNotify: {post_push_ids:?}"
+    );
 }
