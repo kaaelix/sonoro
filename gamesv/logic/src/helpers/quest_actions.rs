@@ -309,7 +309,22 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
         if is_sync_flow && installed_state_defer {
             flush_deferred_entity_state_callbacks(ctx, callbacks)?;
         }
-        execute_action(ctx, callbacks, quest_id, node_id, act)?;
+        let teleport_follows = json_str(act.get("Name")) == Some("SwitchDataLayers")
+            && actions[idx + 1..].iter().any(|next_act| {
+                matches!(
+                    json_str(next_act.get("Name")),
+                    Some("TeleportDungeon" | "ExitDungeon" | "LeaveDungeon")
+                )
+            });
+        if teleport_follows
+            && let Some(params) = act.get("Params").and_then(Value::as_object)
+        {
+            let load_layers = parse_int_list(params.get("LoadDataLayers"));
+            let unload_layers = parse_int_list(params.get("UnloadDataLayers"));
+            apply_data_layer_change_with_notify(ctx, &load_layers, &unload_layers, false)?;
+        } else {
+            execute_action(ctx, callbacks, quest_id, node_id, act)?;
+        }
 
         if is_sync_flow && let Some(scene) = ctx.scene.as_deref() {
             if scene.is_flow_active_for_node(callbacks.bt_type, quest_id, node_id) {
@@ -1488,6 +1503,15 @@ pub fn apply_data_layer_change<S: PushSink + ?Sized>(
     load_layers: &[i32],
     unload_layers: &[i32],
 ) -> io::Result<()> {
+    apply_data_layer_change_with_notify(ctx, load_layers, unload_layers, true)
+}
+
+pub fn apply_data_layer_change_with_notify<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    load_layers: &[i32],
+    unload_layers: &[i32],
+    push_notify: bool,
+) -> io::Result<()> {
     if load_layers.is_empty() && unload_layers.is_empty() {
         return Ok(());
     }
@@ -1520,7 +1544,8 @@ pub fn apply_data_layer_change<S: PushSink + ?Sized>(
             state_changed = true;
         }
     }
-    if (!notify.LoadDataLayers.is_empty() || !notify.UnloadDataLayers.is_empty())
+    if push_notify
+        && (!notify.LoadDataLayers.is_empty() || !notify.UnloadDataLayers.is_empty())
         && !ctx
             .scene
             .as_deref()
@@ -2292,6 +2317,7 @@ fn push_teleport_notify<S: PushSink + ?Sized>(
     notify: &TeleportNotify,
 ) {
     if let Some(scene) = ctx.scene.as_deref_mut() {
+        scene.player_reported_range_state.clear();
         if scene.is_scene_loading_or_transitioning() {
             scene.deferred_teleport_notify = Some(notify.clone());
             return;
@@ -2574,6 +2600,11 @@ pub fn send_quest_entity_visibility<S: PushSink + ?Sized>(
     let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
 
     if visible {
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene
+                .flow_deferred_awake_ids
+                .retain(|id| !entity_ids.contains(id));
+        }
         for &eid in entity_ids {
             if eid <= 0 {
                 continue;
@@ -4530,7 +4561,10 @@ fn apply_quest_buff_action<S: PushSink + ?Sized>(
             .entities
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.config.entity_type == EntityType::Player)
+            .filter(|(_, s)| {
+                s.config.entity_type == EntityType::Player
+                    && !scene.stashed_role_entities.values().any(|&sid| sid == s.net_id)
+            })
             .map(|(index, s)| crate::events::EntityHandle {
                 index,
                 net_id: s.net_id,
@@ -5425,6 +5459,83 @@ fn apply_calculate_var<S: PushSink + ?Sized>(
     )
 }
 
+/// Pre-spawns a post-boundary flow entity in a hidden state so UE4 finishes loading it
+/// during cutscene setup without rendering it prematurely or timing out on `FlowActionAwakeEntity`.
+pub fn ensure_quest_entity_pre_spawned_hidden<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    entity_config_id: i32,
+) {
+    if ctx.scene.is_none() || entity_config_id <= 0 {
+        return;
+    }
+    if ctx.quest_comp.info.has_opened_chest(entity_config_id) {
+        return;
+    }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let multi_map = is_multi_map_entity(ctx.assets, i64::from(entity_config_id));
+    if ctx
+        .quest_comp
+        .info
+        .is_entity_hidden_in_map(map_id, entity_config_id, multi_map)
+    {
+        return;
+    }
+    {
+        let scene = ctx.scene.as_deref().expect("checked");
+        if scene
+            .entities
+            .iter()
+            .any(|s| s.config.config_id == entity_config_id)
+        {
+            return;
+        }
+        if let Some(entity_cfg) = ctx
+            .assets
+            .find_level_entity(scene.instance_id, i64::from(entity_config_id))
+            && !entity_data_layers_active(
+                ctx.assets,
+                &ctx.quest_comp.info,
+                scene.instance_id,
+                &entity_cfg,
+            )
+        {
+            return;
+        }
+    }
+    let spawned = {
+        let scene = ctx.scene.as_deref_mut().expect("checked");
+        prologue_quest::spawn_quest_entity_hidden(
+            ctx.events,
+            scene,
+            ctx.fs,
+            ctx.assets,
+            ctx.sink,
+            ctx.basic_comp,
+            i64::from(entity_config_id),
+        )
+    };
+    if spawned && let Some(scene) = ctx.scene.as_deref_mut()
+        && !scene.flow_deferred_awake_ids.contains(&entity_config_id)
+    {
+        scene.flow_deferred_awake_ids.push(entity_config_id);
+    }
+}
+
+/// Removes any post-boundary flow entities that were pre-spawned hidden for a flow state
+/// but never awakened before the flow ended or was interrupted.
+pub fn cleanup_unawakened_flow_deferred_entities<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) {
+    let pending: Vec<i32> = ctx
+        .scene
+        .as_deref_mut()
+        .map(|s| std::mem::take(&mut s.flow_deferred_awake_ids))
+        .unwrap_or_default();
+    if !pending.is_empty() {
+        let _ = remove_entities_by_config_ids(ctx, &pending, false);
+    }
+}
+
 /// Clears any persisted hidden state and guarantees the quest/flow entity is spawned in the active scene.
 pub fn ensure_quest_entity_awakened<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
@@ -5432,6 +5543,11 @@ pub fn ensure_quest_entity_awakened<S: PushSink + ?Sized>(
 ) {
     if entity_config_id <= 0 {
         return;
+    }
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        scene
+            .flow_deferred_awake_ids
+            .retain(|&id| id != entity_config_id);
     }
     let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     let multi_map = is_multi_map_entity(ctx.assets, i64::from(entity_config_id));
@@ -6551,19 +6667,59 @@ fn apply_prefab_action<S: PushSink + ?Sized>(
     record_progress_int(ctx, &format!("prefab:{pname}"), 1, false)
 }
 
-fn destroy_config_ids<S: PushSink + ?Sized>(
+pub(crate) fn detach_npc_passengers_from_vehicles<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    veh_nids: &[i64],
+) {
+    if veh_nids.is_empty() {
+        return;
+    }
+    let Some(scene) = ctx.scene.as_deref_mut() else {
+        return;
+    };
+    let mut detached = Vec::new();
+    for storage in &mut scene.entities {
+        if let Some(nd) = storage.npc_drive_vehicle
+            && veh_nids.contains(&nd.vehicle_entity_id)
+        {
+            storage.npc_drive_vehicle = None;
+            detached.push((storage.net_id, storage.config.config_id));
+        }
+    }
+    let mut dirty_progress = false;
+    for (npc_nid, npc_cid) in detached {
+        if npc_cid > 0
+            && let Some(pc) = ctx.progress_comp.as_deref_mut()
+        {
+            pc.info.set_key_int(&format!("vehicle:npc:{npc_cid}"), 0);
+            pc.info
+                .set_key_int(&format!("vehicle:npc_seat:{npc_cid}"), -1);
+            dirty_progress = true;
+        }
+        ctx.sink.push(
+            VehicleUpdateEntityNotify::MSG_ID,
+            &VehicleUpdateEntityNotify {
+                EntityId: npc_nid,
+                VehicleCreatureId: 0,
+                Seat: -1,
+                IsEntering: false,
+                ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
+                ..Default::default()
+            },
+        );
+    }
+    if dirty_progress && let Some(pc) = ctx.progress_comp.as_deref() {
+        let _ = pc.save(ctx.fs);
+    }
+}
+
+pub(crate) fn remove_entities_by_config_ids<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     ids: &[i32],
+    detach_npc_passengers: bool,
 ) -> io::Result<()> {
     if ids.is_empty() {
         return Ok(());
-    }
-    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
-    for &target_cfg in ids {
-        let multi_map = is_multi_map_entity(ctx.assets, i64::from(target_cfg));
-        ctx.quest_comp
-            .info
-            .set_entity_hidden_in_map(map_id, target_cfg, multi_map);
     }
     let Some(scene) = ctx.scene.as_deref_mut() else {
         return Ok(());
@@ -6571,7 +6727,7 @@ fn destroy_config_ids<S: PushSink + ?Sized>(
     let mut to_remove = Vec::new();
     for &target_cfg in ids {
         for storage in &scene.entities {
-            if storage.config.config_id == target_cfg {
+            if storage.config.config_id == target_cfg && !to_remove.contains(&storage.net_id) {
                 to_remove.push(storage.net_id);
             }
         }
@@ -6579,16 +6735,22 @@ fn destroy_config_ids<S: PushSink + ?Sized>(
     if to_remove.is_empty() {
         return Ok(());
     }
-    let removing_occupied = to_remove.iter().any(|&nid| {
-        scene
-            .entity(nid)
-            .and_then(|s| s.vehicle.as_ref())
-            .is_some_and(|v| v.occupied)
+    if detach_npc_passengers {
+        detach_npc_passengers_from_vehicles(ctx, &to_remove);
+    }
+    let removing_occupied = ctx.scene.as_deref().is_some_and(|scene| {
+        to_remove.iter().any(|&nid| {
+            scene
+                .entity(nid)
+                .and_then(|s| s.vehicle.as_ref())
+                .is_some_and(|v| v.occupied)
+        })
     });
     if removing_occupied && let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        let scene_mut = ctx.scene.as_deref_mut();
         crate::helpers::role::dismount_active_vehicle(
             ctx.sink,
-            Some(scene),
+            scene_mut,
             pc,
             ctx.assets,
             ctx.fs,
@@ -6614,6 +6776,23 @@ fn destroy_config_ids<S: PushSink + ?Sized>(
         },
     );
     Ok(())
+}
+
+fn destroy_config_ids<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    ids: &[i32],
+) -> io::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    for &target_cfg in ids {
+        let multi_map = is_multi_map_entity(ctx.assets, i64::from(target_cfg));
+        ctx.quest_comp
+            .info
+            .set_entity_hidden_in_map(map_id, target_cfg, multi_map);
+    }
+    remove_entities_by_config_ids(ctx, ids, false)
 }
 
 fn parse_vector_pos(val_opt: Option<&Value>) -> Option<[f32; 3]> {
@@ -8515,9 +8694,7 @@ fn apply_vehicle_enter_for_player<S: PushSink + ?Sized>(
         let veh_nid = scene.find_entity_net_id_by_config_id(veh_cid)?;
         let mut tp_pos = None;
         if let Some(storage) = scene.entity_mut(veh_nid) {
-            if let Some(veh) = storage.vehicle.as_mut() {
-                veh.occupied = true;
-            }
+            storage.vehicle.get_or_insert_with(Default::default).occupied = true;
             if is_teleport_enter {
                 tp_pos = storage.position;
             }
@@ -9498,6 +9675,137 @@ mod tests {
         assert_eq!(flow_ctx.FlowId, 1);
         assert_eq!(flow_ctx.StateId, 12);
         assert_eq!(flow_ctx.ActionId, 5000073);
+
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn vehicle_enter_initializes_none_vehicle_occupied_and_switch_datalayers_before_teleport_suppresses_notify() {
+        let (path, fs) = test_temp_dir("vehicle_and_dl");
+        let assets = test_empty_assets();
+        let mut sink = VecPushSink::default();
+        let mut events = EventQueue::new();
+
+        let mut basic = PlayerBasicComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut inv = PlayerInventoryComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut wep = PlayerWeaponComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut echo = PlayerEchoComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut map = PlayerMapComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut quest = PlayerQuestComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut prog = PlayerProgressComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+
+        let mut inst = SceneInstance {
+            owner_id: 1,
+            ..Default::default()
+        };
+        inst.players.push(Default::default());
+        inst.players[0].id = 1;
+        let mut scene = Scene::from_parts(1, 903, inst, Default::default(), Default::default());
+        scene.scene_loading_finished = true;
+        scene.deferred_join_sync_pending = false;
+
+        let boat = crate::component::entity::EntityComponentStorage::new(
+            0,
+            crate::component::entity::small::ConfigComponent {
+                camp: 0,
+                config_id: 8801,
+                config_type: crate::component::entity::small::ConfigType::Level,
+                entity_type: crate::component::entity::small::EntityType::SceneItem,
+                state: crate::component::entity::small::EntityState::Default,
+            },
+        );
+        assert!(boat.vehicle.is_none());
+        let boat_handle = scene.spawn(boat);
+
+        let mut ctx = QuestContext {
+            assets: &assets,
+            fs: &fs,
+            sink: &mut sink,
+            scene: Some(&mut scene),
+            scene_comp: None,
+            events: &mut events,
+            basic_comp: &mut basic,
+            inventory_comp: &mut inv,
+            weapon_comp: &mut wep,
+            echo_comp: &mut echo,
+            map_comp: &mut map,
+            quest_comp: &mut quest,
+            role_comp: None,
+            guide_comp: None,
+            mail_comp: None,
+            progress_comp: Some(&mut prog),
+            activity_notify: None,
+        };
+        let mut cbs = ActionCallbacks::default();
+
+        let enter_act: Value = serde_json::from_str(
+            r#"{"Name":"VehicleEnter","Params":{"VehicleEntityId":8801,"Seat":0}}"#,
+        )
+        .unwrap();
+        execute_action(&mut ctx, &mut cbs, 100, 1, &enter_act).unwrap();
+        assert!(
+            ctx.scene
+                .as_deref()
+                .unwrap()
+                .entity(boat_handle.net_id)
+                .unwrap()
+                .vehicle
+                .is_some_and(|v| v.occupied),
+            "VehicleEnter must initialize vehicle.occupied = true even when entity had no initial VehicleComponent"
+        );
+        assert!(
+            ctx.sink
+                .packets
+                .iter()
+                .any(|p| p.msg_id == VehicleUpdateNotify::MSG_ID),
+            "VehicleEnter must emit VehicleUpdateNotify"
+        );
+
+        ctx.sink.packets.clear();
+        let seq_acts: Vec<Value> = serde_json::from_str(
+            r#"[
+              {"Name":"SwitchDataLayers","Params":{"LoadDataLayers":[777001],"UnloadDataLayers":[]}},
+              {"Name":"TeleportDungeon","Params":{}}
+            ]"#,
+        )
+        .unwrap();
+        execute_action_list(&mut ctx, &mut cbs, 100, 2, &seq_acts).unwrap();
+        assert!(
+            ctx.quest_comp
+                .info
+                .world
+                .loaded_datalayers
+                .contains(&777_001),
+            "SwitchDataLayers must still persist loaded_datalayers before TeleportDungeon"
+        );
+        assert!(
+            !ctx.sink
+                .packets
+                .iter()
+                .any(|p| p.msg_id == SceneChangeDataLayerNotify::MSG_ID),
+            "SwitchDataLayers followed by TeleportDungeon must suppress SceneChangeDataLayerNotify"
+        );
 
         let _ = std::fs::remove_dir_all(path);
     }

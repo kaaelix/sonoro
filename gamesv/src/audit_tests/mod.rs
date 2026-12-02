@@ -1,6 +1,5 @@
 mod part1;
 mod part2;
-mod quest_runner_audit;
 
 use std::fs;
 use std::path::PathBuf;

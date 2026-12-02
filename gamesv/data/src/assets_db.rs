@@ -33,6 +33,15 @@ pub struct SunSpiritRow {
 }
 
 #[derive(Debug, Clone)]
+pub struct PlotHandbookStep {
+    pub step_idx: i32,
+    pub tid_tip: String,
+    pub flow_list: String,
+    pub flow_id: i32,
+    pub state_id: i32,
+}
+
+#[derive(Debug, Clone)]
 pub struct LevelEntityIndexRow {
     pub idx: u32,
     pub entity_id: i64,
@@ -851,6 +860,86 @@ impl AssetsDb {
         Ok(out)
     }
 
+    pub fn query_node_tree_pure_twin(
+        &self,
+        kind: i32,
+        owner_id: i32,
+    ) -> Result<Option<i32>, SqliteError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = match guard.conn.prepare_cached(
+            "SELECT pure_owner_id FROM node_tree_twins WHERE kind = ?1 AND broken_owner_id = ?2",
+        ) {
+            Ok(s) => s,
+            Err(e) if is_missing_table_err(&e) => return Ok(None),
+            Err(e) => return Err(SqliteError::from(e)),
+        };
+        stmt.query_row(params![kind, owner_id], |row| row.get(0))
+            .optional()
+            .map_err(SqliteError::from)
+    }
+
+    pub fn query_node_tree_twin_order(
+        &self,
+        kind: i32,
+        pure_owner_id: i32,
+    ) -> Result<Vec<(i32, i32)>, SqliteError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = match guard.conn.prepare_cached(
+            "SELECT CAST(json_extract(data, '$.Id') AS INTEGER), \
+             COALESCE(CAST(json_extract(data, '$.ParentNodeId') AS INTEGER), 0) \
+             FROM node_trees WHERE kind = ?1 AND owner_id = ?2 ORDER BY seq",
+        ) {
+            Ok(s) => s,
+            Err(e) if is_missing_table_err(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(SqliteError::from(e)),
+        };
+        let mut rows = stmt.query(params![kind, pure_owner_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            if let Some(id) = row.get::<_, Option<i32>>(0)? {
+                let parent_id: i32 = row.get(1)?;
+                out.push((id, parent_id));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn query_plot_handbook_steps(
+        &self,
+        quest_id: i32,
+    ) -> Result<Vec<PlotHandbookStep>, SqliteError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = match guard.conn.prepare_cached(
+            "SELECT step_idx, tid_tip, flow_list, flow_id, state_id \
+             FROM plot_handbook_steps WHERE quest_id = ?1 ORDER BY step_idx",
+        ) {
+            Ok(s) => s,
+            Err(e) if is_missing_table_err(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(SqliteError::from(e)),
+        };
+        let mut rows = stmt.query(params![quest_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(PlotHandbookStep {
+                step_idx: row.get(0)?,
+                tid_tip: row.get(1)?,
+                flow_list: row.get(2)?,
+                flow_id: row.get(3)?,
+                state_id: row.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
     pub fn query_flow_state_json(&self, state_key: &str) -> Result<Option<String>, SqliteError> {
         let guard = self
             .inner
@@ -937,6 +1026,54 @@ impl AssetsDb {
         } else {
             Ok(None)
         }
+    }
+
+    /// Queries all `(map_id, [x, y, z])` world positions (in cm) matching `entity_id`.
+    pub fn query_level_entity_positions(
+        &self,
+        entity_id: i64,
+    ) -> Result<Vec<(i32, [f32; 3])>, SqliteError> {
+        #[derive(serde::Deserialize)]
+        struct TransformVec {
+            #[serde(default, rename = "X")]
+            x: f64,
+            #[serde(default, rename = "Y")]
+            y: f64,
+            #[serde(default, rename = "Z")]
+            z: f64,
+        }
+        #[derive(serde::Deserialize)]
+        struct EntityTransformOnly {
+            #[serde(default, rename = "Transform")]
+            transform: Vec<TransformVec>,
+        }
+
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = guard
+            .conn
+            .prepare_cached("SELECT map_id, data FROM level_entities WHERE entity_id = ?1")?;
+        let mut rows = stmt.query(params![entity_id]).map_err(SqliteError::from)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(SqliteError::from)? {
+            let map_id: i32 = row.get(0).map_err(SqliteError::from)?;
+            let raw: String = row.get(1).map_err(SqliteError::from)?;
+            let Ok(parsed) = serde_json::from_str::<EntityTransformOnly>(&raw) else {
+                continue;
+            };
+            let Some(pos) = parsed.transform.first() else {
+                continue;
+            };
+            let x = pos.x as f32 / 100.0;
+            let y = pos.y as f32 / 100.0;
+            let z = pos.z as f32 / 100.0;
+            if x.is_finite() && y.is_finite() && z.is_finite() {
+                out.push((map_id, [x, y, z]));
+            }
+        }
+        Ok(out)
     }
 
     /// Queries follow-up actions triggered when `entity_id` reaches `state` via
@@ -1221,6 +1358,13 @@ impl AssetsDb {
         }
         Ok(ids.into_iter().collect())
     }
+}
+
+fn is_missing_table_err(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table")
+    )
 }
 
 #[cfg(test)]

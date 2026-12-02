@@ -15,7 +15,7 @@ use sonoro_proto::pb::{
 };
 use sonoro_proto::wire::PbEnum;
 
-use crate::component::entity::small::{ConfigType, EntityType};
+use crate::component::entity::small::{ConfigType, EntityType, GravityComponent, PositionComponent};
 use crate::component::player::{
     PlayerBasicComponent, PlayerEchoComponent, PlayerQuestComponent, PlayerRoleComponent,
     PlayerWeaponComponent,
@@ -775,9 +775,34 @@ pub fn sync_formation_entities<S: PushSink + ?Sized>(
         return Ok(());
     }
 
+    let (active_loc, active_rot, active_grav) = scene
+        .entity(scene.current_role_entity_id())
+        .and_then(|s| s.position.map(|p| (p.location, p.rotation, s.world_item.gravity)))
+        .unwrap_or_else(|| {
+            let (loc, rot) = scene
+                .instance
+                .players
+                .first()
+                .map_or(([0.0; 3], [0.0; 3]), |p| (p.location, p.rotation));
+            let grav = crate::helpers::gravity::gravity_from_rotation(rot)
+                .map(|location| GravityComponent { location });
+            (loc, rot, grav)
+        });
+
     let mut remove_infos = Vec::new();
     for old in old_roles.iter().flatten() {
         if target_role_ids.contains(&old.role_id) {
+            continue;
+        }
+        let is_owned_perm = role_comp.role_map.contains_key(&old.role_id)
+            && !role_comp.is_trial_role(old.role_id);
+        if is_owned_perm && old.entity_id != -1 && scene.net_id_map.contains_key(&old.entity_id) {
+            if let Some(storage) = scene.entity_mut(old.entity_id) {
+                storage.visible = false;
+                storage.actor_visible = false;
+                storage.direct_control = false;
+            }
+            scene.stashed_role_entities.insert(old.role_id, old.entity_id);
             continue;
         }
         if old.entity_id != -1
@@ -822,11 +847,27 @@ pub fn sync_formation_entities<S: PushSink + ?Sized>(
 
     let mut new_roles: [Option<FormationRole>; 3] = [None, None, None];
     for (idx, &rid) in target_role_ids.iter().take(3).enumerate() {
-        let kept_eid = old_roles
-            .iter()
-            .flatten()
-            .find(|old| old.role_id == rid)
-            .map_or(-1, |old| old.entity_id);
+        let kept_eid = if let Some(old) = old_roles.iter().flatten().find(|old| old.role_id == rid) {
+            old.entity_id
+        } else if let Some(stashed_nid) = scene
+            .stashed_role_entities
+            .remove(&rid)
+            .filter(|nid| scene.net_id_map.contains_key(nid))
+        {
+            if let Some(storage) = scene.entity_mut(stashed_nid) {
+                storage.position = Some(PositionComponent {
+                    location: active_loc,
+                    rotation: active_rot,
+                });
+                storage.world_item.gravity = active_grav;
+                storage.direct_control = true;
+                storage.actor_visible = true;
+                storage.visible = rid == desired_cur_role;
+            }
+            stashed_nid
+        } else {
+            -1
+        };
         new_roles[idx] = Some(FormationRole {
             role_id: rid,
             entity_id: kept_eid,
@@ -874,10 +915,15 @@ pub fn sync_formation_entities<S: PushSink + ?Sized>(
         }
     }
 
+    let stashed_nids: Vec<i64> = scene.stashed_role_entities.values().copied().collect();
     for e in &mut scene.entities {
-        if e.config.entity_type == EntityType::Player && e.config.config_type == ConfigType::Character
+        if e.config.entity_type == EntityType::Player
+            && e.config.config_type == ConfigType::Character
+            && !stashed_nids.contains(&e.net_id)
         {
             e.visible = e.config.config_id == desired_cur_role;
+            e.actor_visible = true;
+            e.direct_control = true;
         }
     }
 

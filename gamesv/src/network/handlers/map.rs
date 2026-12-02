@@ -632,6 +632,9 @@ fn track_range_area(
         }
         if is_player_range {
             let pid = scene.player_id;
+            if cfg_id > 0 {
+                scene.player_reported_range_state.insert(cfg_id, is_enter);
+            }
             if let Some(ent) = scene.entity_mut(range_entity_id) {
                 ent.world_item.in_range_player_id = if is_enter { pid } else { 0 };
             }
@@ -644,10 +647,10 @@ fn track_range_area(
                         None
                     };
                 }
-                let mut qctx = state.quest_context(events);
-                quest_engine::events::on_condition_state_changed(&mut qctx)
-                    .map_err(|e| e.to_string())?;
             }
+            let mut qctx = state.quest_context(events);
+            quest_engine::events::on_condition_state_changed(&mut qctx)
+                .map_err(|e| e.to_string())?;
         }
     } else {
         out_results.insert(5, ErrorCode::Success);

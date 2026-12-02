@@ -418,6 +418,34 @@ pub fn collect_initial_awake_entity_ids(val: &Value, out: &mut Vec<i32>) {
     }
 }
 
+/// Collects entity IDs referenced by `AwakeEntity` / `SetEntityVisible(Visible: true)`
+/// / `BeginFlowTemplate` actions that appear at or after the first blocking boundary
+/// (`ShowTalk`, `PlayMovie`, etc.) and are not already part of the initial pre-boundary
+/// spawn set.
+pub fn collect_post_boundary_awake_entity_ids(val: &Value, out: &mut Vec<i32>) {
+    let Some(actions) = val.get("Actions").and_then(Value::as_array) else {
+        return;
+    };
+    let Some(boundary_idx) = actions.iter().position(|act| {
+        act.get("Name")
+            .and_then(Value::as_str)
+            .is_some_and(is_initial_flow_boundary_action)
+    }) else {
+        return;
+    };
+    let mut initial = Vec::new();
+    collect_initial_awake_entity_ids(val, &mut initial);
+    let mut post = Vec::new();
+    for act in &actions[boundary_idx..] {
+        collect_awake_entity_ids(act, &mut post);
+    }
+    for eid in post {
+        if !initial.contains(&eid) && !out.contains(&eid) {
+            out.push(eid);
+        }
+    }
+}
+
 /// Collects entity IDs that should be pre-spawned for initial visibility setup,
 /// stopping before the first cutscene/dialogue/blocking boundary.
 pub fn collect_initial_set_entity_visible_ids(val: &Value, out: &mut Vec<i32>) {
@@ -670,5 +698,9 @@ mod tests {
         let mut init_vis = Vec::new();
         collect_initial_set_entity_visible_ids(&parsed, &mut init_vis);
         assert_eq!(init_vis, vec![145750268, 145750016, 145750017]);
+
+        let mut post_awake = Vec::new();
+        collect_post_boundary_awake_entity_ids(&parsed, &mut post_awake);
+        assert_eq!(post_awake, vec![145750026]);
     }
 }

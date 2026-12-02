@@ -4700,12 +4700,19 @@ fn eval_check_in_range(ctx: &EvalContext<'_>, obj: &Map<String, Value>) -> bool 
     if range_entities.is_empty() {
         return false;
     }
-    let Some(player_pos) = current_player_pos_3d(ctx) else {
-        return false;
-    };
+    let player_pos_opt = current_player_pos_3d(ctx);
 
     for ent_val in range_entities {
         let Some(eid) = json_int(Some(ent_val)) else {
+            continue;
+        };
+        if let Some(&reported) = scene.player_reported_range_state.get(&eid) {
+            if reported {
+                return true;
+            }
+            continue;
+        }
+        let Some(player_pos) = player_pos_opt else {
             continue;
         };
         let mut ent_pos: Option<[f32; 3]> = None;
@@ -6725,5 +6732,79 @@ mod tests {
         assert!(eval_single_inline_condition(&ctx_rb, &g_neg_z));
         assert!(!eval_single_inline_condition(&ctx_rb, &g_pos_z));
         assert!(!eval_single_inline_condition(&ctx_rb, &g_missing_ent));
+    }
+
+    #[test]
+    fn check_in_range_honors_player_reported_range_state_authoritatively() {
+        let basic = PlayerBasicComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let echo = PlayerEchoComponent::default();
+        let inv = PlayerInventoryComponent::default();
+        let map = PlayerMapComponent::default();
+        let quest = PlayerQuestComponent::default();
+
+        let mut inst = sonoro_gamesv_fs::scene_instance::SceneInstance::default();
+        inst.players.push(sonoro_gamesv_fs::scene_instance::ScenePlayer {
+            id: 1,
+            group_type: 1,
+            location: [1000.0, 2000.0, 300.0],
+            rotation: [0.0, 0.0, 0.0],
+        });
+        let mut scene = Scene::from_parts(
+            1,
+            8,
+            inst,
+            sonoro_gamesv_fs::formation_info::FormationInfo::default(),
+            sonoro_gamesv_fs::explore_tools_info::ExploreToolsInfo::default(),
+        );
+        let mut range_ent = crate::component::entity::EntityComponentStorage::new(
+            0,
+            crate::component::entity::small::ConfigComponent {
+                camp: 0,
+                config_id: 555_001,
+                config_type: crate::component::entity::small::ConfigType::Level,
+                entity_type: crate::component::entity::small::EntityType::SceneItem,
+                state: crate::component::entity::small::EntityState::Default,
+            },
+        );
+        range_ent.position = Some(crate::component::entity::small::PositionComponent {
+            location: [1000.0, 2000.0, 300.0],
+            rotation: [0.0, 0.0, 0.0],
+        });
+        range_ent.visible = true;
+        range_ent.actor_visible = true;
+        scene.spawn(range_ent);
+
+        let cond_out: Value = serde_json::from_str(
+            r#"{"Type":"CheckInRange","RangeEntities":[555001],"InRange":false}"#,
+        )
+        .unwrap();
+        let cond_in: Value = serde_json::from_str(
+            r#"{"Type":"CheckInRange","RangeEntities":[555001],"InRange":true}"#,
+        )
+        .unwrap();
+
+        {
+            let mut ctx = EvalContext::new(&basic, &echo, &inv, &map, &quest);
+            ctx.scene = Some(&scene);
+            assert!(eval_single_inline_condition(&ctx, &cond_in));
+            assert!(!eval_single_inline_condition(&ctx, &cond_out));
+        }
+
+        scene.player_reported_range_state.insert(555_001, false);
+        scene.player_reported_range_state.insert(555_002, true);
+        let cond_reported_in: Value = serde_json::from_str(
+            r#"{"Type":"CheckInRange","RangeEntities":[555002],"InRange":true}"#,
+        )
+        .unwrap();
+        {
+            let mut ctx = EvalContext::new(&basic, &echo, &inv, &map, &quest);
+            ctx.scene = Some(&scene);
+            assert!(eval_single_inline_condition(&ctx, &cond_out));
+            assert!(!eval_single_inline_condition(&ctx, &cond_in));
+            assert!(eval_single_inline_condition(&ctx, &cond_reported_in));
+        }
     }
 }

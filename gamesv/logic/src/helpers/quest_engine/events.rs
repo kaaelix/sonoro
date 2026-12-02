@@ -3747,6 +3747,7 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
             .as_deref()
             .is_some_and(|s| s.flow_teleported_player);
 
+        quest_actions::cleanup_unawakened_flow_deferred_entities(ctx);
         if let Some(scene) = ctx.scene.as_deref_mut() {
             scene.clear_active_flow();
             scene.prologue_flow_started = false;

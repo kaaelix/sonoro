@@ -555,6 +555,18 @@ pub fn handle_vehicle_finish_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+    if target_id != 0 {
+        let _ = state.conn.push_msg(
+            VehicleUpdateNotify::MSG_ID,
+            &VehicleUpdateNotify {
+                EntityId: target_id,
+                PlayerId: state.player_id,
+                SeatId: -1,
+                ExitType: Some(ExitVehicleType::ExitVehicleTypeAllRole),
+                ..Default::default()
+            },
+        );
+    }
     Ok(VehicleFinishResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -918,6 +930,11 @@ pub fn handle_move_package_push(
     req: MovePackagePush,
 ) -> Result<(), String> {
     let sender_id = state.player_id;
+    let cur_veh_cid = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("vehicle:cur");
     let moving_entities = req.MovingEntities;
     let mut non_player_moved_cfg_ids: Vec<i32> = Vec::new();
     for data in &moving_entities {
@@ -949,10 +966,12 @@ pub fn handle_move_package_push(
             if scene.entities[eidx].position.is_none() {
                 continue;
             }
-            let is_occupied_player_vehicle = scene.entities[eidx]
+            let is_occupied_player_vehicle = (scene.entities[eidx]
                 .vehicle
                 .as_ref()
                 .is_some_and(|v| v.occupied)
+                || (cur_veh_cid > 0
+                    && i64::from(scene.entities[eidx].config.config_id) == cur_veh_cid))
                 && scene.entities[eidx]
                     .player_id
                     .is_none_or(|pid| pid == sender_id);

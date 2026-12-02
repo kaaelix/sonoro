@@ -173,7 +173,7 @@ impl LazyNodeStore {
             return Ok(Arc::clone(hit));
         }
 
-        let mut nodes = Vec::new();
+        let mut raw_vals = Vec::new();
         if let Some(db) = &self.db {
             let raw_slices = db
                 .query_node_tree_data_slices(self.kind, owner_id)
@@ -189,15 +189,17 @@ impl LazyNodeStore {
                 cache.slots.insert(owner_id, Arc::clone(&arc));
                 return Ok(arc);
             }
+            raw_vals.reserve(raw_slices.len());
             for buf in raw_slices {
                 let data_val: Value = serde_json::from_str(&buf)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                append_node_flattened(&mut nodes, data_val, None);
+                raw_vals.push(data_val);
             }
         } else {
             let Some(spans) = self.owner_spans.get(&owner_id) else {
                 return Ok(Arc::new(Vec::new()));
             };
+            raw_vals.reserve(spans.len());
             let mut file = File::open(&self.file_path)?;
             for span in spans {
                 file.seek(SeekFrom::Start(span.offset))?;
@@ -206,12 +208,13 @@ impl LazyNodeStore {
                 let parsed: Value = serde_json::from_slice(&buf)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                 if let Some(data_val) = parsed.as_object().and_then(|o| o.get("Data").cloned()) {
-                    append_node_flattened(&mut nodes, data_val, None);
+                    raw_vals.push(data_val);
                 }
             }
         }
 
-        normalize_sequence_child_order_with_db(owner_id, &mut nodes, self.db.as_deref());
+        let mut nodes = load_nodes_preserving_row_order(raw_vals);
+        normalize_sequence_child_order_with_kind_and_db(self.kind, owner_id, &mut nodes, self.db.as_deref());
         let arc = Arc::new(nodes);
 
         if cache.order.len() >= MAX_CACHED_OWNERS
@@ -225,17 +228,12 @@ impl LazyNodeStore {
     }
 }
 
-pub fn append_node_flattened(
-    nodes: &mut Vec<NodeEntry>,
-    node_val: Value,
-    override_parent: Option<i32>,
-) {
-    let Some(obj) = node_val.as_object() else {
-        return;
-    };
-    let Some(id) = obj.get("Id").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()) else {
-        return;
-    };
+fn parse_single_node_entry(node_val: Value, override_parent: Option<i32>) -> Option<NodeEntry> {
+    let obj = node_val.as_object()?;
+    let id = obj
+        .get("Id")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())?;
     let parent_id = override_parent.unwrap_or_else(|| {
         obj.get("ParentNodeId")
             .and_then(Value::as_i64)
@@ -257,25 +255,144 @@ pub fn append_node_flattened(
         .and_then(Value::as_i64)
         .and_then(|v| i32::try_from(v).ok())
         .unwrap_or(0);
-
-    let children_vals = obj
-        .get("Children")
-        .and_then(Value::as_array)
-        .cloned();
-    let slots_nodes: Option<Vec<Value>> = obj.get("Slots").and_then(Value::as_array).map(|arr| {
-        arr.iter()
-            .filter_map(|s| s.as_object()?.get("Node").cloned())
-            .collect()
-    });
-
-    let entry = NodeEntry {
+    Some(NodeEntry {
         id,
         parent_id,
         node_type,
         count,
         reward_id,
         data: node_val,
+    })
+}
+
+fn append_missing_nested_nodes(
+    nodes: &mut Vec<NodeEntry>,
+    id_to_idx: &mut HashMap<i32, usize>,
+    node_val: &Value,
+    parent_id: i32,
+) {
+    fn visit_child(
+        nodes: &mut Vec<NodeEntry>,
+        id_to_idx: &mut HashMap<i32, usize>,
+        child_val: &Value,
+        parent_id: i32,
+    ) {
+        let Some(cid) = child_val
+            .as_object()
+            .and_then(|o| o.get("Id"))
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+        else {
+            return;
+        };
+        if let Some(&existing_idx) = id_to_idx.get(&cid) {
+            if nodes[existing_idx].parent_id == 0 && parent_id != 0 {
+                nodes[existing_idx].parent_id = parent_id;
+            }
+        } else if let Some(entry) = parse_single_node_entry(child_val.clone(), Some(parent_id)) {
+            id_to_idx.insert(cid, nodes.len());
+            nodes.push(entry);
+        }
+        append_missing_nested_nodes(nodes, id_to_idx, child_val, cid);
+    }
+
+    let Some(obj) = node_val.as_object() else {
+        return;
     };
+    if let Some(children) = obj.get("Children").and_then(Value::as_array) {
+        for child_val in children {
+            visit_child(nodes, id_to_idx, child_val, parent_id);
+        }
+    }
+    if let Some(slots) = obj.get("Slots").and_then(Value::as_array) {
+        for slot in slots {
+            if let Some(slot_node) = slot.as_object().and_then(|s| s.get("Node")) {
+                visit_child(nodes, id_to_idx, slot_node, parent_id);
+            }
+        }
+    }
+}
+
+/// Preserves exact top-level source row order when loading an owner's nodes if doing
+/// so forms a strict pre-order DFS tree (plus any missing inline children). Otherwise,
+/// falls back to `append_node_flattened` when inline `Children`/`Slots[].Node` expansion
+/// yields a strict pre-order DFS ordering.
+fn load_nodes_preserving_row_order(raw_vals: Vec<Value>) -> Vec<NodeEntry> {
+    let mut nodes: Vec<NodeEntry> = Vec::with_capacity(raw_vals.len());
+    let mut id_to_idx: HashMap<i32, usize> = HashMap::with_capacity(raw_vals.len());
+    for val in raw_vals {
+        let Some(entry) = parse_single_node_entry(val, None) else {
+            continue;
+        };
+        if let Some(&existing_idx) = id_to_idx.get(&entry.id) {
+            if nodes[existing_idx].parent_id == 0 && entry.parent_id != 0 {
+                nodes[existing_idx].parent_id = entry.parent_id;
+            }
+        } else {
+            id_to_idx.insert(entry.id, nodes.len());
+            nodes.push(entry);
+        }
+    }
+    let top_len = nodes.len();
+    let container_indices: Vec<(usize, i32)> = nodes[..top_len]
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            let obj = n.data.as_object()?;
+            (obj.contains_key("Children") || obj.contains_key("Slots")).then_some((i, n.id))
+        })
+        .collect();
+    if container_indices.is_empty() {
+        return nodes;
+    }
+    for (idx, nid) in container_indices {
+        let data = nodes[idx].data.clone();
+        append_missing_nested_nodes(&mut nodes, &mut id_to_idx, &data, nid);
+    }
+    if !is_strict_preorder_dfs(&nodes, &id_to_idx) {
+        let mut flat_nodes: Vec<NodeEntry> = Vec::with_capacity(nodes.len());
+        for top in &nodes[..top_len] {
+            append_node_flattened(&mut flat_nodes, top.data.clone(), None);
+        }
+        let flat_by_id: HashMap<i32, usize> = flat_nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i))
+            .collect();
+        if is_strict_preorder_dfs(&flat_nodes, &flat_by_id) {
+            return flat_nodes;
+        }
+    }
+    nodes
+}
+
+pub fn append_node_flattened(
+    nodes: &mut Vec<NodeEntry>,
+    node_val: Value,
+    override_parent: Option<i32>,
+) {
+    let Some(entry) = parse_single_node_entry(node_val, override_parent) else {
+        return;
+    };
+    let id = entry.id;
+    let parent_id = entry.parent_id;
+    let children_vals = entry
+        .data
+        .as_object()
+        .and_then(|o| o.get("Children"))
+        .and_then(Value::as_array)
+        .cloned();
+    let slots_nodes: Option<Vec<Value>> = entry
+        .data
+        .as_object()
+        .and_then(|o| o.get("Slots"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.as_object()?.get("Node").cloned())
+                .collect()
+        });
+
     if let Some(existing_idx) = nodes.iter().position(|n| n.id == id) {
         if override_parent.is_some() || (nodes[existing_idx].parent_id == 0 && parent_id != 0) {
             nodes[existing_idx] = entry;
@@ -390,7 +507,8 @@ struct LookupCache<'a> {
     db: Option<&'a AssetsDb>,
     flow_orders: HashMap<String, Vec<i32>>,
     flow_states: HashMap<String, Option<Value>>,
-    entity_positions: HashMap<i64, Option<[f32; 3]>>,
+    level_entity_positions: HashMap<i64, Vec<(i32, [f32; 3])>>,
+    preferred_map: Option<i32>,
     entity_state_actions: HashMap<(i64, String), Vec<Value>>,
 }
 
@@ -431,18 +549,42 @@ impl<'a> LookupCache<'a> {
         loaded
     }
 
-    fn level_entity_pos(&mut self, entity_id: i64) -> Option<[f32; 3]> {
+    fn load_level_entity_positions(&mut self, entity_id: i64) -> &[(i32, [f32; 3])] {
         if entity_id <= 0 {
-            return None;
+            return &[];
         }
-        if let Some(&cached) = self.entity_positions.get(&entity_id) {
-            return cached;
+        if !self.level_entity_positions.contains_key(&entity_id) {
+            let loaded = self
+                .db
+                .and_then(|db| db.query_level_entity_positions(entity_id).ok())
+                .unwrap_or_default();
+            self.level_entity_positions.insert(entity_id, loaded);
         }
-        let loaded = self
-            .db
-            .and_then(|db| db.query_level_entity_pos(entity_id).ok().flatten());
-        self.entity_positions.insert(entity_id, loaded);
-        loaded
+        self.level_entity_positions
+            .get(&entity_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn level_entity_pos_for_map(
+        &mut self,
+        entity_id: i64,
+        preferred_map: Option<i32>,
+    ) -> Option<[f32; 3]> {
+        let rows = self.load_level_entity_positions(entity_id);
+        if rows.len() == 1 {
+            return Some(rows[0].1);
+        }
+        if rows.len() > 1
+            && let Some(pref) = preferred_map
+            && let Some((_, pos)) = rows.iter().find(|(mid, _)| *mid == pref)
+        {
+            return Some(*pos);
+        }
+        rows.first().map(|r| r.1)
+    }
+
+    fn level_entity_pos(&mut self, entity_id: i64) -> Option<[f32; 3]> {
+        self.level_entity_pos_for_map(entity_id, self.preferred_map)
     }
 
     fn level_entity_state_trigger_actions(&mut self, entity_id: i64, state: &str) -> Vec<Value> {
@@ -562,17 +704,30 @@ struct SlotSemantics {
     cond_dungeons: Vec<i32>,
     ne_dungeons: Vec<i32>,
     node_dungeons: Vec<i32>,
+    tp_world_hub: bool,
     exit_dungeon: bool,
     finish_dungeon: bool,
+    chapter_end_ui: bool,
+    subtree_node_ids: Vec<i32>,
+    req_finished_nodes: Vec<i32>,
+    req_unfinished_nodes: Vec<i32>,
     enable_lps: Vec<i32>,
     check_lps: Vec<i32>,
     set_vars: Vec<(VarKey, String)>,
+    set_var_finish_consts: Vec<(VarKey, Option<f64>, String)>,
+    rand_vars: Vec<VarKey>,
     cmp_vars: Vec<(VarKey, String)>,
+    cmp_var_keys: Vec<VarKey>,
     cmp_num_vars: Vec<(VarKey, f64)>,
     unlock_entities: Vec<i32>,
     interact_entities: Vec<i32>,
     add_items: Vec<i32>,
     handin_items: Vec<i32>,
+    destroy_items: Vec<i32>,
+    trigger_guides: Vec<i32>,
+    cond_guides: Vec<i32>,
+    add_flow_opts: Vec<i32>,
+    rem_flow_opts: Vec<i32>,
     awake_entities: Vec<i32>,
     awake_finish_entities: Vec<i32>,
     destroy_entities: Vec<i32>,
@@ -688,17 +843,30 @@ impl SlotSemantics {
         merge_unique_i32(&mut self.cond_dungeons, &other.cond_dungeons);
         merge_unique_i32(&mut self.ne_dungeons, &other.ne_dungeons);
         merge_unique_i32(&mut self.node_dungeons, &other.node_dungeons);
+        self.tp_world_hub |= other.tp_world_hub;
         self.exit_dungeon |= other.exit_dungeon;
         self.finish_dungeon |= other.finish_dungeon;
+        self.chapter_end_ui |= other.chapter_end_ui;
+        merge_unique_i32(&mut self.subtree_node_ids, &other.subtree_node_ids);
+        merge_unique_i32(&mut self.req_finished_nodes, &other.req_finished_nodes);
+        merge_unique_i32(&mut self.req_unfinished_nodes, &other.req_unfinished_nodes);
         merge_unique_i32(&mut self.enable_lps, &other.enable_lps);
         merge_unique_i32(&mut self.check_lps, &other.check_lps);
         merge_unique_vec(&mut self.set_vars, &other.set_vars);
+        merge_unique_vec(&mut self.set_var_finish_consts, &other.set_var_finish_consts);
+        merge_unique_vec(&mut self.rand_vars, &other.rand_vars);
         merge_unique_vec(&mut self.cmp_vars, &other.cmp_vars);
+        merge_unique_vec(&mut self.cmp_var_keys, &other.cmp_var_keys);
         merge_unique_vec(&mut self.cmp_num_vars, &other.cmp_num_vars);
         merge_unique_i32(&mut self.unlock_entities, &other.unlock_entities);
         merge_unique_i32(&mut self.interact_entities, &other.interact_entities);
         merge_unique_i32(&mut self.add_items, &other.add_items);
         merge_unique_i32(&mut self.handin_items, &other.handin_items);
+        merge_unique_i32(&mut self.destroy_items, &other.destroy_items);
+        merge_unique_i32(&mut self.trigger_guides, &other.trigger_guides);
+        merge_unique_i32(&mut self.cond_guides, &other.cond_guides);
+        merge_unique_i32(&mut self.add_flow_opts, &other.add_flow_opts);
+        merge_unique_i32(&mut self.rem_flow_opts, &other.rem_flow_opts);
         merge_unique_i32(&mut self.awake_entities, &other.awake_entities);
         merge_unique_i32(&mut self.awake_finish_entities, &other.awake_finish_entities);
         merge_unique_i32(&mut self.destroy_entities, &other.destroy_entities);
@@ -814,7 +982,7 @@ impl SlotSemantics {
                         && did > 0
                     {
                         if is_world_hub_dungeon(did) {
-                            self.exit_dungeon = true;
+                            self.tp_world_hub = true;
                         } else {
                             push_unique_i32(&mut self.tp_dungeons, did);
                         }
@@ -934,7 +1102,7 @@ impl SlotSemantics {
                 "UnlockEntity" if !ctx.is_fail => {
                     collect_param_entity_ids(p, &mut self.unlock_entities)
                 }
-                "AddItem" if !ctx.is_fail => {
+                "AddItem" | "GetItem" if !ctx.is_fail => {
                     if let Some(items) = p.get("Items").and_then(Value::as_array) {
                         for item in items {
                             if let Some(iid) = item
@@ -953,6 +1121,37 @@ impl SlotSemantics {
                         .and_then(|v| i32::try_from(v).ok())
                     {
                         push_unique_i32(&mut self.add_items, iid);
+                    }
+                }
+                "DestroyQuestItem"
+                    if !ctx.is_fail && !ctx.is_enter && !ctx.indirect_producer_only =>
+                {
+                    if let Some(iid) = p
+                        .get("ItemId")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                    {
+                        push_unique_i32(&mut self.destroy_items, iid);
+                    }
+                    if let Some(items) = p.get("Items").and_then(Value::as_array) {
+                        for item in items {
+                            if let Some(iid) = item
+                                .as_i64()
+                                .or_else(|| item.as_object().and_then(|o| o.get("ItemId")).and_then(Value::as_i64))
+                                .and_then(|v| i32::try_from(v).ok())
+                            {
+                                push_unique_i32(&mut self.destroy_items, iid);
+                            }
+                        }
+                    }
+                }
+                "GuideTrigger" if !ctx.is_fail => {
+                    if let Some(gid) = p
+                        .get("GuideId")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                    {
+                        push_unique_i32(&mut self.trigger_guides, gid);
                     }
                 }
                 "ChangeEntityState" if !ctx.is_fail => {
@@ -1057,15 +1256,29 @@ impl SlotSemantics {
                         }
                     }
                 }
+                "RandomVar" if !ctx.is_fail => {
+                    if let Some(res) = p.get("Result").and_then(Value::as_object)
+                        && let Some(vk) = parse_var_key(res, ctx.owner_id)
+                        && !self.rand_vars.contains(&vk)
+                    {
+                        self.rand_vars.push(vk);
+                    }
+                }
                 "SetVar" if !ctx.is_fail => {
                     if let Some(vl) = p.get("VarLeft").and_then(Value::as_object)
                         && let Some(vr) = p.get("VarRight").and_then(Value::as_object)
                         && let Some(vk) = parse_var_key(vl, ctx.owner_id)
                         && let Some((val_str, num_opt)) = parse_const_val(vr)
                     {
-                        let pair = (vk.clone(), val_str);
+                        let pair = (vk.clone(), val_str.clone());
                         if !self.set_vars.contains(&pair) {
                             self.set_vars.push(pair);
+                        }
+                        if !ctx.is_enter && vk.source == VarSource::SelfVar {
+                            let fpair = (vk.clone(), num_opt, val_str);
+                            if !self.set_var_finish_consts.contains(&fpair) {
+                                self.set_var_finish_consts.push(fpair);
+                            }
                         }
                         if let Some(num) = num_opt
                             && num > 0.0
@@ -1219,7 +1432,11 @@ impl SlotSemantics {
                     }
                 }
                 "SwitchSubLevels" if !ctx.indirect_producer_only => {
-                    if let Some(sls) = p.get("LoadSubLevels").and_then(Value::as_array) {
+                    if let Some(sls) = p
+                        .get("LoadLevels")
+                        .or_else(|| p.get("LoadSubLevels"))
+                        .and_then(Value::as_array)
+                    {
                         for sv in sls {
                             if let Some(s) = sv.as_str()
                                 && !self.load_sls.iter().any(|x| x == s)
@@ -1228,7 +1445,11 @@ impl SlotSemantics {
                             }
                         }
                     }
-                    if let Some(sls) = p.get("UnloadSubLevels").and_then(Value::as_array) {
+                    if let Some(sls) = p
+                        .get("UnloadLevels")
+                        .or_else(|| p.get("UnloadSubLevels"))
+                        .and_then(Value::as_array)
+                    {
                         for sv in sls {
                             if let Some(s) = sv.as_str()
                                 && !self.unload_sls.iter().any(|x| x == s)
@@ -1258,6 +1479,14 @@ impl SlotSemantics {
                     }
                 }
                 "AddFlowInteractOption" if !ctx.indirect_producer_only => {
+                    if !ctx.is_fail
+                        && let Some(eid) = p
+                            .get("EntityId")
+                            .and_then(Value::as_i64)
+                            .and_then(|v| i32::try_from(v).ok())
+                    {
+                        push_unique_i32(&mut self.add_flow_opts, eid);
+                    }
                     if let Some(ty) = p
                         .get("Option")
                         .and_then(Value::as_object)
@@ -1292,6 +1521,20 @@ impl SlotSemantics {
                             }
                             _ => {}
                         }
+                    }
+                }
+                "RemoveFlowInteractOption" if !ctx.is_fail && !ctx.indirect_producer_only => {
+                    if let Some(eid) = p
+                        .get("EntityId")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                    {
+                        push_unique_i32(&mut self.rem_flow_opts, eid);
+                    }
+                }
+                "PromptQuestChapterUI" if !ctx.is_fail && !ctx.indirect_producer_only => {
+                    if p.get("ChapterState").and_then(Value::as_i64) == Some(1) {
+                        self.chapter_end_ui = true;
                     }
                 }
                 "AddPlayBubble" if !ctx.indirect_producer_only => {
@@ -1564,8 +1807,87 @@ impl SlotSemantics {
                     .get("EntityId")
                     .and_then(Value::as_i64)
                     .and_then(|v| i32::try_from(v).ok())
+                    && eid > 0
                 {
                     push_unique_i32(&mut self.live_entities, eid);
+                }
+                if let Some(eid) = obj
+                    .get("AddOption")
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("EntityId"))
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    && eid > 0
+                {
+                    push_unique_i32(&mut self.live_entities, eid);
+                }
+            }
+            Some("CheckChildQuestFinished") => {
+                let qid = obj.get("QuestId").and_then(Value::as_i64).unwrap_or(0);
+                if (qid == 0 || qid == i64::from(owner_id))
+                    && let Some(cid) = obj
+                        .get("ChildQuestId")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                    && cid > 0
+                {
+                    let cmp = obj.get("Compare").and_then(Value::as_str).unwrap_or("Eq");
+                    if cmp == "Eq" {
+                        push_unique_i32(&mut self.req_finished_nodes, cid);
+                    } else if cmp == "Ne" {
+                        push_unique_i32(&mut self.req_unfinished_nodes, cid);
+                    }
+                }
+            }
+            Some("GetItem") => {
+                if let Some(items) = obj.get("Items").and_then(Value::as_array) {
+                    for item in items {
+                        if let Some(iid) = item
+                            .as_object()
+                            .and_then(|o| o.get("ItemId"))
+                            .and_then(Value::as_i64)
+                            .and_then(|v| i32::try_from(v).ok())
+                        {
+                            push_unique_i32(&mut self.add_items, iid);
+                        }
+                    }
+                }
+                if let Some(iid) = obj
+                    .get("ItemId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                {
+                    push_unique_i32(&mut self.add_items, iid);
+                }
+            }
+            Some("CheckItem") => {
+                if let Some(items) = obj.get("Items").and_then(Value::as_array) {
+                    for item in items {
+                        if let Some(iid) = item
+                            .as_object()
+                            .and_then(|o| o.get("ItemId"))
+                            .and_then(Value::as_i64)
+                            .and_then(|v| i32::try_from(v).ok())
+                        {
+                            push_unique_i32(&mut self.handin_items, iid);
+                        }
+                    }
+                }
+                if let Some(iid) = obj
+                    .get("ItemId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                {
+                    push_unique_i32(&mut self.handin_items, iid);
+                }
+            }
+            Some("Guide") => {
+                if let Some(gid) = obj
+                    .get("GuideGroupId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                {
+                    push_unique_i32(&mut self.cond_guides, gid);
                 }
             }
             Some("CompareVar") => {
@@ -1677,6 +1999,25 @@ impl SlotSemantics {
                 collect_param_entity_ids(obj, &mut self.awake_entities);
                 collect_param_entity_ids(obj, &mut self.live_entities);
             }
+            Some("MonsterCreator") => {
+                let mut pos_cand: Option<i32> = None;
+                if let Some(eids) = obj.get("MonsterCreatorEntityIds").and_then(Value::as_array) {
+                    for ev in eids {
+                        if let Some(eid) = ev.as_i64().and_then(|v| i32::try_from(v).ok()) {
+                            push_unique_i32(&mut self.live_entities, eid);
+                            if eid > 0 && pos_cand.is_none() {
+                                pos_cand = Some(eid);
+                            }
+                        }
+                    }
+                }
+                if self.positions.is_empty()
+                    && let Some(eid) = pos_cand
+                    && let Some(p) = cache.level_entity_pos(i64::from(eid))
+                {
+                    self.positions.push(p);
+                }
+            }
             Some("WaitBattleCondition" | "CheckTargetBattleAttribute") => {
                 if let Some(opts) = obj.get("Option").and_then(Value::as_array) {
                     for opt in opts {
@@ -1692,19 +2033,24 @@ impl SlotSemantics {
                 }
             }
             Some("Kill") => {
-                if let Some(arr) = obj.get("ExistTargets").and_then(Value::as_array) {
-                    for ev in arr {
-                        if let Some(eid) = ev.as_i64().and_then(|v| i32::try_from(v).ok()) {
-                            push_unique_i32(&mut self.live_entities, eid);
+                let mut kill_pos_cand: Option<i32> = None;
+                for key in ["ExistTargets", "TargetsToAwake", "TargetEntities"] {
+                    if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                        for ev in arr {
+                            if let Some(eid) = ev.as_i64().and_then(|v| i32::try_from(v).ok()) {
+                                push_unique_i32(&mut self.live_entities, eid);
+                                if eid > 0 && kill_pos_cand.is_none() {
+                                    kill_pos_cand = Some(eid);
+                                }
+                            }
                         }
                     }
                 }
-                if let Some(arr) = obj.get("TargetEntities").and_then(Value::as_array) {
-                    for ev in arr {
-                        if let Some(eid) = ev.as_i64().and_then(|v| i32::try_from(v).ok()) {
-                            push_unique_i32(&mut self.live_entities, eid);
-                        }
-                    }
+                if self.positions.is_empty()
+                    && let Some(eid) = kill_pos_cand
+                    && let Some(p) = cache.level_entity_pos(i64::from(eid))
+                {
+                    self.positions.push(p);
                 }
             }
             Some("ListenToEvent") => {
@@ -1795,6 +2141,9 @@ impl SlotSemantics {
             } else {
                 return;
             };
+        if !self.cmp_var_keys.contains(&vk) {
+            self.cmp_var_keys.push(vk.clone());
+        }
         if eff_op == "Eq" {
             let pair = (vk.clone(), val_str);
             if !self.cmp_vars.contains(&pair) {
@@ -1816,12 +2165,16 @@ fn collect_local_semantics(
     n: &NodeEntry,
     cache: &mut LookupCache<'_>,
     owner_id: i32,
+    preferred_map: Option<i32>,
 ) -> SlotSemantics {
     let mut sem = SlotSemantics::default();
     if n.node_type == "AlwaysFalse" || n.node_type == "QuestFailed" {
         return sem;
     }
+    let prev_map = cache.preferred_map;
+    cache.preferred_map = preferred_map;
     let mut visited = HashSet::new();
+    push_unique_i32(&mut sem.subtree_node_ids, n.id);
     push_unique_i32(&mut sem.node_dungeons, parse_node_dungeon_id(&n.data));
     let base_ctx = CollectCtx {
         owner_id,
@@ -1908,20 +2261,30 @@ fn collect_local_semantics(
                 &mut visited,
             );
         }
+        let is_timer_cond = obj
+            .get("Condition")
+            .and_then(Value::as_object)
+            .and_then(|c| c.get("Type"))
+            .and_then(Value::as_str)
+            == Some("Timer");
         if let Some(tt) = obj
             .get("TrackTarget")
             .and_then(Value::as_object)
             .and_then(|tt| tt.get("TrackType"))
             .and_then(Value::as_object)
         {
-            if let Some(locs) = tt.get("Locations").and_then(Value::as_array) {
+            if !is_timer_cond
+                && let Some(locs) = tt.get("Locations").and_then(Value::as_array)
+            {
                 for loc in locs {
                     if let Some(lobj) = loc.as_object() {
                         push_pos_obj(lobj, &mut sem.positions);
                     }
                 }
             }
-            if let Some(eids) = tt.get("EntityIds").and_then(Value::as_array) {
+            if !is_timer_cond
+                && let Some(eids) = tt.get("EntityIds").and_then(Value::as_array)
+            {
                 for ev in eids {
                     if let Some(eid) = ev.as_i64().and_then(|v| i32::try_from(v).ok())
                         && eid > 0
@@ -1960,34 +2323,58 @@ fn collect_local_semantics(
             collect_grav_axes_from_cond(slot_cond, &mut sem.grav_cs_slot0_axes);
         }
     }
+    cache.preferred_map = prev_map;
     sem
 }
 
-fn collect_lseq_marks_from_cond(cond: &Value, out: &mut Vec<(i32, String)>) {
+fn collect_lseq_marks_from_cond(cond: &Value, out: &mut Vec<(i32, String)>, live_out: &mut Vec<i32>) {
     let Some(obj) = cond.as_object() else {
         return;
     };
-    if obj.get("Type").and_then(Value::as_str) == Some("WaitUntilLevelSequenceReachMark")
-        && let (Some(eid), Some(mark)) = (
-            obj.get("EntityId")
-                .and_then(Value::as_i64)
-                .and_then(|v| i32::try_from(v).ok()),
-            obj.get("Mark").and_then(Value::as_str),
-        )
-        && eid > 0
-        && !mark.is_empty()
-    {
-        let pair = (eid, format!("关卡.LevelSeq标记.标记{mark}"));
-        if !out.contains(&pair) {
-            out.push(pair);
+    match obj.get("Type").and_then(Value::as_str) {
+        Some("WaitUntilLevelSequenceReachMark") => {
+            if let (Some(eid), Some(mark)) = (
+                obj.get("EntityId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok()),
+                obj.get("Mark").and_then(Value::as_str),
+            ) && eid > 0
+                && !mark.is_empty()
+            {
+                let pair = (eid, format!("关卡.LevelSeq标记.标记{mark}"));
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+                push_unique_i32(live_out, eid);
+            }
         }
+        Some("CheckEntityState") => {
+            if let Some(eid) = obj
+                .get("EntityId")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|&e| e > 0)
+            {
+                push_unique_i32(live_out, eid);
+            }
+        }
+        _ => {}
+    }
+    if let Some(eid) = obj
+        .get("EntityId")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|&e| e > 0)
+        && obj.get("State").and_then(Value::as_str).is_some()
+    {
+        push_unique_i32(live_out, eid);
     }
     if let Some(nested) = obj.get("Condition") {
-        collect_lseq_marks_from_cond(nested, out);
+        collect_lseq_marks_from_cond(nested, out, live_out);
     }
     if let Some(subs) = obj.get("Conditions").and_then(Value::as_array) {
         for sub in subs {
-            collect_lseq_marks_from_cond(sub, out);
+            collect_lseq_marks_from_cond(sub, out, live_out);
         }
     }
 }
@@ -1998,6 +2385,7 @@ fn collect_always_false_lseq_marks(
     nodes: &[NodeEntry],
     children_by_pid: &HashMap<i32, Vec<i32>>,
     out: &mut Vec<(i32, String)>,
+    live_out: &mut Vec<i32>,
     visiting: &mut HashSet<i32>,
 ) {
     if !visiting.insert(nid) {
@@ -2006,14 +2394,154 @@ fn collect_always_false_lseq_marks(
     if let Some(&idx) = nodes_by_id.get(&nid)
         && let Some(cond) = nodes[idx].data.get("Condition")
     {
-        collect_lseq_marks_from_cond(cond, out);
+        collect_lseq_marks_from_cond(cond, out, live_out);
     }
     if let Some(cids) = children_by_pid.get(&nid) {
         for &cid in cids {
-            collect_always_false_lseq_marks(cid, nodes_by_id, nodes, children_by_pid, out, visiting);
+            collect_always_false_lseq_marks(
+                cid,
+                nodes_by_id,
+                nodes,
+                children_by_pid,
+                out,
+                live_out,
+                visiting,
+            );
         }
     }
     visiting.remove(&nid);
+}
+
+fn collect_json_entity_ids(val: &Value, out: &mut Vec<i64>) {
+    const SINGLE_KEYS: &[&str] = &[
+        "EntityId",
+        "TargetEntityId",
+        "GravityAndPosEntityId",
+        "LocationEntityId",
+        "TriggerEntityId",
+    ];
+    const LIST_KEYS: &[&str] = &[
+        "EntityIds",
+        "ExistTargets",
+        "TargetsToAwake",
+        "TargetEntities",
+        "RangeEntities",
+        "MonsterCreatorEntityIds",
+    ];
+    match val {
+        Value::Object(obj) => {
+            for k in SINGLE_KEYS {
+                if let Some(eid) = obj.get(*k).and_then(Value::as_i64)
+                    && eid > 0
+                {
+                    out.push(eid);
+                }
+            }
+            for k in LIST_KEYS {
+                if let Some(arr) = obj.get(*k).and_then(Value::as_array) {
+                    for v in arr {
+                        if let Some(eid) = v.as_i64()
+                            && eid > 0
+                        {
+                            out.push(eid);
+                        }
+                    }
+                }
+            }
+            for child in obj.values() {
+                collect_json_entity_ids(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_json_entity_ids(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn pick_best_map_tally(counts: &HashMap<i32, usize>) -> Option<i32> {
+    counts
+        .iter()
+        .max_by_key(|&(&mid, &cnt)| (cnt, !is_world_hub_dungeon(mid), std::cmp::Reverse(mid)))
+        .map(|(&mid, _)| mid)
+}
+
+fn infer_node_preferred_maps(
+    nodes: &[NodeEntry],
+    children_by_pid: &HashMap<i32, Vec<i32>>,
+    cache: &mut LookupCache<'_>,
+) -> HashMap<i32, i32> {
+    let mut node_maps: HashMap<i32, i32> = HashMap::new();
+    let mut tmp_eids = Vec::new();
+    for n in nodes {
+        if n.node_type == "AlwaysFalse" {
+            continue;
+        }
+        let Some(obj) = n.data.as_object() else {
+            continue;
+        };
+        tmp_eids.clear();
+        for key in ["Condition", "TrackTarget", "EnterActions", "FinishActions", "Actions"] {
+            if let Some(v) = obj.get(key) {
+                collect_json_entity_ids(v, &mut tmp_eids);
+            }
+        }
+        let mut counts: HashMap<i32, usize> = HashMap::new();
+        for &eid in &tmp_eids {
+            let rows = cache.load_level_entity_positions(eid);
+            if rows.len() == 1 {
+                *counts.entry(rows[0].0).or_default() += 1;
+            }
+        }
+        if let Some(best) = pick_best_map_tally(&counts) {
+            node_maps.insert(n.id, best);
+        }
+    }
+
+    // Propagate bottom-up to parents lacking a direct unambiguous map.
+    for _ in 0..nodes.len() {
+        let mut changed = false;
+        for n in nodes {
+            if n.node_type == "AlwaysFalse" || node_maps.contains_key(&n.id) {
+                continue;
+            }
+            if let Some(cids) = children_by_pid.get(&n.id) {
+                let mut counts: HashMap<i32, usize> = HashMap::new();
+                for cid in cids {
+                    if let Some(&mid) = node_maps.get(cid) {
+                        *counts.entry(mid).or_default() += 1;
+                    }
+                }
+                if let Some(best) = pick_best_map_tally(&counts) {
+                    node_maps.insert(n.id, best);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Propagate top-down from parents to remaining nodes without an unambiguous map.
+    for _ in 0..nodes.len() {
+        let mut changed = false;
+        for n in nodes {
+            if n.node_type == "AlwaysFalse" || node_maps.contains_key(&n.id) || n.parent_id <= 0 {
+                continue;
+            }
+            if let Some(&pmid) = node_maps.get(&n.parent_id) {
+                node_maps.insert(n.id, pmid);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    node_maps
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2023,6 +2551,7 @@ fn get_or_build_subtree_sem(
     nodes: &[NodeEntry],
     children_by_pid: &HashMap<i32, Vec<i32>>,
     ordered_children: &HashMap<i32, Vec<i32>>,
+    node_preferred_map: &HashMap<i32, i32>,
     cache: &mut LookupCache<'_>,
     owner_id: i32,
     local_sems: &mut HashMap<i32, SlotSemantics>,
@@ -2048,6 +2577,7 @@ fn get_or_build_subtree_sem(
             nodes,
             children_by_pid,
             &mut sem.check_entity_states,
+            &mut sem.live_entities,
             &mut af_vis,
         );
         return sem;
@@ -2055,9 +2585,10 @@ fn get_or_build_subtree_sem(
     if !visiting.insert(nid) {
         return SlotSemantics::default();
     }
+    let pref_map = node_preferred_map.get(&n.id).copied();
     let mut sem = local_sems
         .entry(n.id)
-        .or_insert_with(|| collect_local_semantics(n, cache, owner_id))
+        .or_insert_with(|| collect_local_semantics(n, cache, owner_id, pref_map))
         .clone();
     let child_ids: Vec<i32> = ordered_children
         .get(&nid)
@@ -2071,6 +2602,7 @@ fn get_or_build_subtree_sem(
             nodes,
             children_by_pid,
             ordered_children,
+            node_preferred_map,
             cache,
             owner_id,
             local_sems,
@@ -2114,6 +2646,737 @@ fn dist3_sq(a: [f32; 3], b: [f32; 3]) -> f32 {
     dx * dx + dy * dy + dz * dz
 }
 
+fn non_hub_dungeons(s: &SlotSemantics) -> Vec<i32> {
+    let mut out = Vec::new();
+    for &d in s
+        .tp_dungeons
+        .iter()
+        .chain(s.cond_dungeons.iter())
+        .chain(s.node_dungeons.iter())
+    {
+        if d > 0 && !is_world_hub_dungeon(d) && !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+fn has_cross_map_transition(s: &SlotSemantics) -> bool {
+    !s.tp_dungeons.is_empty() || s.exit_dungeon || s.tp_world_hub || s.finish_dungeon
+}
+
+fn same_dungeon_scope(a: &SlotSemantics, b: &SlotSemantics) -> bool {
+    let a_nh = non_hub_dungeons(a);
+    let b_nh = non_hub_dungeons(b);
+    (a_nh.is_empty() && b_nh.is_empty()) || any_overlap_i32(&a_nh, &b_nh)
+}
+
+fn slot_entry_pos(s: &SlotSemantics) -> Option<[f32; 3]> {
+    s.positions.first().copied()
+}
+
+fn slot_exit_pos(s: &SlotSemantics) -> Option<[f32; 3]> {
+    s.finish_tp_positions
+        .last()
+        .or_else(|| s.positions.last())
+        .copied()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sequence_causal_edges(
+    sems: &[SlotSemantics],
+    sibling_fail_ranges: &[([f32; 3], f32)],
+    sibling_has_transfer_fail: bool,
+    in_nonhub_dungeon: bool,
+    is_id_sorted: bool,
+) -> Vec<Vec<usize>> {
+    let n_cnt = sems.len();
+    let num_var_lt = |a: &SlotSemantics, b: &SlotSemantics| -> bool {
+        a.cmp_num_vars.iter().any(|(vk1, val1)| {
+            b.cmp_num_vars.iter().any(|(vk2, val2)| {
+                vk1 == vk2
+                    && *val1 < *val2
+                    && !a
+                        .cmp_num_vars
+                        .iter()
+                        .any(|(vk3, val3)| vk3 == vk1 && *val3 >= *val2)
+                    && !b
+                        .cmp_num_vars
+                        .iter()
+                        .any(|(vk3, val3)| vk3 == vk1 && *val3 <= *val1)
+            })
+        })
+    };
+
+    let mut candidates: Vec<(u8, usize, usize, usize)> = Vec::new();
+    for u in 0..n_cnt {
+        let su = &sems[u];
+        let u_nh = non_hub_dungeons(su);
+        for v in 0..n_cnt {
+            if u == v {
+                continue;
+            }
+            let sv = &sems[v];
+            let v_nh = non_hub_dungeons(sv);
+            let raw_tie = usize::from(u > v);
+
+            // P1: Dungeon lifecycle (TeleportDungeon(D) enters sibling sub-tree for D,
+            // and CompareDungeonId(Eq D) runs inside D before sibling CompareDungeonId(Ne D)).
+            let u_enters_v = any_overlap_i32(&su.tp_dungeons, &sv.cond_dungeons)
+                || su
+                    .tp_dungeons
+                    .iter()
+                    .any(|&d| sv.node_dungeons.contains(&d) && !sv.tp_dungeons.contains(&d));
+            let v_enters_u = any_overlap_i32(&sv.tp_dungeons, &su.cond_dungeons)
+                || sv
+                    .tp_dungeons
+                    .iter()
+                    .any(|&d| su.node_dungeons.contains(&d) && !su.tp_dungeons.contains(&d));
+            if u_enters_v && !v_enters_u && !num_var_lt(sv, su) {
+                candidates.push((1, raw_tie, u, v));
+            }
+
+            let eq_d_before_ne_d = su
+                .tp_dungeons
+                .iter()
+                .chain(su.cond_dungeons.iter())
+                .any(|&d| {
+                    d > 0
+                        && !is_world_hub_dungeon(d)
+                        && sv.ne_dungeons.contains(&d)
+                        && !sv.tp_dungeons.contains(&d)
+                        && !sv.cond_dungeons.contains(&d)
+                });
+            if eq_d_before_ne_d {
+                candidates.push((1, raw_tie, u, v));
+            }
+
+            let u_exits = su.exit_dungeon
+                || ((in_nonhub_dungeon || !u_nh.is_empty()) && su.tp_world_hub);
+            let v_exits = sv.exit_dungeon
+                || ((in_nonhub_dungeon || !v_nh.is_empty()) && sv.tp_world_hub);
+
+            let u_nonhub_exit = !su.node_dungeons.contains(&8)
+                && ((!u_nh.is_empty()
+                    && (u_exits
+                        || su.finish_dungeon
+                        || any_overlap_i32(&sv.ne_dungeons, &u_nh)))
+                    || su.finish_dungeon);
+            let v_only_hub = sv.node_dungeons.contains(&8)
+                && v_nh.is_empty()
+                && !sv.finish_dungeon
+                && !v_exits;
+            if u_nonhub_exit && v_only_hub {
+                candidates.push((1, raw_tie, u, v));
+            }
+
+            // P1b: Dungeon-entry wait gate (CompareDungeonId Eq D + Var == X before bare Var == X)
+            if !su.cond_dungeons.is_empty()
+                && sv.cond_dungeons.is_empty()
+                && !su.cmp_vars.is_empty()
+                && su.cmp_vars == sv.cmp_vars
+                && !su.finish_dungeon
+            {
+                candidates.push((4, raw_tie, u, v));
+            }
+
+            // P2: Intra-parent or same-dungeon FinishDungeon / LeaveDungeon comes last
+            let same_scope = any_overlap_i32(&u_nh, &v_nh)
+                || (u_nh.is_empty()
+                    && v_nh.is_empty()
+                    && !su.node_dungeons.contains(&8)
+                    && !sv.node_dungeons.contains(&8));
+            let has_nh_ctx = in_nonhub_dungeon || !u_nh.is_empty() || !v_nh.is_empty();
+            let u_end = su.exit_dungeon || (has_nh_ctx && su.tp_world_hub) || su.finish_dungeon;
+            let v_end = sv.exit_dungeon || (has_nh_ctx && sv.tp_world_hub) || sv.finish_dungeon;
+            if same_scope && v_end && !u_end {
+                candidates.push((2, raw_tie, u, v));
+            }
+
+            if !sibling_fail_ranges.is_empty() {
+                let range_exited = sibling_fail_ranges.iter().any(|&(center, rng)| {
+                    let r2 = rng * rng;
+                    let v_exits = sv
+                        .finish_tp_positions
+                        .iter()
+                        .any(|&p| dist3_sq(p, center) > r2);
+                    let u_inside = !su.positions.is_empty()
+                        && su.positions.iter().all(|&p| dist3_sq(p, center) <= r2)
+                        && !su
+                            .finish_tp_positions
+                            .iter()
+                            .any(|&p| dist3_sq(p, center) > r2);
+                    u_inside && v_exits
+                });
+                if range_exited {
+                    candidates.push((2, raw_tie, u, v));
+                }
+            }
+            if sibling_has_transfer_fail
+                && (!sv.tp_dungeons.is_empty() || sv.exit_dungeon || sv.tp_world_hub)
+                && su.tp_dungeons.is_empty()
+                && !su.exit_dungeon
+                && !su.tp_world_hub
+            {
+                candidates.push((2, raw_tie, u, v));
+            }
+
+            // P3: EnableLevelPlay -> CheckLevelPlay, and CheckChildQuestFinished wait gates
+            if any_overlap_i32(&su.enable_lps, &sv.check_lps)
+                && !any_overlap_i32(&su.enable_lps, &sv.enable_lps)
+            {
+                candidates.push((3, raw_tie, u, v));
+            }
+            if any_overlap_i32(&su.subtree_node_ids, &sv.req_finished_nodes)
+                && !any_overlap_i32(&sv.subtree_node_ids, &sv.req_finished_nodes)
+            {
+                candidates.push((3, raw_tie, u, v));
+            }
+            if any_overlap_i32(&su.req_unfinished_nodes, &sv.subtree_node_ids)
+                && !any_overlap_i32(&su.req_unfinished_nodes, &su.subtree_node_ids)
+            {
+                candidates.push((3, raw_tie, u, v));
+            }
+
+            // P4: SetVar/RandomVar -> CompareVar & strictly increasing numeric CompareVar thresholds
+            if su
+                .set_vars
+                .iter()
+                .any(|sv_pair| sv.cmp_vars.contains(sv_pair) && !sv.set_vars.contains(sv_pair))
+                || su
+                    .rand_vars
+                    .iter()
+                    .any(|vk| sv.cmp_var_keys.contains(vk) && !sv.rand_vars.contains(vk))
+            {
+                candidates.push((4, raw_tie, u, v));
+            }
+            if num_var_lt(su, sv) {
+                candidates.push((4, raw_tie, u, v));
+            }
+
+            // P5: Entity & Item lifecycle
+            if any_overlap_i32(&su.unlock_entities, &sv.interact_entities)
+                && !any_overlap_i32(&su.unlock_entities, &sv.unlock_entities)
+            {
+                candidates.push((5, raw_tie, u, v));
+            }
+            if any_overlap_i32(&su.add_items, &sv.handin_items)
+                && !any_overlap_i32(&su.add_items, &sv.add_items)
+            {
+                candidates.push((5, raw_tie, u, v));
+            }
+            if any_overlap_i32(&su.add_items, &sv.destroy_items)
+                && !any_overlap_i32(&su.add_items, &sv.add_items)
+                && !any_overlap_i32(&su.destroy_items, &sv.destroy_items)
+            {
+                candidates.push((5, raw_tie, u, v));
+            }
+            if any_overlap_i32(&su.trigger_guides, &sv.cond_guides)
+                && !any_overlap_i32(&su.trigger_guides, &sv.trigger_guides)
+            {
+                candidates.push((5, raw_tie, u, v));
+            }
+
+            let pure_u_awake_live = su.awake_entities.iter().any(|e| {
+                !su.destroy_entities.contains(e)
+                    && !su.destroy_finish_entities.contains(e)
+                    && !sv.awake_entities.contains(e)
+                    && !sv.awake_finish_entities.contains(e)
+                    && sv.live_entities.contains(e)
+            });
+            let pure_u_awake_self_reset_v = su.awake_entities.iter().any(|e| {
+                !su.destroy_entities.contains(e)
+                    && !su.destroy_finish_entities.contains(e)
+                    && !su.live_entities.contains(e)
+                    && sv.awake_entities.contains(e)
+                    && (sv.destroy_entities.contains(e)
+                        || sv.destroy_finish_entities.contains(e))
+            });
+            let finish_u_awake_consumer = su.awake_finish_entities.iter().any(|e| {
+                !su.destroy_entities.contains(e)
+                    && !su.destroy_finish_entities.contains(e)
+                    && !sv.awake_finish_entities.contains(e)
+                    && (sv.live_entities.contains(e)
+                        || sv.destroy_entities.contains(e)
+                        || sv.destroy_finish_entities.contains(e))
+            });
+            if pure_u_awake_live || pure_u_awake_self_reset_v || finish_u_awake_consumer {
+                candidates.push((5, raw_tie, u, v));
+            }
+
+            let destroys_u_entity = sv
+                .destroy_entities
+                .iter()
+                .chain(sv.destroy_finish_entities.iter())
+                .any(|e| {
+                    let v_spawns_cleanly = sv.awake_entities.contains(e)
+                        || sv.awake_finish_entities.contains(e);
+                    !v_spawns_cleanly
+                        && !su.destroy_entities.contains(e)
+                        && !su.destroy_finish_entities.contains(e)
+                        && (su.live_entities.contains(e)
+                            || su.awake_finish_entities.contains(e))
+                });
+            if destroys_u_entity {
+                candidates.push((6, raw_tie, u, v));
+            }
+
+            if su.enters_vehicle
+                && !su.exits_vehicle
+                && !sv.enters_vehicle
+                && sv.checks_in_vehicle
+            {
+                candidates.push((5, raw_tie, u, v));
+            }
+            if su.starts_supported_walk && !sv.starts_supported_walk && sv.checks_supported_walk {
+                candidates.push((5, raw_tie, u, v));
+            }
+
+            // P6: ChangeEntityState / ChangeLiftTarget / Gravity transitions -> Check/Compare/Event
+            if su.set_entity_states.iter().any(|pair| {
+                sv.check_entity_states.contains(pair) && !sv.set_entity_states.contains(pair)
+            }) || su.set_lift_targets.iter().any(|pair| {
+                sv.check_lift_targets.contains(pair) && !sv.set_lift_targets.contains(pair)
+            }) {
+                candidates.push((7, raw_tie, u, v));
+            }
+
+            let is_non_neg_z = |ax: &str| ax != "NegativeZ";
+            let grav_consumer = su.grav_cs_slot0_axes.is_empty()
+                && !su.grav_exit_axes.iter().any(|a| a == "NegativeZ")
+                && su
+                    .grav_exit_axes
+                    .iter()
+                    .any(|g| is_non_neg_z(g) && sv.grav_cs_slot0_axes.iter().any(|a| a == g))
+                && sv.grav_exit_axes.iter().any(|a| a == "NegativeZ");
+            let grav_handoff = !su.grav_cs_slot0_axes.is_empty()
+                && su.grav_exit_axes.iter().any(|a| a == "NegativeZ")
+                && sv.grav_cs_slot0_axes.is_empty()
+                && sv.grav_track_axes.iter().any(|a| a == "NegativeZ")
+                && sv.grav_exit_axes.iter().any(|a| is_non_neg_z(a));
+            if grav_consumer || grav_handoff {
+                candidates.push((7, raw_tie, u, v));
+            }
+
+            // P7: Paired scopes (excluding camera tweaks which sit below Flow.States)
+            let paired_scope = su.hide_groups.iter().any(|g| {
+                !su.show_hided_groups.contains(g)
+                    && sv.show_hided_groups.contains(g)
+                    && !sv.hide_groups.contains(g)
+            }) || su.hide_target_ranges.iter().any(|r| {
+                !su.show_target_ranges.contains(r)
+                    && sv.show_target_ranges.contains(r)
+                    && !sv.hide_target_ranges.contains(r)
+            }) || ((is_id_sorted || u < v)
+                && su.add_trials.iter().any(|&tid| {
+                    !su.rem_trials.contains(&tid)
+                        && sv.rem_trials.contains(&tid)
+                        && !sv.add_trials.contains(&tid)
+                        && {
+                            let pure_adders = sems
+                                .iter()
+                                .filter(|s| {
+                                    s.add_trials.contains(&tid) && !s.rem_trials.contains(&tid)
+                                })
+                                .count();
+                            let pure_removers = sems
+                                .iter()
+                                .filter(|s| {
+                                    s.rem_trials.contains(&tid) && !s.add_trials.contains(&tid)
+                                })
+                                .count();
+                            pure_adders == 1 || pure_removers == 1
+                        }
+                }))
+                || su.add_guests.iter().any(|g| {
+                    !su.rem_guests.contains(g) && sv.rem_guests.contains(g) && !sv.add_guests.contains(g)
+                })
+                || su.add_buffs.iter().any(|&bid| {
+                    !su.rem_buffs.contains(&bid)
+                        && sv.rem_buffs.contains(&bid)
+                        && !sv.add_buffs.contains(&bid)
+                        && {
+                            let total_adders =
+                                sems.iter().filter(|s| s.add_buffs.contains(&bid)).count();
+                            let total_removers =
+                                sems.iter().filter(|s| s.rem_buffs.contains(&bid)).count();
+                            total_adders == 1 && total_removers == 1
+                        }
+                })
+                || su.add_flow_opts.iter().any(|&eid| {
+                    !su.rem_flow_opts.contains(&eid)
+                        && sv.rem_flow_opts.contains(&eid)
+                        && !sv.add_flow_opts.contains(&eid)
+                        && {
+                            let pure_adders = sems
+                                .iter()
+                                .filter(|s| {
+                                    s.add_flow_opts.contains(&eid) && !s.rem_flow_opts.contains(&eid)
+                                })
+                                .count();
+                            let pure_removers = sems
+                                .iter()
+                                .filter(|s| {
+                                    s.rem_flow_opts.contains(&eid) && !s.add_flow_opts.contains(&eid)
+                                })
+                                .count();
+                            pure_adders == 1 && pure_removers == 1
+                        }
+                })
+                || su.disable_systems.iter().any(|k| {
+                    !su.enable_systems.contains(k)
+                        && sv.enable_systems.contains(k)
+                        && !sv.disable_systems.contains(k)
+                })
+                || su.disable_functions.iter().any(|f| {
+                    !su.enable_functions.contains(f)
+                        && sv.enable_functions.contains(f)
+                        && !sv.disable_functions.contains(f)
+                })
+                || (su.starts_supported_walk
+                    && !su.stops_supported_walk
+                    && sv.stops_supported_walk
+                    && !sv.starts_supported_walk)
+                || (su.lock_time && !su.unlock_time && sv.unlock_time && !sv.lock_time)
+                || su.load_dls.iter().any(|d| {
+                    !su.unload_dls.contains(d)
+                        && sv.unload_dls.contains(d)
+                        && !sv.load_dls.contains(d)
+                })
+                || su.load_sls.iter().any(|s| {
+                    !su.unload_sls.contains(s)
+                        && sv.unload_sls.contains(s)
+                        && !sv.load_sls.contains(s)
+                });
+            if paired_scope {
+                candidates.push((8, raw_tie, u, v));
+            }
+
+            // P8: Same-(FlowListName, FlowId) chronological Flow.States index
+            let same_flow_earlier = su.flow_states.iter().any(|(fk_u, _, _)| {
+                sv.flow_states.iter().any(|(fk_v, _, _)| fk_u == fk_v) && {
+                    let max_u = su
+                        .flow_states
+                        .iter()
+                        .filter(|(fk, _, _)| fk == fk_u)
+                        .filter_map(|(_, _, idx)| *idx)
+                        .max();
+                    let min_v = sv
+                        .flow_states
+                        .iter()
+                        .filter(|(fk, _, _)| fk == fk_u)
+                        .filter_map(|(_, _, idx)| *idx)
+                        .min();
+                    matches!((max_u, min_v), (Some(mu), Some(mv)) if mu < mv)
+                }
+            });
+            if same_flow_earlier {
+                candidates.push((9, raw_tie, u, v));
+            }
+
+            // P8c (softer than Flow.States): AdjustPlayerCamera -> RestorePlayerCameraAdjustment,
+            // and ChapterEnd UI banner (ChapterState == 1) after narrative steps.
+            if su.adjust_camera && !su.restore_camera && sv.restore_camera && !sv.adjust_camera {
+                candidates.push((10, raw_tie, u, v));
+            }
+            if sv.chapter_end_ui && !su.chapter_end_ui && !su.exit_dungeon && !su.finish_dungeon {
+                candidates.push((10, raw_tie, u, v));
+            }
+        }
+    }
+
+    // P4b: Paired Self SetVar enable (truthy FinishAction) -> reset (falsy FinishAction).
+    let is_truthy_c = |n: Option<f64>, s: &str| n.is_some_and(|x| x > 0.0) || s == "true";
+    let is_falsy_c = |n: Option<f64>, s: &str| n.is_some_and(|x| x == 0.0) || s == "false";
+    let mut seen_p4b_vars: Vec<&VarKey> = Vec::new();
+    for s in sems {
+        for (vk, _, _) in &s.set_var_finish_consts {
+            if !seen_p4b_vars.contains(&vk) {
+                seen_p4b_vars.push(vk);
+            }
+        }
+    }
+    for vk in seen_p4b_vars {
+        let cmp_falsy = sems.iter().any(|s| {
+            s.cmp_vars
+                .iter()
+                .any(|(ck, cs)| ck == vk && (cs == "0" || cs == "false"))
+        });
+        if cmp_falsy {
+            continue;
+        }
+        let mut truthy_only = Vec::new();
+        let mut falsy_only = Vec::new();
+        for (idx, s) in sems.iter().enumerate() {
+            let has_t = s
+                .set_var_finish_consts
+                .iter()
+                .any(|(k, n, st)| k == vk && is_truthy_c(*n, st));
+            let has_f = s
+                .set_var_finish_consts
+                .iter()
+                .any(|(k, n, st)| k == vk && is_falsy_c(*n, st));
+            if has_t && !has_f {
+                truthy_only.push(idx);
+            } else if has_f && !has_t {
+                falsy_only.push(idx);
+            }
+        }
+        if truthy_only.len() == 1 && falsy_only.len() == 1 {
+            let u = truthy_only[0];
+            let v = falsy_only[0];
+            candidates.push((8, usize::from(u > v), u, v));
+        }
+    }
+
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n_cnt];
+    candidates.sort();
+    for (_, _, u, v) in candidates {
+        if !edges[u].contains(&v) && !edge_creates_cycle(&edges, u, v) {
+            edges[u].push(v);
+        }
+    }
+    edges
+}
+
+fn propagate_anchor_into_wrappers(
+    nid: i32,
+    entry: Option<[f32; 3]>,
+    exit: Option<[f32; 3]>,
+    nodes_by_id: &HashMap<i32, usize>,
+    nodes: &[NodeEntry],
+    children_by_pid: &HashMap<i32, Vec<i32>>,
+    node_anchors: &mut HashMap<i32, (Option<[f32; 3]>, Option<[f32; 3]>)>,
+) {
+    let Some(&idx) = nodes_by_id.get(&nid) else {
+        return;
+    };
+    let nt = nodes[idx].node_type.as_str();
+    if matches!(nt, "AlwaysFalse" | "QuestFailed" | "QuestSucceed") {
+        return;
+    }
+    node_anchors.insert(nid, (entry, exit));
+    if nt != "Sequence"
+        && let Some(cids) = children_by_pid.get(&nid)
+    {
+        for &cid in cids {
+            propagate_anchor_into_wrappers(
+                cid,
+                entry,
+                exit,
+                nodes_by_id,
+                nodes,
+                children_by_pid,
+                node_anchors,
+            );
+        }
+    }
+}
+
+fn step_dist_mm(a: [f32; 3], b: [f32; 3]) -> u64 {
+    (dist3_sq(a, b).sqrt() * 10.0).round() as u64
+}
+
+/// Finds a strictly shorter anchored 3D spatial order among valid topological permutations
+/// of positioned slots (`2 <= m <= 12`) using exact Held-Karp bitmask DP, projecting the
+/// full causal DAG onto positioned nodes so non-positioned siblings keep their Pass-1 places.
+fn optimize_sequence_spatial_path(
+    sems: &[SlotSemantics],
+    causal_edges: &[Vec<usize>],
+    entry_anchor: Option<[f32; 3]>,
+    exit_anchor: Option<[f32; 3]>,
+) -> Option<Vec<usize>> {
+    const MAX_LOCAL_SPAN: f32 = 150_000.0;
+    const MIN_SAVED_MM: u64 = 25_000; // 2,500 cm = 25 m
+    let n = sems.len();
+    if n < 2 {
+        return None;
+    }
+
+    let pos_indices: Vec<usize> = (0..n).filter(|&i| !sems[i].positions.is_empty()).collect();
+    let m = pos_indices.len();
+    if !(2..=12).contains(&m) {
+        return None;
+    }
+    let pos_sems: Vec<([f32; 3], [f32; 3])> = pos_indices
+        .iter()
+        .map(|&i| (sems[i].positions[0], *sems[i].positions.last().unwrap()))
+        .collect();
+
+    let max_span_sq = MAX_LOCAL_SPAN * MAX_LOCAL_SPAN;
+    let mut seq_diam_sq: f32 = 0.0;
+    for a in 0..m {
+        for b in (a + 1)..m {
+            if !same_dungeon_scope(&sems[pos_indices[a]], &sems[pos_indices[b]]) {
+                return None;
+            }
+            let (sa, ea) = pos_sems[a];
+            let (sb, eb) = pos_sems[b];
+            let d_s = dist3_sq(sa, sb);
+            let d_e = dist3_sq(ea, eb);
+            if d_s > max_span_sq || d_e > max_span_sq {
+                return None;
+            }
+            seq_diam_sq = seq_diam_sq.max(d_s).max(d_e);
+        }
+    }
+
+    let max_anchor_dist = seq_diam_sq.sqrt().max(30_000.0).min(MAX_LOCAL_SPAN);
+    let max_anchor_dist_sq = max_anchor_dist * max_anchor_dist;
+    let eff_entry = entry_anchor.filter(|&ea| {
+        (0..m).all(|k| dist3_sq(ea, pos_sems[k].0) <= max_span_sq)
+            && (0..m).any(|k| dist3_sq(ea, pos_sems[k].0) <= max_anchor_dist_sq)
+    });
+    let eff_exit = exit_anchor.filter(|&xa| {
+        !sems.iter().any(has_cross_map_transition)
+            && (0..m).all(|k| dist3_sq(pos_sems[k].1, xa) <= max_span_sq)
+            && (0..m).any(|k| dist3_sq(pos_sems[k].1, xa) <= max_anchor_dist_sq)
+    });
+
+    // Compute transitive causal reachability across all n slots and project onto positioned slots.
+    let mut reach = vec![vec![false; n]; n];
+    for u in 0..n {
+        let mut stack = causal_edges[u].clone();
+        while let Some(v) = stack.pop() {
+            if reach[u][v] {
+                continue;
+            }
+            reach[u][v] = true;
+            stack.extend_from_slice(&causal_edges[v]);
+        }
+    }
+    let mut pos_prereq = vec![0u16; m];
+    for a in 0..m {
+        for b in 0..m {
+            if a != b && reach[pos_indices[a]][pos_indices[b]] {
+                pos_prereq[b] |= 1u16 << a;
+            }
+        }
+    }
+
+    let base_mm = {
+        let mut total = 0u64;
+        let mut prev = eff_entry;
+        for &(st, en) in &pos_sems {
+            if let Some(p) = prev {
+                total = total.saturating_add(step_dist_mm(p, st));
+            }
+            prev = Some(en);
+        }
+        if let (Some(p), Some(xa)) = (prev, eff_exit) {
+            total = total.saturating_add(step_dist_mm(p, xa));
+        }
+        total
+    };
+
+    let states = 1usize << m;
+    let mut cost = vec![(u64::MAX, u64::MAX); states * m];
+    let mut par_last = vec![u8::MAX; states * m];
+    for j in 0..m {
+        if pos_prereq[j] == 0 {
+            let init_mm = eff_entry.map_or(0, |ea| step_dist_mm(ea, pos_sems[j].0));
+            cost[(1usize << j) * m + j] = (init_mm, 0);
+        }
+    }
+
+    for mask in 1..states {
+        for last in 0..m {
+            let cur = cost[mask * m + last];
+            if cur.0 == u64::MAX {
+                continue;
+            }
+            let prev_pos = pos_sems[last].1;
+            for j in 0..m {
+                if (mask & (1usize << j)) != 0 || (pos_prereq[j] & !(mask as u16)) != 0 {
+                    continue;
+                }
+                let add_mm = step_dist_mm(prev_pos, pos_sems[j].0);
+                let add_inv = (mask >> j).count_ones() as u64;
+                let next_mask = mask | (1usize << j);
+                let idx = next_mask * m + j;
+                let cand = (cur.0.saturating_add(add_mm), cur.1.saturating_add(add_inv));
+                if cand < cost[idx] {
+                    cost[idx] = cand;
+                    par_last[idx] = last as u8;
+                }
+            }
+        }
+    }
+
+    let full_mask = states - 1;
+    let mut best_final: Option<((u64, u64), usize)> = None;
+    for last in 0..m {
+        let cur = cost[full_mask * m + last];
+        if cur.0 == u64::MAX {
+            continue;
+        }
+        let exit_leg = eff_exit.map_or(0, |xa| step_dist_mm(pos_sems[last].1, xa));
+        let score = (cur.0.saturating_add(exit_leg), cur.1);
+        if best_final.is_none_or(|(b, _)| score < b) {
+            best_final = Some((score, last));
+        }
+    }
+
+    let ((opt_mm, _), mut cur_last) = best_final?;
+    if opt_mm >= base_mm || base_mm - opt_mm < MIN_SAVED_MM || opt_mm * 100 > base_mm * 80 {
+        return None;
+    }
+
+    let mut rev_pos = Vec::with_capacity(m);
+    let mut cur_mask = full_mask;
+    loop {
+        rev_pos.push(cur_last);
+        let prev_l = par_last[cur_mask * m + cur_last];
+        cur_mask &= !(1usize << cur_last);
+        if cur_mask == 0 {
+            break;
+        }
+        if prev_l == u8::MAX {
+            return None;
+        }
+        cur_last = prev_l as usize;
+    }
+    rev_pos.reverse();
+    if rev_pos.len() != m || (0..m).all(|i| rev_pos[i] == i) {
+        return None;
+    }
+
+    let mut aug_edges = causal_edges.to_vec();
+    for k in 0..(m - 1) {
+        let u = pos_indices[rev_pos[k]];
+        let v = pos_indices[rev_pos[k + 1]];
+        if !aug_edges[u].contains(&v) {
+            if edge_creates_cycle(&aug_edges, u, v) {
+                return None;
+            }
+            aug_edges[u].push(v);
+        }
+    }
+    let mut in_deg = vec![0usize; n];
+    for adj in &aug_edges {
+        for &v in adj {
+            in_deg[v] += 1;
+        }
+    }
+    let mut ready: Vec<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
+    let mut full_order = Vec::with_capacity(n);
+    while let Some(&best) = ready.iter().min() {
+        let pos = ready.iter().position(|&x| x == best).unwrap();
+        ready.swap_remove(pos);
+        full_order.push(best);
+        for &nxt in &aug_edges[best] {
+            in_deg[nxt] -= 1;
+            if in_deg[nxt] == 0 {
+                ready.push(nxt);
+            }
+        }
+    }
+    if full_order.len() != n || (0..n).all(|i| full_order[i] == i) {
+        return None;
+    }
+    Some(full_order)
+}
+
 fn edge_creates_cycle(edges: &[Vec<usize>], u: usize, v: usize) -> bool {
     if u == v {
         return true;
@@ -2137,6 +3400,151 @@ fn edge_creates_cycle(edges: &[Vec<usize>], u: usize, v: usize) -> bool {
 
 fn is_terminal_quest_node(node_type: &str) -> bool {
     node_type == "QuestSucceed" || node_type == "QuestFailed"
+}
+
+fn parent_in_nonhub_dungeon(
+    mut pid: i32,
+    nodes: &[NodeEntry],
+    nodes_by_id: &HashMap<i32, usize>,
+) -> bool {
+    for _ in 0..nodes.len() {
+        let Some(&idx) = nodes_by_id.get(&pid) else {
+            return false;
+        };
+        let d = parse_node_dungeon_id(&nodes[idx].data);
+        if d > 0 && !is_world_hub_dungeon(d) {
+            return true;
+        }
+        let next_pid = nodes[idx].parent_id;
+        if next_pid <= 0 || next_pid == pid {
+            return false;
+        }
+        pid = next_pid;
+    }
+    false
+}
+
+/// Returns `true` when `nodes` is already laid out in exact pre-order DFS order
+/// under its own parent-child links.
+fn is_strict_preorder_dfs(nodes: &[NodeEntry], nodes_by_id: &HashMap<i32, usize>) -> bool {
+    let mut roots: Vec<usize> = Vec::new();
+    let mut ch_idxs: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if n.parent_id > 0 && nodes_by_id.contains_key(&n.parent_id) {
+            ch_idxs.entry(n.parent_id).or_default().push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+    let mut visited = vec![false; nodes.len()];
+    let mut dfs_order = Vec::with_capacity(nodes.len());
+    let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+    while let Some(idx) = stack.pop() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        dfs_order.push(idx);
+        if let Some(cids) = ch_idxs.get(&nodes[idx].id) {
+            for &cidx in cids.iter().rev() {
+                if !visited[cidx] {
+                    stack.push(cidx);
+                }
+            }
+        }
+    }
+    for (i, &seen) in visited.iter().enumerate() {
+        if !seen {
+            dfs_order.push(i);
+        }
+    }
+    dfs_order.iter().enumerate().all(|(i, &orig)| i == orig)
+}
+
+/// Detects genuine pre-order DFS trees exported in authored chronological order (100% terminal-clean
+/// and non-ID-sorted at parent level), so already-ordered Quests/LevelPlays are preserved intact.
+fn is_genuine_pure_dfs_tree(
+    nodes: &[NodeEntry],
+    nodes_by_id: &HashMap<i32, usize>,
+    children_by_pid: &HashMap<i32, Vec<i32>>,
+    sub_tids: &[Vec<(u64, u32)>],
+    eff_prefix: u64,
+) -> bool {
+    // 1. Flat slice must already be exact pre-order DFS traversal under current child lists.
+    if !is_strict_preorder_dfs(nodes, nodes_by_id) {
+        return false;
+    }
+
+    // 2. Must have at least one non-ID-sorted multi-child parent (rules out ID-sorted table exports).
+    let any_parent_non_id = children_by_pid.iter().any(|(pid, cids)| {
+        *pid > 0
+            && nodes_by_id.contains_key(pid)
+            && cids.len() > 1
+            && !cids.windows(2).all(|w| w[0] < w[1])
+    });
+    if !any_parent_non_id {
+        return false;
+    }
+
+    // 3. Must have at least one Sequence terminal node and ZERO terminal-before-non-terminal cases.
+    let mut has_terminal = false;
+    let mut any_seq_non_id = false;
+    let mut multi_seq_children: Vec<Vec<i32>> = Vec::new();
+    for n in nodes {
+        if n.node_type != "Sequence" {
+            continue;
+        }
+        let Some(cids) = children_by_pid.get(&n.id) else {
+            continue;
+        };
+        let mut seen_t = false;
+        let mut non_t = Vec::new();
+        for &cid in cids {
+            let is_t = nodes_by_id
+                .get(&cid)
+                .is_some_and(|&idx| is_terminal_quest_node(&nodes[idx].node_type));
+            if is_t {
+                has_terminal = true;
+                seen_t = true;
+            } else {
+                if seen_t {
+                    return false;
+                }
+                non_t.push(cid);
+            }
+        }
+        if non_t.len() > 1 {
+            if !non_t.windows(2).all(|w| w[0] < w[1]) {
+                any_seq_non_id = true;
+            }
+            multi_seq_children.push(non_t);
+        }
+    }
+    if !has_terminal {
+        return false;
+    }
+
+    // 4. If every Sequence's non-terminal children happen to be ID-sorted (only Select/ParallelSelect/etc.
+    // are non-ID-sorted), verify no Sequence has an inverted same-bucket TidTip sequence (rules out
+    // partially ID-sorted cases like `32750004`).
+    if !any_seq_non_id {
+        for non_t in &multi_seq_children {
+            let mut prev_lo: Option<u32> = None;
+            for &cid in non_t {
+                let Some(&idx) = nodes_by_id.get(&cid) else {
+                    continue;
+                };
+                if let Some(&(_, lo)) = sub_tids[idx].iter().find(|&&(h, _)| h == eff_prefix) {
+                    if prev_lo.is_some_and(|p| lo < p) {
+                        return false;
+                    }
+                    prev_lo = Some(lo);
+                }
+            }
+        }
+    }
+
+    true
 }
 
 fn compute_node_depth(
@@ -2168,13 +3576,217 @@ fn compute_node_depth(
     d
 }
 
+fn collect_phb_match_keys(
+    val: &Value,
+    nid: i32,
+    tid_to_ids: &mut HashMap<String, Vec<i32>>,
+    flow_to_ids: &mut HashMap<(String, i32, i32), Vec<i32>>,
+) {
+    match val {
+        Value::Object(map) => {
+            if let Some(tt) = map.get("TidTip").and_then(Value::as_str)
+                && !tt.is_empty()
+            {
+                let ids = tid_to_ids.entry(tt.to_string()).or_default();
+                if !ids.contains(&nid) {
+                    ids.push(nid);
+                }
+            }
+            if let Some(fl) = map.get("FlowListName").and_then(Value::as_str)
+                && !fl.is_empty()
+                && let Some(fid) = map
+                    .get("FlowId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                && let Some(sid) = map
+                    .get("StateId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+            {
+                let ids = flow_to_ids.entry((fl.to_string(), fid, sid)).or_default();
+                if !ids.contains(&nid) {
+                    ids.push(nid);
+                }
+            }
+            for v in map.values() {
+                collect_phb_match_keys(v, nid, tid_to_ids, flow_to_ids);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_phb_match_keys(item, nid, tid_to_ids, flow_to_ids);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_plot_handbook_ranks(
+    nodes: &[NodeEntry],
+    owner_id: i32,
+    db: &AssetsDb,
+) -> HashMap<i32, u32> {
+    let Ok(steps) = db.query_plot_handbook_steps(owner_id) else {
+        return HashMap::new();
+    };
+    if steps.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut tid_to_ids: HashMap<String, Vec<i32>> = HashMap::new();
+    let mut flow_to_ids: HashMap<(String, i32, i32), Vec<i32>> = HashMap::new();
+    let mut info_by_id: HashMap<i32, (&str, i32)> = HashMap::with_capacity(nodes.len());
+    for node in nodes {
+        info_by_id.insert(node.id, (node.node_type.as_str(), node.parent_id));
+        if node.node_type != "AlwaysFalse" {
+            collect_phb_match_keys(&node.data, node.id, &mut tid_to_ids, &mut flow_to_ids);
+        }
+    }
+
+    let mut ranks: HashMap<i32, u32> = HashMap::new();
+    for step in &steps {
+        let Ok(rank) = u32::try_from(step.step_idx) else {
+            continue;
+        };
+        let matched = if !step.tid_tip.is_empty()
+            && let Some(nids) = tid_to_ids.get(&step.tid_tip)
+            && nids.len() == 1
+        {
+            Some(nids[0])
+        } else if !step.flow_list.is_empty()
+            && let Some(nids) = flow_to_ids.get(&(step.flow_list.clone(), step.flow_id, step.state_id))
+            && nids.len() == 1
+        {
+            Some(nids[0])
+        } else {
+            None
+        };
+        if let Some(nid) = matched {
+            ranks.entry(nid).or_insert(rank);
+        }
+    }
+
+    if ranks.is_empty() {
+        return ranks;
+    }
+
+    // Propagate earliest PlotHandBook rank upward so Sequence/ParallelSelect parents inherit min descendant rank.
+    for _ in 0..nodes.len() {
+        let mut changed = false;
+        for node in nodes {
+            if node.node_type == "AlwaysFalse"
+                || is_terminal_quest_node(&node.node_type)
+                || node.parent_id <= 0
+            {
+                continue;
+            }
+            let Some(&(ptype, _)) = info_by_id.get(&node.parent_id) else {
+                continue;
+            };
+            if ptype == "AlwaysFalse" || is_terminal_quest_node(ptype) {
+                continue;
+            }
+            if let Some(&r) = ranks.get(&node.id) {
+                let entry = ranks.entry(node.parent_id).or_insert(r);
+                if r < *entry {
+                    *entry = r;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    ranks
+}
+
+fn apply_plot_handbook_edges(
+    slot_ids: impl Iterator<Item = i32>,
+    phb_ranks: &HashMap<i32, u32>,
+    edges: &mut [Vec<usize>],
+) {
+    let ranks: Vec<Option<u32>> = slot_ids.map(|id| phb_ranks.get(&id).copied()).collect();
+    let n = ranks.len();
+    let mut pairs: Vec<(u32, u32, usize, usize)> = Vec::new();
+    for u in 0..n {
+        let Some(ru) = ranks[u] else {
+            continue;
+        };
+        for (v, &rv_opt) in ranks.iter().enumerate() {
+            if u == v {
+                continue;
+            }
+            if let Some(rv) = rv_opt
+                && ru < rv
+            {
+                pairs.push((ru, rv, u, v));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    for (_, _, u, v) in pairs {
+        if !edges[u].contains(&v) && !edge_creates_cycle(edges, u, v) {
+            edges[u].push(v);
+        }
+    }
+}
+
+fn try_apply_pure_twin_order(
+    kind: i32,
+    owner_id: i32,
+    nodes: &mut [NodeEntry],
+    nodes_by_id: &HashMap<i32, usize>,
+    db: &AssetsDb,
+) -> bool {
+    let Ok(Some(twin_id)) = db.query_node_tree_pure_twin(kind, owner_id) else {
+        return false;
+    };
+    if twin_id == owner_id || nodes_by_id.len() != nodes.len() {
+        return false;
+    }
+    let Ok(twin_order) = db.query_node_tree_twin_order(kind, twin_id) else {
+        return false;
+    };
+    if twin_order.len() != nodes.len() {
+        return false;
+    }
+    let mut perm: Vec<usize> = Vec::with_capacity(nodes.len());
+    let mut used = vec![false; nodes.len()];
+    for &(tid, tpid) in &twin_order {
+        let Some(&idx) = nodes_by_id.get(&tid) else {
+            return false;
+        };
+        if used[idx] || nodes[idx].parent_id != tpid {
+            return false;
+        }
+        used[idx] = true;
+        perm.push(idx);
+    }
+    let mut slots: Vec<Option<NodeEntry>> = nodes.iter().cloned().map(Some).collect();
+    for (dst, orig) in perm.into_iter().enumerate() {
+        nodes[dst] = slots[orig].take().expect("twin permutation is bijective");
+    }
+    true
+}
+
 /// Reorders `Sequence` and `Select` children into chronological execution order
-/// using causal dependencies, `Flow.States` progression, spatial continuity, and `TidTip` rank.
+/// using Pure-DFS twin lookup, `PlotHandBookConfig` chronology, causal dependencies,
+/// `Flow.States` progression, spatial continuity, and `TidTip` rank.
 pub fn normalize_sequence_child_order(owner_id: i32, nodes: &mut [NodeEntry]) {
-    normalize_sequence_child_order_with_db(owner_id, nodes, None);
+    normalize_sequence_child_order_with_kind_and_db(0, owner_id, nodes, None);
 }
 
 pub fn normalize_sequence_child_order_with_db(
+    owner_id: i32,
+    nodes: &mut [NodeEntry],
+    db: Option<&AssetsDb>,
+) {
+    normalize_sequence_child_order_with_kind_and_db(0, owner_id, nodes, db);
+}
+
+pub fn normalize_sequence_child_order_with_kind_and_db(
+    kind: i32,
     owner_id: i32,
     nodes: &mut [NodeEntry],
     db: Option<&AssetsDb>,
@@ -2256,6 +3868,16 @@ pub fn normalize_sequence_child_order_with_db(
         }
     }
 
+    if is_genuine_pure_dfs_tree(nodes, &nodes_by_id, &children_by_pid, &sub_tids, eff_prefix) {
+        return;
+    }
+
+    if let Some(db) = db
+        && try_apply_pure_twin_order(kind, owner_id, nodes, &nodes_by_id, db)
+    {
+        return;
+    }
+
     // Order parents bottom-up (deepest first) so outer parents observe accurate child endpoints.
     let mut depth_memo = HashMap::with_capacity(nodes.len());
     let mut depth_vis = HashSet::new();
@@ -2284,7 +3906,18 @@ pub fn normalize_sequence_child_order_with_db(
             })
     });
 
+    let phb_ranks = if kind == 0 && needs_semantic_order {
+        db.map(|d| build_plot_handbook_ranks(nodes, owner_id, d))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
     let mut cache = LookupCache::new(if needs_semantic_order { db } else { None });
+    let node_preferred_map = if needs_semantic_order && db.is_some() {
+        infer_node_preferred_maps(nodes, &children_by_pid, &mut cache)
+    } else {
+        HashMap::new()
+    };
     let mut local_sems: HashMap<i32, SlotSemantics> = HashMap::new();
     let mut subtree_sems: HashMap<i32, SlotSemantics> = HashMap::new();
     let mut sem_vis = HashSet::new();
@@ -2310,7 +3943,8 @@ pub fn normalize_sequence_child_order_with_db(
                 if let Some(reids) = rl.get("RangeEntities").and_then(Value::as_array)
                     && let Some(eid) = reids.first().and_then(Value::as_i64)
                 {
-                    center_opt = cache.level_entity_pos(eid);
+                    let pref = node_preferred_map.get(&n.id).copied();
+                    center_opt = cache.level_entity_pos_for_map(eid, pref);
                 }
                 if center_opt.is_none()
                     && let Some(pt_obj) = rl.get("Point").and_then(Value::as_object)
@@ -2333,7 +3967,9 @@ pub fn normalize_sequence_child_order_with_db(
         }
     }
 
-    for (parent_id, is_sequence, _) in seq_parents {
+    for (parent_id, is_sequence, _) in &seq_parents {
+        let parent_id = *parent_id;
+        let is_sequence = *is_sequence;
         let mut positions = Vec::new();
         let mut non_term = Vec::new();
         let mut term = Vec::new();
@@ -2413,9 +4049,17 @@ pub fn normalize_sequence_child_order_with_db(
                     if tmap.is_empty() {
                         continue;
                     }
+                    let same_q_zero = tmap.iter().find(|&&(h, _)| {
+                        (h & 0xFFFF_FFFF) == 0
+                            && (dom_hi & 0xFFFF_FFFF) != 0
+                            && ((h >> 32) == (dom_hi >> 32)
+                                || (h >> 32) == u64::from(owner_id.max(0) as u32))
+                    });
                     if let Some(&(_, lo)) = tmap.iter().find(|&&(h, _)| h == dom_hi) {
                         s.primary_tid = Some((0, lo));
                     } else if let Some(&(_, lo)) = tmap.iter().find(|&&(h, _)| h == eff_prefix) {
+                        s.primary_tid = Some((0, lo));
+                    } else if let Some(&(_, lo)) = same_q_zero {
                         s.primary_tid = Some((0, lo));
                     } else if let Some(&(_, lo)) = tmap.iter().max_by_key(|&&(h, _)| {
                         (
@@ -2442,6 +4086,7 @@ pub fn normalize_sequence_child_order_with_db(
                         nodes,
                         &children_by_pid,
                         &ordered_children,
+                        &node_preferred_map,
                         &mut cache,
                         owner_id,
                         &mut local_sems,
@@ -2459,348 +4104,20 @@ pub fn normalize_sequence_child_order_with_db(
                 .get(&parent_id)
                 .is_some_and(|gp| transfer_fail_parents.contains(gp));
 
-            let non_hub_dungeons = |s: &SlotSemantics| -> Vec<i32> {
-                let mut out = Vec::new();
-                for &d in s
-                    .tp_dungeons
-                    .iter()
-                    .chain(s.cond_dungeons.iter())
-                    .chain(s.node_dungeons.iter())
-                {
-                    if d > 0 && !is_world_hub_dungeon(d) && !out.contains(&d) {
-                        out.push(d);
-                    }
-                }
-                out
-            };
-
-            let num_var_lt = |a: &SlotSemantics, b: &SlotSemantics| -> bool {
-                a.cmp_num_vars.iter().any(|(vk1, val1)| {
-                    b.cmp_num_vars.iter().any(|(vk2, val2)| {
-                        vk1 == vk2
-                            && *val1 < *val2
-                            && !a
-                                .cmp_num_vars
-                                .iter()
-                                .any(|(vk3, val3)| vk3 == vk1 && *val3 >= *val2)
-                            && !b
-                                .cmp_num_vars
-                                .iter()
-                                .any(|(vk3, val3)| vk3 == vk1 && *val3 <= *val1)
-                    })
-                })
-            };
-            let mut candidates: Vec<(u8, usize, usize, usize)> = Vec::new();
-            for u in 0..n_cnt {
-                let su = &sems[u];
-                let u_nh = non_hub_dungeons(su);
-                for v in 0..n_cnt {
-                    if u == v {
-                        continue;
-                    }
-                    let sv = &sems[v];
-                    let v_nh = non_hub_dungeons(sv);
-                    let raw_tie = usize::from(u > v);
-
-                    // P1: Dungeon lifecycle (TeleportDungeon(D) enters sibling sub-tree for D,
-                    // and CompareDungeonId(Eq D) runs inside D before sibling CompareDungeonId(Ne D)).
-                    let u_enters_v = any_overlap_i32(&su.tp_dungeons, &sv.cond_dungeons)
-                        || su.tp_dungeons.iter().any(|&d| {
-                            sv.node_dungeons.contains(&d) && !sv.tp_dungeons.contains(&d)
-                        });
-                    let v_enters_u = any_overlap_i32(&sv.tp_dungeons, &su.cond_dungeons)
-                        || sv.tp_dungeons.iter().any(|&d| {
-                            su.node_dungeons.contains(&d) && !su.tp_dungeons.contains(&d)
-                        });
-                    if u_enters_v && !v_enters_u && !num_var_lt(sv, su) {
-                        candidates.push((1, raw_tie, u, v));
-                    }
-
-                    let eq_d_before_ne_d = su
-                        .tp_dungeons
-                        .iter()
-                        .chain(su.cond_dungeons.iter())
-                        .any(|&d| {
-                            d > 0
-                                && !is_world_hub_dungeon(d)
-                                && sv.ne_dungeons.contains(&d)
-                                && !sv.tp_dungeons.contains(&d)
-                                && !sv.cond_dungeons.contains(&d)
-                        });
-                    if eq_d_before_ne_d {
-                        candidates.push((1, raw_tie, u, v));
-                    }
-
-                    let u_nonhub_exit = !su.node_dungeons.contains(&8)
-                        && ((!u_nh.is_empty()
-                            && (su.exit_dungeon
-                                || su.finish_dungeon
-                                || any_overlap_i32(&sv.ne_dungeons, &u_nh)))
-                            || su.finish_dungeon);
-                    let v_only_hub = sv.node_dungeons.contains(&8)
-                        && v_nh.is_empty()
-                        && !sv.finish_dungeon
-                        && !sv.exit_dungeon;
-                    if u_nonhub_exit && v_only_hub {
-                        candidates.push((1, raw_tie, u, v));
-                    }
-
-                    // P1b: Dungeon-entry wait gate (CompareDungeonId Eq D + Var == X before bare Var == X)
-                    if !su.cond_dungeons.is_empty()
-                        && sv.cond_dungeons.is_empty()
-                        && !su.cmp_vars.is_empty()
-                        && su.cmp_vars == sv.cmp_vars
-                        && !su.finish_dungeon
-                    {
-                        candidates.push((4, raw_tie, u, v));
-                    }
-
-                    // P2: Intra-parent or same-dungeon FinishDungeon / LeaveDungeon comes last
-                    let same_scope = any_overlap_i32(&u_nh, &v_nh)
-                        || (u_nh.is_empty()
-                            && v_nh.is_empty()
-                            && !su.node_dungeons.contains(&8)
-                            && !sv.node_dungeons.contains(&8));
-                    if same_scope
-                        && (sv.exit_dungeon || sv.finish_dungeon)
-                        && !(su.exit_dungeon || su.finish_dungeon)
-                    {
-                        candidates.push((2, raw_tie, u, v));
-                    }
-
-                    // Sibling QuestFailed RangeLimiting exit rule: teleporting outside the
-                    // monitored range must happen after siblings whose targets live inside it.
-                    if !sibling_fail_ranges.is_empty() {
-                        let range_exited = sibling_fail_ranges.iter().any(|&(center, rng)| {
-                            let r2 = rng * rng;
-                            let v_exits = sv
-                                .finish_tp_positions
-                                .iter()
-                                .any(|&p| dist3_sq(p, center) > r2);
-                            let u_inside = !su.positions.is_empty()
-                                && su.positions.iter().all(|&p| dist3_sq(p, center) <= r2)
-                                && !su
-                                    .finish_tp_positions
-                                    .iter()
-                                    .any(|&p| dist3_sq(p, center) > r2);
-                            u_inside && v_exits
-                        });
-                        if range_exited {
-                            candidates.push((2, raw_tie, u, v));
-                        }
-                    }
-                    if sibling_has_transfer_fail
-                        && (!sv.tp_dungeons.is_empty() || sv.exit_dungeon)
-                        && su.tp_dungeons.is_empty()
-                        && !su.exit_dungeon
-                    {
-                        candidates.push((2, raw_tie, u, v));
-                    }
-
-                    // P3: EnableLevelPlay -> CheckLevelPlay
-                    if any_overlap_i32(&su.enable_lps, &sv.check_lps)
-                        && !any_overlap_i32(&su.enable_lps, &sv.enable_lps)
-                    {
-                        candidates.push((3, raw_tie, u, v));
-                    }
-
-                    // P4: SetVar -> CompareVar & strictly increasing numeric CompareVar thresholds
-                    if su
-                        .set_vars
-                        .iter()
-                        .any(|sv_pair| sv.cmp_vars.contains(sv_pair) && !sv.set_vars.contains(sv_pair))
-                    {
-                        candidates.push((4, raw_tie, u, v));
-                    }
-                    if num_var_lt(su, sv) {
-                        candidates.push((4, raw_tie, u, v));
-                    }
-
-                    // P5: Entity & Item lifecycle
-                    if any_overlap_i32(&su.unlock_entities, &sv.interact_entities)
-                        && !any_overlap_i32(&su.unlock_entities, &sv.unlock_entities)
-                    {
-                        candidates.push((5, raw_tie, u, v));
-                    }
-                    if any_overlap_i32(&su.add_items, &sv.handin_items)
-                        && !any_overlap_i32(&su.add_items, &sv.add_items)
-                    {
-                        candidates.push((5, raw_tie, u, v));
-                    }
-
-                    let pure_u_awake_live = su.awake_entities.iter().any(|e| {
-                        !su.destroy_entities.contains(e)
-                            && !su.destroy_finish_entities.contains(e)
-                            && !sv.awake_entities.contains(e)
-                            && !sv.awake_finish_entities.contains(e)
-                            && sv.live_entities.contains(e)
-                    });
-                    // Pure initial setup node `u` that only awakens `e` before a sibling `v`
-                    // whose own lifecycle (e.g. SaveConfig retry + entry/exit cleanup) both
-                    // re-awakens and destroys `e`. Requiring `sv.awake_entities.contains(e)`
-                    // avoids inverting epilogue nodes that re-awake entities destroyed earlier.
-                    let pure_u_awake_self_reset_v = su.awake_entities.iter().any(|e| {
-                        !su.destroy_entities.contains(e)
-                            && !su.destroy_finish_entities.contains(e)
-                            && !su.live_entities.contains(e)
-                            && sv.awake_entities.contains(e)
-                            && (sv.destroy_entities.contains(e)
-                                || sv.destroy_finish_entities.contains(e))
-                    });
-                    // Also handle Kuro's pattern where producer spawns in FinishActions and consumer
-                    // either uses it or destroys it (even with an idempotent EnterActions AwakeEntity fallback).
-                    let finish_u_awake_consumer = su.awake_finish_entities.iter().any(|e| {
-                        !su.destroy_entities.contains(e)
-                            && !su.destroy_finish_entities.contains(e)
-                            && !sv.awake_finish_entities.contains(e)
-                            && (sv.live_entities.contains(e)
-                                || sv.destroy_entities.contains(e)
-                                || sv.destroy_finish_entities.contains(e))
-                    });
-                    if pure_u_awake_live || pure_u_awake_self_reset_v || finish_u_awake_consumer {
-                        candidates.push((5, raw_tie, u, v));
-                    }
-
-                    let destroys_u_entity =
-                        sv.destroy_entities
-                            .iter()
-                            .chain(sv.destroy_finish_entities.iter())
-                            .any(|e| {
-                                let v_spawns_cleanly = sv.awake_entities.contains(e)
-                                    || sv.awake_finish_entities.contains(e);
-                                !v_spawns_cleanly
-                                    && !su.destroy_entities.contains(e)
-                                    && !su.destroy_finish_entities.contains(e)
-                                    && (su.live_entities.contains(e)
-                                        || su.awake_finish_entities.contains(e))
-                            });
-                    if destroys_u_entity {
-                        candidates.push((6, raw_tie, u, v));
-                    }
-
-                    if su.enters_vehicle
-                        && !su.exits_vehicle
-                        && !sv.enters_vehicle
-                        && sv.checks_in_vehicle
-                    {
-                        candidates.push((5, raw_tie, u, v));
-                    }
-                    if su.starts_supported_walk
-                        && !sv.starts_supported_walk
-                        && sv.checks_supported_walk
-                    {
-                        candidates.push((5, raw_tie, u, v));
-                    }
-
-                    // P6: ChangeEntityState / ChangeLiftTarget / Gravity transitions -> Check/Compare/Event
-                    if su.set_entity_states.iter().any(|pair| {
-                        sv.check_entity_states.contains(pair) && !sv.set_entity_states.contains(pair)
-                    }) || su.set_lift_targets.iter().any(|pair| {
-                        sv.check_lift_targets.contains(pair) && !sv.set_lift_targets.contains(pair)
-                    }) {
-                        candidates.push((7, raw_tie, u, v));
-                    }
-
-                    let is_non_neg_z = |ax: &str| ax != "NegativeZ";
-                    let grav_consumer = su.grav_cs_slot0_axes.is_empty()
-                        && !su.grav_exit_axes.iter().any(|a| a == "NegativeZ")
-                        && su.grav_exit_axes.iter().any(|g| {
-                            is_non_neg_z(g) && sv.grav_cs_slot0_axes.iter().any(|a| a == g)
-                        })
-                        && sv.grav_exit_axes.iter().any(|a| a == "NegativeZ");
-                    let grav_handoff = !su.grav_cs_slot0_axes.is_empty()
-                        && su.grav_exit_axes.iter().any(|a| a == "NegativeZ")
-                        && sv.grav_cs_slot0_axes.is_empty()
-                        && sv.grav_track_axes.iter().any(|a| a == "NegativeZ")
-                        && sv.grav_exit_axes.iter().any(|a| is_non_neg_z(a));
-                    if grav_consumer || grav_handoff {
-                        candidates.push((7, raw_tie, u, v));
-                    }
-
-                    // P7: Paired scopes (excluding camera tweaks which sit below Flow.States)
-                    let paired_scope = su.hide_groups.iter().any(|g| {
-                        sv.show_hided_groups.contains(g) && !sv.hide_groups.contains(g)
-                    }) || (any_overlap_i32(&su.hide_target_ranges, &sv.show_target_ranges)
-                        && !any_overlap_i32(&su.hide_target_ranges, &sv.hide_target_ranges))
-                        || ((is_id_sorted || u < v)
-                            && su.add_trials.iter().any(|&tid| {
-                                !su.rem_trials.contains(&tid)
-                                    && sv.rem_trials.contains(&tid)
-                                    && !sv.add_trials.contains(&tid)
-                                    && {
-                                        let pure_adders = sems
-                                            .iter()
-                                            .filter(|s| {
-                                                s.add_trials.contains(&tid)
-                                                    && !s.rem_trials.contains(&tid)
-                                            })
-                                            .count();
-                                        let pure_removers = sems
-                                            .iter()
-                                            .filter(|s| {
-                                                s.rem_trials.contains(&tid)
-                                                    && !s.add_trials.contains(&tid)
-                                            })
-                                            .count();
-                                        pure_adders == 1 || pure_removers == 1
-                                    }
-                            }))
-                        || (any_overlap_i32(&su.add_guests, &sv.rem_guests)
-                            && !any_overlap_i32(&su.add_guests, &sv.add_guests))
-                        || (any_overlap_i32(&su.add_buffs, &sv.rem_buffs)
-                            && !any_overlap_i32(&su.add_buffs, &sv.add_buffs))
-                        || (any_overlap_i32(&su.disable_systems, &sv.enable_systems)
-                            && !any_overlap_i32(&su.disable_systems, &sv.disable_systems))
-                        || (su.disable_functions.iter().any(|f| {
-                            sv.enable_functions.contains(f) && !sv.disable_functions.contains(f)
-                        }))
-                        || (su.starts_supported_walk
-                            && !su.stops_supported_walk
-                            && sv.stops_supported_walk
-                            && !sv.starts_supported_walk)
-                        || (su.lock_time && !su.unlock_time && sv.unlock_time && !sv.lock_time)
-                        || (any_overlap_i32(&su.load_dls, &sv.unload_dls)
-                            && !any_overlap_i32(&su.load_dls, &sv.load_dls))
-                        || (su.load_sls.iter().any(|s| sv.unload_sls.contains(s) && !sv.load_sls.contains(s)));
-                    if paired_scope {
-                        candidates.push((8, raw_tie, u, v));
-                    }
-
-                    // P8: Same-(FlowListName, FlowId) chronological Flow.States index
-                    let same_flow_earlier = su.flow_states.iter().any(|(fk_u, _, _)| {
-                        sv.flow_states.iter().any(|(fk_v, _, _)| fk_u == fk_v) && {
-                            let max_u = su
-                                .flow_states
-                                .iter()
-                                .filter(|(fk, _, _)| fk == fk_u)
-                                .filter_map(|(_, _, idx)| *idx)
-                                .max();
-                            let min_v = sv
-                                .flow_states
-                                .iter()
-                                .filter(|(fk, _, _)| fk == fk_u)
-                                .filter_map(|(_, _, idx)| *idx)
-                                .min();
-                            matches!((max_u, min_v), (Some(mu), Some(mv)) if mu < mv)
-                        }
-                    });
-                    if same_flow_earlier {
-                        candidates.push((9, raw_tie, u, v));
-                    }
-
-                    // P8c (softer than Flow.States): AdjustPlayerCamera -> RestorePlayerCameraAdjustment
-                    if su.adjust_camera && !su.restore_camera && sv.restore_camera && !sv.adjust_camera {
-                        candidates.push((10, raw_tie, u, v));
-                    }
-                }
-            }
-
-            let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n_cnt];
-            candidates.sort();
-            for (_, _, u, v) in candidates {
-                if !edges[u].contains(&v) && !edge_creates_cycle(&edges, u, v) {
-                    edges[u].push(v);
-                }
+            let in_nonhub_dungeon = parent_in_nonhub_dungeon(parent_id, nodes, &nodes_by_id);
+            let mut edges = build_sequence_causal_edges(
+                &sems,
+                sibling_fail_ranges,
+                sibling_has_transfer_fail,
+                in_nonhub_dungeon,
+                is_id_sorted,
+            );
+            if !phb_ranks.is_empty() {
+                apply_plot_handbook_edges(
+                    non_term.iter().map(|s| s.entry.id),
+                    &phb_ranks,
+                    &mut edges,
+                );
             }
 
             // P9: Soft spatial handoff and directional multi-waypoint trajectory continuation
@@ -2820,9 +4137,10 @@ pub fn normalize_sequence_child_order_with_db(
                     let d_uv = dist3_sq(end_u, start_v).sqrt();
                     let d_vu = dist3_sq(end_v, start_u).sqrt();
 
-                    let u_dom = matches!(non_term[u].primary_tid, Some((0, _)));
-                    let v_dom = matches!(non_term[v].primary_tid, Some((0, _)));
-                    let soft_untagged = !(u_dom && v_dom) && d_uv < 5000.0 && d_uv + 500.0 < d_vu;
+                    let u_tagged = non_term[u].primary_tid.is_some();
+                    let v_tagged = non_term[v].primary_tid.is_some();
+                    let soft_untagged =
+                        !(u_tagged && v_tagged) && d_uv < 5000.0 && d_uv + 500.0 < d_vu;
 
                     let span_v = dist3_sq(start_v, end_v).sqrt();
                     let directional_traj = sems[u].positions.len() >= 2
@@ -2904,7 +4222,13 @@ pub fn normalize_sequence_child_order_with_db(
                             _ => false,
                         };
                         let prox_key = u8::from(!prox_close);
-                        let (tier, lo) = eff_tid[i].unwrap_or((2, u32::MAX));
+                        let (tier, lo) = eff_tid[i].unwrap_or_else(|| {
+                            if !hi_cov.is_empty() && non_term[i].entry.node_type == "Condition" {
+                                (0, 0)
+                            } else {
+                                (2, u32::MAX)
+                            }
+                        });
                         (dungeon_cont_key, prox_key, tier, lo, i)
                     })
                     .unwrap();
@@ -2944,6 +4268,180 @@ pub fn normalize_sequence_child_order_with_db(
             let dst = positions[write_i];
             nodes_by_id.insert(c.entry.id, dst);
             nodes[dst] = c.entry;
+        }
+    }
+
+    // Pass 2: Top-down anchored DAG-constrained shortest 3D spatial path refinement (2 sweeps
+    // so outer neighbor anchors refine inner sequences, and refined inner endpoints refine outer).
+    if needs_semantic_order {
+        let mut node_anchors: HashMap<i32, (Option<[f32; 3]>, Option<[f32; 3]>)> = HashMap::new();
+        for _sweep in 0..2 {
+            subtree_sems.clear();
+            node_anchors.clear();
+            for &(parent_id, is_sequence, _) in seq_parents.iter().rev() {
+                if !is_sequence {
+                    continue;
+                }
+                let mut positions = Vec::new();
+                let mut non_term = Vec::new();
+                let mut term = Vec::new();
+                for (i, node) in nodes.iter().enumerate() {
+                    if node.parent_id != parent_id {
+                        continue;
+                    }
+                    positions.push(i);
+                    if is_terminal_quest_node(&node.node_type) {
+                        term.push(node.clone());
+                    } else {
+                        non_term.push(node.clone());
+                    }
+                }
+                if non_term.len() < 2 {
+                    continue;
+                }
+
+                let is_id_sorted = non_term.windows(2).all(|w| w[0].id < w[1].id);
+                let mut sems: Vec<SlotSemantics> = non_term
+                    .iter()
+                    .map(|entry| {
+                        sem_vis.clear();
+                        get_or_build_subtree_sem(
+                            entry.id,
+                            &nodes_by_id,
+                            nodes,
+                            &children_by_pid,
+                            &ordered_children,
+                            &node_preferred_map,
+                            &mut cache,
+                            owner_id,
+                            &mut local_sems,
+                            &mut subtree_sems,
+                            &mut sem_vis,
+                        )
+                    })
+                    .collect();
+
+                let (parent_entry, parent_exit) =
+                    node_anchors.get(&parent_id).copied().unwrap_or((None, None));
+                let sibling_fail_ranges: &[([f32; 3], f32)] = parent_of_node
+                    .get(&parent_id)
+                    .and_then(|gp| fail_ranges_by_parent.get(gp))
+                    .map_or(&[], Vec::as_slice);
+                let sibling_has_transfer_fail = parent_of_node
+                    .get(&parent_id)
+                    .is_some_and(|gp| transfer_fail_parents.contains(gp));
+                let in_nonhub_dungeon = parent_in_nonhub_dungeon(parent_id, nodes, &nodes_by_id);
+                let mut causal_edges = build_sequence_causal_edges(
+                    &sems,
+                    sibling_fail_ranges,
+                    sibling_has_transfer_fail,
+                    in_nonhub_dungeon,
+                    is_id_sorted,
+                );
+                if !phb_ranks.is_empty() {
+                    apply_plot_handbook_edges(
+                        non_term.iter().map(|c| c.id),
+                        &phb_ranks,
+                        &mut causal_edges,
+                    );
+                }
+
+                let has_phase_boundary = non_term.iter().any(|c| {
+                    c.data
+                        .get("Condition")
+                        .and_then(Value::as_object)
+                        .and_then(|co| co.get("Type"))
+                        .and_then(Value::as_str)
+                        == Some("ReadPhoneMessage")
+                        || local_sems.get(&c.id).is_some_and(|ls| {
+                            !ls.load_sls.is_empty()
+                                || !ls.unload_sls.is_empty()
+                                || !ls.load_dls.is_empty()
+                                || !ls.unload_dls.is_empty()
+                        })
+                });
+
+                if !has_phase_boundary
+                    && let Some(perm) = optimize_sequence_spatial_path(
+                        &sems,
+                        &causal_edges,
+                        parent_entry,
+                        parent_exit,
+                    )
+                {
+                    non_term = perm.iter().map(|&idx| non_term[idx].clone()).collect();
+                    sems = perm.into_iter().map(|idx| sems[idx].clone()).collect();
+                    let combined_ids: Vec<i32> = non_term
+                        .iter()
+                        .chain(term.iter())
+                        .map(|c| c.id)
+                        .collect();
+                    ordered_children.insert(parent_id, combined_ids);
+                    for (write_i, c) in non_term.iter().chain(term.iter()).enumerate() {
+                        let dst = positions[write_i];
+                        nodes_by_id.insert(c.id, dst);
+                        nodes[dst] = c.clone();
+                    }
+                }
+
+                // Propagate neighbor entry/exit anchors down into each child & its wrapper nodes.
+                let n_cnt = sems.len();
+                for i in 0..n_cnt {
+                    let mut child_entry = None;
+                    let mut crossed = false;
+                    for j in (0..i).rev() {
+                        if has_cross_map_transition(&sems[j]) {
+                            if same_dungeon_scope(&sems[j], &sems[i]) {
+                                child_entry = sems[j].finish_tp_positions.last().copied();
+                            }
+                            crossed = true;
+                            break;
+                        }
+                        if same_dungeon_scope(&sems[j], &sems[i])
+                            && let Some(p) = slot_exit_pos(&sems[j])
+                        {
+                            child_entry = Some(p);
+                            break;
+                        }
+                    }
+                    if child_entry.is_none() && !crossed {
+                        child_entry = parent_entry;
+                    }
+
+                    let mut child_exit = None;
+                    if !has_cross_map_transition(&sems[i]) {
+                        let mut exit_crossed = false;
+                        for k in (i + 1)..n_cnt {
+                            if has_cross_map_transition(&sems[k]) {
+                                if same_dungeon_scope(&sems[k], &sems[i]) {
+                                    child_exit = slot_entry_pos(&sems[k]);
+                                }
+                                exit_crossed = true;
+                                break;
+                            }
+                            if same_dungeon_scope(&sems[k], &sems[i])
+                                && let Some(p) = slot_entry_pos(&sems[k])
+                            {
+                                child_exit = Some(p);
+                                break;
+                            }
+                        }
+                        if child_exit.is_none() && !exit_crossed {
+                            child_exit = parent_exit;
+                        }
+                    }
+
+                    propagate_anchor_into_wrappers(
+                        non_term[i].id,
+                        child_entry,
+                        child_exit,
+                        &nodes_by_id,
+                        nodes,
+                        &children_by_pid,
+                        &mut node_anchors,
+                    );
+                }
+            }
         }
     }
 
@@ -3188,10 +4686,21 @@ mod tests {
             assert_eq!(children_ids(&nodes, 123), vec![442, 127, 443, 661], "{oid}:123");
             assert_eq!(children_ids(&nodes, 3), vec![531, 67, 426, 477, 234, 478, 395, 481, 78, 80], "{oid}:3");
             assert_eq!(children_ids(&nodes, 4), vec![92, 485, 237, 490, 97], "{oid}:4");
-            check_before(&quests, oid, 44, 143, 51);
-            check_before(&quests, oid, 144, 213, 424);
-            check_before(&quests, oid, 144, 424, 425);
+            assert_eq!(children_ids(&nodes, 44), vec![143, 51, 520], "{oid}:44");
+            assert_eq!(children_ids(&nodes, 144), vec![213, 424, 46, 425], "{oid}:144");
+            assert_eq!(children_ids(&nodes, 394), vec![66, 280, 401, 437, 142], "{oid}:394");
+            assert_eq!(children_ids(&nodes, 329), vec![330, 331, 332, 72], "{oid}:329");
+            assert_eq!(children_ids(&nodes, 489), vec![283, 284, 96], "{oid}:489");
+            assert_eq!(children_ids(&nodes, 382), vec![545, 314, 550], "{oid}:382");
+            assert_eq!(children_ids(&nodes, 306), vec![422, 309], "{oid}:306");
+            assert_eq!(children_ids(&nodes, 497), vec![315, 286, 287, 288], "{oid}:497");
+            assert_eq!(children_ids(&nodes, 97), vec![98, 647, 463, 99, 100, 107, 380], "{oid}:97");
         }
+        assert_eq!(
+            children_ids(&lps.get_owner_nodes(106000077).unwrap(), 59),
+            vec![72, 60, 74, 61],
+            "106000077:59"
+        );
         assert_eq!(
             children_ids(&quests.get_owner_nodes(145000005).unwrap(), 2),
             vec![13, 190, 24, 26],
@@ -3292,9 +4801,10 @@ mod tests {
             children_ids(&quests.get_owner_nodes(168000001).unwrap(), 2),
             vec![4, 48, 63]
         );
+        // PlotHandBookConfig places ReachArea (124) before PlayFlow 8:1 (115) and LeaveDungeon (116).
         assert_eq!(
             children_ids(&quests.get_owner_nodes(119000000).unwrap(), 113),
-            vec![115, 124, 116]
+            vec![124, 115, 116]
         );
         check_before(&quests, 119000000, 1, 102, 113);
         check_before(&quests, 311000002, 80, 65, 84);
@@ -3316,9 +4826,11 @@ mod tests {
         check_before(&quests, 915000003, 1, 12, 18);
         check_before(&quests, 114000032, 1, 11, 17);
         check_before(&quests, 114000032, 1, 17, 27);
-        check_before(&quests, 114000032, 17, 18, 59);
-        check_before(&quests, 114000032, 17, 59, 37);
-        check_before(&quests, 114000032, 17, 37, 21);
+        // PlotHandBookConfig steps 26..30 place ReachArea (21) before PlayFlow 57 (37).
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(114000032).unwrap(), 17),
+            vec![18, 59, 20, 21, 37]
+        );
         assert_eq!(
             children_ids(&quests.get_owner_nodes(880000044).unwrap(), 34),
             vec![79, 35, 55, 53, 60, 62, 68, 70, 92]
@@ -3378,8 +4890,15 @@ mod tests {
             .find_template_by_blueprint("branch3.4_232_Gameplay_3_7")
             .expect("branch3.4_232_Gameplay_3_7 template must deserialize");
         assert!(tpl.ComponentsData.has_extra(crate::tables::entity_components::extra::ExtraKind::TargetGearComponent));
+        let le683_idx = db
+            .query_level_entity_index_rows()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.entity_id == 683000054 && r.map_id == 911)
+            .expect("683000054 on map 911 must exist in level_entities")
+            .idx;
         let le683 = db
-            .get_level_entity_by_idx(174613)
+            .get_level_entity_by_idx(le683_idx)
             .expect("683000054 level entity must deserialize");
         assert!(le683.ComponentsData.has_extra(crate::tables::entity_components::extra::ExtraKind::TargetGearComponent));
     }
@@ -3417,6 +4936,73 @@ mod tests {
         let p = |id: i32| ord.iter().position(|&x| x == id).unwrap();
         assert!(p(60) < p(30), "Eq Dungeon must precede Ne Dungeon: {ord:?}");
         assert!(p(50) < p(40), "AwakeAndLoadEntity must precede WaitBattleCondition: {ord:?}");
+
+        // P4b: FinishActions SelfVar reset-to-falsy goes AFTER positive writer & CompareVar consumer,
+        // while EnterActions init-reset (or SelfVar falsy read by a sibling CompareVar) does NOT trigger P4b.
+        let p4b_reset = build_and_normalize(
+            999_001_003,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"Condition":{"Type":"CompareVar","Conditions":[{"Var1":{"Source":"Self","Name":"Step"},"Compare":"Eq","Var2":{"Source":"Constant","Value":1}}]},"FinishActions":[{"Name":"SetVar","Params":{"VarLeft":{"Source":"Self","Name":"Step"},"VarRight":{"Source":"Constant","Value":0}}}]}"#,
+                r#"{"Type":"Action","Id":20,"ParentNodeId":1,"Actions":[{"Name":"SetVar","Params":{"VarLeft":{"Source":"Self","Name":"Step"},"VarRight":{"Source":"Constant","Value":1}}}]}"#,
+            ],
+        );
+        assert_eq!(children_ids(&p4b_reset, 1), vec![20, 10]);
+
+        let p4b_enter_skip = build_and_normalize(
+            999_001_004,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"EnterActions":[{"Name":"SetVar","Params":{"VarLeft":{"Source":"Self","Name":"MiGong"},"VarRight":{"Source":"Constant","Value":0}}}]}"#,
+                r#"{"Type":"Action","Id":20,"ParentNodeId":1,"Actions":[{"Name":"SetVar","Params":{"VarLeft":{"Source":"Self","Name":"MiGong"},"VarRight":{"Source":"Constant","Value":1}}}]}"#,
+            ],
+        );
+        // Raw JSON order [10, 20] preserved since EnterActions reset isn't FinishActions reset.
+        assert_eq!(children_ids(&p4b_enter_skip, 1), vec![10, 20]);
+
+        let p4b_falsy_consumer_skip = build_and_normalize(
+            999_001_005,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"FinishActions":[{"Name":"SetVar","Params":{"VarLeft":{"Source":"Self","Name":"Gate"},"VarRight":{"Source":"Constant","Value":0}}}]}"#,
+                r#"{"Type":"ChildQuest","Id":20,"ParentNodeId":1,"Condition":{"Type":"CompareVar","Conditions":[{"Var1":{"Source":"Self","Name":"Gate"},"Compare":"Eq","Var2":{"Source":"Constant","Value":0}}]},"FinishActions":[{"Name":"SetVar","Params":{"VarLeft":{"Source":"Self","Name":"Gate"},"VarRight":{"Source":"Constant","Value":1}}}]}"#,
+            ],
+        );
+        // Sibling 20 reads Gate==0, so P4b does not fire; raw [10, 20] preserved (note 10 writes 0 -> 20 reads 0).
+        assert_eq!(children_ids(&p4b_falsy_consumer_skip, 1), vec![10, 20]);
+
+        // Held-Karp spatial TSP optimization:
+        // Raw zigzags: entry(0,0) -> (10000,0) -> (500,0) -> (9000,0) -> (1000,0) -> exit(11000,0)
+        // Optimal monotonic tour saves >20% and >25m.
+        let held_karp_reorders = build_and_normalize(
+            999_001_006,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"TidTip":"Quest_999001006_ChildQuestTip_999_1","Condition":{"Type":"ReachArea","Pos":{"X":0.0,"Y":0.0,"Z":0.0}},"FinishActions":[{"Name":"AwakeEntity","Params":{"EntityIds":[9001]}}]}"#,
+                r#"{"Type":"Sequence","Id":20,"ParentNodeId":1,"FinishActions":[{"Name":"DestroyEntity","Params":{"EntityIds":[9001]}},{"Name":"AwakeEntity","Params":{"EntityIds":[9002]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":21,"ParentNodeId":20,"TidTip":"Quest_999001006_ChildQuestTip_999_2","Condition":{"Type":"ReachArea","Pos":{"X":10000.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":22,"ParentNodeId":20,"TidTip":"Quest_999001006_ChildQuestTip_999_2","Condition":{"Type":"ReachArea","Pos":{"X":500.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":23,"ParentNodeId":20,"TidTip":"Quest_999001006_ChildQuestTip_999_2","Condition":{"Type":"ReachArea","Pos":{"X":9000.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":24,"ParentNodeId":20,"TidTip":"Quest_999001006_ChildQuestTip_999_2","Condition":{"Type":"ReachArea","Pos":{"X":1000.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":30,"ParentNodeId":1,"TidTip":"Quest_999001006_ChildQuestTip_999_3","Condition":{"Type":"ReachArea","Pos":{"X":11000.0,"Y":0.0,"Z":0.0}},"FinishActions":[{"Name":"DestroyEntity","Params":{"EntityIds":[9002]}}]}"#,
+            ],
+        );
+        assert_eq!(children_ids(&held_karp_reorders, 20), vec![22, 24, 23, 21]);
+
+        // Below 25m / 20% gate: raw zigzag over small distances (<= 2000cm) preserves raw order.
+        let held_karp_below_gate = build_and_normalize(
+            999_001_007,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"Condition":{"Type":"ReachArea","Pos":{"X":0.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"Sequence","Id":20,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":21,"ParentNodeId":20,"Condition":{"Type":"ReachArea","Pos":{"X":500.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":22,"ParentNodeId":20,"Condition":{"Type":"ReachArea","Pos":{"X":100.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":23,"ParentNodeId":20,"Condition":{"Type":"ReachArea","Pos":{"X":400.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":30,"ParentNodeId":1,"Condition":{"Type":"ReachArea","Pos":{"X":600.0,"Y":0.0,"Z":0.0}}}"#,
+            ],
+        );
+        assert_eq!(children_ids(&held_karp_below_gate, 20), vec![21, 22, 23]);
 
         // 2) Real non-main quests across Types 2, 3, 4, 7, 9, 10, 11, 16, 17 and LevelPlays:
         let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
@@ -3487,5 +5073,485 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn normalize_sequence_child_order_universal_rules_and_pure_dfs_preservation() {
+        // 1) Genuine pure-DFS preservation vs ID-sorted recovery:
+        // Pure-DFS tree has a Sequence terminal at end and a non-ID-sorted multi-child parent.
+        let pure_dfs = build_and_normalize(
+            999_002_001,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":2,"ParentNodeId":1,"TidTip":"Quest_999002001_ChildQuestTip_999_1"}"#,
+                r#"{"Type":"ParallelSelect","Id":9,"ParentNodeId":1}"#,
+                r#"{"Type":"Sequence","Id":20,"ParentNodeId":9}"#,
+                r#"{"Type":"ChildQuest","Id":15,"ParentNodeId":9}"#,
+                r#"{"Type":"Action","Id":4,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":5,"ParentNodeId":1,"TidTip":"Quest_999002001_ChildQuestTip_999_2"}"#,
+                r#"{"Type":"QuestSucceed","Id":3,"ParentNodeId":1}"#,
+            ],
+        );
+        // Must remain untouched in authored chronological pure-DFS order [2, 9, 4, 5, 3].
+        assert_eq!(children_ids(&pure_dfs, 1), vec![2, 9, 4, 5, 3]);
+
+        // 2) Overworld TeleportDungeon(8) is NOT treated as dungeon exit when no non-hub dungeon exists,
+        // while inside a non-hub DungeonId ancestor it still moves to the end.
+        let overworld_tp8 = build_and_normalize(
+            999_002_002,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"TidTip":"Quest_999002002_ChildQuestTip_999_50","FinishActions":[{"Name":"TeleportDungeon","Params":{"DungeonId":8}}]}"#,
+                r#"{"Type":"ChildQuest","Id":20,"ParentNodeId":1,"TidTip":"Quest_999002002_ChildQuestTip_999_10"}"#,
+            ],
+        );
+        // Without a non-hub dungeon context, TidTip 10 < 50 wins cleanly.
+        assert_eq!(children_ids(&overworld_tp8, 1), vec![20, 10]);
+
+        let dungeon_ancestor_tp8 = build_and_normalize(
+            999_002_003,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0,"DungeonId":904}"#,
+                r#"{"Type":"Sequence","Id":2,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":2,"TidTip":"Quest_999002003_ChildQuestTip_999_1","FinishActions":[{"Name":"TeleportDungeon","Params":{"DungeonId":8}}]}"#,
+                r#"{"Type":"ChildQuest","Id":20,"ParentNodeId":2,"TidTip":"Quest_999002003_ChildQuestTip_999_50"}"#,
+            ],
+        );
+        assert_eq!(children_ids(&dungeon_ancestor_tp8, 2), vec![20, 10]);
+
+        // 3) Multi-wave Buff total-count guard: if buff is reused/swapped by a 3rd node, do NOT
+        // let Wave 2's AddBuff pull Wave 2 ahead of Wave 1's RemoveBuff.
+        let multi_buff = build_and_normalize(
+            999_002_004,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":83,"ParentNodeId":1,"TidTip":"Quest_999002004_ChildQuestTip_999_10","FinishActions":[{"Name":"RemoveBuffFromPlayer","Params":{"BuffIds":[640016]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":456,"ParentNodeId":1,"TidTip":"Quest_999002004_ChildQuestTip_999_50","EnterActions":[{"Name":"AddBuffToPlayer","Params":{"BuffIds":[640016]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":484,"ParentNodeId":1,"TidTip":"Quest_999002004_ChildQuestTip_999_90","FinishActions":[{"Name":"RemoveBuffFromPlayer","Params":{"BuffIds":[640016]}},{"Name":"AddBuffToPlayer","Params":{"BuffIds":[640016]}}]}"#,
+            ],
+        );
+        assert_eq!(children_ids(&multi_buff, 1), vec![83, 456, 484]);
+
+        // 4) CheckChildQuestFinished (Eq/Ne) + Condition wait-gate priority + RandomVar->CompareVar:
+        let cond_wait_tagged = build_and_normalize(
+            999_002_005,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"Condition","Id":11,"ParentNodeId":1,"Condition":{"Type":0,"Conditions":[{"Type":"CheckChildQuestFinished","QuestId":999002005,"ChildQuestId":99,"Compare":"Eq"}]}}"#,
+                r#"{"Type":"ChildQuest","Id":72,"ParentNodeId":1,"TidTip":"Quest_999002005_ChildQuestTip_999_1"}"#,
+                r#"{"Type":"ChildQuest","Id":75,"ParentNodeId":1,"TidTip":"Quest_999002005_ChildQuestTip_999_5","FinishActions":[{"Name":"PlayFlow","Params":{}}]}"#,
+                r#"{"Type":"Condition","Id":76,"ParentNodeId":1,"Condition":{"Type":0,"Conditions":[{"Type":"CheckChildQuestFinished","QuestId":999002005,"ChildQuestId":72,"Compare":"Eq"}]}}"#,
+            ],
+        );
+        let ord5 = children_ids(&cond_wait_tagged, 1);
+        let pos5 = |id: i32| ord5.iter().position(|&x| x == id).unwrap();
+        // External Condition gate 11 runs before tagged 72; sibling-dependent Condition 76 waits for 72.
+        assert!(pos5(11) < pos5(72), "Condition gate 11 before 72: {ord5:?}");
+        assert!(pos5(72) < pos5(76), "72 before CheckChildQuestFinished(72) gate 76: {ord5:?}");
+
+        let random_var_gate = build_and_normalize(
+            999_002_006,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"Action","Id":4,"ParentNodeId":1,"Actions":[{"Name":"RandomVar","Params":{"Result":{"Source":"Self","Name":"Dice"}}}]}"#,
+                r#"{"Type":"Action","Id":10,"ParentNodeId":1,"Actions":[{"Name":"SetVar","Params":{"VarLeft":{"Source":"Self","Name":"Talk"},"VarRight":{"Source":"Constant","Value":0}}}]}"#,
+                r#"{"Type":"Condition","Id":11,"ParentNodeId":1,"Condition":{"Type":0,"Conditions":[{"Type":"CompareVar","Var1":{"Source":"Self","Name":"Dice"},"Compare":"Ne","Var2":{"Source":"Constant","Value":0}}]}}"#,
+            ],
+        );
+        let ord6 = children_ids(&random_var_gate, 1);
+        assert!(
+            ord6.iter().position(|&x| x == 4) < ord6.iter().position(|&x| x == 11),
+            "RandomVar 4 must precede CompareVar Condition 11: {ord6:?}"
+        );
+
+        // 5) New generic parsers: MonsterCreator, GetItem->HandInItems/DestroyQuestItem,
+        // GuideTrigger->Guide, AddFlowInteractOption->RemoveFlowInteractOption, PromptQuestChapterUI(1).
+        let parsers = build_and_normalize(
+            999_002_007,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"Condition":{"Type":"MonsterCreator","MonsterCreatorEntityIds":[8001]}}"#,
+                r#"{"Type":"Action","Id":11,"ParentNodeId":1,"Actions":[{"Name":"AwakeEntity","Params":{"EntityIds":[8001]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":20,"ParentNodeId":1,"Condition":{"Type":"HandInItems","HandInItems":{"Items":[{"ItemIds":[3001]}]}}}"#,
+                r#"{"Type":"ChildQuest","Id":21,"ParentNodeId":1,"FinishActions":[{"Name":"DestroyQuestItem","Params":{"ItemId":3001}}]}"#,
+                r#"{"Type":"ChildQuest","Id":22,"ParentNodeId":1,"FinishActions":[{"Name":"GetItem","Params":{"Items":[{"ItemId":3001}]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":30,"ParentNodeId":1,"Condition":{"Type":"Guide","GuideGroupId":5001}}"#,
+                r#"{"Type":"Action","Id":31,"ParentNodeId":1,"Actions":[{"Name":"GuideTrigger","Params":{"GuideId":5001}}]}"#,
+                r#"{"Type":"ChildQuest","Id":40,"ParentNodeId":1,"FinishActions":[{"Name":"RemoveFlowInteractOption","Params":{"EntityId":7001}}]}"#,
+                r#"{"Type":"Action","Id":41,"ParentNodeId":1,"Actions":[{"Name":"AddFlowInteractOption","Params":{"EntityId":7001}}]}"#,
+                r#"{"Type":"ChildQuest","Id":50,"ParentNodeId":1,"TidTip":"Quest_999002007_ChildQuestTip_999_1","EnterActions":[{"Name":"PromptQuestChapterUI","Params":{"ChapterState":1}}]}"#,
+                r#"{"Type":"ChildQuest","Id":51,"ParentNodeId":1,"TidTip":"Quest_999002007_ChildQuestTip_999_90"}"#,
+            ],
+        );
+        let ord7 = children_ids(&parsers, 1);
+        let p7 = |id: i32| ord7.iter().position(|&x| x == id).unwrap();
+        assert!(p7(11) < p7(10), "AwakeEntity -> MonsterCreator: {ord7:?}");
+        assert!(p7(22) < p7(20), "GetItem -> HandInItems: {ord7:?}");
+        assert!(p7(22) < p7(21), "GetItem -> DestroyQuestItem: {ord7:?}");
+        assert!(p7(31) < p7(30), "GuideTrigger -> Guide: {ord7:?}");
+        assert!(p7(41) < p7(40), "AddFlowInteractOption -> RemoveFlowInteractOption: {ord7:?}");
+        assert!(p7(51) < p7(50), "PromptQuestChapterUI(ChapterState=1) at end: {ord7:?}");
+
+        // 6) Pass 2 Held-Karp projection keeps non-positioned siblings anchored relative to Pass 1.
+        let projected = build_and_normalize(
+            999_002_008,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"TidTip":"Quest_999002008_ChildQuestTip_999_1","Condition":{"Type":"ReachArea","Pos":{"X":0.0,"Y":0.0,"Z":0.0}},"FinishActions":[{"Name":"AwakeEntity","Params":{"EntityIds":[9101]}}]}"#,
+                r#"{"Type":"Sequence","Id":20,"ParentNodeId":1,"FinishActions":[{"Name":"DestroyEntity","Params":{"EntityIds":[9101]}},{"Name":"AwakeEntity","Params":{"EntityIds":[9102]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":21,"ParentNodeId":20,"TidTip":"Quest_999002008_ChildQuestTip_999_2","Condition":{"Type":"PlayFlow","Flow":{"FlowListName":"F","FlowId":1,"StateId":1}}}"#,
+                r#"{"Type":"ChildQuest","Id":22,"ParentNodeId":20,"TidTip":"Quest_999002008_ChildQuestTip_999_3","Condition":{"Type":"ReachArea","Pos":{"X":10000.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":23,"ParentNodeId":20,"TidTip":"Quest_999002008_ChildQuestTip_999_4","Condition":{"Type":"ReachArea","Pos":{"X":500.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":24,"ParentNodeId":20,"TidTip":"Quest_999002008_ChildQuestTip_999_5","Condition":{"Type":"ReachArea","Pos":{"X":9000.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":25,"ParentNodeId":20,"TidTip":"Quest_999002008_ChildQuestTip_999_6","Condition":{"Type":"ReachArea","Pos":{"X":1000.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":30,"ParentNodeId":1,"TidTip":"Quest_999002008_ChildQuestTip_999_7","Condition":{"Type":"ReachArea","Pos":{"X":11000.0,"Y":0.0,"Z":0.0}},"FinishActions":[{"Name":"DestroyEntity","Params":{"EntityIds":[9102]}}]}"#,
+            ],
+        );
+        // Non-positioned node 21 stays at index 0 while positioned nodes [22..25] reorder [23, 25, 24, 22].
+        assert_eq!(children_ids(&projected, 20), vec![21, 23, 25, 24, 22]);
+
+        // 7) Real assets.db multi-quest-type & LevelPlay regression assertions:
+        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        if !db_path.exists() {
+            return;
+        }
+        let db = AssetsDb::open(db_path).unwrap();
+        let quests = LazyNodeStore::with_db(Arc::clone(&db), 0, "");
+        let lps = LazyNodeStore::with_db(Arc::clone(&db), 1, "");
+
+        // Pure-DFS preservation: 251700000 (Ch2 Act IV replay), Type 2 Side Quests, Type 15/11, LevelPlays:
+        let n251 = quests.get_owner_nodes(251700000).unwrap();
+        assert_eq!(children_ids(&n251, 13), vec![12, 319, 614, 20, 22]);
+        assert_eq!(children_ids(&n251, 603), vec![83, 456, 84, 85, 484, 519]);
+        assert_eq!(children_ids(&n251, 607), vec![608, 325]);
+        assert_eq!(children_ids(&n251, 619), vec![420, 656, 655]);
+        assert_eq!(children_ids(&n251, 5), vec![658, 241, 16, 494, 242, 499, 114, 120]);
+        assert_eq!(children_ids(&n251, 7), vec![133, 559, 670, 556]);
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(152900001).unwrap(), 1),
+            vec![2, 4, 5, 6, 7, 8, 9, 16, 17, 3]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(159900009).unwrap(), 1),
+            vec![2, 4, 5, 7, 3]
+        );
+        assert_eq!(
+            children_ids(&quests.get_owner_nodes(32750019).unwrap(), 1),
+            vec![2, 8, 4, 26, 18, 21]
+        );
+        assert_eq!(
+            children_ids(&lps.get_owner_nodes(2000000).unwrap(), 6),
+            vec![9, 10, 14]
+        );
+        assert_eq!(
+            children_ids(&lps.get_owner_nodes(6700000).unwrap(), 1),
+            vec![12, 4, 11, 10, 3]
+        );
+
+        // Ch2 Act IV (145000005) recovers exact GT order via its Pure-DFS Replay twin (251700000).
+        let n145 = quests.get_owner_nodes(145000005).unwrap();
+        let s13 = children_ids(&n145, 13);
+        let p13 = |id: i32| s13.iter().position(|&x| x == id).unwrap();
+        assert!(p13(614) < p13(20) && p13(20) < p13(22), "145000005:13 Flow order: {s13:?}");
+        assert_eq!(children_ids(&n145, 603), vec![83, 456, 84, 85, 484, 519]);
+        assert_eq!(children_ids(&n145, 607), vec![608, 325]);
+
+        // Type 11 World Quest 880700000 Condition wait-gates + Type 1 880000025:40:
+        let n880 = quests.get_owner_nodes(880700000).unwrap();
+        assert_eq!(children_ids(&n880, 10), vec![11, 72]);
+        assert_eq!(children_ids(&n880, 14), vec![15, 74]);
+        assert_eq!(children_ids(&n880, 64), vec![65, 66]);
+        assert_eq!(children_ids(&n880, 110), vec![111, 112]);
+        assert_eq!(children_ids(&quests.get_owner_nodes(880000025).unwrap(), 40), vec![41, 42]);
+
+        // 145000004 _0_<lo> TidTip ordering:
+        let n144 = quests.get_owner_nodes(145000004).unwrap();
+        assert_eq!(children_ids(&n144, 366), vec![7, 579]);
+        assert_eq!(children_ids(&n144, 437), vec![31, 562]);
+    }
+
+    #[test]
+    fn normalize_sequence_child_order_sqlite_twin_and_plot_handbook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+
+        // 1) Legacy/minimal SQLite DB without node_tree_twins / plot_handbook_steps falls back gracefully.
+        let legacy_path = std::env::temp_dir().join(format!(
+            "sonoro_node_order_legacy_{}_{unique}.db",
+            std::process::id()
+        ));
+        {
+            let _ = std::fs::remove_file(&legacy_path);
+            let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE node_trees (kind INTEGER NOT NULL, owner_id INTEGER NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (kind, owner_id, seq));",
+            )
+            .unwrap();
+            for (seq, json) in [
+                (0, r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#),
+                (1, r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"TidTip":"Quest_100_ChildQuestTip_1_20"}"#),
+                (2, r#"{"Type":"ChildQuest","Id":20,"ParentNodeId":1,"TidTip":"Quest_100_ChildQuestTip_1_10"}"#),
+            ] {
+                conn.execute(
+                    "INSERT INTO node_trees VALUES (0, 100, ?1, ?2)",
+                    rusqlite::params![seq, json],
+                )
+                .unwrap();
+            }
+        }
+        let legacy_db = AssetsDb::open(&legacy_path).unwrap();
+        assert_eq!(legacy_db.query_node_tree_pure_twin(0, 100).unwrap(), None);
+        assert!(legacy_db.query_plot_handbook_steps(100).unwrap().is_empty());
+        let legacy_store = LazyNodeStore::with_db(legacy_db, 0, "");
+        assert_eq!(children_ids(&legacy_store.get_owner_nodes(100).unwrap(), 1), vec![20, 10]);
+        let _ = std::fs::remove_file(&legacy_path);
+
+        // 2) Full v3-style DB testing Pure-DFS Twin Matching, mismatch rejection, and PlotHandBookConfig
+        //    (including overcoming swapped TidTip, preserving causal edges, and Held-Karp Pass 2 guard).
+        let db_path = std::env::temp_dir().join(format!(
+            "sonoro_node_order_v3_{}_{unique}.db",
+            std::process::id()
+        ));
+        {
+            let _ = std::fs::remove_file(&db_path);
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE node_trees (kind INTEGER NOT NULL, owner_id INTEGER NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (kind, owner_id, seq));
+                CREATE TABLE node_tree_twins (kind INTEGER NOT NULL, broken_owner_id INTEGER NOT NULL, pure_owner_id INTEGER NOT NULL, PRIMARY KEY (kind, broken_owner_id));
+                CREATE TABLE plot_handbook_steps (quest_id INTEGER NOT NULL, step_idx INTEGER NOT NULL, tid_tip TEXT NOT NULL, flow_list TEXT NOT NULL, flow_id INTEGER NOT NULL, state_id INTEGER NOT NULL, PRIMARY KEY (quest_id, step_idx));
+                ",
+            )
+            .unwrap();
+
+            // Owner 201 (broken) <-> Owner 202 (pure twin with non-trivial order [30, 10, 20, 99])
+            for (oid, rows) in [
+                (
+                    201,
+                    [
+                        r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                        r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1}"#,
+                        r#"{"Type":"ChildQuest","Id":20,"ParentNodeId":1}"#,
+                        r#"{"Type":"ChildQuest","Id":30,"ParentNodeId":1}"#,
+                        r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+                    ],
+                ),
+                (
+                    202,
+                    [
+                        r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                        r#"{"Type":"ChildQuest","Id":30,"ParentNodeId":1}"#,
+                        r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1}"#,
+                        r#"{"Type":"ChildQuest","Id":20,"ParentNodeId":1}"#,
+                        r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+                    ],
+                ),
+            ] {
+                for (seq, j) in rows.into_iter().enumerate() {
+                    conn.execute(
+                        "INSERT INTO node_trees VALUES (0, ?1, ?2, ?3)",
+                        rusqlite::params![oid, seq as i32, j],
+                    )
+                    .unwrap();
+                }
+            }
+            conn.execute("INSERT INTO node_tree_twins VALUES (0, 201, 202)", [])
+                .unwrap();
+
+            // Owner 203 has mismatched parent on node 20 vs twin 202 -> bijection MUST reject twin override.
+            for (seq, j) in [
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"TidTip":"Quest_203_ChildQuestTip_2_20"}"#,
+                r#"{"Type":"ChildQuest","Id":20,"ParentNodeId":10,"TidTip":"Quest_203_ChildQuestTip_2_10"}"#,
+                r#"{"Type":"ChildQuest","Id":30,"ParentNodeId":1,"TidTip":"Quest_203_ChildQuestTip_2_5"}"#,
+                r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO node_trees VALUES (0, 203, ?1, ?2)",
+                    rusqlite::params![seq as i32, j],
+                )
+                .unwrap();
+            }
+            conn.execute("INSERT INTO node_tree_twins VALUES (0, 203, 202)", [])
+                .unwrap();
+
+            // Owner 301 (no twin): PlotHandBookConfig test:
+            // - Swapped TidTip: node 10 has TidTip 90, node 20 has TidTip 10, yet PlotHandBook says 10 then 20
+            //   while giving spatial zigzag (0->10000->500->9000->1000->11000) so Held-Karp Pass 2 MUST NOT reorder!
+            // - Causal hard rule: node 30 (consumer of Entity 888) comes BEFORE node 40 (AwakeEntity 888) in PlotHandBook,
+            //   so causal AwakeEntity(888)->DoInteract(888) MUST win without cycle!
+            // - Untagged Flow action node 50 (no TidTip) matched cleanly by (flow_list, flow_id, state_id).
+            for (seq, j) in [
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"TidTip":"Quest_301_ChildQuestTip_3_90","Condition":{"Type":"ReachArea","Pos":{"X":10000.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":20,"ParentNodeId":1,"TidTip":"Quest_301_ChildQuestTip_3_10","Condition":{"Type":"ReachArea","Pos":{"X":500.0,"Y":0.0,"Z":0.0}}}"#,
+                r#"{"Type":"ChildQuest","Id":30,"ParentNodeId":1,"TidTip":"Quest_301_ChildQuestTip_3_200","Condition":{"Type":"DoInteract","AddOptions":[{"EntityId":888}]}}"#,
+                r#"{"Type":"ChildQuest","Id":40,"ParentNodeId":1,"TidTip":"Quest_301_ChildQuestTip_3_300","FinishActions":[{"Name":"AwakeEntity","Params":{"EntityIds":[888]}}]}"#,
+                r#"{"Type":"Action","Id":50,"ParentNodeId":1,"Actions":[{"Name":"PlayFlow","Params":{"FlowListName":"Story_301","FlowId":2,"StateId":4}}]}"#,
+                r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO node_trees VALUES (0, 301, ?1, ?2)",
+                    rusqlite::params![seq as i32, j],
+                )
+                .unwrap();
+            }
+            for (idx, tt, fl, fid, sid) in [
+                (0, "Quest_301_ChildQuestTip_3_200", "", 0, 0),
+                (1, "", "Story_301", 2, 4),
+                (2, "Quest_301_ChildQuestTip_3_90", "", 0, 0),
+                (3, "Quest_301_ChildQuestTip_3_10", "", 0, 0),
+                (4, "Quest_301_ChildQuestTip_3_300", "", 0, 0),
+            ] {
+                conn.execute(
+                    "INSERT INTO plot_handbook_steps VALUES (301, ?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![idx, tt, fl, fid, sid],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = AssetsDb::open(&db_path).unwrap();
+        let store = LazyNodeStore::with_db(db, 0, "");
+
+        // Twin match applied verbatim
+        assert_eq!(children_ids(&store.get_owner_nodes(201).unwrap(), 1), vec![30, 10, 20, 99]);
+        // Mismatched tree 203 rejects twin 202 cleanly and falls back to TidTip heuristic ([30, 10, 99] under 1)
+        assert_eq!(children_ids(&store.get_owner_nodes(203).unwrap(), 1), vec![30, 10, 99]);
+
+        // PlotHandBookConfig ordering + causal precedence + Pass 2 protection
+        let ord301 = children_ids(&store.get_owner_nodes(301).unwrap(), 1);
+        let pos301 = |id: i32| ord301.iter().position(|&x| x == id).unwrap();
+        assert!(pos301(40) < pos301(30), "Causal AwakeEntity(40) must stay before DoInteract(30): {ord301:?}");
+        assert!(pos301(50) < pos301(10), "PlotHandBook Flow action 50 must precede 10: {ord301:?}");
+        assert!(pos301(10) < pos301(20), "PlotHandBook must beat swapped TidTip & Pass 2 spatial Held-Karp: {ord301:?}");
+        assert_eq!(ord301.last().copied(), Some(99));
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn load_nodes_preserving_row_order_keeps_pure_dfs_with_condition_selector_slots() {
+        // 1) Pure-DFS tree where ConditionSelector (20) embeds inline Slots[].Node (25), while an
+        //    AlwaysFalse sibling (30) precedes top-level rows 25..26 -> flat DFS order must be kept intact
+        //    so is_genuine_pure_dfs_tree preserves exact authored child order [30, 40, 20, 99].
+        let raw_pure_dfs: Vec<Value> = [
+            r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+            r#"{"Type":"AlwaysFalse","Id":30,"ParentNodeId":1}"#,
+            r#"{"Type":"Sequence","Id":31,"ParentNodeId":30}"#,
+            r#"{"Type":"ChildQuest","Id":32,"ParentNodeId":31}"#,
+            r#"{"Type":"ChildQuest","Id":40,"ParentNodeId":1}"#,
+            r#"{"Type":"ConditionSelector","Id":20,"ParentNodeId":1,"Slots":[{"Node":{"Type":"Sequence","Id":25,"Children":[{"Type":"Action","Id":26}]}}]}"#,
+            r#"{"Type":"Sequence","Id":25,"ParentNodeId":20}"#,
+            r#"{"Type":"Action","Id":26,"ParentNodeId":25}"#,
+            r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+        ]
+        .into_iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+
+        let mut loaded = load_nodes_preserving_row_order(raw_pure_dfs);
+        let ids_before: Vec<i32> = loaded.iter().map(|n| n.id).collect();
+        assert_eq!(ids_before, vec![1, 30, 31, 32, 40, 20, 25, 26, 99]);
+        normalize_sequence_child_order(999_003_001, &mut loaded);
+        assert_eq!(children_ids(&loaded, 1), vec![30, 40, 20, 99]);
+
+        // 2) Nested-only Children / Slots without top-level duplicates are flattened into strict pre-order DFS.
+        let nested_only: Vec<Value> = [
+            r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+            r#"{"Type":"ConditionSelector","Id":10,"ParentNodeId":1,"Slots":[{"Node":{"Type":"Sequence","Id":11,"Children":[{"Type":"Action","Id":12}]}}]}"#,
+            r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+        ]
+        .into_iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+        let loaded_nested = load_nodes_preserving_row_order(nested_only);
+        assert_eq!(
+            loaded_nested.iter().map(|n| (n.id, n.parent_id)).collect::<Vec<_>>(),
+            vec![(1, 0), (10, 1), (11, 10), (12, 11), (99, 1)]
+        );
+
+        // 3) Synthetic broken top-level row order (children 20..21 placed after sibling 99) is repaired
+        //    via ConditionSelector.Slots flattening into strict pre-order DFS so pure-DFS stays intact.
+        let broken_rows_fixed_by_slots: Vec<Value> = [
+            r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+            r#"{"Type":"ConditionSelector","Id":10,"ParentNodeId":1,"Slots":[{"Node":{"Type":"Sequence","Id":20,"Children":[{"Type":"Action","Id":21}]}}]}"#,
+            r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+            r#"{"Type":"Sequence","Id":20,"ParentNodeId":10}"#,
+            r#"{"Type":"Action","Id":21,"ParentNodeId":20}"#,
+        ]
+        .into_iter()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+        let mut loaded_repaired = load_nodes_preserving_row_order(broken_rows_fixed_by_slots);
+        assert_eq!(
+            loaded_repaired.iter().map(|n| (n.id, n.parent_id)).collect::<Vec<_>>(),
+            vec![(1, 0), (10, 1), (20, 10), (21, 20), (99, 1)]
+        );
+        normalize_sequence_child_order(999_003_002, &mut loaded_repaired);
+        assert_eq!(children_ids(&loaded_repaired, 1), vec![10, 99]);
+
+        // 4) Real assets.db:
+        //    - Replay copies containing ConditionSelector.Slots (Quest 121700005 & LP 121700001)
+        //      match their raw Sequence child order AND their broken counterpart (114000029 & LP 102000033) 100%.
+        //    - Quest 181700008 (non-DFS raw rows whose flattened inline slots are pure-DFS) preserves
+        //      strict pre-order DFS and raw Sequence child order.
+        //    - Quest 693850000 (non-DFS raw rows with terminal QuestFailed before Action in Sequence 28)
+        //      flattens via ConditionSelector.Slots to [29, 19] while keeping strict pre-order DFS.
+        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        if !db_path.exists() {
+            return;
+        }
+        let db = AssetsDb::open(db_path).unwrap();
+        for (kind, broken_id, pure_id) in [(0, 114000029, 121700005), (1, 102000033, 121700001)] {
+            let store = LazyNodeStore::with_db(Arc::clone(&db), kind, "");
+            let pure_nodes = store.get_owner_nodes(pure_id).unwrap();
+            let broken_nodes = store.get_owner_nodes(broken_id).unwrap();
+            let raw_order = db.query_node_tree_twin_order(kind, pure_id).unwrap();
+            assert!(!raw_order.is_empty());
+
+            let seq_ids: Vec<i32> = pure_nodes
+                .iter()
+                .filter(|n| n.node_type == "Sequence")
+                .map(|n| n.id)
+                .collect();
+            assert!(!seq_ids.is_empty());
+            for sid in seq_ids {
+                let raw_kids: Vec<i32> = raw_order
+                    .iter()
+                    .filter(|&&(_, pid)| pid == sid)
+                    .map(|&(id, _)| id)
+                    .collect();
+                assert_eq!(children_ids(&pure_nodes, sid), raw_kids, "kind={kind} pure={pure_id} seq={sid}");
+                assert_eq!(children_ids(&broken_nodes, sid), raw_kids, "kind={kind} broken={broken_id} seq={sid}");
+            }
+        }
+        let quest_store = LazyNodeStore::with_db(Arc::clone(&db), 0, "");
+        let nodes_181 = quest_store.get_owner_nodes(181700008).unwrap();
+        let by_id_181: HashMap<i32, usize> =
+            nodes_181.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+        assert!(is_strict_preorder_dfs(&nodes_181, &by_id_181));
+        let raw_order_181 = db.query_node_tree_twin_order(0, 181700008).unwrap();
+        for n in nodes_181.iter().filter(|n| n.node_type == "Sequence") {
+            let raw_kids: Vec<i32> = raw_order_181
+                .iter()
+                .filter(|&&(_, pid)| pid == n.id)
+                .map(|&(id, _)| id)
+                .collect();
+            assert_eq!(children_ids(&nodes_181, n.id), raw_kids, "quest=181700008 seq={}", n.id);
+        }
+
+        let nodes_693 = quest_store.get_owner_nodes(693850000).unwrap();
+        let by_id_693: HashMap<i32, usize> =
+            nodes_693.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+        assert!(is_strict_preorder_dfs(&nodes_693, &by_id_693));
+        assert_eq!(children_ids(&nodes_693, 28), vec![29, 19]);
     }
 }

@@ -648,7 +648,9 @@ pub fn interrupt_active_flow_for_bt<S: PushSink + ?Sized>(
     owner_id: i32,
 ) -> Option<i64> {
     let (ended_inc, flow_name, flow_id, state_id, clear_black_screen) = {
-        let scene = ctx.scene.as_deref_mut()?;
+        let Some(scene) = ctx.scene.as_deref() else {
+            return None;
+        };
         if scene.active_flow_inc_id == 0
             || scene.active_flow_bt_type != bt_type
             || scene.active_flow_quest_id != owner_id
@@ -660,11 +662,14 @@ pub fn interrupt_active_flow_for_bt<S: PushSink + ?Sized>(
         let flow_id = scene.active_flow_id;
         let state_id = scene.active_flow_state_id;
         let clear_black_screen = scene.client_black_screen_open || !flow_name.is_empty();
+        (ended_inc, flow_name, flow_id, state_id, clear_black_screen)
+    };
+    quest_actions::cleanup_unawakened_flow_deferred_entities(ctx);
+    if let Some(scene) = ctx.scene.as_deref_mut() {
         scene.clear_active_flow();
         scene.client_black_screen_open = false;
         scene.prologue_flow_started = false;
-        (ended_inc, flow_name, flow_id, state_id, clear_black_screen)
-    };
+    }
     triggers::restore_plot_main_role(ctx);
     ctx.sink.push(
         FlowEndNotify::MSG_ID,

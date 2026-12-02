@@ -797,7 +797,9 @@ pub fn reset_roles<S: PushSink + ?Sized>(
 
 pub fn is_role_entity_alive(scene: &Scene, role_id: i32) -> bool {
     for e in &scene.entities {
-        if e.config.entity_type != EntityType::Player || e.config.config_type != ConfigType::Character
+        if e.config.entity_type != EntityType::Player
+            || e.config.config_type != ConfigType::Character
+            || scene.stashed_role_entities.values().any(|&sid| sid == e.net_id)
         {
             continue;
         }
@@ -868,8 +870,11 @@ pub fn ensure_alive_cur_role(scene: &mut Scene, form_idx: usize) -> bool {
         return false;
     }
     scene.formation_info.formations[form_idx].cur_role = next_id;
+    let stashed_nids: Vec<i64> = scene.stashed_role_entities.values().copied().collect();
     for e in &mut scene.entities {
-        if e.config.entity_type != EntityType::Player || e.config.config_type != ConfigType::Character
+        if e.config.entity_type != EntityType::Player
+            || e.config.config_type != ConfigType::Character
+            || stashed_nids.contains(&e.net_id)
         {
             continue;
         }
@@ -912,9 +917,12 @@ pub fn revive_and_heal_formation<S: PushSink + ?Sized>(
     let mut pack_data = Vec::new();
     let mut any_revived = false;
     let mut dirty_ids = Vec::new();
+    let stashed_nids: Vec<i64> = scene.stashed_role_entities.values().copied().collect();
 
     for e in &mut scene.entities {
-        if e.config.entity_type != EntityType::Player || e.config.config_type != ConfigType::Character
+        if e.config.entity_type != EntityType::Player
+            || e.config.config_type != ConfigType::Character
+            || stashed_nids.contains(&e.net_id)
         {
             continue;
         }
@@ -1029,6 +1037,7 @@ pub fn heal_formation_if_near_nexus<S: PushSink + ?Sized>(
     let needs_heal = scene.entities.iter().any(|e| {
         e.config.entity_type == EntityType::Player
             && e.config.config_type == ConfigType::Character
+            && !scene.stashed_role_entities.values().any(|&sid| sid == e.net_id)
             && e.attribute.as_ref().is_some_and(|attr| {
                 let life_max = attributes::get_attr_value(attr, EAttributeType::LifeMax).max(1);
                 attributes::get_attr_value(attr, EAttributeType::Life) < life_max
@@ -1656,7 +1665,9 @@ pub fn push_revive_notify_and_heal<S: PushSink + ?Sized>(
         .entities
         .iter()
         .filter(|e| {
-            e.config.entity_type == EntityType::Player && e.config.config_type == ConfigType::Character
+            e.config.entity_type == EntityType::Player
+                && e.config.config_type == ConfigType::Character
+                && !scene.stashed_role_entities.values().any(|&sid| sid == e.net_id)
         })
         .map(|e| {
             let cur_hp = e

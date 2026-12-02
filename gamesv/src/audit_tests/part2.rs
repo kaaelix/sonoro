@@ -16790,3 +16790,610 @@ fn audit_246_pool_of_rising_double_phaom_trial_leave_and_quest_fixes() {
     assert_eq!(dl_fresh.len(), 1);
     assert_eq!(dl_fresh[0].LoadDataLayers, vec![999_222]);
 }
+
+#[test]
+fn audit_247_quest_camera_phaom_rollback_trial_stashing_and_log_fixes() {
+    use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+    use sonoro_gamesv_fs::quest_info::ActiveQuest;
+    use sonoro_gamesv_logic::component::entity::small::NpcDriveVehicleComponent;
+    use sonoro_gamesv_logic::helpers::{entity_motion, quest_actions};
+    use sonoro_proto::enums::{ExitVehicleType, FailReason, MoveStatus};
+    use sonoro_proto::pb::{
+        EntityRemoveNotify, LevelEventNotify, MovePackagePush, MoveReplaySample,
+        MoveSplineStatusNotify, MovingEntityData, PlayerAccessRangeRequest,
+        SceneLoadingFinishRequest, Vector, VehicleFinishRequest, VehicleUpdateEntityNotify,
+        VehicleUpdateNotify, WillSwitchSceneGroupNotify,
+    };
+
+    let mut h = TestHarness::new("audit_247_regression", Some(903));
+    let mut events = EventQueue::new();
+    h.state.player_components.scene.last_scene_info.instance_id = 903;
+    role_helper::repair_account_roles_and_weapons(
+        &h.state.fs,
+        &h.state.assets,
+        h.state.scene.as_mut(),
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+    )
+    .expect("repair default role");
+
+    let range_pos = entity_world_pos(
+        &h.state
+            .assets
+            .find_level_entity(903, 145_750_135)
+            .expect("missing range entity 145750135 in Map 903"),
+    )
+    .expect("range entity 145750135 world pos");
+    if let Some(sc) = h.state.scene.as_mut() {
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = range_pos;
+        } else {
+            sc.instance.players.push(ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: range_pos,
+                rotation: [0.0; 3],
+            });
+        }
+    }
+
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        1,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &h.state.player_components.quest,
+        &h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("notify_join_scene 903");
+    scene::handle_scene_loading_finish_request(
+        &mut h.state,
+        &mut events,
+        SceneLoadingFinishRequest::default(),
+    )
+    .expect("scene loading finish");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let _ = h.drain_count();
+
+    // 1. Flow 5,2 post-boundary pre-spawn hidden -> awake / interrupt cleanup
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::prepare_flow_state_entities(
+            &mut qctx,
+            "剧情_2_2_阿维纽林主线",
+            5,
+            2,
+        );
+    }
+    let boat_net_id = {
+        let sc = h.state.scene.as_ref().unwrap();
+        assert!(
+            sc.flow_deferred_awake_ids.contains(&145_750_026),
+            "post-boundary 145750026 must be tracked in flow_deferred_awake_ids"
+        );
+        let boat = sc
+            .entities
+            .iter()
+            .find(|e| e.config.config_id == 145_750_026)
+            .expect("145750026 pre-spawned hidden");
+        assert!(!boat.visible && !boat.actor_visible);
+        assert!(
+            !h.state
+                .player_components
+                .quest
+                .info
+                .is_entity_hidden_in_map(903, 145_750_026, true),
+            "hidden pre-spawn must not blacklist 145750026 in hidden_entities"
+        );
+        boat.net_id
+    };
+    let _ = h.drain_count();
+
+    // Case A: Awake flips visible & clears flow_deferred_awake_ids
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_awakened(&mut qctx, 145_750_026);
+        quest_actions::send_quest_entity_visibility(&mut qctx, &[145_750_026], true)
+            .expect("reveal awakened boat");
+    }
+    {
+        let sc = h.state.scene.as_ref().unwrap();
+        let boat = sc.entity(boat_net_id).expect("boat stays spawned");
+        assert!(boat.visible && boat.actor_visible);
+        assert!(!sc.flow_deferred_awake_ids.contains(&145_750_026));
+    }
+
+    // 2. Vehicle occupancy (even if storage.vehicle == None) + MovePackagePush + VehicleFinishRequest + PlayerAccessRange camera restore
+    if let Some(sc) = h.state.scene.as_mut()
+        && let Some(boat) = sc.entity_mut(boat_net_id)
+    {
+        boat.vehicle = None;
+        if boat.position.is_none() {
+            boat.position = Some(PositionComponent {
+                location: range_pos,
+                rotation: [0.0; 3],
+            });
+        }
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let enter_act: Value = serde_json::from_str(
+            r#"{"Name":"VehicleEnter","Params":{"VehicleEntityId":145750026,"Seat":0}}"#,
+        )
+        .unwrap();
+        execute_action(&mut qctx, &mut cbs, 145_000_005, 365, &enter_act)
+            .expect("VehicleEnter 145750026");
+    }
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(boat_net_id)
+            .unwrap()
+            .vehicle
+            .is_some_and(|v| v.occupied),
+        "VehicleEnter must set occupied = true on boat 145750026"
+    );
+    let moved_boat_pos = [range_pos[0] + 50.0, range_pos[1] - 40.0, range_pos[2]];
+    scene::handle_move_package_push(
+        &mut h.state,
+        &mut events,
+        MovePackagePush {
+            MovingEntities: vec![MovingEntityData {
+                EntityId: boat_net_id,
+                MoveInfos: vec![MoveReplaySample {
+                    Location: Some(Vector {
+                        X: moved_boat_pos[0],
+                        Y: moved_boat_pos[1],
+                        Z: moved_boat_pos[2],
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("boat MovePackagePush");
+    assert_eq!(
+        h.state.scene.as_ref().unwrap().instance.players[0].location,
+        moved_boat_pos,
+        "player location must track occupied vehicle MovePackagePush"
+    );
+
+    // Ensure range entity 145750135 is spawned, activate node 364, and test PlayerAccessRange(RangeLeave)
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 145_750_135);
+    }
+    let range_net_id = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(145_750_135)
+        .expect("range entity 145750135 spawned");
+    h.state.player_components.quest.info.active_quests.push(ActiveQuest {
+        quest_id: 145_000_005,
+        finished_nodes: vec![67],
+        active_nodes: vec![364],
+        ..Default::default()
+    });
+    let _ = h.drain_count();
+    map::handle_player_access_range_request(
+        &mut h.state,
+        &mut events,
+        PlayerAccessRangeRequest {
+            RangeEntityId: range_net_id,
+            AccessRangeType: Some(AccessRangeType::RangeLeave),
+        },
+    )
+    .expect("PlayerAccessRange RangeLeave");
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .player_reported_range_state
+            .get(&145_750_135),
+        Some(&false),
+        "RangeLeave must record authoritative player_reported_range_state"
+    );
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(145_000_005)
+            .is_some_and(|aq| aq.finished_nodes.contains(&364)),
+        "ChildQuest 364 (CheckInRange InRange=false -> RestorePlayerCameraAdjustment) must finish on RangeLeave"
+    );
+    assert!(
+        !h.drain_decoded::<LevelEventNotify>(LevelEventNotify::MSG_ID)
+            .is_empty(),
+        "finishing ChildQuest 364 must push LevelEventNotify (RestorePlayerCameraAdjustment)"
+    );
+
+    // VehicleFinishRequest emits VehicleUpdateNotify(SeatId=-1, AllRole)
+    let _ = h.drain_count();
+    scene::handle_vehicle_finish_request(
+        &mut h.state,
+        VehicleFinishRequest {
+            EntityId: boat_net_id,
+        },
+    )
+    .expect("VehicleFinishRequest");
+    let finish_v: Vec<VehicleUpdateNotify> = h.drain_decoded(VehicleUpdateNotify::MSG_ID);
+    assert!(
+        finish_v.iter().any(|n| {
+            n.EntityId == boat_net_id
+                && n.SeatId == -1
+                && n.ExitType == Some(ExitVehicleType::ExitVehicleTypeAllRole)
+        }),
+        "VehicleFinishRequest must push VehicleUpdateNotify(SeatId=-1, AllRole): {finish_v:?}"
+    );
+
+    // 3. entity_has_state_tag persisted authority & BtRollback cleanup (NPC passenger + occupied boat + Phaom)
+    let npc_net_id = {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_awakened(&mut qctx, 145_750_091);
+        let sc = qctx.scene.as_deref_mut().unwrap();
+        let active_id =
+            gameplay_tags::id_from_name(&qctx.assets.tables.gameplay_tag_remap, "关卡.Common.状态.激活")
+                .unwrap();
+        if let Some(boat) = sc.entity_mut(boat_net_id) {
+            boat.vehicle.get_or_insert_with(Default::default).occupied = true;
+            let tags = boat.tag.get_or_insert_with(Default::default);
+            tags.entity_common_tags.push(active_id);
+            tags.set_tag_count(active_id, 1);
+        }
+        let npc_net_id = sc
+            .find_entity_net_id_by_config_id(145_750_091)
+            .expect("145750091 spawned");
+        if let Some(npc) = sc.entity_mut(npc_net_id) {
+            npc.npc_drive_vehicle = Some(NpcDriveVehicleComponent {
+                vehicle_entity_id: boat_net_id,
+                seat: 1,
+            });
+        }
+        qctx.progress_comp
+            .as_deref_mut()
+            .unwrap()
+            .info
+            .set_key_int("vehicle:cur", 145_750_026);
+        qctx.quest_comp.info.set_entity_state_in_map(
+            903,
+            145_750_026,
+            "关卡.Common.状态.常态",
+            true,
+        );
+        assert!(
+            quest_engine::tree::entity_has_state_tag(&qctx, 145_750_026, "关卡.Common.状态.常态"),
+            "persisted 常态 must be authoritative"
+        );
+        assert!(
+            !quest_engine::tree::entity_has_state_tag(&qctx, 145_750_026, "关卡.Common.状态.激活"),
+            "persisted 常态 must override stale 激活 tag"
+        );
+        npc_net_id
+    };
+    if let Some(aq) = h.state.player_components.quest.info.find_active_quest_mut(145_000_005) {
+        aq.finished_nodes.push(611);
+        aq.active_nodes.push(365);
+    }
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::rollback_quest_to_node(
+            &mut qctx,
+            145_000_005,
+            365,
+            FailReason::DefaultFail,
+            false,
+        )
+        .expect("rollback_quest_to_node 365");
+    }
+    let mut npc_veh_updates: Vec<VehicleUpdateEntityNotify> = Vec::new();
+    let mut rb_removals: Vec<EntityRemoveNotify> = Vec::new();
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() < 3 {
+            continue;
+        }
+        if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+            let mid = msg.header.message_id();
+            if mid == VehicleUpdateEntityNotify::MSG_ID
+                && let Ok(n) = <VehicleUpdateEntityNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+            {
+                npc_veh_updates.push(n);
+            } else if mid == EntityRemoveNotify::MSG_ID
+                && let Ok(r) = <EntityRemoveNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+            {
+                rb_removals.push(r);
+            }
+        }
+    }
+    assert!(
+        npc_veh_updates
+            .iter()
+            .any(|u| !u.IsEntering && u.EntityId == npc_net_id && u.VehicleCreatureId == 0 && u.Seat == -1),
+        "BtRollback must detach NPC passengers from occupied boat: {npc_veh_updates:?}"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("vehicle:cur"),
+        0,
+        "BtRollback must dismount occupied player vehicle"
+    );
+    assert!(
+        rb_removals
+            .iter()
+            .flat_map(|r| r.RemoveInfos.iter())
+            .any(|i| i.EntityId == boat_net_id),
+        "BtRollback must despawn rolled-back boat 145750026"
+    );
+    {
+        let qi = &h.state.player_components.quest.info;
+        assert!(
+            !qi.is_entity_shown_in_map(903, 145_750_026, true)
+                && !qi.is_entity_hidden_in_map(903, 145_750_026, true),
+            "145750026 shown cleared without blacklisting"
+        );
+        assert!(
+            !qi.is_entity_shown_in_map(903, 145_750_091, true)
+                && !qi.is_entity_hidden_in_map(903, 145_750_091, true),
+            "145750091 shown cleared without blacklisting"
+        );
+    }
+
+    // Case B: Flow interrupt before AwakeEntity removes post-boundary pre-spawned boat cleanly
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        qctx.scene
+            .as_deref_mut()
+            .unwrap()
+            .set_active_flow(99, 145_000_005, 365, "剧情_2_2_阿维纽林主线", 5, 2);
+        quest_engine::triggers::prepare_flow_state_entities(
+            &mut qctx,
+            "剧情_2_2_阿维纽林主线",
+            5,
+            2,
+        );
+        let _ = quest_engine::interrupt_active_flow_for_bt(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            145_000_005,
+        );
+    }
+    let flow_interrupt_rems: Vec<EntityRemoveNotify> = h.drain_decoded(EntityRemoveNotify::MSG_ID);
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(145_750_026)
+            .is_none(),
+        "interrupting flow before AwakeEntity must remove unawakened pre-spawned boat"
+    );
+    assert!(
+        !flow_interrupt_rems.is_empty(),
+        "interrupting flow must emit EntityRemoveNotify for unawakened entity"
+    );
+    assert!(
+        !h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_hidden_in_map(903, 145_750_026, true),
+        "interrupting flow must not blacklist 145750026"
+    );
+
+    // 4. Fast Trial Resonator Enter/Leave: owned role stashing preserves exact net_id with zero cold despawn/respawn
+    let owned_snapshot: Vec<(i32, i64)> = {
+        let sc = h.state.scene.as_ref().unwrap();
+        let cur_idx = sc.formation_info.cur_formation as usize;
+        sc.formation_info.formations[cur_idx]
+            .roles
+            .iter()
+            .flatten()
+            .map(|r| (r.role_id, r.entity_id))
+            .collect()
+    };
+    assert!(!owned_snapshot.is_empty(), "expected at least one owned role in formation");
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let add_acts = vec![serde_json::json!({
+            "Name": "AddTrialCharacter",
+            "Params": {
+                "CharacterId": 100007,
+                "CharacterGroup": [100007],
+                "CreateTempTeam": true
+            }
+        })];
+        execute_action_list(&mut qctx, &mut cbs, 145_000_005, 1, &add_acts)
+            .expect("AddTrialCharacter");
+    }
+    let enter_rems: Vec<EntityRemoveNotify> = h.drain_decoded(EntityRemoveNotify::MSG_ID);
+    for &(rid, old_nid) in &owned_snapshot {
+        assert_eq!(
+            h.state.scene.as_ref().unwrap().stashed_role_entities.get(&rid),
+            Some(&old_nid),
+            "owned role {rid} must be stashed with net_id {old_nid}"
+        );
+        let ent = h.state.scene.as_ref().unwrap().entity(old_nid).expect("stashed role stays in scene");
+        assert!(!ent.visible && !ent.actor_visible);
+        assert!(
+            !enter_rems
+                .iter()
+                .flat_map(|r| r.RemoveInfos.iter())
+                .any(|info| info.EntityId == old_nid),
+            "must not emit EntityRemoveNotify for stashed owned role {rid}"
+        );
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let rem_acts = vec![serde_json::json!({
+            "Name": "RemoveTrialCharacter",
+            "Params": {
+                "CharacterId": 100007,
+                "CharacterGroup": [100007]
+            }
+        })];
+        execute_action_list(&mut qctx, &mut cbs, 145_000_005, 2, &rem_acts)
+            .expect("RemoveTrialCharacter");
+    }
+    let leave_msgs = {
+        let mut will_idx = None;
+        let mut rem_idx = None;
+        let mut add_ids = Vec::new();
+        let mut idx = 0usize;
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..])
+                && matches!(msg.header, crate::network::message::Header::Push(_))
+            {
+                let mid = msg.header.message_id();
+                if mid == WillSwitchSceneGroupNotify::MSG_ID && will_idx.is_none() {
+                    will_idx = Some(idx);
+                } else if mid == EntityRemoveNotify::MSG_ID && rem_idx.is_none() {
+                    rem_idx = Some(idx);
+                } else if mid == EntityAddNotify::MSG_ID
+                    && let Ok(add) = <EntityAddNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+                {
+                    add_ids.extend(add.EntityPbs.iter().map(|e| e.Id));
+                }
+                idx += 1;
+            }
+        }
+        (will_idx, rem_idx, add_ids)
+    };
+    assert!(
+        leave_msgs.0.is_some() && leave_msgs.1.is_some() && leave_msgs.0 < leave_msgs.1,
+        "WillSwitchSceneGroupNotify must precede trial EntityRemoveNotify: {:?}",
+        (leave_msgs.0, leave_msgs.1)
+    );
+    for &(rid, old_nid) in &owned_snapshot {
+        let sc = h.state.scene.as_ref().unwrap();
+        let cur_idx = sc.formation_info.cur_formation as usize;
+        let cur_nid = sc.formation_info.formations[cur_idx]
+            .roles
+            .iter()
+            .flatten()
+            .find(|r| r.role_id == rid)
+            .map(|r| r.entity_id);
+        assert_eq!(cur_nid, Some(old_nid), "owned role {rid} must reuse stashed net_id {old_nid}");
+        assert!(
+            !h.state.scene.as_ref().unwrap().stashed_role_entities.contains_key(&rid),
+            "unstashed owned role {rid} must leave stashed_role_entities"
+        );
+        assert!(
+            !leave_msgs.2.contains(&old_nid),
+            "must not emit EntityAddNotify for reused stashed owned role {rid}"
+        );
+    }
+
+    // 5. notify_join_scene: clears stashed_role_entities & player_reported_range_state,
+    //    and emits JoinSceneNotify strictly before MoveSplineStatusNotify
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_shown_in_map(903, 145_750_135, true);
+    entity_motion::set_scoped_progress_int(
+        &mut h.state.player_components.progress.info,
+        Some(&h.state.assets),
+        903,
+        "scene_item_spline_active",
+        145_750_135,
+        "",
+        1,
+    );
+    entity_motion::set_scoped_progress_int(
+        &mut h.state.player_components.progress.info,
+        Some(&h.state.assets),
+        903,
+        "scene_item_spline_status",
+        145_750_135,
+        "",
+        i64::from(MoveStatus::Moving.to_i32()),
+    );
+    entity_motion::set_scoped_progress_int(
+        &mut h.state.player_components.progress.info,
+        Some(&h.state.assets),
+        903,
+        "scene_item_spline_cfg",
+        145_750_135,
+        "",
+        123,
+    );
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.stashed_role_entities.insert(9999, 8888);
+        sc.player_reported_range_state.insert(145_750_135, true);
+    }
+    let _ = h.drain_count();
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        1,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &h.state.player_components.quest,
+        &h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("re-join scene with move_spline");
+    assert!(
+        h.state.scene.as_ref().unwrap().player_reported_range_state.is_empty(),
+        "notify_join_scene must clear player_reported_range_state"
+    );
+    assert!(
+        h.state.scene.as_ref().unwrap().stashed_role_entities.is_empty(),
+        "notify_join_scene must clear stashed_role_entities"
+    );
+    let join_push_ids = h.drain_push_msg_ids();
+    let join_idx = join_push_ids
+        .iter()
+        .position(|&m| m == JoinSceneNotify::MSG_ID)
+        .expect("JoinSceneNotify emitted");
+    let spline_idx = join_push_ids
+        .iter()
+        .position(|&m| m == MoveSplineStatusNotify::MSG_ID)
+        .expect("MoveSplineStatusNotify emitted for active spline entity");
+    assert!(
+        join_idx < spline_idx,
+        "JoinSceneNotify must precede MoveSplineStatusNotify: {join_push_ids:?}"
+    );
+}

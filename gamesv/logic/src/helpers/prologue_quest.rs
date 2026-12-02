@@ -115,6 +115,61 @@ pub fn spawn_quest_entity<S: PushSink + ?Sized>(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_quest_entity_hidden<S: PushSink + ?Sized>(
+    events: &mut EventQueue,
+    scene: &mut Scene,
+    fs: &FileSystem,
+    assets: &Assets,
+    sink: &mut S,
+    basic_comp: &PlayerBasicComponent,
+    entity_id: i64,
+) -> bool {
+    if scene.debug_spawn_route(entity_id).is_some() {
+        return false;
+    }
+
+    let Some(cfg) = assets.find_level_entity(scene.instance_id, entity_id) else {
+        return false;
+    };
+    let Some(pos) = asset_indexes::entity_world_pos(&cfg) else {
+        return false;
+    };
+
+    let Ok(Some(handle)) = entity_cmd::spawn_with_location_and_progress(
+        events,
+        scene,
+        fs,
+        assets,
+        sink,
+        basic_comp,
+        entity_id,
+        None,
+        None,
+        Some(cfg.MapId),
+        Some(pos),
+        true,
+        &sonoro_gamesv_fs::progress_info::ProgressInfo::default(),
+        false,
+        true,
+    ) else {
+        return false;
+    };
+    if let Some(storage) = scene.entity_mut(handle.net_id) {
+        storage.visible = false;
+        storage.actor_visible = false;
+    }
+    let _ = scene.save_entity(fs, handle);
+    let published = entity_cmd::publish_world_spawn_batch(
+        scene,
+        fs,
+        assets,
+        sink,
+        &[(handle, entity_id, cfg.MapId)],
+    );
+    !published.is_empty()
+}
+
 pub fn finish_prologue_quest<S: PushSink + ?Sized>(sink: &mut S, scene: &mut Scene) {
     sink.push(
         QuestFinishListNotify::MSG_ID,

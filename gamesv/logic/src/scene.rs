@@ -341,6 +341,9 @@ pub struct Scene {
     pub level_ai_active_states: HashMap<i32, i32>,
     pub voxel_env: i32,
     pub client_tracks_entity_active: bool,
+    pub player_reported_range_state: HashMap<i32, bool>,
+    pub flow_deferred_awake_ids: Vec<i32>,
+    pub stashed_role_entities: HashMap<i32, i64>,
 }
 
 impl Scene {
@@ -463,6 +466,9 @@ impl Scene {
             level_ai_active_states: HashMap::new(),
             voxel_env: 0,
             client_tracks_entity_active: false,
+            player_reported_range_state: HashMap::new(),
+            flow_deferred_awake_ids: Vec::new(),
+            stashed_role_entities: HashMap::new(),
         }
     }
 
@@ -615,6 +621,7 @@ impl Scene {
         self.pre_flow_player_pos = None;
         self.flow_teleported_player = false;
         self.executed_flow_action_ids.clear();
+        self.flow_deferred_awake_ids.clear();
     }
 
     pub fn mark_flow_action_executed(&mut self, action_id: i32) {
@@ -1625,12 +1632,50 @@ impl Scene {
         net_id: i64,
         state_name: &str,
     ) -> Option<StateTagUpdate> {
+        const COMMON_STATE_TAGS: &[&str] = &[
+            "关卡.Common.状态.常态",
+            "关卡.Common.状态.激活",
+            "关卡.Common.状态.完成",
+            "关卡.Common.状态.待机",
+            "关卡.Common.状态.关闭",
+            "关卡.Common.状态.开启",
+            "关卡.Common.状态.锁定",
+            "关卡.Common.状态.销毁",
+            "关卡.Common.状态.已破坏",
+            "关卡.Common.状态.未激活",
+        ];
         let new_tag_id = if state_name.is_empty() {
             0
         } else {
             gameplay_tags::id_from_name(remaps, state_name).unwrap_or(0)
         };
-        self.update_entity_state_tag_id(net_id, new_tag_id)
+        let mut removed_sibling_id = 0i32;
+        if state_name.starts_with("关卡.Common.状态.")
+            && let Some(&idx) = self.net_id_map.get(&net_id)
+            && let Some(tags) = self.entities[idx].tag.as_mut()
+        {
+            for &sibling in COMMON_STATE_TAGS {
+                let Some(sib_id) = gameplay_tags::id_from_name(remaps, sibling) else {
+                    continue;
+                };
+                if sib_id != 0 && sib_id != new_tag_id {
+                    let had = tags.entity_common_tags.contains(&sib_id)
+                        || tags.tag_count(sib_id) > 0;
+                    if had {
+                        if removed_sibling_id == 0 {
+                            removed_sibling_id = sib_id;
+                        }
+                        tags.entity_common_tags.retain(|&t| t != sib_id);
+                        tags.remove_tag(sib_id);
+                    }
+                }
+            }
+        }
+        let mut upd = self.update_entity_state_tag_id(net_id, new_tag_id)?;
+        if (upd.old_tag_id == 0 || upd.old_tag_id == new_tag_id) && removed_sibling_id != 0 {
+            upd.old_tag_id = removed_sibling_id;
+        }
+        Some(upd)
     }
 
     pub fn update_entity_state_tag_id(
@@ -2719,5 +2764,52 @@ mod tests {
         assert!(scene.entity_handle(npc.net_id).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_entity_state_tag_strips_sibling_common_tags_and_clear_active_flow_resets_deferred_awake() {
+        let mut scene = Scene::from_parts(
+            1,
+            8,
+            SceneInstance::default(),
+            FormationInfo::default(),
+            ExploreToolsInfo::default(),
+        );
+        let remaps = Table::<GameplayTagRemap, i32>::default();
+        let active_id = gameplay_tags::id_from_name(&remaps, "关卡.Common.状态.激活").unwrap();
+        let normal_id = gameplay_tags::id_from_name(&remaps, "关卡.Common.状态.常态").unwrap();
+        assert_ne!(active_id, normal_id);
+
+        let mut tags = TagComponent::default();
+        tags.entity_common_tags.push(active_id);
+        tags.set_tag_count(active_id, 1);
+        let mut storage = EntityComponentStorage::new(
+            0,
+            crate::component::entity::small::ConfigComponent {
+                camp: 0,
+                config_id: 145_750_026,
+                config_type: crate::component::entity::small::ConfigType::Level,
+                entity_type: EntityType::SceneItem,
+                state: crate::component::entity::small::EntityState::Default,
+            },
+        );
+        storage.tag = Some(tags);
+        let handle = scene.spawn(storage);
+
+        let upd = scene
+            .update_entity_state_tag(&remaps, handle.net_id, "关卡.Common.状态.常态")
+            .expect("state tag update");
+        assert_eq!(upd.old_tag_id, active_id);
+        assert_eq!(upd.new_tag_id, normal_id);
+
+        let ent_tags = scene.entity(handle.net_id).unwrap().tag.as_ref().unwrap();
+        assert!(!ent_tags.entity_common_tags.contains(&active_id));
+        assert!(ent_tags.entity_common_tags.contains(&normal_id));
+        assert_eq!(ent_tags.tag_count(active_id), 0);
+        assert_eq!(ent_tags.tag_count(normal_id), 1);
+
+        scene.flow_deferred_awake_ids.push(145_750_026);
+        scene.clear_active_flow();
+        assert!(scene.flow_deferred_awake_ids.is_empty());
     }
 }

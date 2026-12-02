@@ -3,7 +3,10 @@ use std::io;
 
 use serde_json::{Map, Value};
 use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+use sonoro_gamesv_data::lazy_flow_store;
 use sonoro_gamesv_data::lazy_node_store::NodeEntry;
+use sonoro_gamesv_data::tables::blueprint_config::EntityLogic;
+use sonoro_gamesv_data::tables::entity_components::extra::ExtraKind;
 use sonoro_gamesv_data::tables::quest_data::DataEntry as QuestDataEntry;
 use sonoro_gamesv_fs::quest_info::{ActiveQuest, append_unique_int, remove_int_value};
 use sonoro_proto::enums::{
@@ -13,11 +16,12 @@ use sonoro_proto::pb::{
     BehaviorTreeInfoNotify, BtRollbackInfo, BtRollbackInfoNotify, BtRollbackNotify,
     BtRollbackStartNotify, BtSuspendNotify, FailRollbackData, LowMemoryChangeSceneStartNotify,
     OccupationPbInfo, OperationRestrictionNotify, QuestFinishListNotify, QuestListNotify,
-    QuestRollBackEndNotify, QuestShowListNotify, QuestInfo as PbQuestInfo, TraceQuestNotify,
-    UpdateNodeStatusNotify,
+    QuestRollBackEndNotify, QuestShowListNotify, QuestInfo as PbQuestInfo, RemoveGuestNotify,
+    TraceQuestNotify, UpdateNodeStatusNotify,
 };
 use sonoro_proto::wire::PbEnum;
 
+use crate::component::entity::small::EntityType;
 use crate::helpers::condition;
 use crate::helpers::level_play::{self, LevelPlayContext};
 use crate::helpers::quest_actions;
@@ -242,17 +246,12 @@ pub fn entity_has_state_tag<S: PushSink + ?Sized>(
     }
     let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     let eid64 = i64::from(eid);
-    if ctx
-        .quest_comp
-        .info
-        .get_entity_state_in_map(
-            map_id,
-            eid64,
-            quest_actions::is_multi_map_entity(ctx.assets, eid64),
-        )
-        .is_some_and(|st| st == want_state)
-    {
-        return true;
+    if let Some(persisted) = ctx.quest_comp.info.get_entity_state_in_map(
+        map_id,
+        eid64,
+        quest_actions::is_multi_map_entity(ctx.assets, eid64),
+    ) {
+        return persisted == want_state;
     }
     let Some(scene) = ctx.scene.as_deref() else {
         return false;
@@ -3287,7 +3286,7 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
         .map(|aq| aq.active_nodes.clone())
         .unwrap_or_default();
 
-    for aid in active_copy {
+    for &aid in &active_copy {
         remove_do_interact_options_for_node(ctx, quest_id, aid);
         if let Some(aq_ptr) = ctx.quest_comp.info.find_active_quest_mut(quest_id) {
             aq_ptr.mark_node_inactive(aid);
@@ -3330,14 +3329,25 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
         }
     }
 
-    if let Some(aq_ptr) = ctx.quest_comp.info.find_active_quest_mut(quest_id) {
+    let surviving_ids = if let Some(aq_ptr) = ctx.quest_comp.info.find_active_quest_mut(quest_id) {
         aq_ptr.killed_entities.clear();
         if latest_ckpt_id > 0 {
             aq_ptr.finished_nodes.retain(|fid| !reset_ids.contains(fid));
         } else {
             aq_ptr.finished_nodes.clear();
         }
-    }
+        aq_ptr.finished_nodes.clone()
+    } else {
+        Vec::new()
+    };
+
+    cleanup_rolled_back_quest_entities(
+        ctx,
+        &nodes,
+        &active_copy,
+        &reset_ids,
+        &surviving_ids,
+    )?;
 
     if let Some(aq) = ctx.quest_comp.info.find_active_quest(quest_id).cloned() {
         let tree_info = build_tree_info(ctx, &aq);
@@ -3359,6 +3369,217 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
     );
 
     advance_quest_tree(ctx, quest_id, true)
+}
+
+fn collect_guest_ids_in_json(val: &Value, out: &mut Vec<i32>) {
+    match val {
+        Value::Object(obj) => {
+            if obj.get("Name").and_then(Value::as_str) == Some("AddGuestCharacter")
+                && let Some(p) = obj.get("Params").and_then(Value::as_object)
+                && let Some(gid) = json_int(p.get("GuestCharacterId"))
+                    .or_else(|| json_int(p.get("GuestId")))
+                    .filter(|&g| g > 0)
+            {
+                append_unique_int(out, gid);
+            }
+            for child in obj.values() {
+                collect_guest_ids_in_json(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_guest_ids_in_json(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_flow_refs_in_json(val: &Value, out: &mut Vec<(String, i32, i32)>) {
+    match val {
+        Value::Object(obj) => {
+            if obj.get("Name").and_then(Value::as_str) == Some("PlayFlow")
+                && let Some(p) = obj.get("Params").and_then(Value::as_object)
+                && let (Some(fname), Some(fid), Some(sid)) = (
+                    json_str(p.get("FlowListName")),
+                    json_int(p.get("FlowId")),
+                    json_int(p.get("StateId")),
+                )
+            {
+                let key = (fname.to_string(), fid, sid);
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+            if obj.get("Type").and_then(Value::as_str) == Some("PlayFlow")
+                && let Some(f) = obj.get("Flow").and_then(Value::as_object)
+                && let (Some(fname), Some(fid), Some(sid)) = (
+                    json_str(f.get("FlowListName")),
+                    json_int(f.get("FlowId")),
+                    json_int(f.get("StateId")),
+                )
+            {
+                let key = (fname.to_string(), fid, sid);
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+            for child in obj.values() {
+                collect_flow_refs_in_json(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_flow_refs_in_json(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_node_awakened_and_guests(
+    assets: &sonoro_gamesv_data::Assets,
+    node: &NodeEntry,
+    awake_out: &mut Vec<i32>,
+    guests_out: &mut Vec<i32>,
+) {
+    let mut raw_awake = Vec::new();
+    lazy_flow_store::collect_awake_entity_ids(&node.data, &mut raw_awake);
+    collect_guest_ids_in_json(&node.data, guests_out);
+    let mut flow_refs = Vec::new();
+    collect_flow_refs_in_json(&node.data, &mut flow_refs);
+    for (fname, fid, sid) in flow_refs {
+        if let Ok(Some(state_val)) = assets.flow_states.get_flow_state(&fname, fid, sid) {
+            lazy_flow_store::collect_awake_entity_ids(&state_val, &mut raw_awake);
+            collect_guest_ids_in_json(&state_val, guests_out);
+        }
+    }
+    for eid in raw_awake {
+        if eid > 0 {
+            append_unique_int(awake_out, eid);
+        }
+    }
+}
+
+fn cleanup_rolled_back_quest_entities<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    nodes: &[NodeEntry],
+    active_ids: &[i32],
+    reset_ids: &[i32],
+    surviving_ids: &[i32],
+) -> io::Result<()> {
+    let active_veh_nids: Vec<i64> = ctx
+        .scene
+        .as_deref()
+        .map(|scene| {
+            let cur_veh_cfg = ctx
+                .progress_comp
+                .as_deref()
+                .map_or(0, |pc| pc.info.get_key_int("vehicle:cur"));
+            scene
+                .entities
+                .iter()
+                .filter(|s| {
+                    s.vehicle.is_some_and(|v| v.occupied)
+                        || (cur_veh_cfg > 0 && i64::from(s.config.config_id) == cur_veh_cfg)
+                })
+                .map(|s| s.net_id)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !active_veh_nids.is_empty() {
+        quest_actions::detach_npc_passengers_from_vehicles(ctx, &active_veh_nids);
+    }
+    if let (Some(scene), Some(pc)) = (ctx.scene.as_deref_mut(), ctx.progress_comp.as_deref_mut()) {
+        role::dismount_active_vehicle(
+            ctx.sink,
+            Some(scene),
+            pc,
+            ctx.assets,
+            ctx.fs,
+            ctx.basic_comp.player_id,
+        );
+    }
+
+    let mut rolled_back_awake = Vec::new();
+    let mut rolled_back_guests = Vec::new();
+    for &nid in active_ids.iter().chain(reset_ids.iter()) {
+        if let Some(node) = find_node_by_id(nodes, nid) {
+            collect_node_awakened_and_guests(
+                ctx.assets,
+                node,
+                &mut rolled_back_awake,
+                &mut rolled_back_guests,
+            );
+        }
+    }
+
+    let mut surviving_awake = Vec::new();
+    let mut surviving_guests = Vec::new();
+    for &sid in surviving_ids {
+        if let Some(node) = find_node_by_id(nodes, sid) {
+            collect_node_awakened_and_guests(
+                ctx.assets,
+                node,
+                &mut surviving_awake,
+                &mut surviving_guests,
+            );
+        }
+    }
+
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let mut to_despawn = Vec::new();
+    for eid in rolled_back_awake {
+        if surviving_awake.contains(&eid) {
+            continue;
+        }
+        let is_live_npc_or_vehicle = ctx.scene.as_deref().is_some_and(|scene| {
+            scene.entities.iter().any(|s| {
+                s.config.config_id == eid
+                    && (s.config.entity_type == EntityType::Npc || s.vehicle.is_some())
+            })
+        });
+        let is_quest_awakened_cfg = ctx
+            .assets
+            .find_level_entity(map_id, i64::from(eid))
+            .is_some_and(|cfg| {
+                cfg.InSleep
+                    || cfg.IsHidden
+                    || cfg.ComponentsData.has_extra(ExtraKind::VehicleComponent)
+                    || ctx
+                        .assets
+                        .find_blueprint_config(&cfg.BlueprintType)
+                        .is_some_and(|bp| matches!(bp.EntityLogic, EntityLogic::Npc | EntityLogic::Vehicle))
+                    || ctx
+                        .assets
+                        .find_template_config(&cfg.BlueprintType)
+                        .is_some_and(|tpl| tpl.ComponentsData.has_extra(ExtraKind::VehicleComponent))
+            });
+        if is_live_npc_or_vehicle || is_quest_awakened_cfg {
+            let multi_map = quest_actions::is_multi_map_entity(ctx.assets, i64::from(eid));
+            ctx.quest_comp
+                .info
+                .clear_entity_visibility_in_map(map_id, eid, multi_map);
+            append_unique_int(&mut to_despawn, eid);
+        }
+    }
+    if !to_despawn.is_empty() {
+        quest_actions::remove_entities_by_config_ids(ctx, &to_despawn, true)?;
+    }
+
+    for gid in rolled_back_guests {
+        if surviving_guests.contains(&gid) {
+            continue;
+        }
+        if ctx.quest_comp.info.world.active_guests.contains(&gid) {
+            remove_int_value(&mut ctx.quest_comp.info.world.active_guests, gid);
+            ctx.sink.push(
+                RemoveGuestNotify::MSG_ID,
+                &RemoveGuestNotify { GuestId: gid },
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn succeed_quest<S: PushSink + ?Sized>(

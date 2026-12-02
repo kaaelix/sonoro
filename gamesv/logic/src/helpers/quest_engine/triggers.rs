@@ -1056,6 +1056,12 @@ pub fn prepare_flow_state_entities<S: PushSink + ?Sized>(
         quest_actions::ensure_quest_entity_spawned(ctx, eid);
     }
 
+    let mut post_awake_ids = Vec::new();
+    lazy_flow_store::collect_post_boundary_awake_entity_ids(&state_val, &mut post_awake_ids);
+    for eid in post_awake_ids {
+        quest_actions::ensure_quest_entity_pre_spawned_hidden(ctx, eid);
+    }
+
     if lazy_flow_store::does_flow_switch_main_role(&state_val) {
         ensure_plot_main_role(ctx);
     }

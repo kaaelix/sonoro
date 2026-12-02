@@ -200,6 +200,7 @@ pub(crate) fn teleport_player_to_spawn(
     if cur_inst_id == target_inst_id {
         let mut need_gravity_notify = spawn.has_gravity_config;
         if let Some(scene) = state.scene.as_mut() {
+            scene.player_reported_range_state.clear();
             scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
             let prev_grav = scene
                 .entity(scene.current_role_entity_id())
@@ -487,6 +488,7 @@ pub fn handle_teleport_to_target_request(
 
     if cur_inst_id == target_inst_id {
         if let Some(scene) = state.scene.as_mut() {
+            scene.player_reported_range_state.clear();
             scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
             scene.force_battle_state(false);
             let mut battle_data = Vec::new();

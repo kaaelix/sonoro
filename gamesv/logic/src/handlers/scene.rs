@@ -1336,6 +1336,7 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
         })
         .unwrap_or_default();
 
+    scene.stashed_role_entities.clear();
     let mut fight_role_infos_vec = Vec::with_capacity(slot_role_ids.len());
     for (slot_idx, role_id, on_stage_without_control) in slot_role_ids {
         let entity = role_entity_templates::create_role_entity(
@@ -1611,10 +1612,45 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
         },
     );
     scene.last_spatial_check_loc = player_entry.location;
+    scene.player_reported_range_state.clear();
     scene.join_scene_pushed = true;
     scene.scene_loading_finished = false;
     scene.deferred_join_sync_pending = true;
     scene.clear_deferred_join_flow();
+
+    for storage in &scene.entities {
+        if let Some(move_spline) = &storage.world_item.move_spline {
+            sink.push(
+                MoveSplineStatusNotify::MSG_ID,
+                &MoveSplineStatusNotify {
+                    SceneItemRuntimeData: move_spline.runtime_data.clone(),
+                    MoveStatus: move_spline.move_status,
+                    EntityId: storage.net_id,
+                    SplineEntityId: move_spline.spline_entity_id,
+                    MoveSplineConfig: move_spline.move_spline_config.clone(),
+                },
+            );
+        }
+        if let Some(move_to) = storage.world_item.move_to_point {
+            sink.push(
+                SceneItemMoveTargetNotify::MSG_ID,
+                &SceneItemMoveTargetNotify {
+                    MoveInfo: Some(SceneItemMoveTargetInfo {
+                        EntityId: storage.net_id,
+                        Location: Some(Vector {
+                            X: move_to.target_pos[0],
+                            Y: move_to.target_pos[1],
+                            Z: move_to.target_pos[2],
+                        }),
+                        MoveTime: move_to.move_time,
+                        StayTime: move_to.stay_time,
+                        MaxSpeed: move_to.max_speed,
+                        Acceleration: move_to.acceleration,
+                    }),
+                },
+            );
+        }
+    }
 
     events.enqueue(Event::AfterSceneJoin {
         player_id,
@@ -3563,101 +3599,105 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
             {
                 group_trigger_members.push(cfg_id);
             }
-            if !item.is_lift {
-                push_stored_world_transform(
-                    scene,
-                    assets,
-                    map_id,
-                    sink,
-                    &progress_comp.info,
-                    cfg_id,
-                    net_id,
-                );
-            }
-            if let Some(location) = item.lift_target_floor {
-                if let Some(storage) = scene.entity_mut(net_id) {
-                    storage.world_item.lift = Some(LiftComponent { location });
-                }
-                sink.push(
-                    ElevatorMoveNotify::MSG_ID,
-                    &ElevatorMoveNotify {
-                        EntityId: net_id,
-                        Location: location,
-                        MoveType: Some(sonoro_proto::pb::LiftMoveTypePb {
-                            Type: Some(sonoro_proto::enums::LiftMoveType::CustomSpeed),
-                            CustomSpeed: Some(sonoro_proto::pb::LiftMoveTypeCustomSpeedPb {
-                                TotalTime: 0.01,
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        }),
-                    },
-                );
-            } else if !item.is_lift
-                && let Some(location) = crate::helpers::entity_motion::get_scoped_progress_int(
-                    &progress_comp.info,
-                    Some(assets),
-                    map_id,
-                    "lift_target",
-                    i64::from(cfg_id),
-                    "",
-                )
-                .and_then(|v| i32::try_from(v).ok())
-            {
-                sink.push(
-                    ElevatorMoveNotify::MSG_ID,
-                    &ElevatorMoveNotify {
-                        EntityId: net_id,
-                        Location: location,
-                        MoveType: None,
-                    },
-                );
-            }
-            if item.lift_target_floor.is_none()
+            if let Some(location) = item.lift_target_floor
                 && let Some(storage) = scene.entity_mut(net_id)
             {
-                push_stored_elevator_state(sink, assets, map_id, &progress_comp.info, storage);
+                storage.world_item.lift = Some(LiftComponent { location });
             }
-            if let Some(flip_type) = item.gravity_type {
-                sink.push(
-                    GravityFlipUpdateTypeNotify::MSG_ID,
-                    &GravityFlipUpdateTypeNotify {
-                        NewGravityFlipType: Some(flip_type),
-                        EntityId: net_id,
-                    },
-                );
-            }
-            if let Some(storage) = scene.entity(net_id) {
-                if let Some(move_spline) = &storage.world_item.move_spline {
-                    sink.push(
-                        MoveSplineStatusNotify::MSG_ID,
-                        &MoveSplineStatusNotify {
-                            SceneItemRuntimeData: move_spline.runtime_data.clone(),
-                            MoveStatus: move_spline.move_status,
-                            EntityId: net_id,
-                            SplineEntityId: move_spline.spline_entity_id,
-                            MoveSplineConfig: move_spline.move_spline_config.clone(),
-                        },
+            if scene.join_scene_pushed {
+                if !item.is_lift {
+                    push_stored_world_transform(
+                        scene,
+                        assets,
+                        map_id,
+                        sink,
+                        &progress_comp.info,
+                        cfg_id,
+                        net_id,
                     );
                 }
-                if let Some(move_to) = storage.world_item.move_to_point {
+                if let Some(location) = item.lift_target_floor {
                     sink.push(
-                        SceneItemMoveTargetNotify::MSG_ID,
-                        &SceneItemMoveTargetNotify {
-                            MoveInfo: Some(SceneItemMoveTargetInfo {
-                                EntityId: net_id,
-                                Location: Some(Vector {
-                                    X: move_to.target_pos[0],
-                                    Y: move_to.target_pos[1],
-                                    Z: move_to.target_pos[2],
+                        ElevatorMoveNotify::MSG_ID,
+                        &ElevatorMoveNotify {
+                            EntityId: net_id,
+                            Location: location,
+                            MoveType: Some(sonoro_proto::pb::LiftMoveTypePb {
+                                Type: Some(sonoro_proto::enums::LiftMoveType::CustomSpeed),
+                                CustomSpeed: Some(sonoro_proto::pb::LiftMoveTypeCustomSpeedPb {
+                                    TotalTime: 0.01,
+                                    ..Default::default()
                                 }),
-                                MoveTime: move_to.move_time,
-                                StayTime: move_to.stay_time,
-                                MaxSpeed: move_to.max_speed,
-                                Acceleration: move_to.acceleration,
+                                ..Default::default()
                             }),
                         },
                     );
+                } else if !item.is_lift
+                    && let Some(location) = crate::helpers::entity_motion::get_scoped_progress_int(
+                        &progress_comp.info,
+                        Some(assets),
+                        map_id,
+                        "lift_target",
+                        i64::from(cfg_id),
+                        "",
+                    )
+                    .and_then(|v| i32::try_from(v).ok())
+                {
+                    sink.push(
+                        ElevatorMoveNotify::MSG_ID,
+                        &ElevatorMoveNotify {
+                            EntityId: net_id,
+                            Location: location,
+                            MoveType: None,
+                        },
+                    );
+                }
+                if item.lift_target_floor.is_none()
+                    && let Some(storage) = scene.entity_mut(net_id)
+                {
+                    push_stored_elevator_state(sink, assets, map_id, &progress_comp.info, storage);
+                }
+                if let Some(flip_type) = item.gravity_type {
+                    sink.push(
+                        GravityFlipUpdateTypeNotify::MSG_ID,
+                        &GravityFlipUpdateTypeNotify {
+                            NewGravityFlipType: Some(flip_type),
+                            EntityId: net_id,
+                        },
+                    );
+                }
+                if let Some(storage) = scene.entity(net_id) {
+                    if let Some(move_spline) = &storage.world_item.move_spline {
+                        sink.push(
+                            MoveSplineStatusNotify::MSG_ID,
+                            &MoveSplineStatusNotify {
+                                SceneItemRuntimeData: move_spline.runtime_data.clone(),
+                                MoveStatus: move_spline.move_status,
+                                EntityId: net_id,
+                                SplineEntityId: move_spline.spline_entity_id,
+                                MoveSplineConfig: move_spline.move_spline_config.clone(),
+                            },
+                        );
+                    }
+                    if let Some(move_to) = storage.world_item.move_to_point {
+                        sink.push(
+                            SceneItemMoveTargetNotify::MSG_ID,
+                            &SceneItemMoveTargetNotify {
+                                MoveInfo: Some(SceneItemMoveTargetInfo {
+                                    EntityId: net_id,
+                                    Location: Some(Vector {
+                                        X: move_to.target_pos[0],
+                                        Y: move_to.target_pos[1],
+                                        Z: move_to.target_pos[2],
+                                    }),
+                                    MoveTime: move_to.move_time,
+                                    StayTime: move_to.stay_time,
+                                    MaxSpeed: move_to.max_speed,
+                                    Acceleration: move_to.acceleration,
+                                }),
+                            },
+                        );
+                    }
                 }
             }
             quest_actions::sync_persisted_vehicle_npc_links(
