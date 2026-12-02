@@ -5448,7 +5448,7 @@ fn eval_entity_gravity_direction(ctx: &EvalContext<'_>, obj: &Map<String, Value>
     let Some(scene) = ctx.scene else {
         return false;
     };
-    let entity_id = if let Some(target_val) = obj.get("Target") {
+    let (entity_id, is_player_target) = if let Some(target_val) = obj.get("Target") {
         let Some(target) = target_val.as_object() else {
             return false;
         };
@@ -5466,27 +5466,31 @@ fn eval_entity_gravity_direction(ctx: &EvalContext<'_>, obj: &Map<String, Value>
             if opt_ty != "Host" && opt_ty != "Participator" {
                 return false;
             }
-            scene.current_role_entity_id()
+            (scene.current_role_entity_id(), true)
         } else {
             let Some(id) = resolve_target_net_id_val(scene, target) else {
                 return false;
             };
-            id
+            (id, false)
         }
     } else {
-        scene.current_role_entity_id()
+        (scene.current_role_entity_id(), true)
     };
-    if entity_id <= 0 {
+    let entity_opt = if entity_id > 0 {
+        scene
+            .net_id_map
+            .get(&entity_id)
+            .and_then(|&idx| scene.entities.get(idx))
+    } else {
+        None
+    };
+    if entity_opt.is_none() && !is_player_target {
         return false;
     }
-    let Some(&entity_index) = scene.net_id_map.get(&entity_id) else {
-        return false;
-    };
-    let Some(entity) = scene.entities.get(entity_index) else {
-        return false;
-    };
 
-    let ent_rot = entity.position.map_or([0.0, 0.0, 0.0], |p| p.rotation);
+    let ent_rot = entity_opt
+        .and_then(|e| e.position)
+        .map_or([0.0, 0.0, 0.0], |p| p.rotation);
     let Some(direction) = obj.get("GravityDirection").and_then(Value::as_object) else {
         return false;
     };
@@ -5544,15 +5548,19 @@ fn eval_entity_gravity_direction(ctx: &EvalContext<'_>, obj: &Map<String, Value>
         _ => return false,
     };
 
-    let actual = if let Some(grav) = entity.world_item.gravity {
-        grav.location
-    } else if let Some(assets) = ctx.assets {
-        let cfg_id = entity.config.config_id;
-        assets
-            .find_level_entity(scene.instance_id, i64::from(cfg_id))
-            .map(|lcfg| gravity::resolve_entity_gravity(&lcfg, ent_rot))
-            .filter(|gres| gres.configured)
-            .map_or([0.0, 0.0, -1.0], |gres| gres.dir)
+    let actual = if let Some(entity) = entity_opt {
+        if let Some(grav) = entity.world_item.gravity {
+            grav.location
+        } else if let Some(assets) = ctx.assets {
+            let cfg_id = entity.config.config_id;
+            assets
+                .find_level_entity(scene.instance_id, i64::from(cfg_id))
+                .map(|lcfg| gravity::resolve_entity_gravity(&lcfg, ent_rot))
+                .filter(|gres| gres.configured)
+                .map_or([0.0, 0.0, -1.0], |gres| gres.dir)
+        } else {
+            [0.0, 0.0, -1.0]
+        }
     } else {
         [0.0, 0.0, -1.0]
     };
@@ -6700,5 +6708,22 @@ mod tests {
         assert!(eval_single_inline_condition(&ctx_rb, &p_pos_in));
         assert!(!eval_single_inline_condition(&ctx_rb, &p_pos_out));
         assert!(eval_single_inline_condition(&ctx_rb, &p_pos_not_in));
+
+        let g_neg_z: Value = serde_json::from_str(
+            r#"{"Type":"CheckEntityGravityDirection","Target":{"Type":"OnlinePlayer","OnlinePlayerConditionTargetOption":{"Type":"Host"}},"GravityDirection":{"Type":"WorldAxis","WorldAxis":"NegativeZ"}}"#,
+        )
+        .unwrap();
+        let g_pos_z: Value = serde_json::from_str(
+            r#"{"Type":"CheckEntityGravityDirection","Target":{"Type":"OnlinePlayer","OnlinePlayerConditionTargetOption":{"Type":"Host"}},"GravityDirection":{"Type":"WorldAxis","WorldAxis":"PositiveZ"}}"#,
+        )
+        .unwrap();
+        let g_missing_ent: Value = serde_json::from_str(
+            r#"{"Type":"CheckEntityGravityDirection","Target":{"Type":"TargetEntity","EntityId":999999},"GravityDirection":{"Type":"WorldAxis","WorldAxis":"NegativeZ"}}"#,
+        )
+        .unwrap();
+        assert!(scene_rb.current_role_entity_id() <= 0);
+        assert!(eval_single_inline_condition(&ctx_rb, &g_neg_z));
+        assert!(!eval_single_inline_condition(&ctx_rb, &g_pos_z));
+        assert!(!eval_single_inline_condition(&ctx_rb, &g_missing_ent));
     }
 }

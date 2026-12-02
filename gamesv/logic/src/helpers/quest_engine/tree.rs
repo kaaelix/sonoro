@@ -898,6 +898,25 @@ pub fn step_node<S: PushSink + ?Sized>(
     )
 }
 
+fn subtree_contains_any_active(nodes: &[NodeEntry], root_id: i32, active_nodes: &[i32]) -> bool {
+    for &aid in active_nodes {
+        let mut cur = aid;
+        for _ in 0..32 {
+            if cur == root_id {
+                return true;
+            }
+            let Some(parent) = nodes.iter().find(|n| n.id == cur).map(|n| n.parent_id) else {
+                break;
+            };
+            if parent == 0 {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    false
+}
+
 fn step_node_inner<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     quest_id: i32,
@@ -927,9 +946,32 @@ fn step_node_inner<S: PushSink + ?Sized>(
 
     match node.node_type.as_str() {
         "Sequence" => {
+            let seq_active_nodes: Vec<i32> = ctx
+                .quest_comp
+                .info
+                .find_active_quest(quest_id)
+                .map(|aq| aq.active_nodes.clone())
+                .unwrap_or_default();
+            let skip_until_child_id = if seq_active_nodes.is_empty() {
+                None
+            } else {
+                nodes
+                    .iter()
+                    .filter(|c| c.parent_id == node.id)
+                    .find(|c| subtree_contains_any_active(nodes, c.id, &seq_active_nodes))
+                    .map(|c| c.id)
+            };
+            let mut reached_active_branch = skip_until_child_id.is_none();
             for child in nodes {
                 if child.parent_id != node.id {
                     continue;
+                }
+                if !reached_active_branch {
+                    if Some(child.id) == skip_until_child_id {
+                        reached_active_branch = true;
+                    } else {
+                        continue;
+                    }
                 }
                 let was_finished = ctx
                     .quest_comp
@@ -953,7 +995,10 @@ fn step_node_inner<S: PushSink + ?Sized>(
                         if !was_finished && node_has_transition_or_teleport(child) {
                             *defer_next_reach = true;
                         }
-                        if !was_finished && has_pending_wait_for_quest(ctx, quest_id) {
+                        if !was_finished
+                            && (has_pending_wait_for_quest(ctx, quest_id)
+                                || has_blocking_active_flow_for_node(ctx, quest_id, child.id))
+                        {
                             return Ok(StepResult::Running);
                         }
                         continue;
@@ -1634,6 +1679,19 @@ fn has_pending_wait_for_quest<S: PushSink + ?Sized>(ctx: &QuestContext<'_, S>, q
     })
 }
 
+fn has_blocking_active_flow_for_node<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    quest_id: i32,
+    node_id: i32,
+) -> bool {
+    ctx.scene.as_deref().is_some_and(|s| {
+        s.active_flow_inc_id != 0
+            && s.active_flow_bt_type == BtType::BtTypeQuest
+            && s.active_flow_quest_id == quest_id
+            && s.active_flow_node_id == node_id
+    })
+}
+
 fn action_node_signaled_failure<S: PushSink + ?Sized>(
     ctx: &QuestContext<'_, S>,
     quest_id: i32,
@@ -2040,6 +2098,9 @@ pub fn complete_child_quest<S: PushSink + ?Sized>(
     node: &NodeEntry,
 ) -> io::Result<()> {
     complete_child_quest_without_advance(ctx, quest_id, node, true)?;
+    if has_blocking_active_flow_for_node(ctx, quest_id, node.id) {
+        return Ok(());
+    }
     advance_quest_tree(ctx, quest_id, true)
 }
 

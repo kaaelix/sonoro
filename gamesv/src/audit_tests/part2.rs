@@ -4030,12 +4030,6 @@ fn audit_116_join_scene_and_quest_entity_spawn_attach_dynamic_interact_infos() {
             finished_nodes: Vec::new(),
             killed_entities: Vec::new(),
         });
-        info.active_quests.push(sonoro_gamesv_fs::quest_info::ActiveQuest {
-            quest_id: 880_000_044,
-            active_nodes: vec![4],
-            finished_nodes: Vec::new(),
-            killed_entities: Vec::new(),
-        });
     }
 
     // Simulate EnterGame sync_on_login spawning quest target entities prior to JoinSceneNotify.
@@ -4108,6 +4102,17 @@ fn audit_116_join_scene_and_quest_entity_spawn_attach_dynamic_interact_infos() {
     );
 
     // After JoinSceneNotify, ensure_quest_entity_spawned for 880000345 must also register & sync its DoInteract option.
+    h.state
+        .player_components
+        .quest
+        .info
+        .active_quests
+        .push(sonoro_gamesv_fs::quest_info::ActiveQuest {
+            quest_id: 880_000_044,
+            active_nodes: vec![4],
+            finished_nodes: Vec::new(),
+            killed_entities: Vec::new(),
+        });
     {
         let mut qctx = h.state.quest_context(&mut events);
         sonoro_gamesv_logic::helpers::quest_actions::ensure_quest_entity_spawned(
@@ -12818,6 +12823,17 @@ fn audit_issue16_hide_target_range_teleport_fall_and_quest_order() {
         let mut qctx = h.state.quest_context(&mut events);
         quest_engine::tree::advance_quest_tree(&mut qctx, 139_000_029, false)
             .expect("advance 139000029");
+        let inc = qctx
+            .scene
+            .as_deref()
+            .expect("scene")
+            .active_flow_inc_id;
+        assert_ne!(
+            inc, 0,
+            "node 231 must launch sync FinishActions PlayFlow before advancing sibling Kill node 29"
+        );
+        quest_engine::events::on_flow_end(&mut qctx, inc)
+            .expect("on_flow_end 139000029");
         let aq_after = h
             .state
             .player_components
@@ -12831,7 +12847,7 @@ fn audit_issue16_hide_target_range_teleport_fall_and_quest_order() {
         );
         assert!(
             aq_after.is_node_active(29),
-            "after node 231 completes, Kill node 29 should activate immediately: {aq_after:?}"
+            "after node 231 completes and sync PlayFlow ends, Kill node 29 should activate: {aq_after:?}"
         );
     }
 
@@ -13784,10 +13800,26 @@ fn audit_143_quest_deadlocks_action_resume_condition_selector_and_trial_weapon()
         sc.scene_loading_finished = true;
         sc.deferred_join_sync_pending = false;
         sc.prologue_flow_started = true;
+        sc.instance.players = vec![ScenePlayer {
+            id: 1,
+            location: [-57_121.3, -550_742.19, 43_206.75],
+            rotation: [0.0; 3],
+            group_type: 0,
+        }];
+    }
+    {
+        let aq = h3
+            .state
+            .player_components
+            .quest
+            .info
+            .get_or_add_active_quest(114000032);
+        aq.finished_nodes.push(11);
     }
     {
         let mut qctx = h3.state.quest_context(&mut ev3);
-        let _ = qtree::activate_quest(&mut qctx, 114000032, true);
+        qtree::advance_quest_tree(&mut qctx, 114000032, true)
+            .expect("advance 114000032 chapter 17");
     }
     let inc_114 = h3.state.scene.as_ref().unwrap().active_flow_inc_id;
     assert_ne!(inc_114, 0);
@@ -16410,4 +16442,351 @@ fn audit_145_login_and_indoor_to_outdoor_sync_map_and_npcs() {
         h.state.scene.as_ref().unwrap().entities.len() >= before_count.min(1),
         "scene must remain populated after same-map TeleportFinishRequest"
     );
+}
+
+#[test]
+fn audit_246_pool_of_rising_double_phaom_trial_leave_and_quest_fixes() {
+    use sonoro_gamesv_data::lazy_flow_store;
+    use sonoro_gamesv_logic::helpers::{phantom_projector, quest_actions};
+    use sonoro_proto::pb::{
+        ElevatorMoveNotify, EntityRemoveNotify, RemoveSummonEntityRequest,
+        SceneChangeDataLayerNotify, SceneLoadingFinishRequest, Summon3Request,
+        SummonRequestInfo, Vector, WillSwitchSceneGroupNotify,
+    };
+
+    // (a) Pool of Rising (Map 903): PackId isolation, dedup, lift Floor-1 no-NaN, 100_035 preload
+    let mut h = TestHarness::new("audit_246_pool", Some(903));
+    let mut events = EventQueue::new();
+    h.state.player_components.scene.last_scene_info.instance_id = 903;
+    role_helper::repair_account_roles_and_weapons(
+        &h.state.fs,
+        &h.state.assets,
+        h.state.scene.as_mut(),
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+    )
+    .expect("repair default role and formation");
+
+    for id in [317_800_000_i64, 317_800_001, 317_800_025] {
+        let cfg = h
+            .state
+            .assets
+            .find_level_entity(903, id)
+            .unwrap_or_else(|| panic!("missing entity {id} in 903"));
+        assert!(
+            !quest_actions::entity_pack_active(&h.state.assets, 903, &cfg),
+            "PackId entity {id} must be inactive in overworld Map 903"
+        );
+        assert!(
+            quest_actions::entity_pack_active(&h.state.assets, 1549, &cfg),
+            "PackId entity {id} must be active in owning Instance 1549"
+        );
+    }
+
+    let pool_pos = [16.04_f32, 43_317.61, 89_019.07];
+    if let Some(sc) = h.state.scene.as_mut() {
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = pool_pos;
+        } else {
+            sc.instance.players.push(ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: pool_pos,
+                rotation: [0.0; 3],
+            });
+        }
+    }
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        1,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &h.state.player_components.quest,
+        &h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("notify_join_scene 903");
+    crate::network::handlers::scene::handle_scene_loading_finish_request(
+        &mut h.state,
+        &mut events,
+        SceneLoadingFinishRequest::default(),
+    )
+    .expect("finish loading 903");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let _ = h.drain_count();
+
+    for _ in 0..2 {
+        let mut rt = h.state.as_runtime(
+            &mut events,
+            Some(crate::network::handlers::activity::push_activity_update_notify),
+        );
+        sonoro_gamesv_logic::handlers::dispatch_event(&mut rt, Event::SpatialSpawnsCheck { player_id: 1 })
+            .expect("SpatialSpawnsCheck 903");
+    }
+
+    let lift_net_id = {
+        let sc = h.state.scene.as_ref().expect("scene");
+        for blocked_id in [317_800_000_i32, 317_800_001, 317_800_025] {
+            assert!(
+                !sc.entities.iter().any(|e| e.config.config_id == blocked_id),
+                "PackId entity {blocked_id} must not spawn in Map 903"
+            );
+        }
+        assert_eq!(
+            sc.entities
+                .iter()
+                .filter(|e| e.config.config_id == 109_750_109)
+                .count(),
+            1,
+            "Gameplay098 109750109 must spawn once without duplicate"
+        );
+        let lift = sc
+            .entities
+            .iter()
+            .find(|e| e.config.config_id == 161_750_603)
+            .expect("Pool of Rising lift 161750603 must spawn");
+        assert_eq!(
+            lift.world_item.lift.as_ref().map(|l| l.location),
+            Some(1),
+            "Pool of Rising lift must initialize at floor 1"
+        );
+        assert!(
+            sc.entities.iter().any(|e| {
+                e.config.entity_type == EntityType::Player
+                    && e.player_id == Some(1)
+                    && e.passive_ga_skill
+                        .as_ref()
+                        .is_some_and(|p| p.skill_component_pb.iter().any(|s| s.SkillId == 100_035))
+            }),
+            "role entity must preload passive skill 100_035 (LEAVE_VEHICLE_BOUNCE_SKILL_ID)"
+        );
+        lift.net_id
+    };
+    let elev_moves: Vec<ElevatorMoveNotify> = h.drain_decoded(ElevatorMoveNotify::MSG_ID);
+    assert!(
+        !elev_moves
+            .iter()
+            .any(|m| m.EntityId == lift_net_id && m.Location == 1),
+        "must not emit redundant Floor-1 ElevatorMoveNotify for lift {lift_net_id}: {elev_moves:?}"
+    );
+
+    // (b) Double Phaom: Quest 145000005 Flow 5 State 2 pre-awakes dummy 145750268 only, not 145750026
+    let flow_5_2 = h
+        .state
+        .assets
+        .flow_states
+        .get_flow_state("剧情_2_2_阿维纽林主线", 5, 2)
+        .expect("read flow 5:2")
+        .expect("missing flow 5:2");
+    let mut initial_awake = Vec::new();
+    lazy_flow_store::collect_initial_awake_entity_ids(&flow_5_2, &mut initial_awake);
+    assert!(
+        initial_awake.contains(&145_750_268),
+        "expected dummy 145750268 in initial awake list: {initial_awake:?}"
+    );
+    assert!(
+        !initial_awake.contains(&145_750_026),
+        "post-cutscene Phaom 145750026 must NOT be pre-awakened before ShowTalk: {initial_awake:?}"
+    );
+
+    // (c) Double Phantom Summon: Summon3Request.IsVisible + RemoveSummonEntityRequest owner mismatch + concomitant guard
+    let (role_net_id, player_net_id, concomitant_ids) = {
+        let sc = h.state.scene.as_ref().expect("scene");
+        let role_ent = sc
+            .entities
+            .iter()
+            .find(|e| e.config.entity_type == EntityType::Player && e.player_id == Some(1))
+            .expect("role entity");
+        let player_ent = sc
+            .entities
+            .iter()
+            .find(|e| e.config.entity_type == EntityType::PlayerEntity && e.player_id == Some(1))
+            .expect("player entity");
+        let cids: Vec<i64> = role_ent
+            .concomitant
+            .as_ref()
+            .map(|c| {
+                c.vision_entity_id
+                    .iter()
+                    .chain(c.custom_entity_ids.iter())
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        (role_ent.net_id, player_ent.net_id, cids)
+    };
+    let monster_id = h
+        .state
+        .assets
+        .tables
+        .calabash_develop_reward
+        .items
+        .iter()
+        .find(|r| phantom_projector::is_unlocked_monster(&h.state.assets, r.MonsterId))
+        .map(|r| r.MonsterId)
+        .expect("at least one unlocked projector monster");
+    for (sid, vis) in [(900_000_001_i64, false), (900_000_002_i64, true)] {
+        let resp = crate::network::handlers::explore::handle_summon3_request(
+            &mut h.state,
+            Summon3Request {
+                SummonerEntityId: role_net_id,
+                SummonInfo: Some(SummonRequestInfo {
+                    SummonEntityId: sid,
+                    SkillId: 0,
+                    SummonConfigId: monster_id,
+                    Pos: Some(Vector {
+                        X: pool_pos[0],
+                        Y: pool_pos[1],
+                        Z: pool_pos[2],
+                    }),
+                    Rot: None,
+                    IsVisible: vis,
+                }),
+            },
+        )
+        .expect("Summon3Request");
+        assert_eq!(resp.ErrorCode, Some(ErrorCode::Success), "summon {sid}");
+    }
+    {
+        let sc = h.state.scene.as_ref().expect("scene");
+        assert!(!sc.entity(900_000_001).expect("900000001").actor_visible);
+        assert!(sc.entity(900_000_002).expect("900000002").actor_visible);
+    }
+    let mut rm_ids = vec![900_000_001_i64];
+    rm_ids.extend_from_slice(&concomitant_ids);
+    let rm_resp = crate::network::handlers::explore::handle_remove_summon_entity_request(
+        &mut h.state,
+        RemoveSummonEntityRequest {
+            SummonerId: player_net_id,
+            SkillId: 0,
+            RemoveType: None,
+            RemoveENtityIds: rm_ids,
+        },
+    )
+    .expect("RemoveSummonEntityRequest");
+    assert_eq!(rm_resp.ErrorCode, Some(ErrorCode::Success));
+    {
+        let sc = h.state.scene.as_ref().expect("scene");
+        assert!(
+            sc.entity(900_000_001).is_none(),
+            "old phantom summon must be removed even when SummonerId is PlayerEntity"
+        );
+        assert!(
+            sc.entity(900_000_002).is_some(),
+            "active phantom summon must stay"
+        );
+        for cid in &concomitant_ids {
+            assert!(
+                sc.entity(*cid).is_some(),
+                "role concomitant entity {cid} must never be removed by RemoveSummonEntityRequest"
+            );
+        }
+    }
+
+    // (d) Trial Resonator leave WillSwitchSceneGroupNotify ordering & DataLayer transition safety/idempotency
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let add_acts = vec![serde_json::json!({
+            "Name": "AddTrialCharacter",
+            "Params": {
+                "CharacterId": 100007,
+                "CharacterGroup": [100007],
+                "CreateTempTeam": true
+            }
+        })];
+        execute_action_list(&mut qctx, &mut cbs, 145_000_005, 1, &add_acts)
+            .expect("AddTrialCharacter");
+    }
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let rem_acts = vec![serde_json::json!({
+            "Name": "RemoveTrialCharacter",
+            "Params": {
+                "CharacterId": 100007,
+                "CharacterGroup": [100007]
+            }
+        })];
+        execute_action_list(&mut qctx, &mut cbs, 145_000_005, 2, &rem_acts)
+            .expect("RemoveTrialCharacter");
+    }
+    let trial_leave_ids = h.drain_push_msg_ids();
+    let will_pos = trial_leave_ids
+        .iter()
+        .position(|&id| id == WillSwitchSceneGroupNotify::MSG_ID)
+        .expect("WillSwitchSceneGroupNotify must be emitted before removing trial role");
+    let rem_pos = trial_leave_ids
+        .iter()
+        .position(|&id| id == EntityRemoveNotify::MSG_ID)
+        .expect("EntityRemoveNotify must be emitted when trial role leaves team");
+    assert!(
+        will_pos < rem_pos,
+        "WillSwitchSceneGroupNotify must precede EntityRemoveNotify: {trial_leave_ids:?}"
+    );
+
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.scene_loading_finished = false;
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::apply_data_layer_change(&mut qctx, &[999_111], &[])
+            .expect("apply_data_layer_change during transition");
+    }
+    let dl_during_load: Vec<SceneChangeDataLayerNotify> =
+        h.drain_decoded(SceneChangeDataLayerNotify::MSG_ID);
+    assert!(
+        dl_during_load.is_empty(),
+        "must suppress SceneChangeDataLayerNotify while scene is loading/transitioning"
+    );
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .world
+            .loaded_datalayers
+            .contains(&999_111),
+        "loaded_datalayers must still persist during transition"
+    );
+
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.scene_loading_finished = true;
+        sc.deferred_join_sync_pending = false;
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::apply_data_layer_change(&mut qctx, &[999_111], &[])
+            .expect("idempotent apply_data_layer_change");
+    }
+    let dl_idempotent: Vec<SceneChangeDataLayerNotify> =
+        h.drain_decoded(SceneChangeDataLayerNotify::MSG_ID);
+    assert!(
+        dl_idempotent.is_empty(),
+        "re-applying already loaded data layer must not re-emit SceneChangeDataLayerNotify"
+    );
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::apply_data_layer_change(&mut qctx, &[999_222], &[])
+            .expect("fresh apply_data_layer_change");
+    }
+    let dl_fresh: Vec<SceneChangeDataLayerNotify> =
+        h.drain_decoded(SceneChangeDataLayerNotify::MSG_ID);
+    assert_eq!(dl_fresh.len(), 1);
+    assert_eq!(dl_fresh[0].LoadDataLayers, vec![999_222]);
 }

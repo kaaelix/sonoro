@@ -700,7 +700,8 @@ fn audit_91d_inst_level_play_activity_direct_train_and_scene_loading_finish() {
         .get_owner_nodes(145_000_005)
         .expect("q145 nodes");
     let pos_of = |id: i32| q145_nodes.iter().position(|n| n.id == id).unwrap();
-    assert!(pos_of(127) < pos_of(442));
+    assert!(pos_of(442) < pos_of(127));
+    assert!(pos_of(127) < pos_of(443));
     assert!(pos_of(442) < pos_of(661));
     assert!(pos_of(131) < pos_of(7));
     assert!(pos_of(133) < pos_of(670));

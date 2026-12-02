@@ -1493,24 +1493,44 @@ pub fn apply_data_layer_change<S: PushSink + ?Sized>(
     }
 
     let mut notify = SceneChangeDataLayerNotify::default();
+    let mut state_changed = false;
     for &dl in load_layers {
         if dl <= 0 {
             continue;
         }
-        append_unique_int(&mut ctx.quest_comp.info.world.loaded_datalayers, dl);
-        remove_int_value(&mut ctx.quest_comp.info.world.unloaded_datalayers, dl);
-        notify.LoadDataLayers.push(dl);
+        let already_loaded = ctx.quest_comp.info.world.loaded_datalayers.contains(&dl)
+            && !ctx.quest_comp.info.world.unloaded_datalayers.contains(&dl);
+        if !already_loaded {
+            append_unique_int(&mut ctx.quest_comp.info.world.loaded_datalayers, dl);
+            remove_int_value(&mut ctx.quest_comp.info.world.unloaded_datalayers, dl);
+            notify.LoadDataLayers.push(dl);
+            state_changed = true;
+        }
     }
     for &dl in unload_layers {
         if dl <= 0 {
             continue;
         }
-        remove_int_value(&mut ctx.quest_comp.info.world.loaded_datalayers, dl);
-        append_unique_int(&mut ctx.quest_comp.info.world.unloaded_datalayers, dl);
-        notify.UnloadDataLayers.push(dl);
+        let already_unloaded = ctx.quest_comp.info.world.unloaded_datalayers.contains(&dl)
+            && !ctx.quest_comp.info.world.loaded_datalayers.contains(&dl);
+        if !already_unloaded {
+            remove_int_value(&mut ctx.quest_comp.info.world.loaded_datalayers, dl);
+            append_unique_int(&mut ctx.quest_comp.info.world.unloaded_datalayers, dl);
+            notify.UnloadDataLayers.push(dl);
+            state_changed = true;
+        }
     }
-    ctx.sink.push(SceneChangeDataLayerNotify::MSG_ID, &notify);
-    ctx.quest_comp.save(ctx.fs)?;
+    if (!notify.LoadDataLayers.is_empty() || !notify.UnloadDataLayers.is_empty())
+        && !ctx
+            .scene
+            .as_deref()
+            .is_some_and(Scene::is_scene_loading_or_transitioning)
+    {
+        ctx.sink.push(SceneChangeDataLayerNotify::MSG_ID, &notify);
+    }
+    if state_changed {
+        ctx.quest_comp.save(ctx.fs)?;
+    }
 
     if let Some(scene) = ctx.scene.as_deref_mut() {
         let mut remove_ids = Vec::new();
@@ -1601,6 +1621,36 @@ pub fn entity_data_layers_active(
         }
     }
     true
+}
+
+/// Returns `true` when `entity_cfg`'s `BaseInfoComponent.PackId` belongs to `instance_id`
+/// (or its base map / a non-instance pack), blocking dungeon-only entities from bleeding
+/// onto open-world maps or unrelated instances.
+pub fn entity_pack_active(
+    assets: &Assets,
+    instance_id: i32,
+    entity_cfg: &LevelEntityConfig,
+) -> bool {
+    let Some(pack_id) = entity_cfg
+        .ComponentsData
+        .BaseInfoComponent
+        .as_ref()
+        .and_then(|bi| bi.PackId)
+    else {
+        return true;
+    };
+    if pack_id <= 0 || pack_id == instance_id {
+        return true;
+    }
+    let map_id = assets.resolve_map_config_id(instance_id);
+    if pack_id == map_id {
+        return true;
+    }
+    assets
+        .tables
+        .instance_dungeon
+        .get_data_by_id(&pack_id)
+        .is_none()
 }
 
 pub fn sync_persisted_vehicle_npc_links<S: PushSink + ?Sized>(
@@ -2666,7 +2716,12 @@ fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
             {
                 state_updates.push((nid, upd));
             }
-            let _ = scene.set_entity_visibility(nid, is_visible, &mut combat_pack);
+            if scene
+                .entity(nid)
+                .is_some_and(|s| s.visible != is_visible || s.actor_visible != is_visible)
+            {
+                let _ = scene.set_entity_visibility(nid, is_visible, &mut combat_pack);
+            }
         }
         for (nid, upd) in state_updates {
             emit_entity_state_tags(ctx, nid, upd);

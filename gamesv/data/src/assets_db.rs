@@ -864,6 +864,286 @@ impl AssetsDb {
             .map_err(SqliteError::from)
     }
 
+    /// Returns the authored `States` ID list for a `Flow` entry (`"{FlowListName}_{FlowId}"`).
+    pub fn query_flow_states_order(&self, flow_key: &str) -> Result<Option<Vec<i32>>, SqliteError> {
+        #[derive(serde::Deserialize)]
+        struct FlowStatesOnly {
+            #[serde(default, rename = "States")]
+            states: Option<Vec<i32>>,
+        }
+
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = guard
+            .conn
+            .prepare_cached("SELECT data FROM kv_str WHERE tbl = 'Flow' AND key_str = ?1")?;
+        let Some(raw) = stmt
+            .query_row(params![flow_key], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(SqliteError::from)?
+        else {
+            return Ok(None);
+        };
+        let Ok(parsed) = serde_json::from_str::<FlowStatesOnly>(&raw) else {
+            return Ok(None);
+        };
+        Ok(parsed.states)
+    }
+
+    /// Queries the world position `[x, y, z]` (in cm) for the first `level_entities` row matching `entity_id`.
+    pub fn query_level_entity_pos(&self, entity_id: i64) -> Result<Option<[f32; 3]>, SqliteError> {
+        #[derive(serde::Deserialize)]
+        struct TransformVec {
+            #[serde(default, rename = "X")]
+            x: f64,
+            #[serde(default, rename = "Y")]
+            y: f64,
+            #[serde(default, rename = "Z")]
+            z: f64,
+        }
+        #[derive(serde::Deserialize)]
+        struct EntityTransformOnly {
+            #[serde(default, rename = "Transform")]
+            transform: Vec<TransformVec>,
+        }
+
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = guard
+            .conn
+            .prepare_cached("SELECT data FROM level_entities WHERE entity_id = ?1 LIMIT 1")?;
+        let Some(raw) = stmt
+            .query_row(params![entity_id], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(SqliteError::from)?
+        else {
+            return Ok(None);
+        };
+        let Ok(parsed) = serde_json::from_str::<EntityTransformOnly>(&raw) else {
+            return Ok(None);
+        };
+        let Some(pos) = parsed.transform.first() else {
+            return Ok(None);
+        };
+        let x = pos.x as f32 / 100.0;
+        let y = pos.y as f32 / 100.0;
+        let z = pos.z as f32 / 100.0;
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            Ok(Some([x, y, z]))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Queries follow-up actions triggered when `entity_id` reaches `state` via
+    /// `LevelSequenceFrameEventComponent` (`ForwardSections`) or `ConditionListenerComponent`.
+    pub fn query_level_entity_state_trigger_actions(
+        &self,
+        entity_id: i64,
+        state: &str,
+    ) -> Result<Vec<serde_json::Value>, SqliteError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = guard
+            .conn
+            .prepare_cached("SELECT data FROM level_entities WHERE entity_id = ?1")?;
+        let mut rows = stmt.query(params![entity_id]).map_err(SqliteError::from)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(SqliteError::from)? {
+            let raw: String = row.get(0).map_err(SqliteError::from)?;
+            if !raw.contains("LevelSequenceFrameEventComponent")
+                && !raw.contains("ConditionListenerComponent")
+            {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(comps) = val.get("ComponentsData").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            if let Some(ls) = comps
+                .get("LevelSequenceFrameEventComponent")
+                .and_then(|v| v.as_object())
+                && let Some(secs) = ls.get("ForwardSections").and_then(|v| v.as_array())
+            {
+                let target_frame = secs.iter().find_map(|s| {
+                    let sobj = s.as_object()?;
+                    (sobj.get("Type").and_then(|v| v.as_str()) == Some("Mark")
+                        && sobj.get("State").and_then(|v| v.as_str()) == Some(state))
+                    .then(|| sobj.get("FrameId").and_then(|v| v.as_i64()))
+                    .flatten()
+                });
+                if let Some(target_frame) = target_frame {
+                    let init_state = comps
+                        .get("EntityStateComponent")
+                        .and_then(|v| v.as_object())
+                        .and_then(|o| o.get("State"))
+                        .and_then(|v| v.as_str());
+                    let init_frame = init_state
+                        .and_then(|st| {
+                            secs.iter().find_map(|s| {
+                                let sobj = s.as_object()?;
+                                (sobj.get("Type").and_then(|v| v.as_str()) == Some("Mark")
+                                    && sobj.get("State").and_then(|v| v.as_str()) == Some(st))
+                                .then(|| sobj.get("FrameId").and_then(|v| v.as_i64()))
+                                .flatten()
+                            })
+                        })
+                        .unwrap_or(i64::MIN);
+                    if target_frame > init_frame {
+                        let mut events: Vec<(i64, Vec<serde_json::Value>)> = secs
+                            .iter()
+                            .filter_map(|s| {
+                                let sobj = s.as_object()?;
+                                if sobj.get("Type").and_then(|v| v.as_str()) != Some("EventMark") {
+                                    return None;
+                                }
+                                let fid = sobj.get("FrameId").and_then(|v| v.as_i64())?;
+                                if fid <= init_frame || fid > target_frame {
+                                    return None;
+                                }
+                                let acts = sobj
+                                    .get("ActionList")
+                                    .and_then(|v| v.as_array())
+                                    .cloned()?;
+                                (!acts.is_empty()).then_some((fid, acts))
+                            })
+                            .collect();
+                        events.sort_by_key(|(fid, _)| *fid);
+                        for (_, acts) in events {
+                            out.extend(acts);
+                        }
+                    }
+                }
+            }
+            if let Some(cl) = comps
+                .get("ConditionListenerComponent")
+                .and_then(|v| v.as_object())
+                && let Some(listeners) = cl.get("Listeners").and_then(|v| v.as_array())
+            {
+                for l in listeners {
+                    let Some(lobj) = l.as_object() else {
+                        continue;
+                    };
+                    let matched = lobj
+                        .get("Condition")
+                        .and_then(|v| v.as_object())
+                        .and_then(|c| c.get("Conditions"))
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter().any(|item| {
+                                let Some(iobj) = item.as_object() else {
+                                    return false;
+                                };
+                                iobj.get("Type").and_then(|v| v.as_str())
+                                    == Some("CompareEntitySelfState")
+                                    && iobj
+                                        .get("Compare")
+                                        .and_then(|v| v.as_str())
+                                        .is_none_or(|c| c == "Eq")
+                                    && iobj.get("State").and_then(|v| v.as_str()) == Some(state)
+                            })
+                        });
+                    if matched
+                        && let Some(acts) = lobj.get("Actions").and_then(|v| v.as_array())
+                    {
+                        out.extend(acts.iter().cloned());
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns candidate `level_entities.idx` values on `map_id` that may have large-AOI barriers
+    /// or `SceneActorRefComponent` / `AirWallSpawnerComponent` (either directly in entity JSON or
+    /// inherited from `BlueprintType` / `template_configs`).
+    pub fn query_large_aoi_candidate_indices(
+        &self,
+        map_id: i32,
+        extra_blueprints: &[String],
+    ) -> Result<Vec<u32>, SqliteError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut bp_set: HashSet<String> = extra_blueprints
+            .iter()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .collect();
+        {
+            let mut tpl_stmt = guard.conn.prepare_cached(
+                "SELECT DISTINCT blueprint_type FROM template_configs \
+                 WHERE data LIKE '%SceneActorRefComponent%' OR data LIKE '%AirWallSpawnerComponent%'",
+            )?;
+            let mut rows = tpl_stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let bp: String = row.get(0)?;
+                if !bp.is_empty() {
+                    bp_set.insert(bp);
+                }
+            }
+        }
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        {
+            let mut le_stmt = guard.conn.prepare_cached(
+                "SELECT idx FROM level_entities WHERE map_id = ?1 AND spawnable = 1 \
+                 AND (data LIKE '%SceneActorRefComponent%' OR data LIKE '%AirWallSpawnerComponent%')",
+            )?;
+            let mut rows = le_stmt.query(params![map_id])?;
+            while let Some(row) = rows.next()? {
+                let idx_i64: i64 = row.get(0)?;
+                if let Ok(idx) = u32::try_from(idx_i64)
+                    && seen.insert(idx)
+                {
+                    out.push(idx);
+                }
+            }
+        }
+
+        if !bp_set.is_empty() {
+            let mut all_bps: Vec<String> = bp_set.into_iter().collect();
+            all_bps.sort_unstable();
+            for chunk in all_bps.chunks(500) {
+                let placeholders: String = (0..chunk.len())
+                    .map(|i| format!("?{}", i + 2))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "SELECT idx FROM level_entities WHERE map_id = ?1 AND spawnable = 1 \
+                     AND blueprint_type IN ({placeholders})"
+                );
+                let mut stmt = guard.conn.prepare(&sql)?;
+                let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + chunk.len());
+                bind_vals.push(rusqlite::types::Value::Integer(i64::from(map_id)));
+                for bp in chunk {
+                    bind_vals.push(rusqlite::types::Value::Text(bp.clone()));
+                }
+                let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals))?;
+                while let Some(row) = rows.next()? {
+                    let idx_i64: i64 = row.get(0)?;
+                    if let Ok(idx) = u32::try_from(idx_i64)
+                        && seen.insert(idx)
+                    {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn query_entity_group_rows(&self) -> Result<Vec<(i32, i64, String)>, SqliteError> {
         let guard = self
             .inner

@@ -1042,7 +1042,7 @@ pub fn prepare_flow_state_entities<S: PushSink + ?Sized>(
     };
 
     let mut awake_ids = Vec::new();
-    lazy_flow_store::collect_awake_entity_ids(&state_val, &mut awake_ids);
+    lazy_flow_store::collect_initial_awake_entity_ids(&state_val, &mut awake_ids);
     for &eid in &awake_ids {
         quest_actions::ensure_quest_entity_awakened(ctx, eid);
     }
@@ -1051,7 +1051,7 @@ pub fn prepare_flow_state_entities<S: PushSink + ?Sized>(
     }
 
     let mut entity_ids = Vec::new();
-    lazy_flow_store::collect_set_entity_visible_ids(&state_val, &mut entity_ids);
+    lazy_flow_store::collect_initial_set_entity_visible_ids(&state_val, &mut entity_ids);
     for eid in entity_ids {
         quest_actions::ensure_quest_entity_spawned(ctx, eid);
     }

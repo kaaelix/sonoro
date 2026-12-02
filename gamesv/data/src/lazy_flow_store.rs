@@ -360,6 +360,109 @@ pub fn collect_awake_entity_ids(val: &Value, out: &mut Vec<i32>) {
     }
 }
 
+fn is_initial_flow_boundary_action(name: &str) -> bool {
+    matches!(
+        name,
+        "ShowTalk"
+            | "PlayMovie"
+            | "PlaySequenceData"
+            | "CloseFlowTemplate"
+            | "ChangeState"
+            | "FinishState"
+            | "Wait"
+    )
+}
+
+/// Collects entity IDs that should be pre-awakened at flow start, stopping before
+/// the first cutscene/dialogue/blocking boundary so post-cutscene entities (such as
+/// a playable vehicle replacing a cutscene dummy) are not spawned prematurely.
+pub fn collect_initial_awake_entity_ids(val: &Value, out: &mut Vec<i32>) {
+    let Some(actions) = val.get("Actions").and_then(Value::as_array) else {
+        collect_awake_entity_ids(val, out);
+        return;
+    };
+    for act in actions {
+        let Some(obj) = act.as_object() else {
+            continue;
+        };
+        let Some(name) = obj.get("Name").and_then(Value::as_str) else {
+            continue;
+        };
+        if is_initial_flow_boundary_action(name) {
+            break;
+        }
+        if let Some(Value::Object(p)) = obj.get("Params") {
+            match name {
+                "AwakeEntity" => {
+                    append_single_entity_id(p.get("EntityId"), out);
+                    append_entity_id_list(p.get("EntityIds"), out);
+                }
+                "SetEntityVisible" => {
+                    if p.get("Visible").and_then(Value::as_bool).unwrap_or(true) {
+                        append_single_entity_id(p.get("EntityId"), out);
+                        append_entity_id_list(p.get("EntityIds"), out);
+                    }
+                }
+                "BeginFlowTemplate" => {
+                    if let Some(Value::Array(actors)) = p.get("Actors") {
+                        for actor in actors {
+                            if let Some(aobj) = actor.as_object() {
+                                append_single_entity_id(aobj.get("EntityId"), out);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Collects entity IDs that should be pre-spawned for initial visibility setup,
+/// stopping before the first cutscene/dialogue/blocking boundary.
+pub fn collect_initial_set_entity_visible_ids(val: &Value, out: &mut Vec<i32>) {
+    let Some(actions) = val.get("Actions").and_then(Value::as_array) else {
+        collect_set_entity_visible_ids(val, out);
+        return;
+    };
+    for act in actions {
+        let Some(obj) = act.as_object() else {
+            continue;
+        };
+        let Some(name) = obj.get("Name").and_then(Value::as_str) else {
+            continue;
+        };
+        if is_initial_flow_boundary_action(name) {
+            break;
+        }
+        if let Some(Value::Object(params)) = obj.get("Params") {
+            match name {
+                "SetEntityVisible" | "AwakeEntity" | "ChangeEntityState" => {
+                    append_entity_id_list(params.get("EntityIds"), out);
+                    append_single_entity_id(params.get("EntityId"), out);
+                }
+                "SetEntityPos" => {
+                    append_single_entity_id(params.get("EntityId"), out);
+                }
+                "EntityLookAt" => {
+                    append_single_entity_id(params.get("EntityId"), out);
+                    append_single_entity_id(params.get("TargetEntityId"), out);
+                }
+                "BeginFlowTemplate" => {
+                    if let Some(Value::Array(actors)) = params.get("Actors") {
+                        for actor in actors {
+                            if let Some(aobj) = actor.as_object() {
+                                append_single_entity_id(aobj.get("EntityId"), out);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn parse_json_int(v_opt: Option<&Value>) -> Option<i32> {
     let v = v_opt?;
     match v {
@@ -539,5 +642,33 @@ mod tests {
         let mut awake_ids = Vec::new();
         collect_awake_entity_ids(&parsed, &mut awake_ids);
         assert_eq!(awake_ids, vec![104, 105]);
+    }
+
+    #[test]
+    fn collect_initial_awake_skips_post_cutscene_entities_on_real_flow() {
+        let parsed: Value = serde_json::from_str(
+            r#"{
+              "StateKey": "剧情_2_2_阿维纽林主线_5_2",
+              "Actions": [
+                { "Name": "DestroyEntity", "Params": { "EntityIds": [145750267] } },
+                { "Name": "AwakeEntity", "Params": { "EntityIds": [145750268] } },
+                { "Name": "AwakeEntity", "Params": { "EntityIds": [145750016, 145750017] } },
+                { "Name": "BeginFlowTemplate", "Params": { "Actors": [{ "EntityId": 145750017 }] } },
+                { "Name": "ShowTalk", "Params": { "TalkItems": [] } },
+                { "Name": "CloseFlowTemplate", "Params": {} },
+                { "Name": "AwakeEntity", "Params": { "EntityIds": [145750026] } },
+                { "Name": "DestroyEntity", "Params": { "EntityIds": [145750016, 145750017, 145750268] } }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let mut init_awake = Vec::new();
+        collect_initial_awake_entity_ids(&parsed, &mut init_awake);
+        assert_eq!(init_awake, vec![145750268, 145750016, 145750017]);
+
+        let mut init_vis = Vec::new();
+        collect_initial_set_entity_visible_ids(&parsed, &mut init_vis);
+        assert_eq!(init_vis, vec![145750268, 145750016, 145750017]);
     }
 }

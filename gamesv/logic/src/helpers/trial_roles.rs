@@ -11,7 +11,7 @@ use sonoro_proto::enums::{EAttributeType, ESceneRolesGroup, LivingStatus};
 use sonoro_proto::pb::{
     EntityAddNotify, EntityPreloadNotify, EntityRemoveInfo, EntityRemoveNotify, FightRoleInfo,
     FightRoleInfos, GroupFormation, PbGetRoleListNotify, SwitchSceneGroupNotify,
-    UpdateGroupFormationNotify,
+    UpdateGroupFormationNotify, WillSwitchSceneGroupNotify,
 };
 use sonoro_proto::wire::PbEnum;
 
@@ -807,6 +807,10 @@ pub fn sync_formation_entities<S: PushSink + ?Sized>(
         }
     }
     if !remove_infos.is_empty() {
+        sink.push(
+            WillSwitchSceneGroupNotify::MSG_ID,
+            &WillSwitchSceneGroupNotify {},
+        );
         sink.push(
             EntityRemoveNotify::MSG_ID,
             &EntityRemoveNotify {

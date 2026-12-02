@@ -294,6 +294,7 @@ pub fn create_projector_vision_entity(
     net_id: i64,
     pos: [f32; 3],
     rot: [f32; 3],
+    is_visible: bool,
 ) -> Result<Option<EntityHandle>, &'static str> {
     let Some(summon_cfg) = assets.tables.summon_cfg.get_data_by_id(&summon_skill_id) else {
         return Ok(None);
@@ -323,7 +324,7 @@ pub fn create_projector_vision_entity(
         location: pos,
         rotation: rot,
     });
-    storage.actor_visible = true;
+    storage.actor_visible = is_visible;
     storage.buffs = Some(FightBuffComponent::default());
     storage.attribute = Some(AttributeComponent::default());
     storage.summoner = Some(SummonerComponent {
@@ -676,6 +677,7 @@ pub fn create_role_entity(
     }
 
     append_passive_skill(&mut passive_skills, 100_005);
+    append_passive_skill(&mut passive_skills, 100_035);
     append_vision_passive_skills(
         assets,
         &mut passive_skills,

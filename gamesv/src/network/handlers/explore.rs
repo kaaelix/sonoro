@@ -524,6 +524,7 @@ pub fn handle_summon3_request(
         info.SummonEntityId,
         [pos.X, pos.Y, pos.Z],
         [rot.Roll, rot.Pitch, rot.Yaw],
+        info.IsVisible,
     ) {
         Ok(Some(e)) => e,
         Ok(None) => {
@@ -565,6 +566,13 @@ pub fn handle_remove_summon_entity_request(
     } = state;
     let scene = scene_opt.as_mut().ok_or("no active scene")?;
 
+    let req_summoner_owned_by_player = scene.entity(req.SummonerId).is_some_and(|s| {
+        s.player_id == Some(scene.player_id)
+            && matches!(
+                s.config.entity_type,
+                EntityType::PlayerEntity | EntityType::Player
+            )
+    });
     let mut to_remove = Vec::new();
     for entity_id in req.RemoveENtityIds {
         let Some(entity) = scene.entity(entity_id) else {
@@ -573,7 +581,9 @@ pub fn handle_remove_summon_entity_request(
         let Some(summoner) = entity.summoner else {
             continue;
         };
-        if summoner.summoner_id != req.SummonerId {
+        let owner_matches = summoner.summoner_id == req.SummonerId
+            || (summoner.player_id == scene.player_id && req_summoner_owned_by_player);
+        if !owner_matches {
             continue;
         }
         let is_unconfigured_concomitant = summoner.summon_cfg_id == 0
@@ -581,13 +591,9 @@ pub fn handle_remove_summon_entity_request(
                 summoner.summon_type,
                 ESummonType::ConcomitantCustom | ESummonType::ConcomitantVision
             );
-        if matches!(
-            summoner.summon_type,
-            ESummonType::ConcomitantMotorcycle
-        ) || entity.config.entity_type == EntityType::Player
-            || is_unconfigured_concomitant
-            || scene
-                .entity(req.SummonerId)
+        let is_concomitant_of = |owner_id: i64| {
+            scene
+                .entity(owner_id)
                 .and_then(|s| s.concomitant.as_ref())
                 .is_some_and(|c| {
                     c.vision_entity_id.contains(&entity_id)
@@ -595,6 +601,14 @@ pub fn handle_remove_summon_entity_request(
                         || c.phantom_role_id == entity_id
                         || c.boss_rush_id == entity_id
                 })
+        };
+        if matches!(
+            summoner.summon_type,
+            ESummonType::ConcomitantMotorcycle
+        ) || entity.config.entity_type == EntityType::Player
+            || is_unconfigured_concomitant
+            || is_concomitant_of(req.SummonerId)
+            || is_concomitant_of(summoner.summoner_id)
         {
             continue;
         }

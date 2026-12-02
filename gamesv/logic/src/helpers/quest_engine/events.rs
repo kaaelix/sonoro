@@ -3673,8 +3673,16 @@ fn finish_ended_flow_and_advance_inner<S: PushSink + ?Sized>(
             }
         }
     }
+    let finished_node_blocking_flow = !is_async
+        && matched_nid != 0
+        && matched_bt_type == BtType::BtTypeQuest
+        && ctx
+            .quest_comp
+            .info
+            .find_active_quest(matched_qid)
+            .is_some_and(|aq| aq.is_node_finished(matched_nid));
     if !node_progressed
-        && had_deferred_quest_post
+        && (had_deferred_quest_post || finished_node_blocking_flow)
         && matched_bt_type == BtType::BtTypeQuest
         && matched_qid != 0
         && ctx.quest_comp.info.has_active_quest(matched_qid)

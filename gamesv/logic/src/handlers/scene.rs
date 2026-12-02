@@ -270,9 +270,10 @@ fn lift_stay_pos_matches_spawn(
     let fx = entry.get("X").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
     let fy = entry.get("Y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
     let fz = entry.get("Z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-    let dx = spawn_pos[0] - fx;
-    let dy = spawn_pos[1] - fy;
-    let dz = spawn_pos[2] - fz;
+    let init_pos = entity_world_pos(&cfg).unwrap_or([0.0, 0.0, 0.0]);
+    let dx = spawn_pos[0] - (init_pos[0] + fx);
+    let dy = spawn_pos[1] - (init_pos[1] + fy);
+    let dz = spawn_pos[2] - (init_pos[2] + fz);
     dx * dx + dy * dy + dz * dz <= 25.0 * 25.0
 }
 
@@ -2644,8 +2645,12 @@ fn consider_spawn_candidates(
     priority_buf: &mut Vec<SpawnCandidate>,
     best_buf: &mut Vec<SpawnCandidate>,
     cap: usize,
+    seen_cfg_indices: &mut HashSet<u32>,
 ) {
     for &cfg_idx in indices {
+        if !seen_cfg_indices.insert(cfg_idx) {
+            continue;
+        }
         if let Some(meta) = assets.indexes.quick_entity_meta(cfg_idx) {
             let cfg_id32 = i32::try_from(meta.entity_id).unwrap_or(0);
             let is_quest_target = cfg_id32 > 0 && active_quest_targets.contains(&cfg_id32);
@@ -2829,6 +2834,9 @@ fn is_blocked_world_entity_config_with_tpl(
     explicitly_shown: bool,
 ) -> bool {
     if !quest_actions::entity_data_layers_active(assets, quest_info, instance_id, lcfg) {
+        return true;
+    }
+    if !quest_actions::entity_pack_active(assets, instance_id, lcfg) {
         return true;
     }
     if is_quest_target || explicitly_shown {
@@ -3017,6 +3025,10 @@ struct PendingWorldSpawn {
     is_passerby_spawner: bool,
 }
 
+static LARGE_AOI_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, usize, i32, usize), Vec<u32>>>,
+> = std::sync::OnceLock::new();
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
     events: &mut EventQueue,
@@ -3101,14 +3113,71 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
     let r2 = radius * radius;
     let map_id = assets.resolve_map_config_id(scene.instance_id);
     if scene.large_aoi_world_indices.is_none() {
-        let mut large = Vec::new();
-        for &cfg_idx in assets.indexes.spawnable_indices_for_map(map_id) {
-            if let Some(cfg) = assets.get_level_entity_by_idx(cfg_idx)
-                && is_large_aoi_barrier_or_scene_ref(assets, &cfg)
-            {
-                large.push(cfg_idx);
+        let spawnable = assets.indexes.spawnable_indices_for_map(map_id);
+        let db_opt = assets.tables.assets_db();
+        let cache_key = (
+            assets as *const Assets as usize,
+            db_opt.map_or(0, |d| std::sync::Arc::as_ptr(d) as usize),
+            map_id,
+            spawnable.len(),
+        );
+        let cache = LARGE_AOI_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cached_opt = cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&cache_key)
+            .cloned();
+        let large = if let Some(hit) = cached_opt {
+            hit
+        } else {
+            let mut computed = Vec::new();
+            if let Some(db) = db_opt {
+                let mut extra_blueprints = Vec::new();
+                for bp in assets.tables.blueprint_config.as_slice() {
+                    if matches!(
+                        bp.EntityType,
+                        BpEntityType::SceneAura | BpEntityType::AirWallEffectTrigger
+                    ) && !bp.BlueprintType.is_empty()
+                    {
+                        extra_blueprints.push(bp.BlueprintType.clone());
+                    }
+                }
+                for tpl in assets.tables.template_config.as_slice() {
+                    if (tpl
+                        .ComponentsData
+                        .has_extra(ExtraKind::SceneActorRefComponent)
+                        || tpl
+                            .ComponentsData
+                            .has_extra(ExtraKind::AirWallSpawnerComponent))
+                        && !tpl.BlueprintType.is_empty()
+                    {
+                        extra_blueprints.push(tpl.BlueprintType.clone());
+                    }
+                }
+                if let Ok(candidates) = db.query_large_aoi_candidate_indices(map_id, &extra_blueprints) {
+                    for cfg_idx in candidates {
+                        if let Some(cfg) = assets.get_level_entity_by_idx(cfg_idx)
+                            && is_large_aoi_barrier_or_scene_ref(assets, &cfg)
+                        {
+                            computed.push(cfg_idx);
+                        }
+                    }
+                }
+            } else {
+                for &cfg_idx in spawnable {
+                    if let Some(cfg) = assets.get_level_entity_by_idx(cfg_idx)
+                        && is_large_aoi_barrier_or_scene_ref(assets, &cfg)
+                    {
+                        computed.push(cfg_idx);
+                    }
+                }
             }
-        }
+            cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(cache_key, computed.clone());
+            computed
+        };
         scene.large_aoi_world_indices = Some(large);
     }
 
@@ -3121,6 +3190,7 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
         eval_ctx.progress_comp = Some(progress_comp);
         eval_ctx.scene = Some(scene);
 
+        let mut seen_cfg_indices = HashSet::new();
         if let Some(CellRange {
             min_x,
             max_x,
@@ -3149,6 +3219,7 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                         &mut priority_buf,
                         &mut best_buf,
                         cap,
+                        &mut seen_cfg_indices,
                     );
                 }
             }
@@ -3171,6 +3242,7 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     &mut priority_buf,
                     &mut best_buf,
                     cap,
+                    &mut seen_cfg_indices,
                 );
             }
         } else {
@@ -3189,6 +3261,7 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                 &mut priority_buf,
                 &mut best_buf,
                 cap,
+                &mut seen_cfg_indices,
             );
         }
 
@@ -3277,6 +3350,9 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                 continue;
             };
             let cfg_id32_hint = i32::try_from(cfg.EntityId).unwrap_or(0);
+            if cfg_id32_hint > 0 && scene.find_entity_net_id_by_config_id(cfg_id32_hint).is_some() {
+                continue;
+            }
             let is_qt = cfg_id32_hint > 0 && active_quest_targets.contains(&cfg_id32_hint);
             let exp_shown = cfg_id32_hint > 0
                 && quest_comp.info.is_entity_shown_in_map(
