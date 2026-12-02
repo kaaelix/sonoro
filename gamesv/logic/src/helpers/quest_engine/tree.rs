@@ -2478,36 +2478,55 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
         let target_eid = json_int(edl_val.get("EntityId")).unwrap_or(0);
         let max_dist = json_float(edl_val.get("MaxDistance")).unwrap_or(0.0);
         if target_eid > 0 && max_dist > 0.0 {
-            let ppos_opt = player_pos_opt.or_else(|| {
-                condition::current_player_pos_3d(&ctx.make_eval_context_for_bt(bt_type, quest_id))
-            });
-            let epos_opt = resolve_scene_or_asset_entity_pos_3d(ctx, target_eid);
-            if let (Some(ppos), Some(epos)) = (ppos_opt, epos_opt)
-                && let Some(scene) = ctx.scene.as_deref_mut()
-            {
-                let dx = ppos[0] - epos[0];
-                let dy = ppos[1] - epos[1];
-                let dz = ppos[2] - epos[2];
-                let inside = (dx * dx + dy * dy + dz * dz) <= (max_dist * max_dist);
-                let entered_marker_id = node.id + 1_500_000_000;
-                if inside {
+            let riding_target = ctx
+                .progress_comp
+                .as_deref()
+                .is_some_and(|pc| pc.info.get_key_int("vehicle:cur") == i64::from(target_eid))
+                || ctx.scene.as_deref().is_some_and(|sc| {
+                    sc.find_entity_net_id_by_config_id(target_eid)
+                        .and_then(|nid| sc.entity(nid))
+                        .and_then(|e| e.vehicle.as_ref())
+                        .is_some_and(|v| v.occupied)
+                });
+            let entered_marker_id = node.id + 1_500_000_000;
+            if riding_target {
+                if let Some(scene) = ctx.scene.as_deref_mut() {
                     scene.mark_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id);
                     if edl_val.get("OverMaxCountdown").is_some() {
                         fail_queue.cancel(quest_id, node.id);
                     }
-                } else if scene.has_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id) {
-                    let countdown = json_float(edl_val.get("OverMaxCountdown")).unwrap_or(0.0);
-                    if countdown > 0.0 {
-                        if !fail_queue.contains(quest_id, node.id) {
-                            let delay_ms = (f64::from(countdown) * 1000.0).round() as i64;
-                            fail_queue.upsert(QuestTimerEntry {
-                                quest_id,
-                                node_id: node.id,
-                                due_ms: now_millis() + delay_ms,
-                            });
+                }
+            } else {
+                let ppos_opt = player_pos_opt.or_else(|| {
+                    condition::current_player_pos_3d(&ctx.make_eval_context_for_bt(bt_type, quest_id))
+                });
+                let epos_opt = resolve_scene_or_asset_entity_pos_3d(ctx, target_eid);
+                if let (Some(ppos), Some(epos)) = (ppos_opt, epos_opt)
+                    && let Some(scene) = ctx.scene.as_deref_mut()
+                {
+                    let dx = ppos[0] - epos[0];
+                    let dy = ppos[1] - epos[1];
+                    let dz = ppos[2] - epos[2];
+                    let inside = (dx * dx + dy * dy + dz * dz) <= (max_dist * max_dist);
+                    if inside {
+                        scene.mark_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id);
+                        if edl_val.get("OverMaxCountdown").is_some() {
+                            fail_queue.cancel(quest_id, node.id);
                         }
-                    } else {
-                        return Ok(Some(FailReason::OutRangeFail));
+                    } else if scene.has_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id) {
+                        let countdown = json_float(edl_val.get("OverMaxCountdown")).unwrap_or(0.0);
+                        if countdown > 0.0 {
+                            if !fail_queue.contains(quest_id, node.id) {
+                                let delay_ms = (f64::from(countdown) * 1000.0).round() as i64;
+                                fail_queue.upsert(QuestTimerEntry {
+                                    quest_id,
+                                    node_id: node.id,
+                                    due_ms: now_millis() + delay_ms,
+                                });
+                            }
+                        } else {
+                            return Ok(Some(FailReason::OutRangeFail));
+                        }
                     }
                 }
             }

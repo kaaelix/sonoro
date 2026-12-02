@@ -583,49 +583,9 @@ fn resolve_active_vehicle_entity_id(state: &State) -> i64 {
 }
 
 pub fn handle_vehicle_finish_request(
-    state: &mut State,
-    req: VehicleFinishRequest,
+    _state: &mut State,
+    _req: VehicleFinishRequest,
 ) -> Result<VehicleFinishResponse, String> {
-    let target_id = if req.EntityId != 0 {
-        req.EntityId
-    } else {
-        resolve_active_vehicle_entity_id(state)
-    };
-    if target_id != 0
-        && let Some(scene) = state.scene.as_mut()
-        && let Some(&idx) = scene.net_id_map.get(&target_id)
-    {
-        if let Some(veh) = scene.entities[idx].vehicle.as_mut() {
-            veh.occupied = false;
-        }
-        scene
-            .save_entity_by_net_id(&state.fs, target_id)
-            .map_err(|e| e.to_string())?;
-    }
-    {
-        let info = &mut state.player_components.progress.info;
-        info.set_key_int("vehicle:cur", 0);
-        info.set_key_int("vehicle:seat", -1);
-        info.set_key_int("vehicle:passenger_role", 0);
-        info.set_key_int("vehicle:passenger_seat", -1);
-    }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
-    if target_id != 0 {
-        let _ = state.conn.push_msg(
-            VehicleUpdateNotify::MSG_ID,
-            &VehicleUpdateNotify {
-                EntityId: target_id,
-                PlayerId: state.player_id,
-                SeatId: -1,
-                ExitType: Some(ExitVehicleType::ExitVehicleTypeAllRole),
-                ..Default::default()
-            },
-        );
-    }
     Ok(VehicleFinishResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1025,6 +985,7 @@ pub fn handle_move_package_push(
             if scene.entities[eidx].position.is_none() {
                 continue;
             }
+            let is_direct_control = scene.entities[eidx].direct_control;
             let is_occupied_player_vehicle = (scene.entities[eidx]
                 .vehicle
                 .as_ref()
@@ -1034,7 +995,7 @@ pub fn handle_move_package_push(
                 && scene.entities[eidx]
                     .player_id
                     .is_none_or(|pid| pid == sender_id);
-            let controlled = scene.entities[eidx].direct_control || is_occupied_player_vehicle;
+            let controlled = is_direct_control || is_occupied_player_vehicle;
 
             let mut move_quest_pos = None;
             let mut mode_changed = false;
@@ -1077,6 +1038,23 @@ pub fn handle_move_package_push(
                                 player.rotation = r;
                             }
                         }
+                    }
+                }
+            }
+            if is_direct_control {
+                for (vidx, ent) in scene.entities.iter_mut().enumerate() {
+                    if vidx == eidx {
+                        continue;
+                    }
+                    let matches_veh = (ent.vehicle.as_ref().is_some_and(|v| v.occupied)
+                        || (cur_veh_cid > 0
+                            && i64::from(ent.config.config_id) == cur_veh_cid))
+                        && ent.player_id.is_none_or(|pid| pid == sender_id);
+                    if matches_veh
+                        && !moving_entities.iter().any(|m| m.EntityId == ent.net_id)
+                        && let Some(vpos) = ent.position.as_mut()
+                    {
+                        vpos.location = next_location;
                     }
                 }
             }

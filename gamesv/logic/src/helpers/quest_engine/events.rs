@@ -4125,15 +4125,24 @@ pub fn on_client_bt_rollback<S: PushSink + ?Sized>(
             .progress
             .entered_level_plays
             .contains(&target_qid)
-        && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx)
     {
-        level_play::on_bt_rollback_with_select(
-            &mut lp_ctx,
-            target_qid,
-            0,
-            FailReason::DefaultFail,
-            select,
-        )?;
+        if select != 1
+            && let Some(scene) = ctx.scene.as_deref()
+            && scene.last_lp_rollback.0 == target_qid
+            && scene.last_lp_rollback.2 > 0
+            && now_millis().saturating_sub(scene.last_lp_rollback.2) < 2_000
+        {
+            return Ok(());
+        }
+        if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
+            level_play::on_bt_rollback_with_select(
+                &mut lp_ctx,
+                target_qid,
+                0,
+                FailReason::DefaultFail,
+                select,
+            )?;
+        }
     }
     Ok(())
 }

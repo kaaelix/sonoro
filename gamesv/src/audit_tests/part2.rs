@@ -16803,7 +16803,7 @@ fn audit_247_quest_camera_phaom_rollback_trial_stashing_and_log_fixes() {
     use sonoro_gamesv_fs::quest_info::ActiveQuest;
     use sonoro_gamesv_logic::component::entity::small::NpcDriveVehicleComponent;
     use sonoro_gamesv_logic::helpers::{entity_motion, quest_actions};
-    use sonoro_proto::enums::{ExitVehicleType, FailReason, MoveStatus};
+    use sonoro_proto::enums::{FailReason, MoveStatus};
     use sonoro_proto::pb::{
         EntityRemoveNotify, LevelEventNotify, MovePackagePush, MoveReplaySample,
         MoveSplineStatusNotify, MovingEntityData, PlayerAccessRangeRequest,
@@ -17036,23 +17036,40 @@ fn audit_247_quest_camera_phaom_rollback_trial_stashing_and_log_fixes() {
         "finishing ChildQuest 364 must push LevelEventNotify (RestorePlayerCameraAdjustment)"
     );
 
-    // VehicleFinishRequest emits VehicleUpdateNotify(SeatId=-1, AllRole)
+    // VehicleFinishRequest acknowledges enter-perform without dismounting or pushing VehicleUpdateNotify
     let _ = h.drain_count();
-    scene::handle_vehicle_finish_request(
+    let finish_resp = scene::handle_vehicle_finish_request(
         &mut h.state,
         VehicleFinishRequest {
             EntityId: boat_net_id,
         },
     )
     .expect("VehicleFinishRequest");
+    assert_eq!(finish_resp.ErrorCode, Some(ErrorCode::Success));
     let finish_v: Vec<VehicleUpdateNotify> = h.drain_decoded(VehicleUpdateNotify::MSG_ID);
     assert!(
-        finish_v.iter().any(|n| {
-            n.EntityId == boat_net_id
-                && n.SeatId == -1
-                && n.ExitType == Some(ExitVehicleType::ExitVehicleTypeAllRole)
-        }),
-        "VehicleFinishRequest must push VehicleUpdateNotify(SeatId=-1, AllRole): {finish_v:?}"
+        finish_v.is_empty(),
+        "VehicleFinishRequest must not push VehicleUpdateNotify dismount: {finish_v:?}"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("vehicle:cur"),
+        145_750_026,
+        "VehicleFinishRequest must preserve vehicle:cur"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(boat_net_id)
+            .unwrap()
+            .vehicle
+            .is_some_and(|v| v.occupied),
+        "VehicleFinishRequest must keep boat occupied = true"
     );
 
     // 3. entity_has_state_tag persisted authority & BtRollback cleanup (NPC passenger + occupied boat + Phaom)
@@ -18311,4 +18328,334 @@ fn audit_121_overworld_eviction_hidegroup_and_blackcoast_activity() {
         .expect("permanent RoverRogue 109400001 retained");
     assert!(rover.IsUnlock);
     assert_eq!(rover.ActivityOpenType, Some(ActivityOpenType::Permanent));
+}
+
+#[test]
+fn audit_122_vehicle_finish_train_distance_gacha_pre40_and_lp_rollback_dedupe() {
+    use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+    use sonoro_gamesv_logic::helpers::{client_compat, quest_actions, quest_types};
+    use sonoro_gamesv_logic::schedulers::quest_timer_queue::QuestTimerQueue;
+    use sonoro_proto::enums::BtType;
+    use sonoro_proto::pb::{
+        BtRollbackNotify, BtRollbackRequest, GachaInfoRequest, GachaPoolDetailRequest,
+        GachaRequest, GachaUsePoolRequest, LeaveLevelPlayNotify, MovePackagePush, MoveReplaySample,
+        MovingEntityData, Vector, VehicleFinishRequest, VehicleUpdateNotify,
+    };
+
+    let mut h = TestHarness::new("audit_122_veh_gacha_rollback", Some(8));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+    struct CompatGuard(i32);
+    impl Drop for CompatGuard {
+        fn drop(&mut self) {
+            sonoro_gamesv_logic::helpers::client_compat::clear_player_compat(self.0);
+        }
+    }
+    let _guard = CompatGuard(pid);
+
+    role_helper::repair_account_roles_and_weapons(
+        &h.state.fs,
+        &h.state.assets,
+        h.state.scene.as_mut(),
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+    )
+    .expect("repair default role");
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("gacha:unlocked", 1);
+
+    // 1. Echo Train 145750138: VehicleEnter + VehicleFinishRequest + MovePackagePush + EntityDistanceLimiting
+    let train_cfg = 145_750_138i32;
+    let train_start = entity_world_pos(
+        &h.state
+            .assets
+            .find_level_entity(8, i64::from(train_cfg))
+            .expect("train 145750138 in Map 8"),
+    )
+    .expect("train 145750138 world pos");
+    if let Some(sc) = h.state.scene.as_mut() {
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = train_start;
+        } else {
+            sc.instance.players.push(ScenePlayer {
+                id: pid,
+                group_type: 1,
+                location: train_start,
+                rotation: [0.0; 3],
+            });
+        }
+    }
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("notify_join_scene 8");
+    scene::handle_scene_loading_finish_request(
+        &mut h.state,
+        &mut events,
+        SceneLoadingFinishRequest::default(),
+    )
+    .expect("scene loading finish");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+
+    let role_nid = {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, train_cfg);
+        let mut cbs = ActionCallbacks::default();
+        let enter_act: Value = serde_json::from_str(
+            r#"{"Name":"VehicleEnter","Params":{"VehicleEntityId":145750138,"Seat":0}}"#,
+        )
+        .unwrap();
+        execute_action(&mut qctx, &mut cbs, 145_750_001, 2, &enter_act)
+            .expect("VehicleEnter train 145750138");
+        let sc = qctx.scene.as_mut().unwrap();
+        let nid = sc.current_role_entity_id();
+        assert!(nid > 0, "current_role_entity_id must be valid after join");
+        nid
+    };
+    let train_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(train_cfg)
+        .expect("train spawned");
+
+    let _ = h.drain_count();
+    let finish_resp = scene::handle_vehicle_finish_request(
+        &mut h.state,
+        VehicleFinishRequest {
+            EntityId: train_nid,
+        },
+    )
+    .expect("VehicleFinishRequest train");
+    assert_eq!(finish_resp.ErrorCode, Some(ErrorCode::Success));
+    assert!(
+        h.drain_decoded::<VehicleUpdateNotify>(VehicleUpdateNotify::MSG_ID)
+            .is_empty(),
+        "VehicleFinishRequest on train must NOT emit VehicleUpdateNotify dismount"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("vehicle:cur"),
+        i64::from(train_cfg)
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(train_nid)
+            .unwrap()
+            .vehicle
+            .is_some_and(|v| v.occupied)
+    );
+
+    // Move player role entity >150m (> MaxDistance 10000) while riding spline train
+    let far_pos = [
+        train_start[0] + 15_000.0,
+        train_start[1] + 5_000.0,
+        train_start[2],
+    ];
+    scene::handle_move_package_push(
+        &mut h.state,
+        &mut events,
+        MovePackagePush {
+            MovingEntities: vec![MovingEntityData {
+                EntityId: role_nid,
+                MoveInfos: vec![MoveReplaySample {
+                    Location: Some(Vector {
+                        X: far_pos[0],
+                        Y: far_pos[1],
+                        Z: far_pos[2],
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("MovePackagePush player on train");
+
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(train_nid)
+            .unwrap()
+            .position
+            .unwrap()
+            .location,
+        far_pos,
+        "occupied train position must follow direct-controlled player MovePackagePush"
+    );
+
+    let lp_nodes = h
+        .state
+        .assets
+        .level_play_nodes
+        .get_owner_nodes(145_750_001)
+        .expect("LevelPlay 145750001 nodes");
+    let fail_node_278 = lp_nodes
+        .iter()
+        .find(|n| n.id == 278)
+        .cloned()
+        .expect("LevelPlay 145750001 node 278");
+    let mut fail_timers = QuestTimerQueue::default();
+    let fail_res = {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::eval_quest_failed_condition_for_bt_pub(
+            &mut qctx,
+            BtType::BtTypeLevelPlay,
+            145_750_001,
+            &fail_node_278,
+            Some(far_pos),
+            &mut fail_timers,
+        )
+        .expect("eval node 278 failed condition")
+    };
+    assert_eq!(
+        fail_res, None,
+        "riding train 145750138 must satisfy EntityDistanceLimiting"
+    );
+    assert!(
+        !fail_timers.contains(145_750_001, 278),
+        "riding train 145750138 must not start OverMaxCountdown timer"
+    );
+
+    // 2. Gacha pre_4_0 filtering
+    client_compat::set_player_pre_4_0(pid, true);
+    let gacha_3_8 = gacha::handle_gacha_info_request(&mut h.state, GachaInfoRequest { Language: 0 })
+        .expect("gacha info 3.8");
+    assert_eq!(gacha_3_8.ErrorCode, Some(ErrorCode::Success));
+    for v4_gid in (100_087..=100_093).chain(200_087..=200_092) {
+        assert!(
+            !gacha_3_8.GachaInfos.iter().any(|g| g.Id == v4_gid),
+            "v4-only gacha {v4_gid} must be filtered for pre_4_0 client"
+        );
+    }
+    for v38_gid in [1, 2, 100_001, 100_086] {
+        assert!(
+            gacha_3_8.GachaInfos.iter().any(|g| g.Id == v38_gid),
+            "3.8 gacha {v38_gid} must remain visible for pre_4_0 client"
+        );
+    }
+    let use_v4 = gacha::handle_gacha_use_pool_request(
+        &mut h.state,
+        GachaUsePoolRequest {
+            GachaId: 100_087,
+            PoolId: 100_087,
+        },
+    )
+    .expect("use v4 pool in 3.8");
+    assert_eq!(
+        use_v4.ErrorCode,
+        Some(ErrorCode::ErrGachaPoolConfigNotFound)
+    );
+    let detail_v4 = gacha::handle_gacha_pool_detail_request(
+        &mut h.state,
+        GachaPoolDetailRequest { PoolId: 100_087 },
+    )
+    .expect("detail v4 pool in 3.8");
+    assert_eq!(
+        detail_v4.ErrorCode,
+        Some(ErrorCode::ErrGachaPoolConfigNotFound)
+    );
+    let roll_v4 = gacha::handle_gacha_request(
+        &mut h.state,
+        GachaRequest {
+            GachaId: 100_087,
+            GachaTimes: 1,
+        },
+    )
+    .expect("roll v4 gacha in 3.8");
+    assert_eq!(roll_v4.ErrorCode, Some(ErrorCode::ErrGachaConfigNotFound));
+
+    client_compat::set_player_pre_4_0(pid, false);
+    let gacha_4_0 = gacha::handle_gacha_info_request(&mut h.state, GachaInfoRequest { Language: 0 })
+        .expect("gacha info 4.0");
+    assert!(gacha_4_0.GachaInfos.iter().any(|g| g.Id == 100_087));
+    assert!(gacha_4_0.GachaInfos.iter().any(|g| g.Id == 200_087));
+
+    // 3. LevelPlay 169000002 client BtRollbackRequest echo dedupe within 2000ms
+    let lp_id = 169_000_002i32;
+    let lp_inc = quest_types::bt_tree_inc_id(BtType::BtTypeLevelPlay, lp_id);
+    if !h
+        .state
+        .player_components
+        .quest
+        .info
+        .progress
+        .entered_level_plays
+        .contains(&lp_id)
+    {
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(lp_id);
+    }
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.last_lp_rollback = (lp_id, 98, sonoro_gamesv_logic::scene::now_millis());
+    }
+    let _ = h.drain_count();
+    let rb_resp = quest::handle_bt_rollback_request(
+        &mut h.state,
+        &mut events,
+        BtRollbackRequest {
+            TreeOwnerId: lp_id,
+            TreeIncId: lp_inc,
+            Select: 2,
+        },
+    )
+    .expect("deduped LP bt rollback");
+    assert_eq!(rb_resp.ErrorId, Some(ErrorCode::Success));
+    assert!(
+        h.drain_decoded::<BtRollbackNotify>(BtRollbackNotify::MSG_ID)
+            .is_empty(),
+        "recent LevelPlay rollback echo must not emit duplicate BtRollbackNotify"
+    );
+    assert!(
+        h.drain_decoded::<LeaveLevelPlayNotify>(LeaveLevelPlayNotify::MSG_ID)
+            .is_empty(),
+        "recent LevelPlay rollback echo must not force LeaveLevelPlayNotify"
+    );
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .contains(&lp_id),
+        "LevelPlay 169000002 must stay entered after deduped echo"
+    );
 }

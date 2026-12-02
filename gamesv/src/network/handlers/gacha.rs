@@ -13,7 +13,9 @@ use sonoro_gamesv_logic::component::player::{
     PlayerGachaComponent, PlayerInventoryComponent, PlayerWeaponComponent,
 };
 use sonoro_gamesv_logic::helpers::consume::CostItem;
-use sonoro_gamesv_logic::helpers::{consume, inventory as inventory_helper, role as role_helper, role_stats};
+use sonoro_gamesv_logic::helpers::{
+    client_compat, consume, inventory as inventory_helper, role as role_helper, role_stats,
+};
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
     GachaConsume, GachaInfo as PbGachaInfo, GachaInfoRequest, GachaInfoResponse, GachaItem,
@@ -144,11 +146,16 @@ fn push_updated_role_list(state: &mut State) -> Result<(), String> {
     Ok(())
 }
 
-fn first_pool_id(assets: &Assets, gacha_id: i32) -> i32 {
+fn is_item_allowed_for_client(item_id: i32, pre_4_0: bool) -> bool {
+    !pre_4_0
+        || (!client_compat::is_v4_only_role(item_id) && !client_compat::is_v4_only_weapon(item_id))
+}
+
+fn first_pool_id(assets: &Assets, gacha_id: i32, pre_4_0: bool) -> i32 {
     let mut best_id = 0i32;
     let mut best_sort = i32::MAX;
     for pool in &assets.tables.gacha_pool.items {
-        if pool.GachaId != gacha_id {
+        if pool.GachaId != gacha_id || (pre_4_0 && client_compat::is_v4_only_gacha(pool.Id)) {
             continue;
         }
         if pool.Sort < best_sort || (pool.Sort == best_sort && (best_id == 0 || pool.Id < best_id))
@@ -178,13 +185,14 @@ fn pool_belongs_to_gacha(assets: &Assets, gacha_id: i32, pool_id: i32) -> bool {
         .any(|p| p.GachaId == gacha_id && p.Id == pool_id)
 }
 
-fn selected_pool_view(assets: &Assets, banner: &mut Banner) -> Option<GachaViewInfo> {
+fn selected_pool_view(assets: &Assets, banner: &mut Banner, pre_4_0: bool) -> Option<GachaViewInfo> {
     let pool_id = if banner.selected_pool_id != 0
+        && (!pre_4_0 || !client_compat::is_v4_only_gacha(banner.selected_pool_id))
         && pool_belongs_to_gacha(assets, banner.id, banner.selected_pool_id)
     {
         banner.selected_pool_id
     } else {
-        first_pool_id(assets, banner.id)
+        first_pool_id(assets, banner.id, pre_4_0)
     };
     if pool_id == 0 {
         return None;
@@ -346,17 +354,24 @@ fn build_gacha_info(
     assets: &Assets,
     gacha_comp: &mut PlayerGachaComponent,
     gacha_id: i32,
+    pre_4_0: bool,
 ) -> Option<PbGachaInfo> {
-    let first_pool = first_pool_id(assets, gacha_id);
+    if pre_4_0 && client_compat::is_v4_only_gacha(gacha_id) {
+        return None;
+    }
+    let first_pool = first_pool_id(assets, gacha_id, pre_4_0);
+    if first_pool == 0 {
+        return None;
+    }
     let banner = gacha_comp.info.ensure_banner(gacha_id, first_pool);
-    let view = selected_pool_view(assets, banner)?;
+    let view = selected_pool_view(assets, banner, pre_4_0)?;
     let daily_pulls = banner.daily_pulls;
     let total_pulls = banner.total_pulls;
     let use_pool_id = banner.selected_pool_id;
 
     let mut pools = Vec::new();
     for pool in &assets.tables.gacha_pool.items {
-        if pool.GachaId != gacha_id {
+        if pool.GachaId != gacha_id || (pre_4_0 && client_compat::is_v4_only_gacha(pool.Id)) {
             continue;
         }
         if let Some(pv) = assets.tables.gacha_view_info.get_data_by_id(&pool.Id) {
@@ -392,8 +407,8 @@ fn gacha_sort_value(assets: &Assets, gacha_id: i32) -> i32 {
         .map_or(i32::MAX, |g| g.Sort)
 }
 
-fn gacha_view_type(assets: &Assets, gacha_id: i32) -> i32 {
-    let pool_id = first_pool_id(assets, gacha_id);
+fn gacha_view_type(assets: &Assets, gacha_id: i32, pre_4_0: bool) -> i32 {
+    let pool_id = first_pool_id(assets, gacha_id, pre_4_0);
     if pool_id == 0 {
         return 0;
     }
@@ -431,9 +446,9 @@ fn gacha_sub_rank(vt: i32) -> i32 {
     }
 }
 
-fn cmp_gacha_info(assets: &Assets, lhs: &PbGachaInfo, rhs: &PbGachaInfo) -> Ordering {
-    let lt = gacha_view_type(assets, lhs.Id);
-    let rt = gacha_view_type(assets, rhs.Id);
+fn cmp_gacha_info(assets: &Assets, lhs: &PbGachaInfo, rhs: &PbGachaInfo, pre_4_0: bool) -> Ordering {
+    let lt = gacha_view_type(assets, lhs.Id, pre_4_0);
+    let rt = gacha_view_type(assets, rhs.Id, pre_4_0);
     gacha_family_rank(lt)
         .cmp(&gacha_family_rank(rt))
         .then_with(|| gacha_sub_rank(lt).cmp(&gacha_sub_rank(rt)))
@@ -445,17 +460,22 @@ pub fn handle_gacha_info_request(
     state: &mut State,
     _req: GachaInfoRequest,
 ) -> Result<GachaInfoResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let mut infos = Vec::new();
     for gacha in &state.assets.tables.gacha.items {
+        if pre_4_0 && client_compat::is_v4_only_gacha(gacha.Id) {
+            continue;
+        }
         if let Some(info) = build_gacha_info(
             &state.assets,
             &mut state.player_components.gacha,
             gacha.Id,
+            pre_4_0,
         ) {
             infos.push(info);
         }
     }
-    infos.sort_by(|a, b| cmp_gacha_info(&state.assets, a, b));
+    infos.sort_by(|a, b| cmp_gacha_info(&state.assets, a, b, pre_4_0));
     save_gacha_info(&state.fs, &state.player_components.gacha)?;
     Ok(GachaInfoResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -469,7 +489,12 @@ pub fn handle_gacha_use_pool_request(
     state: &mut State,
     req: GachaUsePoolRequest,
 ) -> Result<GachaUsePoolResponse, String> {
-    if !pool_belongs_to_gacha(&state.assets, req.GachaId, req.PoolId) {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
+    if (pre_4_0
+        && (client_compat::is_v4_only_gacha(req.GachaId)
+            || client_compat::is_v4_only_gacha(req.PoolId)))
+        || !pool_belongs_to_gacha(&state.assets, req.GachaId, req.PoolId)
+    {
         return Ok(GachaUsePoolResponse {
             ErrorCode: Some(ErrorCode::ErrGachaPoolConfigNotFound),
         });
@@ -530,7 +555,16 @@ fn is_featured_view(vt: i32) -> bool {
     is_featured_resonator_view(vt) || is_featured_weapon_view(vt)
 }
 
-fn item_matches_banner(assets: &Assets, item_id: i32, vt: i32, quality: i32) -> bool {
+fn item_matches_banner(
+    assets: &Assets,
+    item_id: i32,
+    vt: i32,
+    quality: i32,
+    pre_4_0: bool,
+) -> bool {
+    if !is_item_allowed_for_client(item_id, pre_4_0) {
+        return false;
+    }
     let is_role = assets.tables.role_info.get_data_by_id(&item_id).is_some();
     let is_weapon = assets.tables.weapon_conf.get_data_by_id(&item_id).is_some();
     if !has_gacha_texture(assets, item_id) {
@@ -568,6 +602,7 @@ fn append_detail_items_excluding(
     vt: i32,
     quality: i32,
     is_up: bool,
+    pre_4_0: bool,
 ) {
     for &item_id in values {
         if exclude_a.contains(&item_id) || exclude_b.contains(&item_id) {
@@ -577,7 +612,7 @@ fn append_detail_items_excluding(
             continue;
         }
         if item_quality(assets, item_id) == quality
-            && item_matches_banner(assets, item_id, vt, quality)
+            && item_matches_banner(assets, item_id, vt, quality, pre_4_0)
         {
             list.push(GachaItem {
                 ItemId: item_id,
@@ -587,6 +622,7 @@ fn append_detail_items_excluding(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_quality_items_excluding(
     assets: &Assets,
     list: &mut Vec<i32>,
@@ -595,13 +631,14 @@ fn append_quality_items_excluding(
     exclude_b: &[i32],
     vt: i32,
     quality: i32,
+    pre_4_0: bool,
 ) {
     for &item_id in values {
         if exclude_a.contains(&item_id) || exclude_b.contains(&item_id) || list.contains(&item_id) {
             continue;
         }
         if item_quality(assets, item_id) == quality
-            && item_matches_banner(assets, item_id, vt, quality)
+            && item_matches_banner(assets, item_id, vt, quality, pre_4_0)
         {
             list.push(item_id);
         }
@@ -615,6 +652,7 @@ fn append_fallback_quality_items(
     quality: i32,
     exclude_a: &[i32],
     exclude_b: &[i32],
+    pre_4_0: bool,
 ) {
     if quality == 3 {
         for weapon in &assets.tables.weapon_conf.items {
@@ -622,6 +660,7 @@ fn append_fallback_quality_items(
                 && !exclude_b.contains(&weapon.ItemId)
                 && !list.contains(&weapon.ItemId)
                 && weapon.QualityId == quality
+                && is_item_allowed_for_client(weapon.ItemId, pre_4_0)
                 && has_gacha_texture(assets, weapon.ItemId)
             {
                 list.push(weapon.ItemId);
@@ -636,6 +675,7 @@ fn append_fallback_quality_items(
                 && !exclude_b.contains(&role.Id)
                 && !list.contains(&role.Id)
                 && !role.IsTrial
+                && is_item_allowed_for_client(role.Id, pre_4_0)
                 && item_quality(assets, role.Id) == quality
                 && has_gacha_texture(assets, role.Id)
             {
@@ -647,6 +687,7 @@ fn append_fallback_quality_items(
                 && !exclude_b.contains(&weapon.ItemId)
                 && !list.contains(&weapon.ItemId)
                 && weapon.QualityId == quality
+                && is_item_allowed_for_client(weapon.ItemId, pre_4_0)
                 && has_gacha_texture(assets, weapon.ItemId)
             {
                 list.push(weapon.ItemId);
@@ -669,6 +710,7 @@ fn append_fallback_quality_items(
                     && !exclude_b.contains(&role.Id)
                     && !list.contains(&role.Id)
                     && !role.IsTrial
+                    && is_item_allowed_for_client(role.Id, pre_4_0)
                     && item_quality(assets, role.Id) == quality
                     && has_gacha_texture(assets, role.Id)
                 {
@@ -687,6 +729,7 @@ fn append_fallback_quality_items(
                     && !exclude_b.contains(&weapon.ItemId)
                     && !list.contains(&weapon.ItemId)
                     && weapon.QualityId == quality
+                    && is_item_allowed_for_client(weapon.ItemId, pre_4_0)
                     && has_gacha_texture(assets, weapon.ItemId)
                 {
                     list.push(weapon.ItemId);
@@ -697,17 +740,27 @@ fn append_fallback_quality_items(
     }
 }
 
-fn build_up_detail_list(assets: &Assets, view: &GachaViewInfo, quality: i32) -> Vec<GachaItem> {
+fn build_up_detail_list(
+    assets: &Assets,
+    view: &GachaViewInfo,
+    quality: i32,
+    pre_4_0: bool,
+) -> Vec<GachaItem> {
     let mut list = Vec::new();
     if !is_featured_view(view.Type) {
         return list;
     }
-    append_detail_items_excluding(assets, &mut list, &view.ShowIdList, &[], &[], view.Type, quality, true);
-    append_detail_items_excluding(assets, &mut list, &view.UpList, &[], &[], view.Type, quality, true);
+    append_detail_items_excluding(assets, &mut list, &view.ShowIdList, &[], &[], view.Type, quality, true, pre_4_0);
+    append_detail_items_excluding(assets, &mut list, &view.UpList, &[], &[], view.Type, quality, true, pre_4_0);
     list
 }
 
-fn build_regular_detail_list(assets: &Assets, view: &GachaViewInfo, quality: i32) -> Vec<GachaItem> {
+fn build_regular_detail_list(
+    assets: &Assets,
+    view: &GachaViewInfo,
+    quality: i32,
+    pre_4_0: bool,
+) -> Vec<GachaItem> {
     let mut list = Vec::new();
     let exclude_show: &[i32] = if is_featured_view(view.Type) && quality >= 4 {
         &view.ShowIdList
@@ -728,6 +781,7 @@ fn build_regular_detail_list(assets: &Assets, view: &GachaViewInfo, quality: i32
         view.Type,
         quality,
         false,
+        pre_4_0,
     );
     if list.is_empty() {
         let mut fallback = Vec::new();
@@ -738,6 +792,7 @@ fn build_regular_detail_list(assets: &Assets, view: &GachaViewInfo, quality: i32
             quality,
             exclude_show,
             exclude_up,
+            pre_4_0,
         );
         for item_id in fallback {
             list.push(GachaItem {
@@ -754,10 +809,11 @@ fn build_configured_detail_list(
     view: &GachaViewInfo,
     quality: i32,
     is_up: bool,
+    pre_4_0: bool,
 ) -> Vec<GachaItem> {
     let mut list = Vec::new();
-    append_detail_items_excluding(assets, &mut list, &view.ShowIdList, &[], &[], view.Type, quality, is_up);
-    append_detail_items_excluding(assets, &mut list, &view.UpList, &[], &[], view.Type, quality, is_up);
+    append_detail_items_excluding(assets, &mut list, &view.ShowIdList, &[], &[], view.Type, quality, is_up, pre_4_0);
+    append_detail_items_excluding(assets, &mut list, &view.UpList, &[], &[], view.Type, quality, is_up, pre_4_0);
     append_detail_items_excluding(
         assets,
         &mut list,
@@ -767,11 +823,12 @@ fn build_configured_detail_list(
         view.Type,
         quality,
         is_up,
+        pre_4_0,
     );
     list
 }
 
-fn build_standard_five_star_resonators(assets: &Assets) -> Vec<i32> {
+fn build_standard_five_star_resonators(assets: &Assets, pre_4_0: bool) -> Vec<i32> {
     let mut candidates = Vec::new();
     for view in &assets.tables.gacha_view_info.items {
         if view.Type != view_type::STANDARD_ROLE {
@@ -785,6 +842,7 @@ fn build_standard_five_star_resonators(assets: &Assets) -> Vec<i32> {
             &[],
             view.Type,
             5,
+            pre_4_0,
         );
         if !candidates.is_empty() {
             break;
@@ -797,6 +855,13 @@ pub fn handle_gacha_pool_detail_request(
     state: &mut State,
     req: GachaPoolDetailRequest,
 ) -> Result<GachaPoolDetailResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
+    if pre_4_0 && client_compat::is_v4_only_gacha(req.PoolId) {
+        return Ok(GachaPoolDetailResponse {
+            ErrorCode: Some(ErrorCode::ErrGachaPoolConfigNotFound),
+            GachaPoolDetail: None,
+        });
+    }
     let Some(view) = state
         .assets
         .tables
@@ -810,8 +875,8 @@ pub fn handle_gacha_pool_detail_request(
     };
 
     let five_roles = if is_featured_resonator_view(view.Type) {
-        let mut list = build_up_detail_list(&state.assets, &view, 5);
-        for item_id in build_standard_five_star_resonators(&state.assets) {
+        let mut list = build_up_detail_list(&state.assets, &view, 5, pre_4_0);
+        for item_id in build_standard_five_star_resonators(&state.assets, pre_4_0) {
             if !list.iter().any(|item| item.ItemId == item_id) {
                 list.push(GachaItem {
                     ItemId: item_id,
@@ -824,15 +889,15 @@ pub fn handle_gacha_pool_detail_request(
         view.Type,
         view_type::STANDARD_ROLE | view_type::NOVICE | view_type::BEGINNER_CHOICE
     ) {
-        build_configured_detail_list(&state.assets, &view, 5, false)
+        build_configured_detail_list(&state.assets, &view, 5, false, pre_4_0)
     } else {
         Vec::new()
     };
 
     let five_weapons = if is_featured_weapon_view(view.Type) {
-        build_up_detail_list(&state.assets, &view, 5)
+        build_up_detail_list(&state.assets, &view, 5, pre_4_0)
     } else if view.Type == view_type::STANDARD_WEAPON {
-        build_configured_detail_list(&state.assets, &view, 5, false)
+        build_configured_detail_list(&state.assets, &view, 5, false, pre_4_0)
     } else {
         Vec::new()
     };
@@ -848,10 +913,11 @@ pub fn handle_gacha_pool_detail_request(
             view.Type,
             3,
             false,
+            pre_4_0,
         );
         if list.is_empty() {
             let mut fb = Vec::new();
-            append_fallback_quality_items(&state.assets, &mut fb, view.Type, 3, &[], &[]);
+            append_fallback_quality_items(&state.assets, &mut fb, view.Type, 3, &[], &[], pre_4_0);
             list = fb
                 .into_iter()
                 .map(|item_id| GachaItem {
@@ -869,8 +935,8 @@ pub fn handle_gacha_pool_detail_request(
             Text: display_text(&view.SummaryDescribe, pool_description(view.Type)),
             FiveStarRoles: five_roles,
             FiveStarWeapons: five_weapons,
-            FourStarRoles: build_up_detail_list(&state.assets, &view, 4),
-            FourStarWeapons: build_regular_detail_list(&state.assets, &view, 4),
+            FourStarRoles: build_up_detail_list(&state.assets, &view, 4, pre_4_0),
+            FourStarWeapons: build_regular_detail_list(&state.assets, &view, 4, pre_4_0),
             ThreeStarRoles: three_roles,
             FiveStarTitle: b"5-Star Convene Items".to_vec(),
             FileStarDetail: b"Featured 5-Star".to_vec(),
@@ -1011,21 +1077,27 @@ fn build_featured_reward_candidates(
     assets: &Assets,
     view: &GachaViewInfo,
     quality: i32,
+    pre_4_0: bool,
 ) -> Vec<i32> {
     let mut candidates = Vec::new();
     if !is_featured_view(view.Type) {
         return candidates;
     }
     if quality == 5 {
-        append_quality_items_excluding(assets, &mut candidates, &view.ShowIdList, &[], &[], view.Type, quality);
-        append_quality_items_excluding(assets, &mut candidates, &view.UpList, &[], &[], view.Type, quality);
+        append_quality_items_excluding(assets, &mut candidates, &view.ShowIdList, &[], &[], view.Type, quality, pre_4_0);
+        append_quality_items_excluding(assets, &mut candidates, &view.UpList, &[], &[], view.Type, quality, pre_4_0);
     } else if quality == 4 {
-        append_quality_items_excluding(assets, &mut candidates, &view.UpList, &[], &[], view.Type, quality);
+        append_quality_items_excluding(assets, &mut candidates, &view.UpList, &[], &[], view.Type, quality, pre_4_0);
     }
     candidates
 }
 
-fn build_regular_reward_candidates(assets: &Assets, view: &GachaViewInfo, quality: i32) -> Vec<i32> {
+fn build_regular_reward_candidates(
+    assets: &Assets,
+    view: &GachaViewInfo,
+    quality: i32,
+    pre_4_0: bool,
+) -> Vec<i32> {
     let mut candidates = Vec::new();
     let exclude_show: &[i32] = if is_featured_view(view.Type) && quality >= 4 {
         &view.ShowIdList
@@ -1045,6 +1117,7 @@ fn build_regular_reward_candidates(assets: &Assets, view: &GachaViewInfo, qualit
         exclude_up,
         view.Type,
         quality,
+        pre_4_0,
     );
     if candidates.is_empty() {
         append_fallback_quality_items(
@@ -1054,28 +1127,35 @@ fn build_regular_reward_candidates(assets: &Assets, view: &GachaViewInfo, qualit
             quality,
             exclude_show,
             exclude_up,
+            pre_4_0,
         );
     }
     candidates
 }
 
-fn build_reward_candidates(assets: &Assets, view: &GachaViewInfo, quality: i32) -> Vec<i32> {
+fn build_reward_candidates(
+    assets: &Assets,
+    view: &GachaViewInfo,
+    quality: i32,
+    pre_4_0: bool,
+) -> Vec<i32> {
     if is_featured_view(view.Type) && quality == 5 {
-        let mut candidates = build_featured_reward_candidates(assets, view, quality);
+        let mut candidates = build_featured_reward_candidates(assets, view, quality, pre_4_0);
         if candidates.is_empty() {
-            append_fallback_quality_items(assets, &mut candidates, view.Type, quality, &[], &[]);
+            append_fallback_quality_items(assets, &mut candidates, view.Type, quality, &[], &[], pre_4_0);
         }
         return candidates;
     }
-    build_regular_reward_candidates(assets, view, quality)
+    build_regular_reward_candidates(assets, view, quality, pre_4_0)
 }
 
 fn choose_featured_resonator_five_star(
     assets: &Assets,
     view: &GachaViewInfo,
     bucket: &mut Bucket,
+    pre_4_0: bool,
 ) -> Result<i32, Option<ErrorCode>> {
-    let featured = build_reward_candidates(assets, view, 5);
+    let featured = build_reward_candidates(assets, view, 5, pre_4_0);
     if featured.is_empty() {
         return Err(Some(ErrorCode::ErrGachaPoolConfigNotFound));
     }
@@ -1090,7 +1170,7 @@ fn choose_featured_resonator_five_star(
         bucket.guarantee_five = false;
         return choose_from(&featured).map_err(|_| None);
     }
-    let standard = build_standard_five_star_resonators(assets);
+    let standard = build_standard_five_star_resonators(assets, pre_4_0);
     if standard.is_empty() {
         bucket.guarantee_five = false;
         return choose_from(&featured).map_err(|_| None);
@@ -1103,10 +1183,11 @@ fn choose_featured_four_star(
     assets: &Assets,
     view: &GachaViewInfo,
     bucket: &mut Bucket,
+    pre_4_0: bool,
 ) -> Result<i32, Option<ErrorCode>> {
-    let up = build_featured_reward_candidates(assets, view, 4);
+    let up = build_featured_reward_candidates(assets, view, 4, pre_4_0);
     if up.is_empty() {
-        let regular = build_regular_reward_candidates(assets, view, 4);
+        let regular = build_regular_reward_candidates(assets, view, 4, pre_4_0);
         if regular.is_empty() {
             return Err(Some(ErrorCode::ErrGachaPoolConfigNotFound));
         }
@@ -1123,7 +1204,7 @@ fn choose_featured_four_star(
         bucket.guarantee_four = false;
         return choose_from(&up).map_err(|_| None);
     }
-    let regular = build_regular_reward_candidates(assets, view, 4);
+    let regular = build_regular_reward_candidates(assets, view, 4, pre_4_0);
     if regular.is_empty() {
         bucket.guarantee_four = false;
         return choose_from(&up).map_err(|_| None);
@@ -1137,17 +1218,21 @@ fn choose_reward(
     view: &GachaViewInfo,
     bucket: &mut Bucket,
     rarity: i32,
+    pre_4_0: bool,
 ) -> Result<i32, Option<ErrorCode>> {
     if view.Type == view_type::BEGINNER_CHOICE && rarity == 5 && !view.ShowIdList.is_empty() {
-        return Ok(view.ShowIdList[0]);
+        let choice = view.ShowIdList[0];
+        if is_item_allowed_for_client(choice, pre_4_0) {
+            return Ok(choice);
+        }
     }
     if rarity == 5 && is_featured_resonator_view(view.Type) {
-        return choose_featured_resonator_five_star(assets, view, bucket);
+        return choose_featured_resonator_five_star(assets, view, bucket, pre_4_0);
     }
     if rarity == 4 && is_featured_view(view.Type) {
-        return choose_featured_four_star(assets, view, bucket);
+        return choose_featured_four_star(assets, view, bucket, pre_4_0);
     }
-    let candidates = build_reward_candidates(assets, view, rarity);
+    let candidates = build_reward_candidates(assets, view, rarity, pre_4_0);
     if candidates.is_empty() {
         return Err(Some(ErrorCode::ErrGachaPoolConfigNotFound));
     }
@@ -1218,7 +1303,14 @@ fn grant_bonus_item(
 }
 
 pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<GachaResponse, String> {
-    let first_pool = first_pool_id(&state.assets, req.GachaId);
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
+    if pre_4_0 && client_compat::is_v4_only_gacha(req.GachaId) {
+        return Ok(GachaResponse {
+            ErrorCode: Some(ErrorCode::ErrGachaConfigNotFound),
+            GachaResults: Vec::new(),
+        });
+    }
+    let first_pool = first_pool_id(&state.assets, req.GachaId, pre_4_0);
     let rule_group = gacha_rule_group_id(&state.assets, req.GachaId);
     let (mut next_banner, view) = {
         let banner = state
@@ -1226,7 +1318,7 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
             .gacha
             .info
             .ensure_banner(req.GachaId, first_pool);
-        let Some(view) = selected_pool_view(&state.assets, banner) else {
+        let Some(view) = selected_pool_view(&state.assets, banner, pre_4_0) else {
             return Ok(GachaResponse {
                 ErrorCode: Some(ErrorCode::ErrGachaConfigNotFound),
                 GachaResults: Vec::new(),
@@ -1277,7 +1369,7 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
     let mut rolled = Vec::with_capacity(req.GachaTimes.max(0) as usize);
     for _ in 0..req.GachaTimes.max(0) {
         let rarity = determine_rarity(&next_bucket, req.GachaId, view.Type)?;
-        let reward_id = match choose_reward(&state.assets, &view, &mut next_bucket, rarity) {
+        let reward_id = match choose_reward(&state.assets, &view, &mut next_bucket, rarity, pre_4_0) {
             Ok(id) => id,
             Err(Some(code)) => {
                 return Ok(GachaResponse {

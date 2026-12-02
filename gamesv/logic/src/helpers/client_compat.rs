@@ -222,6 +222,18 @@ pub fn is_v4_only_map8_entity(area_id: i32, blueprint_type: &str) -> bool {
     is_v4_only_map8_area(area_id) || blueprint_type.contains("B4_0")
 }
 
+pub fn is_v4_only_gacha(id: i32) -> bool {
+    matches!(id, 100087..=100093 | 200087..=200092)
+}
+
+pub fn is_v4_only_role(id: i32) -> bool {
+    matches!(id, 1213 | 1513 | 5066 | 5071..=5073 | 5301 | 7101)
+}
+
+pub fn is_v4_only_weapon(id: i32) -> bool {
+    matches!(id, 21010114 | 21030086 | 21050126)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +289,14 @@ mod tests {
         assert!(is_v4_only_map8_entity(4001001, "NPC_A"));
         assert!(is_v4_only_map8_entity(1, "SceneObj_B4_0_Prop"));
         assert!(!is_v4_only_map8_entity(1, "SceneObj_Common"));
+        assert!(is_v4_only_gacha(100087));
+        assert!(is_v4_only_gacha(200092));
+        assert!(!is_v4_only_gacha(100086));
+        assert!(is_v4_only_role(1213));
+        assert!(is_v4_only_role(5072));
+        assert!(!is_v4_only_role(1312));
+        assert!(is_v4_only_weapon(21010114));
+        assert!(is_v4_only_weapon(21050126));
+        assert!(!is_v4_only_weapon(21020107));
     }
 }
