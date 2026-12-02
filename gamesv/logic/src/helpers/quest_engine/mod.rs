@@ -763,8 +763,25 @@ pub fn should_hide_world_entity_in_map(
 }
 
 pub fn ensure_active_quest_targets_spawned<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) {
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let player_loc = ctx
+        .scene
+        .as_deref()
+        .and_then(|s| s.instance.players.first().map(|p| p.location));
     let targets: Vec<i32> = collect_active_quest_target_ids(ctx).into_iter().collect();
     for cfg_id in targets {
+        if map_id == 8
+            && let Some(loc) = player_loc
+            && let Some(cfg) = ctx.assets.find_level_entity(map_id, i64::from(cfg_id))
+            && let Some(pos) = entity_world_pos(&cfg)
+        {
+            let dx = pos[0] - loc[0];
+            let dy = pos[1] - loc[1];
+            let dz = pos[2] - loc[2];
+            if dx * dx + dy * dy + dz * dz > 28_000.0 * 28_000.0 {
+                continue;
+            }
+        }
         quest_actions::ensure_quest_entity_spawned(ctx, cfg_id);
     }
 }

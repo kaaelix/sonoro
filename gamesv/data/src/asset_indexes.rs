@@ -103,6 +103,7 @@ pub struct EntityQuickMeta {
     pub area_id: i32,
     pub in_sleep: bool,
     pub is_hidden: bool,
+    pub spawnable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -185,6 +186,18 @@ impl AssetIndexes {
     pub fn quick_entity_meta(&self, idx: u32) -> Option<EntityQuickMeta> {
         let meta = *self.entity_meta_by_idx.get(idx as usize)?;
         (meta.entity_id > 0).then_some(meta)
+    }
+
+    pub fn level_entity_idx(&self, map_id: i32, entity_id: i64) -> Option<u32> {
+        self.entity_by_map_pair
+            .get(&MapEntityKey { map_id, entity_id })
+            .copied()
+    }
+
+    pub fn is_spawnable_level_entity(&self, map_id: i32, entity_id: i64) -> bool {
+        self.level_entity_idx(map_id, entity_id)
+            .and_then(|idx| self.quick_entity_meta(idx))
+            .is_some_and(|meta| meta.spawnable)
     }
 
     pub fn find_level_entity<'a>(
@@ -547,21 +560,6 @@ fn build_level_entity_indexes_from_db(
             .resize(max_idx + 1, EntityQuickMeta::default());
     }
     for r in rows {
-        if let Some(slot) = out.entity_meta_by_idx.get_mut(r.idx as usize) {
-            *slot = EntityQuickMeta {
-                entity_id: r.entity_id,
-                area_id: r.area_id,
-                in_sleep: r.in_sleep,
-                is_hidden: r.is_hidden,
-            };
-        }
-        out.entity_by_map_pair
-            .entry(MapEntityKey {
-                map_id: r.map_id,
-                entity_id: r.entity_id,
-            })
-            .or_insert(r.idx);
-        id_pairs.push((r.entity_id, r.idx));
         let is_newly_spawnable = out
             .blueprint_by_type
             .get(r.blueprint_type.as_str())
@@ -581,7 +579,24 @@ fn build_level_entity_indexes_from_db(
                 }
                 _ => false,
             });
-        if r.spawnable || is_newly_spawnable {
+        let spawnable = r.spawnable || is_newly_spawnable;
+        if let Some(slot) = out.entity_meta_by_idx.get_mut(r.idx as usize) {
+            *slot = EntityQuickMeta {
+                entity_id: r.entity_id,
+                area_id: r.area_id,
+                in_sleep: r.in_sleep,
+                is_hidden: r.is_hidden,
+                spawnable,
+            };
+        }
+        out.entity_by_map_pair
+            .entry(MapEntityKey {
+                map_id: r.map_id,
+                entity_id: r.entity_id,
+            })
+            .or_insert(r.idx);
+        id_pairs.push((r.entity_id, r.idx));
+        if spawnable {
             cell_pairs.push((
                 SpatialCellKey {
                     map_id: r.map_id,
@@ -660,11 +675,19 @@ fn build_level_entity_indexes(
     let mut passerby_pairs = Vec::new();
     for (idx, cfg) in items.iter().enumerate() {
         let idx_u32 = idx as u32;
+        let spawnable_cell = spawnable_cell_for_entity(
+            cfg,
+            blueprints,
+            &out.blueprint_by_type,
+            templates,
+            &out.template_by_type,
+        );
         out.entity_meta_by_idx[idx] = EntityQuickMeta {
             entity_id: cfg.EntityId,
             area_id: cfg.AreaId,
             in_sleep: cfg.InSleep,
             is_hidden: cfg.IsHidden,
+            spawnable: spawnable_cell.is_some(),
         };
         out.entity_by_map_pair
             .entry(MapEntityKey {
@@ -689,13 +712,7 @@ fn build_level_entity_indexes(
                 &mut out.entity_groups_by_member,
             );
         }
-        if let Some(cell) = spawnable_cell_for_entity(
-            cfg,
-            blueprints,
-            &out.blueprint_by_type,
-            templates,
-            &out.template_by_type,
-        ) {
+        if let Some(cell) = spawnable_cell {
             cell_pairs.push((cell, idx_u32));
             map_pairs.push((cfg.MapId, idx_u32));
         }

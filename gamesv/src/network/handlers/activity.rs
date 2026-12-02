@@ -101,6 +101,7 @@ fn has_unsupported_build_activity(assets: &Assets, act_id: i32) -> bool {
         || def.Type == ActivityType::FirstPersonParkour as i32
         || def.Type == ActivityType::PhotoFight as i32
         || def.Type == ActivityType::NewRoleGuideActivity as i32
+        || def.Type == ActivityType::BlackCoastTheme as i32
         || (def.Type == ActivityType::RoleTrialActivity as i32
             && !has_valid_role_trial_config(assets, act_id))
 }
@@ -682,6 +683,25 @@ pub fn build_activity_list(
     activities
 }
 
+pub fn normalize_activity_list(
+    assets: &Assets,
+    cond_ctx: &EvalContext<'_>,
+    activities: &mut Vec<ActivityData>,
+) {
+    activities.retain(|act| is_activity_unlocked(Some(cond_ctx), assets, act.Id));
+    for act in activities.iter_mut() {
+        act.IsUnlock = true;
+        if assets
+            .tables
+            .activity
+            .get_data_by_id(&act.Id)
+            .is_some_and(|def| def.OpenType == 1 || def.OpenType == 2)
+        {
+            act.ActivityOpenType = Some(ActivityOpenType::Permanent);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn push_activity_update_notify<S: PushSink + ?Sized>(
     sink: &mut S,
@@ -718,10 +738,7 @@ pub fn push_activity_update_notify<S: PushSink + ?Sized>(
         && !resp.payload.is_empty()
         && let Ok(mut decoded) = ActivityUpdateNotify::decode(&resp.payload)
     {
-        decoded.Activities.retain(|act| is_activity_unlocked(Some(&cond_ctx), assets, act.Id));
-        for act in &mut decoded.Activities {
-            act.IsUnlock = true;
-        }
+        normalize_activity_list(assets, &cond_ctx, &mut decoded.Activities);
         sink.push(ActivityUpdateNotify::MSG_ID, &decoded);
         return;
     }
@@ -756,12 +773,7 @@ pub fn on_activity_request(
             && let Ok(mut decoded) = ActivityResponse::decode(&resp.payload)
         {
             let cond_ctx = state.eval_context();
-            decoded
-                .Activities
-                .retain(|act| is_activity_unlocked(Some(&cond_ctx), &state.assets, act.Id));
-            for act in &mut decoded.Activities {
-                act.IsUnlock = true;
-            }
+            normalize_activity_list(&state.assets, &cond_ctx, &mut decoded.Activities);
             state
                 .conn
                 .respond_with_msg_id(rpc_id, ActivityResponse::MSG_ID, &decoded)

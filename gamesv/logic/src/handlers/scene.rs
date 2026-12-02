@@ -63,6 +63,8 @@ const ROULETTE_SLOT_COUNT: usize = 8;
 const SCENE_ENTITY_CAP: usize = 320;
 /// Headroom reserved above `SCENE_ENTITY_CAP` for priority world entities (beacons, chests, NPCs, puzzles).
 const SCENE_PRIORITY_CAP: usize = 420;
+/// Distance beyond which Map 8 kept-but-respawnable level entities are evicted so they never starve the scene cap.
+const OVERWORLD_KEPT_EVICT_RADIUS: f32 = 35_000.0;
 
 fn ensure_valid_formation(
     formation_info: &mut sonoro_gamesv_fs::formation_info::FormationInfo,
@@ -2134,12 +2136,20 @@ fn evict_distant_ambient_entities<S: PushSink + ?Sized>(
     skip_priority: bool,
 ) {
     let evict_r2 = evict_radius * evict_radius;
+    let kept_r = evict_radius.max(OVERWORLD_KEPT_EVICT_RADIUS);
+    let kept_r2 = kept_r * kept_r;
+    let map_id = assets.resolve_map_config_id(scene.instance_id);
     let mut victim_ids = Vec::new();
     for s in &scene.entities {
-        if is_kept_world_entity(s, scene, assets, quest_info, active_quest_targets) {
+        if is_permanently_pinned_world_entity(s, scene) {
             continue;
         }
-        if skip_priority
+        let kept = is_kept_world_entity(s, scene, assets, quest_info, active_quest_targets);
+        if kept && scene.instance_id != 8 {
+            continue;
+        }
+        if !kept
+            && skip_priority
             && s.config.config_id > 0
             && let Some(raw_cfg) =
                 assets.find_level_entity(scene.instance_id, i64::from(s.config.config_id))
@@ -2164,7 +2174,20 @@ fn evict_distant_ambient_entities<S: PushSink + ?Sized>(
                 continue;
             }
         }
-        if dx * dx + dy * dy + dz * dz <= evict_r2 {
+        if kept {
+            if s.config.config_type != ConfigType::Level || s.config.config_id <= 0 {
+                continue;
+            }
+            let cfg_id64 = i64::from(s.config.config_id);
+            if !active_quest_targets.contains(&s.config.config_id)
+                && !assets.indexes.is_spawnable_level_entity(map_id, cfg_id64)
+            {
+                continue;
+            }
+            if dx * dx + dy * dy + dz * dz <= kept_r2 {
+                continue;
+            }
+        } else if dx * dx + dy * dy + dz * dz <= evict_r2 {
             continue;
         }
         victim_ids.push(s.net_id);
@@ -2212,9 +2235,35 @@ fn has_active_saved_barrier_state(
             })
 }
 
-/// Entities that eviction never removes: players, followers, vehicles, summons, battle and quest
-/// targets, and level entities that are shown, have a saved state or belong to an entered level
-/// play.
+/// Entities that can never be evicted in any scene regardless of distance: players, followers,
+/// summons, occupied or non-level vehicles, active battle targets, and dynamic non-level entities.
+fn is_permanently_pinned_world_entity(s: &EntityComponentStorage, scene: &Scene) -> bool {
+    if s.player_id.is_some()
+        || s.follower.is_some()
+        || s.summoner.is_some()
+        || s.concomitant.is_some()
+        || s.vehicle.as_ref().is_some_and(|v| v.occupied)
+        || (s.vehicle.is_some() && s.config.config_type != ConfigType::Level)
+    {
+        return true;
+    }
+    if !matches!(
+        s.config.entity_type,
+        EntityType::Monster
+            | EntityType::Animal
+            | EntityType::Npc
+            | EntityType::SceneItem
+            | EntityType::Vision
+    ) {
+        return true;
+    }
+    scene.active_battle_entities.contains(&s.net_id)
+        || (s.config.config_type != ConfigType::Level && s.world_item.npc_spawn_id == 0)
+}
+
+/// Entities that eviction never removes within normal range: players, followers, vehicles,
+/// summons, battle and quest targets, and level entities that are shown, have a saved state or
+/// belong to an entered level play.
 fn is_kept_world_entity(
     s: &EntityComponentStorage,
     scene: &Scene,
@@ -2224,7 +2273,8 @@ fn is_kept_world_entity(
 ) -> bool {
     if s.player_id.is_some()
         || s.follower.is_some()
-        || s.vehicle.is_some()
+        || s.vehicle.as_ref().is_some_and(|v| v.occupied)
+        || (s.vehicle.is_some() && s.config.config_type != ConfigType::Level)
         || s.summoner.is_some()
         || s.concomitant.is_some()
     {
@@ -3325,6 +3375,31 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                 r2,
                 false,
                 assets.indexes.spawnable_indices_for_map(map_id),
+                &mut npc_buf,
+                &mut priority_buf,
+                &mut best_buf,
+                cap,
+                &mut seen_cfg_indices,
+            );
+        }
+
+        let active_target_indices: Vec<u32> = active_quest_targets
+            .iter()
+            .filter(|&&cid| cid > 0 && scene.find_entity_net_id_by_config_id(cid).is_none())
+            .filter_map(|&cid| assets.indexes.level_entity_idx(map_id, i64::from(cid)))
+            .collect();
+        if !active_target_indices.is_empty() {
+            consider_spawn_candidates(
+                assets,
+                scene,
+                &quest_comp.info,
+                &eval_ctx,
+                &active_quest_targets,
+                now_ms,
+                player_loc,
+                r2,
+                false,
+                &active_target_indices,
                 &mut npc_buf,
                 &mut priority_buf,
                 &mut best_buf,

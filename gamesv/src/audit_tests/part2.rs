@@ -18059,3 +18059,256 @@ fn audit_262_coop_gravity_broken_activities_pre4_manual_vehicle_and_post_load() 
         "initial login post-load sync must skip duplicate LevelPlayInfoNotify: {post_push_ids:?}"
     );
 }
+
+#[test]
+fn audit_121_overworld_eviction_hidegroup_and_blackcoast_activity() {
+    use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+    use sonoro_gamesv_logic::helpers::{client_compat, quest_actions};
+    use sonoro_proto::enums::{ActivityOpenType, ActivityType};
+    use sonoro_proto::pb::ActivityData;
+
+    let mut h = TestHarness::new("audit_121_fixes", Some(8));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+    struct CompatGuard(i32);
+    impl Drop for CompatGuard {
+        fn drop(&mut self) {
+            client_compat::clear_player_compat(self.0);
+        }
+    }
+    let _guard = CompatGuard(pid);
+    client_compat::set_player_pre_4_0(pid, true);
+    h.state.player_components.quest.info.unlock_system(10053);
+
+    // 1. Overworld scene cap starvation regression: 425 distant (>350m) Map-8 spawnable entities
+    //    marked in shown_entities / entity_states must be evicted so nearby Porto-Veno NPCs & chests spawn.
+    let porto_pos = [871_915.0f32, 706_741.0, 8_965.0];
+    let distant_candidates: Vec<(i32, [f32; 3])> = h
+        .state
+        .assets
+        .indexes
+        .spawnable_indices_for_map(8)
+        .iter()
+        .filter_map(|&idx| {
+            let meta = h.state.assets.indexes.quick_entity_meta(idx)?;
+            let cid = i32::try_from(meta.entity_id).ok()?;
+            if cid <= 0 || meta.in_sleep || meta.is_hidden {
+                return None;
+            }
+            let cfg = h.state.assets.get_level_entity_by_idx(idx)?;
+            let pos = entity_world_pos(&cfg)?;
+            let dx = pos[0] - porto_pos[0];
+            let dy = pos[1] - porto_pos[1];
+            let dz = pos[2] - porto_pos[2];
+            if dx * dx + dy * dy + dz * dz < 60_000.0 * 60_000.0 {
+                return None;
+            }
+            Some((cid, pos))
+        })
+        .take(425)
+        .collect();
+    assert_eq!(
+        distant_candidates.len(),
+        425,
+        "expected >=425 spawnable Map-8 entities >600m from Porto-Veno"
+    );
+
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = porto_pos;
+        } else {
+            sc.instance.players.push(ScenePlayer {
+                id: pid,
+                group_type: 1,
+                location: porto_pos,
+                rotation: [0.0; 3],
+            });
+        }
+        for (i, &(cid, pos)) in distant_candidates.iter().enumerate() {
+            let mut s = EntityComponentStorage::new(
+                0,
+                ConfigComponent {
+                    camp: 0,
+                    config_id: cid,
+                    config_type: ConfigType::Level,
+                    entity_type: EntityType::Npc,
+                    state: EntityState::Default,
+                },
+            );
+            s.position = Some(PositionComponent {
+                location: pos,
+                rotation: [0.0; 3],
+            });
+            sc.spawn(s);
+            if i % 2 == 0 {
+                h.state
+                    .player_components
+                    .quest
+                    .info
+                    .set_entity_shown_in_map(8, cid, false);
+            } else {
+                h.state.player_components.quest.info.set_entity_state_in_map(
+                    8,
+                    i64::from(cid),
+                    "关卡.Common.状态.激活",
+                    false,
+                );
+            }
+        }
+        assert!(sc.entities.len() >= 425);
+    }
+
+    h.state
+        .player_components
+        .quest
+        .info
+        .completed_level_plays
+        .push(135_900_013);
+    let mut sc = h.state.scene.take().unwrap();
+    scene_logic::handle_spatial_spawns_check(
+        porto_pos,
+        &mut events,
+        &mut sc,
+        Some(&mut h.state.player_components.scene),
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        Some(&mut h.state.player_components.guide),
+        Some(&mut h.state.player_components.mail),
+        &mut h.state.player_components.progress,
+        &mut h.state.player_components.role,
+        None,
+    )
+    .expect("handle_spatial_spawns_check at Porto-Veno");
+    assert!(
+        sc.entities.len() < 420,
+        "distant Map-8 kept entities must evict below SCENE_PRIORITY_CAP (got {})",
+        sc.entities.len()
+    );
+    assert!(
+        sc.find_entity_net_id_by_config_id(142_900_593).is_some(),
+        "Porto-Veno standalone Treasure034 (142900593) must spawn once distant kept entities evict"
+    );
+    assert!(
+        sc.find_entity_net_id_by_config_id(135_901_335).is_some(),
+        "Porto-Veno Treasure_2_0_01 (135901335) must spawn once distant kept entities evict"
+    );
+    assert!(
+        sc.find_entity_net_id_by_config_id(135_900_986).is_some(),
+        "Porto-Veno NPC_Shenghai1 (135900986) must spawn once distant kept entities evict"
+    );
+    h.state.scene = Some(sc);
+
+    // 2. HideGroup / ShowHidedGroup must not pin distant default-visible entities in shown_entities
+    //    or force-spawn them when the player is >250m away.
+    let windmill_npc = 106_901_130i32;
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(windmill_npc)
+            .is_none()
+    );
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let hide_acts = vec![serde_json::json!({
+            "Name": "HideGroup",
+            "Params": {
+                "GroupKey": "audit_121_hide_windmill_npc",
+                "HideConfig": {
+                    "Type": "SpecifyEntity",
+                    "EntityIds": [windmill_npc]
+                }
+            }
+        })];
+        quest_actions::execute_action_list(&mut qctx, &mut cbs, 145_000_005, 1, &hide_acts)
+            .expect("HideGroup windmill npc");
+    }
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_hidden_in_map(8, windmill_npc, false)
+    );
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let show_acts = vec![serde_json::json!({
+            "Name": "ShowHidedGroup",
+            "Params": {
+                "GroupKey": "audit_121_hide_windmill_npc"
+            }
+        })];
+        quest_actions::execute_action_list(&mut qctx, &mut cbs, 145_000_005, 1, &show_acts)
+            .expect("ShowHidedGroup windmill npc");
+    }
+    assert!(
+        !h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_hidden_in_map(8, windmill_npc, false),
+        "ShowHidedGroup must remove windmill_npc from hidden_entities"
+    );
+    assert!(
+        !h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_shown_in_map(8, windmill_npc, false),
+        "ShowHidedGroup must NOT pin default-visible windmill_npc in shown_entities"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(windmill_npc)
+            .is_none(),
+        "ShowHidedGroup must NOT force-spawn windmill_npc >1.2km from player"
+    );
+
+    // 3. BlackCoastTheme (102500001) must be blocked and OpenType=1/2 activities normalized Permanent.
+    let eval_ctx = h.state.eval_context();
+    assert!(
+        !activity::is_activity_unlocked(Some(&eval_ctx), &h.state.assets, 102_500_001),
+        "BlackCoastTheme 102500001 (missing 3.8 unlock tip prefab) must be blocked"
+    );
+    let mut act_list = vec![
+        ActivityData {
+            Id: 102_500_001,
+            Type: Some(ActivityType::BlackCoastTheme),
+            IsUnlock: false,
+            ActivityOpenType: Some(ActivityOpenType::TimeLimited),
+            ..Default::default()
+        },
+        ActivityData {
+            Id: 109_400_001,
+            Type: Some(ActivityType::RoverRogue),
+            IsUnlock: false,
+            ActivityOpenType: Some(ActivityOpenType::TimeLimited),
+            ..Default::default()
+        },
+    ];
+    activity::normalize_activity_list(&h.state.assets, &eval_ctx, &mut act_list);
+    assert!(
+        !act_list.iter().any(|a| a.Id == 102_500_001),
+        "normalize_activity_list must remove BlackCoastTheme 102500001"
+    );
+    let rover = act_list
+        .iter()
+        .find(|a| a.Id == 109_400_001)
+        .expect("permanent RoverRogue 109400001 retained");
+    assert!(rover.IsUnlock);
+    assert_eq!(rover.ActivityOpenType, Some(ActivityOpenType::Permanent));
+}

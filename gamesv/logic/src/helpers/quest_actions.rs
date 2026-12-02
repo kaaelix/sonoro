@@ -2639,6 +2639,68 @@ pub fn send_quest_entity_visibility<S: PushSink + ?Sized>(
     Ok(())
 }
 
+/// Restores entities hidden by a transient hide group or range without permanently pinning
+/// default-visible open-world entities in `shown_entities` or force-spawning distant ones.
+fn restore_hidden_group_entities<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    entity_ids: &[i32],
+) -> io::Result<()> {
+    if ctx.scene.is_none() || entity_ids.is_empty() {
+        return Ok(());
+    }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let player_loc = ctx
+        .scene
+        .as_deref()
+        .and_then(|s| s.instance.players.first().map(|p| p.location));
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        scene
+            .flow_deferred_awake_ids
+            .retain(|id| !entity_ids.contains(id));
+    }
+
+    for &eid in entity_ids {
+        if eid <= 0 {
+            continue;
+        }
+        let multi_map = is_multi_map_entity(ctx.assets, i64::from(eid));
+        let lcfg_opt = ctx.assets.find_level_entity(map_id, i64::from(eid));
+        if lcfg_opt.as_ref().is_some_and(|c| c.InSleep || c.IsHidden) {
+            ctx.quest_comp
+                .info
+                .set_entity_shown_in_map(map_id, eid, multi_map);
+        } else {
+            ctx.quest_comp
+                .info
+                .unhide_entity_in_map(map_id, eid, multi_map);
+        }
+
+        let already_in_scene = ctx
+            .scene
+            .as_deref()
+            .is_some_and(|s| s.entities.iter().any(|e| e.config.config_id == eid));
+        let within_spawn_range = match (
+            map_id == 8,
+            player_loc,
+            lcfg_opt.as_deref().and_then(asset_indexes::entity_world_pos),
+        ) {
+            (true, Some(loc), Some(pos)) => {
+                let dx = pos[0] - loc[0];
+                let dy = pos[1] - loc[1];
+                let dz = pos[2] - loc[2];
+                dx * dx + dy * dy + dz * dz <= 25_000.0 * 25_000.0
+            }
+            _ => true,
+        };
+        if already_in_scene || within_spawn_range {
+            ensure_quest_entity_spawned(ctx, eid);
+        }
+    }
+
+    push_quest_entity_visibility_updates(ctx, entity_ids, true);
+    Ok(())
+}
+
 pub fn apply_entity_state_change<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     callbacks: &ActionCallbacks<'_, S>,
@@ -3463,7 +3525,7 @@ fn apply_show_hided_group<S: PushSink + ?Sized>(
         return Ok(());
     };
     if !rec.entity_ids.is_empty() {
-        send_quest_entity_visibility(ctx, &rec.entity_ids, true)?;
+        restore_hidden_group_entities(ctx, &rec.entity_ids)?;
     }
     if !rec.data_layers.is_empty() {
         apply_data_layer_change(ctx, &rec.data_layers, &[])?;
@@ -3509,7 +3571,7 @@ fn apply_show_target_range<S: PushSink + ?Sized>(
         if let Some(rec) = ctx.quest_comp.info.pop_hidden_group(&format!("__range_{rid}"))
             && !rec.entity_ids.is_empty()
         {
-            send_quest_entity_visibility(ctx, &rec.entity_ids, true)?;
+            restore_hidden_group_entities(ctx, &rec.entity_ids)?;
         }
     }
     Ok(())
@@ -3551,7 +3613,7 @@ pub(crate) fn restore_flow_range_hidden_group<S: PushSink + ?Sized>(
         return Ok(());
     };
     if !rec.entity_ids.is_empty() {
-        send_quest_entity_visibility(ctx, &rec.entity_ids, true)?;
+        restore_hidden_group_entities(ctx, &rec.entity_ids)?;
     }
     Ok(())
 }
@@ -3567,7 +3629,7 @@ fn restore_all_hidden_groups<S: PushSink + ?Sized>(
             break;
         };
         if !rec.entity_ids.is_empty() {
-            send_quest_entity_visibility(ctx, &rec.entity_ids, true)?;
+            restore_hidden_group_entities(ctx, &rec.entity_ids)?;
         }
         if !rec.data_layers.is_empty() {
             apply_data_layer_change(ctx, &rec.data_layers, &[])?;

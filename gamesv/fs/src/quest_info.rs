@@ -526,6 +526,18 @@ impl QuestInfo {
         }
     }
 
+    pub fn unhide_entity_in_map(&mut self, map_id: i32, entity_id: i32, multi_map: bool) {
+        if entity_id <= 0 {
+            return;
+        }
+        if multi_map && map_id > 0 {
+            let rec = ScopedEntityRecord { map_id, entity_id };
+            self.world.scoped_hidden_entities.retain(|r| *r != rec);
+        } else {
+            remove_int_value(&mut self.world.hidden_entities, entity_id);
+        }
+    }
+
     pub fn clear_entity_visibility_in_map(
         &mut self,
         map_id: i32,
