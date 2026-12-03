@@ -611,6 +611,10 @@ fn apply_stored_world_entity_overrides(
         }
     }
 
+    if let Some(storage) = scene.entity_mut(net_id) {
+        entity_cmd::apply_persisted_entity_attribute_tags(info, config_id, storage);
+    }
+
     let pdir_opt = opt_key_int(info, &format!("patrol:dir:{net_id}"))
         .or_else(|| {
             crate::helpers::entity_motion::get_scoped_progress_int(
@@ -1547,6 +1551,17 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
                     &assets.tables.gameplay_tag_remap,
                     net_id,
                     state_name,
+                );
+            }
+            if config_id > 0
+                && let Some(storage) = scene.entity_mut(net_id)
+            {
+                quest_actions::sync_entity_lock_tag(
+                    assets,
+                    &quest_comp.info,
+                    map_id,
+                    config_id,
+                    storage,
                 );
             }
         }
@@ -2579,8 +2594,16 @@ struct SpawnCandidate {
     dist2: f32,
 }
 
-fn is_priority_world_entity(assets: &Assets, cfg: &LevelEntityConfig) -> bool {
+pub fn is_priority_world_entity(assets: &Assets, cfg: &LevelEntityConfig) -> bool {
     if cfg.BlueprintType.contains("Treasure") || cfg.BlueprintType.contains("Teleport") {
+        return true;
+    }
+    if cfg
+        .ComponentsData
+        .InteractComponent
+        .as_ref()
+        .is_some_and(|ic| !ic.Disabled.unwrap_or(false))
+    {
         return true;
     }
     let Some(bp) = assets.indexes.find_blueprint_config(&assets.tables, &cfg.BlueprintType) else {
@@ -2591,33 +2614,97 @@ fn is_priority_world_entity(assets: &Assets, cfg: &LevelEntityConfig) -> bool {
     }
     matches!(
         bp.EntityType,
-        BpEntityType::AirWallEffectTrigger
+        BpEntityType::AdsorptionFoundation
+            | BpEntityType::AiMovementGear
+            | BpEntityType::AirWallEffectTrigger
             | BpEntityType::AirPassage
+            | BpEntityType::AnnunciatorCenter
+            | BpEntityType::BeamCaster
+            | BpEntityType::BeamCrystal
+            | BpEntityType::BeamDeliver
+            | BpEntityType::BeamReceiver
+            | BpEntityType::BuffProducer
+            | BpEntityType::BurstCrystalFoundation
+            | BpEntityType::Chair
+            | BpEntityType::Chair2
             | BpEntityType::ChallengeInteract
+            | BpEntityType::Chessboard
+            | BpEntityType::Chessman
+            | BpEntityType::CollectWithHook
+            | BpEntityType::CollectWithListener
+            | BpEntityType::CookTool
+            | BpEntityType::DaemonHack
+            | BpEntityType::DeadeyeHookTrigger
+            | BpEntityType::DestructibleAiMovementGear
+            | BpEntityType::Disc
+            | BpEntityType::DollGrabMachine
+            | BpEntityType::DollGrabShowcase
+            | BpEntityType::DragActorPlayEntity
+            | BpEntityType::Drop
+            | BpEntityType::DropItem
             | BpEntityType::DungeonEntry
             | BpEntityType::DungeonEntryWithTrigger
+            | BpEntityType::DungeonTeleporter
+            | BpEntityType::ElementalBoxFoundation
+            | BpEntityType::ElementalHolder
             | BpEntityType::ElementalNpc
+            | BpEntityType::ElementalWell
+            | BpEntityType::ExhibitBase
             | BpEntityType::ExploreSkillGroupInteractor
             | BpEntityType::ExploreSkillInteractor
+            | BpEntityType::FireBoxSearchlight
+            | BpEntityType::FollowTrackFoundation
+            | BpEntityType::FoxPushBox
             | BpEntityType::GameplayInteractGear
+            | BpEntityType::GodKingFrequencyController
+            | BpEntityType::Gramophone
             | BpEntityType::GravityFlip
+            | BpEntityType::HitConditionListener
             | BpEntityType::HookLockPoint
+            | BpEntityType::HookPullSoundBox
+            | BpEntityType::HookPullSoundBoxWithSplineMove
+            | BpEntityType::HookSoundBox
             | BpEntityType::HookTreasureBox
             | BpEntityType::HookWithRange
+            | BpEntityType::InteractFoundation
+            | BpEntityType::InteractFoundationWithSceneItemAttribute
             | BpEntityType::InteractGear
             | BpEntityType::InteractGear2
             | BpEntityType::InteractGearCanHit
+            | BpEntityType::InteractGearGroup
             | BpEntityType::InteractGearTrigger
             | BpEntityType::InteractiveConditionListener
+            | BpEntityType::ItemFoundation
+            | BpEntityType::JigsawFoundation
+            | BpEntityType::JigsawItem
             | BpEntityType::KiteHook
             | BpEntityType::CableWayHook
+            | BpEntityType::LifePointCenter
             | BpEntityType::Lift
             | BpEntityType::Lift2
+            | BpEntityType::MatchGear
+            | BpEntityType::Mirror
+            | BpEntityType::MusicStand
             | BpEntityType::Npc
             | BpEntityType::Npc2
             | BpEntityType::NpcMonster
+            | BpEntityType::OrientationUnlockStatue
             | BpEntityType::PasserbyNpc
+            | BpEntityType::Paver
+            | BpEntityType::ProgressBarController
+            | BpEntityType::ProgressBarControllerWithAttribute
+            | BpEntityType::Projector
+            | BpEntityType::PullingObject
+            | BpEntityType::QuickHack
+            | BpEntityType::RangeTriggerTargetGear
+            | BpEntityType::ReboundPlateGear
+            | BpEntityType::Resurrection
             | BpEntityType::RewardNpc
+            | BpEntityType::RollBlock
+            | BpEntityType::RollBlockFloor
+            | BpEntityType::RollBlockItem
+            | BpEntityType::Rotator
+            | BpEntityType::SequenceDrivenHook
             | BpEntityType::SequenceLift
             | BpEntityType::Portal
             | BpEntityType::NoRenderPortal
@@ -2625,23 +2712,54 @@ fn is_priority_world_entity(assets: &Assets, cfg: &LevelEntityConfig) -> bool {
             | BpEntityType::MoveNoRenderPortal
             | BpEntityType::SceneAura
             | BpEntityType::SimpleInteract
+            | BpEntityType::SimpleNPc
+            | BpEntityType::SoundBox
             | BpEntityType::SpawnPasserbyNpc
             | BpEntityType::StateSceneItem
             | BpEntityType::StateTrigger
+            | BpEntityType::StatueFoundation
+            | BpEntityType::SuiGuangHook
+            | BpEntityType::SummonGongduolaPoint
+            | BpEntityType::SunSpiritCollectUnit
+            | BpEntityType::SunSpiritCombiner
+            | BpEntityType::SunSpiritGear
+            | BpEntityType::SunSpiritGearLauncher
+            | BpEntityType::SunSpiritPlatform
             | BpEntityType::TargetGear
             | BpEntityType::TargetGear2
+            | BpEntityType::TargetGearExploreInteractor
+            | BpEntityType::TargetGearGroup
+            | BpEntityType::TargetGearGroup2
+            | BpEntityType::TargetGearPro
             | BpEntityType::TargetGearWithConditionListener
+            | BpEntityType::TargetGearWithLevelPrefabPerform
+            | BpEntityType::TargetGearWithVariable
             | BpEntityType::TeleControl
+            | BpEntityType::TeleControl3
+            | BpEntityType::TeleControl4
             | BpEntityType::TeleControlGroup
             | BpEntityType::Teleporter
+            | BpEntityType::TemporaryTeleporter
+            | BpEntityType::TimeScaledHook
+            | BpEntityType::TimeStop
+            | BpEntityType::TimedStrikeDevice
+            | BpEntityType::TimelineTrackController
+            | BpEntityType::TraceTrackingFootPrint
             | BpEntityType::TreasureBox
             | BpEntityType::Trigger
             | BpEntityType::TriggerConditionListener
+            | BpEntityType::TriggerTeleporter
             | BpEntityType::TuanziNpc
+            | BpEntityType::TuningStand
+            | BpEntityType::TurntableController
+            | BpEntityType::VacuumCleaner
             | BpEntityType::VehicleNpc
             | BpEntityType::VehicleSceneItem
             | BpEntityType::VisionTreasureBox
+            | BpEntityType::WalkingPatternController
+            | BpEntityType::WaterCollection
             | BpEntityType::WaterSpout
+            | BpEntityType::WindSource
     )
 }
 
@@ -3042,6 +3160,20 @@ fn consider_spawn_candidates(
             continue;
         }
         let tpl_opt = assets.find_template_config(&cfg.BlueprintType);
+        let mut is_priority = is_priority;
+        if !is_priority
+            && let Some(tpl) = tpl_opt.as_deref()
+            && let Some(tpl_ic) = &tpl.ComponentsData.InteractComponent
+        {
+            let lvl_disabled = cfg
+                .ComponentsData
+                .InteractComponent
+                .as_ref()
+                .and_then(|ic| ic.Disabled);
+            if !lvl_disabled.unwrap_or_else(|| tpl_ic.Disabled.unwrap_or(false)) {
+                is_priority = true;
+            }
+        }
         if is_blocked_world_entity_config_with_tpl(
             assets,
             quest_info,
@@ -3189,9 +3321,17 @@ fn is_blocked_world_entity_config_with_tpl(
     if let Ok(cfg_id32) = i32::try_from(lcfg.EntityId)
         && cfg_id32 > 0
     {
+        let is_recall_lp = |lp: &sonoro_gamesv_data::tables::level_play_data::LevelPlayData| {
+            lp.Data.Key.contains("回顾_")
+        };
         let scene_map = assets.resolve_map_config_id(instance_id);
+        let mut has_reward_lp = false;
+        let mut any_reward_lp_completed = false;
         for &lp_idx in assets.indexes.level_play_indices_for_reward_entity(cfg_id32) {
             let lp = &assets.tables.level_play_data.items[lp_idx as usize];
+            if is_recall_lp(lp) {
+                continue;
+            }
             let lp_map = assets.resolve_map_config_id(if lp.Data.InstanceId != 0 {
                 lp.Data.InstanceId
             } else {
@@ -3201,12 +3341,22 @@ fn is_blocked_world_entity_config_with_tpl(
             {
                 continue;
             }
-            if !quest_info.completed_level_plays.contains(&lp.LevelPlayId) {
-                return true;
+            has_reward_lp = true;
+            if quest_info.completed_level_plays.contains(&lp.LevelPlayId) {
+                any_reward_lp_completed = true;
             }
         }
+        if has_reward_lp && !any_reward_lp_completed {
+            return true;
+        }
+
+        let mut any_entered_or_completed = false;
+        let mut any_blocking_lp = false;
         for &lp_idx in assets.indexes.level_play_indices_for_ref_entity(cfg_id32) {
             let lp = &assets.tables.level_play_data.items[lp_idx as usize];
+            if is_recall_lp(lp) {
+                continue;
+            }
             let lp_map = assets.resolve_map_config_id(if lp.Data.InstanceId != 0 {
                 lp.Data.InstanceId
             } else {
@@ -3219,12 +3369,33 @@ fn is_blocked_world_entity_config_with_tpl(
             if lp.Data.LevelPlayEntityId == cfg_id32 {
                 continue;
             }
-            if matches!(lp.Data.Type.as_str(), "Quest" | "Dungeon" | "LordGym")
-                && !quest_info.progress.entered_level_plays.contains(&lp.LevelPlayId)
-                && !quest_info.completed_level_plays.contains(&lp.LevelPlayId)
-            {
-                return true;
+            if !matches!(lp.Data.Type.as_str(), "Quest" | "Dungeon" | "LordGym") {
+                continue;
             }
+            if quest_info.progress.entered_level_plays.contains(&lp.LevelPlayId)
+                || quest_info.completed_level_plays.contains(&lp.LevelPlayId)
+            {
+                any_entered_or_completed = true;
+                continue;
+            }
+            if lp.Data.Children.is_empty() {
+                continue;
+            }
+            if matches!(lp.Data.Type.as_str(), "Dungeon" | "LordGym") {
+                any_blocking_lp = true;
+            } else {
+                let is_lp_child = lp
+                    .Data
+                    .Children
+                    .iter()
+                    .any(|r| asset_indexes::parse_ref_suffix_id(r) == Some(cfg_id32));
+                if is_lp_child || lcfg.InSleep || lcfg.IsHidden {
+                    any_blocking_lp = true;
+                }
+            }
+        }
+        if any_blocking_lp && !any_entered_or_completed {
+            return true;
         }
     }
     false
@@ -3777,6 +3948,15 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                         &assets.tables.gameplay_tag_remap,
                         net_id,
                         state_name,
+                    );
+                }
+                if let Some(storage) = scene.entity_mut(net_id) {
+                    quest_actions::sync_entity_lock_tag(
+                        assets,
+                        &quest_comp.info,
+                        map_id,
+                        cfg_id,
+                        storage,
                     );
                 }
                 quest_engine::register_dynamic_interact_options_for_entity(

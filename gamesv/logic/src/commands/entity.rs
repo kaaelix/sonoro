@@ -442,6 +442,53 @@ pub fn attach_dynamic_interact_infos(scene: &Scene, entity_pb: &mut EntityPb) {
     });
 }
 
+pub fn apply_persisted_entity_attribute_tags(
+    progress_info: &ProgressInfo,
+    config_id: i32,
+    storage: &mut EntityComponentStorage,
+) {
+    if config_id <= 0 {
+        return;
+    }
+    let prefix = format!("tag_ent:{config_id}:");
+    for entry in &progress_info.dynamic.ints {
+        let Some(raw_tid) = entry.key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Ok(tid) = raw_tid.parse::<i32>() else {
+            continue;
+        };
+        if tid == 0 {
+            continue;
+        }
+        if entry.val > 0 {
+            let attrs = storage
+                .world_item
+                .scene_item_attributes
+                .get_or_insert_with(Vec::new);
+            if !attrs.contains(&tid) {
+                attrs.push(tid);
+            }
+            let tags = storage.tag.get_or_insert_with(TagComponent::default);
+            if !tags.entity_common_tags.contains(&tid) {
+                tags.entity_common_tags.push(tid);
+            }
+            let cur = tags.tag_count(tid);
+            if cur <= 0 {
+                tags.add_tag(tid, 1 - cur);
+            }
+        } else {
+            if let Some(attrs) = storage.world_item.scene_item_attributes.as_mut() {
+                attrs.retain(|&id| id != tid);
+            }
+            if let Some(tags) = storage.tag.as_mut() {
+                tags.entity_common_tags.retain(|&t| t != tid);
+                tags.remove_tag(tid);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_debug_spawn<S: PushSink + ?Sized>(
     scene: &mut Scene,
@@ -1345,12 +1392,27 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     storage.state_tag = state_tag_component;
     storage.passive_ga_skill = passive_ga_skill_component;
 
+    let map_id = assets.resolve_map_config_id(scene.instance_id);
     if base_info.GravityConfig.is_some() {
         storage.world_item.gravity = Some(crate::component::entity::small::GravityComponent {
             location: gravity,
         });
     }
-    if let Some(gfc) = &components_data.GravityFlipComponent
+    let saved_gravity = progress_info.and_then(|pi| {
+        crate::helpers::entity_motion::get_scoped_progress_int(
+            pi,
+            Some(assets),
+            map_id,
+            "gravity",
+            entity_id,
+            "",
+        )
+        .filter(|raw| (0..=3).contains(raw))
+        .map(|raw| raw as i32)
+    });
+    if let Some(raw_grav) = saved_gravity {
+        storage.world_item.gravity_flip = Some(raw_grav);
+    } else if let Some(gfc) = &components_data.GravityFlipComponent
         && let Some(dg) = gfc.DefaultGravity
     {
         storage.world_item.gravity_flip = gravity_flip_from_default(dg);
@@ -1409,7 +1471,6 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     if components_data.TriggerComponent.is_some() {
         storage.world_item.trigger_present = true;
     }
-    let map_id = assets.resolve_map_config_id(scene.instance_id);
     if let Some(dc) = &components_data.DestructibleItem
         && !dc.Disabled.unwrap_or(false)
     {
@@ -1497,7 +1558,16 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     {
         match entry {
             ExtraEntry::FanComponent(fc) => {
-                if fc.InitCircle.is_some() || storage.world_item.fan_turns.is_none() {
+                let stored = progress_info.and_then(|pi| {
+                    pi.dynamic
+                        .ints
+                        .iter()
+                        .find(|e| e.key == format!("fan_turns:{entity_id}"))
+                        .map(|e| e.val)
+                });
+                if let Some(v) = stored.and_then(|v| i32::try_from(v).ok()) {
+                    storage.world_item.fan_turns = Some(v);
+                } else if fc.InitCircle.is_some() || storage.world_item.fan_turns.is_none() {
                     storage.world_item.fan_turns =
                         Some(fc.InitCircle.and_then(|v| i32::try_from(v).ok()).unwrap_or(0));
                 }
@@ -1816,6 +1886,9 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
         &components_data,
         progress_info,
     );
+    if let Some(pi) = progress_info {
+        apply_persisted_entity_attribute_tags(pi, cfg_id, &mut storage);
+    }
 
     let handle = scene.spawn(storage);
     let _ = scene.save_entity(fs, handle);

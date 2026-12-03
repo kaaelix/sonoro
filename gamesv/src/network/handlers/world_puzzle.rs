@@ -3147,6 +3147,7 @@ pub fn handle_gravity_flip_interact_request(
             }
         }
     }
+    flush_quest_condition_changed(state);
     Ok(GravityFlipInteractResponse {
         CurGravityFlipType: Some(target),
         ErrorCode: Some(ErrorCode::Success),

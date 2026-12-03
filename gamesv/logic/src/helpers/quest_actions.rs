@@ -3881,6 +3881,41 @@ fn collect_config_ids_in_range_entity<S: PushSink + ?Sized>(
     }
 }
 
+pub fn sync_entity_lock_tag(
+    assets: &Assets,
+    quest_info: &QuestInfo,
+    map_id: i32,
+    config_id: i32,
+    storage: &mut crate::component::entity::EntityComponentStorage,
+) {
+    if config_id <= 0 {
+        return;
+    }
+    let Some(lock_tid) =
+        gameplay_tags::id_from_name(&assets.tables.gameplay_tag_remap, "关卡.Common.属性.锁定")
+    else {
+        return;
+    };
+    if lock_tid == 0 {
+        return;
+    }
+    let multi_map = is_multi_map_entity(assets, i64::from(config_id));
+    let locked = quest_info.is_entity_locked_in_map(map_id, config_id, multi_map);
+    if locked {
+        let tags = storage.tag.get_or_insert_with(TagComponent::default);
+        if !tags.entity_common_tags.contains(&lock_tid) {
+            tags.entity_common_tags.push(lock_tid);
+        }
+        let cur = tags.tag_count(lock_tid);
+        if cur <= 0 {
+            tags.add_tag(lock_tid, 1 - cur);
+        }
+    } else if let Some(tags) = storage.tag.as_mut() {
+        tags.entity_common_tags.retain(|&t| t != lock_tid);
+        tags.remove_tag(lock_tid);
+    }
+}
+
 fn set_entity_locked<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     eid: i32,
@@ -3894,6 +3929,16 @@ fn set_entity_locked<S: PushSink + ?Sized>(
     ctx.quest_comp
         .info
         .set_entity_locked_in_map(map_id, eid, locked, multi_map);
+    if let Some(lock_tid) =
+        gameplay_tags::id_from_name(&ctx.assets.tables.gameplay_tag_remap, "关卡.Common.属性.锁定")
+        && lock_tid != 0
+        && let Some(net_id) = ctx
+            .scene
+            .as_deref()
+            .and_then(|s| s.find_entity_net_id_by_config_id(eid))
+    {
+        apply_entity_gameplay_tag_change(ctx, net_id, &[lock_tid], locked);
+    }
     if !locked {
         let is_seal_locked = {
             let saved = ctx
@@ -5814,19 +5859,42 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
             if is_shown && (!existing.visible || !existing.actor_visible) {
                 push_quest_entity_visibility_updates(ctx, &[entity_config_id], true);
             }
+            let cfg64 = i64::from(entity_config_id);
+            if let Some(scene_mut) = ctx.scene.as_deref_mut() {
+                if scene_mut.join_scene_pushed {
+                    let _ = crate::helpers::quest_engine::sync_dynamic_interact_options_for_entity(
+                        scene_mut,
+                        ctx.assets,
+                        ctx.sink,
+                        &ctx.quest_comp.info,
+                        ctx.progress_comp.as_deref(),
+                        cfg64,
+                    );
+                } else {
+                    let _ = crate::helpers::quest_engine::register_dynamic_interact_options_for_entity(
+                        scene_mut,
+                        ctx.assets,
+                        &ctx.quest_comp.info,
+                        ctx.progress_comp.as_deref(),
+                        cfg64,
+                    );
+                }
+            }
             return;
         }
     }
 
     {
+        let pi_opt = ctx.progress_comp.as_deref().map(|p| p.info.clone());
         let scene = ctx.scene.as_deref_mut().expect("checked");
-        prologue_quest::spawn_quest_entity(
+        prologue_quest::spawn_quest_entity_with_progress(
             ctx.events,
             scene,
             ctx.fs,
             ctx.assets,
             ctx.sink,
             ctx.basic_comp,
+            pi_opt.as_ref(),
             i64::from(entity_config_id),
         );
     }
@@ -5848,6 +5916,17 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
     let Some(nid) = nid_opt else {
         return;
     };
+
+    if let Some(lock_tid) =
+        gameplay_tags::id_from_name(&ctx.assets.tables.gameplay_tag_remap, "关卡.Common.属性.锁定")
+        && lock_tid != 0
+        && ctx
+            .quest_comp
+            .info
+            .is_entity_locked_in_map(map_id, entity_config_id, multi_map)
+    {
+        apply_entity_gameplay_tag_change(ctx, nid, &[lock_tid], true);
+    }
 
     if let Some(pc) = ctx.progress_comp.as_deref() {
         let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
@@ -7190,6 +7269,108 @@ fn apply_clear_play_bubble<S: PushSink + ?Sized>(
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PersistedFlowInteractOption {
+    pub guid: String,
+    pub cfg_id: i32,
+    pub bt_type: i32,
+    pub quest_id: i32,
+    pub node_id: i32,
+    pub kind: u8,
+    pub flow_list_name: String,
+    pub flow_id: i32,
+    pub state_id: i32,
+    pub actions_json: String,
+    pub text: String,
+}
+
+pub fn load_persisted_flow_interact_options(
+    progress: &sonoro_gamesv_fs::progress_info::ProgressInfo,
+    cfg_id: i32,
+) -> Vec<PersistedFlowInteractOption> {
+    if cfg_id <= 0 {
+        return Vec::new();
+    }
+    let key = format!("flow_interact:{cfg_id}");
+    let raw = progress.get_key_str(&key);
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<PersistedFlowInteractOption>>(raw).unwrap_or_default()
+}
+
+fn upsert_persisted_flow_interact_option<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    opt: PersistedFlowInteractOption,
+) {
+    let Some(pc) = ctx.progress_comp.as_deref_mut() else {
+        return;
+    };
+    let key = format!("flow_interact:{}", opt.cfg_id);
+    let mut list = load_persisted_flow_interact_options(&pc.info, opt.cfg_id);
+    if let Some(pos) = list.iter().position(|o| o.guid == opt.guid) {
+        list.remove(pos);
+    }
+    list.push(opt);
+    if let Ok(encoded) = serde_json::to_string(&list) {
+        pc.info.set_key_str(&key, &encoded);
+        let _ = pc.save(ctx.fs);
+    }
+}
+
+fn remove_persisted_flow_interact_options<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    cfg_id: i32,
+    flow_name_opt: Option<&str>,
+    flow_id_opt: Option<i32>,
+) {
+    let Some(pc) = ctx.progress_comp.as_deref_mut() else {
+        return;
+    };
+    let target_key = (cfg_id > 0).then(|| format!("flow_interact:{cfg_id}"));
+    let keys: Vec<String> = if let Some(k) = target_key {
+        if pc.info.get_key_str(&k).is_empty() {
+            Vec::new()
+        } else {
+            vec![k]
+        }
+    } else {
+        pc.info
+            .dynamic
+            .strs
+            .iter()
+            .filter(|e| e.key.starts_with("flow_interact:") && !e.val.is_empty())
+            .map(|e| e.key.clone())
+            .collect()
+    };
+    let mut changed = false;
+    for key in keys {
+        let raw = pc.info.get_key_str(&key);
+        let Ok(mut list) = serde_json::from_str::<Vec<PersistedFlowInteractOption>>(raw) else {
+            continue;
+        };
+        let before = list.len();
+        list.retain(|o| {
+            let matches = (cfg_id <= 0 || o.cfg_id == cfg_id)
+                && flow_name_opt.is_none_or(|fname| o.flow_list_name == fname)
+                && flow_id_opt.is_none_or(|fid| fid <= 0 || o.flow_id == fid);
+            !matches
+        });
+        if list.len() != before {
+            let encoded = if list.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&list).unwrap_or_default()
+            };
+            pc.info.set_key_str(&key, &encoded);
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = pc.save(ctx.fs);
+    }
+}
+
 fn apply_add_flow_interact_option<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     bt_type: BtType,
@@ -7197,18 +7378,12 @@ fn apply_add_flow_interact_option<S: PushSink + ?Sized>(
     node_id: i32,
     params: &Map<String, Value>,
 ) {
-    let Some(scene) = ctx.scene.as_deref_mut() else {
-        return;
-    };
     let Some(cfg_id) = json_int(params.get("EntityId")) else {
         return;
     };
     if cfg_id <= 0 {
         return;
     }
-    let Some(net_id) = scene.find_entity_net_id_by_config_id(cfg_id) else {
-        return;
-    };
     let Some(opt_val) = params.get("Option").and_then(|v| v.as_object()) else {
         return;
     };
@@ -7252,6 +7427,35 @@ fn apply_add_flow_interact_option<S: PushSink + ?Sized>(
         kind = DynamicInteractKind::Actions;
         actions_json = "[]".to_string();
     }
+
+    let kind_code = match kind {
+        DynamicInteractKind::Flow => 1u8,
+        DynamicInteractKind::Actions => 2u8,
+        DynamicInteractKind::None => 0u8,
+    };
+    upsert_persisted_flow_interact_option(
+        ctx,
+        PersistedFlowInteractOption {
+            guid: guid.to_string(),
+            cfg_id,
+            bt_type: bt_type.to_i32(),
+            quest_id,
+            node_id,
+            kind: kind_code,
+            flow_list_name: flow_name.clone(),
+            flow_id,
+            state_id,
+            actions_json: actions_json.clone(),
+            text: text.to_string(),
+        },
+    );
+
+    let Some(scene) = ctx.scene.as_deref_mut() else {
+        return;
+    };
+    let Some(net_id) = scene.find_entity_net_id_by_config_id(cfg_id) else {
+        return;
+    };
 
     scene.upsert_dynamic_interact_option_with_bt(
         guid,
@@ -7304,17 +7508,27 @@ fn apply_remove_flow_interact_option<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     params: &Map<String, Value>,
 ) {
-    let Some(scene) = ctx.scene.as_deref_mut() else {
-        return;
-    };
     let cfg_id = json_int(params.get("EntityId")).unwrap_or(0);
     let mut flow_name_opt = None;
     let mut flow_id_opt = None;
     if let Some(fv) = params.get("Flow").and_then(|v| v.as_object()) {
-        flow_name_opt = json_str(fv.get("FlowListName"));
+        flow_name_opt = json_str(fv.get("FlowListName")).map(str::to_string);
         flow_id_opt = json_int(fv.get("FlowId"));
     }
-    let removed = scene.take_matching_dynamic_interact_options(cfg_id, flow_name_opt, flow_id_opt);
+    remove_persisted_flow_interact_options(
+        ctx,
+        cfg_id,
+        flow_name_opt.as_deref(),
+        flow_id_opt,
+    );
+    let Some(scene) = ctx.scene.as_deref_mut() else {
+        return;
+    };
+    let removed = scene.take_matching_dynamic_interact_options(
+        cfg_id,
+        flow_name_opt.as_deref(),
+        flow_id_opt,
+    );
     for opt in removed {
         ctx.sink.push(
             EntityRemoveDynamicInteractNotify::MSG_ID,
@@ -8474,24 +8688,6 @@ fn apply_modify_scene_tag_action<S: PushSink + ?Sized>(
                     AttributeId: t,
                 },
             );
-        }
-        if is_add {
-            let upd = ctx
-                .scene
-                .as_deref_mut()
-                .and_then(|s| s.update_entity_state_tag_id(net_id, tags[0]));
-            if let Some(upd) = upd {
-                emit_entity_state_tags(ctx, net_id, upd);
-            }
-        } else if let Some(scene) = ctx.scene.as_deref_mut() {
-            let cur_state = scene
-                .entity(net_id)
-                .and_then(|s| s.state_tag.map(|st| st.state_tag_id));
-            if let Some(st_id) = cur_state
-                && tags.contains(&st_id)
-            {
-                let _ = scene.update_entity_state_tag_id(net_id, 0);
-            }
         }
     }
     Ok(())

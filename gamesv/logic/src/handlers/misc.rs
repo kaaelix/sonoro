@@ -656,13 +656,15 @@ pub fn is_entity_blocked_by_locked_level_play(
     }
     let scene_map = assets.resolve_map_config_id(instance_id);
     let check_indices = [
-        assets.indexes.level_play_indices_for_ref_entity(cfg_id32),
         assets.indexes.level_play_indices_for_reward_entity(cfg_id32),
+        assets.indexes.level_play_indices_for_ref_entity(cfg_id32),
     ];
     for indices in check_indices {
+        let mut has_locked = false;
+        let mut has_open = false;
         for &lp_idx in indices {
             let lp = &assets.tables.level_play_data.items[lp_idx as usize];
-            if lp.Data.Type == "Quest" {
+            if lp.Data.Type == "Quest" || lp.Data.Key.contains("回顾_") {
                 continue;
             }
             let lp_map = assets.resolve_map_config_id(if lp.Data.InstanceId != 0 {
@@ -674,9 +676,14 @@ pub fn is_entity_blocked_by_locked_level_play(
             {
                 continue;
             }
-            if !is_level_play_open_globally(eval_ctx, lp) {
-                return true;
+            if is_level_play_open_globally(eval_ctx, lp) {
+                has_open = true;
+            } else {
+                has_locked = true;
             }
+        }
+        if has_locked && !has_open {
+            return true;
         }
     }
     false

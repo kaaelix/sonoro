@@ -22272,3 +22272,434 @@ fn async_flow_set_player_pos_and_black_screen_audit() {
         0
     );
 }
+
+#[test]
+fn audit_180_calibrator_109008679_and_world_interact_buttons() {
+    let mut h = TestHarness::new("audit180", Some(903));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+
+    role_helper::repair_account_roles_and_weapons(
+        &h.state.fs,
+        &h.state.assets,
+        h.state.scene.as_mut(),
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+    )
+    .expect("repair default role");
+
+    let normal_tag_id = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "关卡.Common.状态.常态",
+    )
+    .expect("normal state tag id");
+    let lock_tag_id = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "关卡.Common.属性.锁定",
+    )
+    .expect("lock attr tag id");
+    assert_ne!(normal_tag_id, 0);
+    assert_ne!(lock_tag_id, 0);
+
+    // 1. LevelPlay blocking rules: monitor LP 109750010, Recall LPs (回顾_*), and Quest LPs
+    //    referencing permanent (!InSleep && !IsHidden) open-world entities must NOT block
+    //    109008679 / 109008403 / 109750267 / 109008689 / 169750420; meanwhile InSleep=true child
+    //    109008335 IS blocked before 109000062 and unblocked once 109000062 is entered (despite 251700010).
+    append_unique_int(
+        &mut h.state.player_components.quest.info.progress.entered_level_plays,
+        109_000_060,
+    );
+    for eid in [109_008_679i64, 109_008_403, 109_750_267, 109_008_689, 169_750_420] {
+        let cfg = h
+            .state
+            .assets
+            .find_level_entity(903, eid)
+            .unwrap_or_else(|| panic!("entity {eid} in Map 903"));
+        assert!(
+            !scene_logic::is_blocked_world_entity_config(
+                &h.state.assets,
+                &h.state.player_components.quest.info,
+                903,
+                &cfg,
+                false,
+                false,
+            ),
+            "open-world entity {eid} must not be blocked by monitor/recall LPs"
+        );
+    }
+
+    let sleep_calibrator = h
+        .state
+        .assets
+        .find_level_entity(903, 109_008_335)
+        .expect("109008335");
+    assert!(
+        scene_logic::is_blocked_world_entity_config(
+            &h.state.assets,
+            &h.state.player_components.quest.info,
+            903,
+            &sleep_calibrator,
+            false,
+            false,
+        ),
+        "InSleep child 109008335 must stay blocked before entering LP 109000062"
+    );
+    append_unique_int(
+        &mut h.state.player_components.quest.info.progress.entered_level_plays,
+        109_000_062,
+    );
+    assert!(
+        !scene_logic::is_blocked_world_entity_config(
+            &h.state.assets,
+            &h.state.player_components.quest.info,
+            903,
+            &sleep_calibrator,
+            false,
+            false,
+        ),
+        "InSleep child 109008335 must unblock once LP 109000062 is entered despite Recall LP 251700010"
+    );
+
+    // 2. Persist hint tag 1937741205 on 109008679 and persisted Flow interact option on an unspawned entity,
+    //    then notify_join_scene at (-51891.39, 55414.875, 64645.8125).
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("tag_ent:109008679:1937741205", 1);
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let add_flow_opt: Value = serde_json::from_str(
+            r#"{
+                "Name": "AddFlowInteractOption",
+                "Params": {
+                    "EntityId": 109008679,
+                    "Option": {
+                        "Guid": "audit180-flow-opt-guid",
+                        "TidContent": "Audit180Opt",
+                        "Type": {
+                            "Type": "Flow",
+                            "Flow": {
+                                "FlowListName": "剧情_2_2_阿维纽林主线",
+                                "FlowId": 5,
+                                "StateId": 1
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        execute_action(&mut qctx, &mut cbs, 145_000_005, 136, &add_flow_opt)
+            .expect("persist AddFlowInteractOption before spawn");
+    }
+
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.instance.players.push(ScenePlayer {
+            id: pid,
+            group_type: 0,
+            location: [-51_891.39, 55_414.875, 64_645.8125],
+            rotation: [0.0; 3],
+        });
+    }
+    let _ = h.drain_count();
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("notify_join_scene near 109008679");
+
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    assert!(
+        h.state.scene.as_ref().unwrap().current_role_entity_id() > 0,
+        "notify_join_scene + UpdateFormations must spawn active role entity"
+    );
+
+    let joins: Vec<JoinSceneNotify> = h.drain_decoded(JoinSceneNotify::MSG_ID);
+    let cal_pb = joins
+        .iter()
+        .filter_map(|j| j.SceneInfo.as_ref())
+        .filter_map(|si| si.AoiData.as_ref())
+        .flat_map(|aoi| aoi.Entities.iter())
+        .find(|e| e.ConfigId == 109_008_679)
+        .expect("109008679 must spawn in JoinSceneNotify AoiData at (-51891.39, 55414.875, 64645.8125)");
+    let cal_nid = cal_pb.Id;
+
+    let mut saw_gravity_down = false;
+    let mut saw_normal_state_tag = false;
+    let mut saw_hint_attr = false;
+    let mut saw_normal_in_tags = false;
+    let mut saw_hint_in_tags = false;
+    let mut saw_lock_in_tags = false;
+    let mut saw_flow_opt = false;
+
+    for comp in &cal_pb.ComponentPbs {
+        match comp.ComponentPb.as_ref() {
+            Some(EntityComponentPbComponentPbOneof::GravityFlipComponent(gf)) => {
+                saw_gravity_down = gf.Direction == Some(sonoro_proto::enums::DirectionType::GravityDown);
+            }
+            Some(EntityComponentPbComponentPbOneof::StateTagComponentPb(st)) => {
+                assert_eq!(
+                    st.StateTagId, normal_tag_id,
+                    "109008679 StateTagId must be 常态 ({normal_tag_id}), not overwritten"
+                );
+                saw_normal_state_tag = true;
+            }
+            Some(EntityComponentPbComponentPbOneof::AttributesIdsComponentPb(attr)) => {
+                saw_hint_attr = attr.PbSceneItemAttributeIds.contains(&1_937_741_205);
+            }
+            Some(EntityComponentPbComponentPbOneof::TagComponent(tc)) => {
+                saw_normal_in_tags = tc.EntityCommonTags.contains(&normal_tag_id)
+                    || tc.GameplayTags.iter().any(|t| t.Id == normal_tag_id && t.TagCount > 0);
+                saw_hint_in_tags = tc.EntityCommonTags.contains(&1_937_741_205)
+                    || tc.GameplayTags.iter().any(|t| t.Id == 1_937_741_205 && t.TagCount > 0);
+                saw_lock_in_tags = tc.EntityCommonTags.contains(&lock_tag_id)
+                    || tc.GameplayTags.iter().any(|t| t.Id == lock_tag_id && t.TagCount > 0);
+            }
+            Some(EntityComponentPbComponentPbOneof::InteractComponent(ic)) => {
+                saw_flow_opt = ic
+                    .DynamicInteractInfos
+                    .iter()
+                    .any(|d| d.OptionGuid == b"audit180-flow-opt-guid");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_gravity_down, "109008679 must have GravityDown");
+    assert!(saw_normal_state_tag, "109008679 must have 常态 StateTagComponentPb");
+    assert!(saw_hint_attr, "109008679 must restore attribute 1937741205");
+    assert!(saw_normal_in_tags, "109008679 TagComponent must contain 常态");
+    assert!(saw_hint_in_tags, "109008679 TagComponent must contain 1937741205");
+    assert!(!saw_lock_in_tags, "109008679 must NOT carry 锁定 tag");
+    assert!(saw_flow_opt, "persisted AddFlowInteractOption must attach on spawn");
+
+    // 3. RemoveFlowInteractOption clears persisted + live option.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let rm_flow_opt: Value = serde_json::from_str(
+            r#"{"Name":"RemoveFlowInteractOption","Params":{"EntityId":109008679,"Flow":{"FlowListName":"剧情_2_2_阿维纽林主线","FlowId":5}}}"#,
+        )
+        .unwrap();
+        execute_action(&mut qctx, &mut cbs, 145_000_005, 136, &rm_flow_opt)
+            .expect("RemoveFlowInteractOption");
+    }
+    assert!(
+        sonoro_gamesv_logic::helpers::quest_actions::load_persisted_flow_interact_options(
+            &h.state.player_components.progress.info,
+            109_008_679,
+        )
+        .is_empty(),
+        "RemoveFlowInteractOption must clear persisted option"
+    );
+
+    // 4. ModifySceneItemAttributeTag preserves 常态 StateTagId while adding tag 1937741205.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let modify_tag: Value = serde_json::from_str(
+            r#"{"Name":"ModifySceneItemAttributeTag","Params":{"Type":"Target","IsAddTag":true,"EntityIds":[109008679],"PerformanceTag":[1937741205]}}"#,
+        )
+        .unwrap();
+        execute_action(&mut qctx, &mut cbs, 109_000_060, 12, &modify_tag)
+            .expect("ModifySceneItemAttributeTag");
+    }
+    let st_after = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(cal_nid)
+        .unwrap()
+        .state_tag
+        .map(|st| st.state_tag_id);
+    assert_eq!(
+        st_after,
+        Some(normal_tag_id),
+        "ModifySceneItemAttributeTag must preserve 常态 state_tag_id"
+    );
+
+    // 5. LockEntity / UnlockEntity syncs 关卡.Common.属性.锁定 live + notifies + persists across rejoin.
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let lock_act: Value =
+            serde_json::from_str(r#"{"Name":"LockEntity","Params":{"EntityIds":[109008679]}}"#)
+                .unwrap();
+        execute_action(&mut qctx, &mut cbs, 109_000_060, 12, &lock_act).expect("LockEntity");
+    }
+    let lock_notifies: Vec<sonoro_proto::pb::EntityCommonTagNotify> =
+        h.drain_decoded(sonoro_proto::pb::EntityCommonTagNotify::MSG_ID);
+    assert!(
+        lock_notifies.iter().any(|n| n.Id == cal_nid
+            && n.Tags.iter().any(|t| t.TagId == lock_tag_id && t.RemoveTagIds)),
+        "LockEntity must push EntityCommonTagNotify adding 锁定: {lock_notifies:?}"
+    );
+    {
+        let sc = h.state.scene.as_ref().unwrap();
+        let tc = sc.entity(cal_nid).unwrap().tag.as_ref().unwrap();
+        assert!(tc.tag_count(lock_tag_id) > 0);
+    }
+
+    // Rejoin while locked must keep 关卡.Common.属性.锁定 in JoinSceneNotify AoiData.
+    let _ = h.drain_count();
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("rejoin while locked");
+    let locked_joins: Vec<JoinSceneNotify> = h.drain_decoded(JoinSceneNotify::MSG_ID);
+    let locked_pb = locked_joins
+        .iter()
+        .filter_map(|j| j.SceneInfo.as_ref())
+        .filter_map(|si| si.AoiData.as_ref())
+        .flat_map(|aoi| aoi.Entities.iter())
+        .find(|e| e.ConfigId == 109_008_679)
+        .expect("109008679 in locked rejoin AoiData");
+    assert!(
+        locked_pb.ComponentPbs.iter().any(|c| matches!(
+            c.ComponentPb.as_ref(),
+            Some(EntityComponentPbComponentPbOneof::TagComponent(tc))
+                if tc.EntityCommonTags.contains(&lock_tag_id)
+                    || tc.GameplayTags.iter().any(|t| t.Id == lock_tag_id && t.TagCount > 0)
+        )),
+        "rejoin while locked must preserve 锁定 tag on 109008679"
+    );
+
+    // Unlock and verify removal notification + state.
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let unlock_act: Value =
+            serde_json::from_str(r#"{"Name":"UnlockEntity","Params":{"EntityIds":[109008679]}}"#)
+                .unwrap();
+        execute_action(&mut qctx, &mut cbs, 109_000_060, 12, &unlock_act).expect("UnlockEntity");
+    }
+    let unlock_notifies: Vec<sonoro_proto::pb::EntityCommonTagNotify> =
+        h.drain_decoded(sonoro_proto::pb::EntityCommonTagNotify::MSG_ID);
+    assert!(
+        unlock_notifies.iter().any(|n| n.Id == cal_nid
+            && n.Tags.iter().any(|t| t.TagId == lock_tag_id && !t.RemoveTagIds)),
+        "UnlockEntity must push EntityCommonTagNotify removing 锁定: {unlock_notifies:?}"
+    );
+    {
+        let sc = h.state.scene.as_ref().unwrap();
+        let tc = sc.entity(cal_nid).unwrap().tag.as_ref().unwrap();
+        assert_eq!(tc.tag_count(lock_tag_id), 0);
+    }
+
+    // 6. GravityFlipInteractRequest (GravityUp) teleports to 109008696 and completes LP 109000060 node 12!
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+    }
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_state:109000060", 2);
+    h.state
+        .player_components
+        .progress
+        .info
+        .mark_claim("lp_bt:109000060");
+    for done_id in [142, 14, 116, 117, 118, 93, 92] {
+        let key = format!("lp_node:109000060:{done_id}");
+        h.state.player_components.progress.info.mark_claim(&key);
+        h.state.player_components.progress.info.set_key_int(&key, 1);
+    }
+    for act_id in [1, 42, 43, 151, 163, 12, 165] {
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int(&format!("lp_act:109000060:{act_id}"), 1);
+    }
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.sent_lp_bt_trees.insert(109_000_060);
+    }
+    let _ = h.drain_count();
+    let flip_resp = world_puzzle::handle_gravity_flip_interact_request(
+        &mut h.state,
+        GravityFlipInteractRequest {
+            GravityFlipEntityId: cal_nid,
+            TargetGravityFlipType: Some(GravityFlipType::GravityUp),
+        },
+    )
+    .expect("gravity flip interact");
+    assert_eq!(flip_resp.ErrorCode, Some(ErrorCode::Success));
+    let tps: Vec<sonoro_proto::pb::TeleportNotify> =
+        h.drain_decoded(sonoro_proto::pb::TeleportNotify::MSG_ID);
+    assert_eq!(tps.len(), 1, "flipping 109008679 to Up must teleport to 109008696");
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_node:109000060:12"),
+        1,
+        "GravityFlipInteractRequest must flush quest conditions AFTER teleport so LP 109000060 node 12 completes"
+    );
+
+    // 7. Expanded interactive priority world entity coverage.
+    for bp in [
+        "Event_1_4_ExpressCar",            // TimelineTrackController
+        "Gameplay017",                     // BurstCrystalFoundation
+        "Gameplay_CXS17",                  // Chair
+        "branch3.4_193_Gameplay11",        // DaemonHack
+        "branch3.1_42_Event_PhantomExhibit", // ExhibitBase
+        "Gameplay038",                     // InteractFoundation
+        "branch3.4_193_Gameplay21",        // QuickHack
+        "branch2.2_Gameplay003",           // GravityFlip
+    ] {
+        let synthetic = LevelEntityConfig {
+            Id: 999_901,
+            EntityId: 999_901,
+            BlueprintType: bp.to_string(),
+            MapId: 903,
+            AreaId: 1,
+            ..Default::default()
+        };
+        assert!(
+            scene_logic::is_priority_world_entity(&h.state.assets, &synthetic),
+            "interactive blueprint {bp} must be treated as priority world entity"
+        );
+    }
+}

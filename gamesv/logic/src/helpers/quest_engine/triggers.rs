@@ -2773,7 +2773,110 @@ fn sync_dynamic_interact_options_for_entity_mode<S: PushSink + ?Sized>(
         progress_comp,
         Some(cfg_id),
         push_notifies,
-    )
+    )?;
+
+    if let Some(pc) = progress_comp
+        && let Ok(cfg32) = i32::try_from(cfg_id)
+        && let Some(net_id) = scene.find_entity_net_id_by_config_id(cfg32)
+    {
+        for opt in quest_actions::load_persisted_flow_interact_options(&pc.info, cfg32) {
+            let bt_type = match BtType::from_i32_or_default(opt.bt_type) {
+                BtType::BtTypeInvalid => BtType::BtTypeQuest,
+                other => other,
+            };
+            if opt.quest_id > 0 {
+                let stale = match bt_type {
+                    BtType::BtTypeQuest => quest_info.finished_quests.contains(&opt.quest_id),
+                    BtType::BtTypeLevelPlay => quest_info.completed_level_plays.contains(&opt.quest_id),
+                    _ => false,
+                };
+                if stale {
+                    continue;
+                }
+            }
+            let kind = match opt.kind {
+                1 => DynamicInteractKind::Flow,
+                2 => DynamicInteractKind::Actions,
+                _ => DynamicInteractKind::None,
+            };
+            let same_existing = scene.find_dynamic_interact_option(&opt.guid).is_some_and(|existing| {
+                existing.entity_net_id == net_id
+                    && existing.bt_type == bt_type
+                    && existing.quest_id == opt.quest_id
+                    && existing.node_id == opt.node_id
+                    && existing.kind == kind
+                    && existing.flow_list_name == opt.flow_list_name
+                    && existing.flow_id == opt.flow_id
+                    && existing.state_id == opt.state_id
+                    && existing.actions_json == opt.actions_json
+                    && existing.text == opt.text
+            });
+            if same_existing {
+                continue;
+            }
+            if push_notifies
+                && let Some(existing) = scene.find_dynamic_interact_option(&opt.guid)
+                && existing.entity_net_id == net_id
+            {
+                sink.push(
+                    EntityRemoveDynamicInteractNotify::MSG_ID,
+                    &EntityRemoveDynamicInteractNotify {
+                        OptionGuid: opt.guid.as_bytes().to_vec(),
+                        EntityId: net_id,
+                    },
+                );
+            }
+            scene.upsert_dynamic_interact_option_with_bt(
+                &opt.guid,
+                net_id,
+                cfg32,
+                bt_type,
+                opt.quest_id,
+                opt.node_id,
+                kind,
+                &opt.flow_list_name,
+                opt.flow_id,
+                opt.state_id,
+                &opt.actions_json,
+                &opt.text,
+            );
+            if push_notifies {
+                let game_ctx = if opt.quest_id > 0 {
+                    GameCtxPb {
+                        CtxType: Some(GameCtxType::BehaviorTree),
+                        CtxInfo: Some(GameCtxPbCtxInfoOneof::BehaviorTree(BehaviorTreeCtxPb {
+                            IncId: crate::helpers::quest_types::bt_tree_inc_id(
+                                bt_type,
+                                opt.quest_id,
+                            ),
+                            BtType: Some(bt_type),
+                            BtId: opt.quest_id,
+                            NodeId: opt.node_id,
+                        })),
+                    }
+                } else {
+                    GameCtxPb {
+                        CtxType: Some(GameCtxType::Entity),
+                        CtxInfo: Some(GameCtxPbCtxInfoOneof::Entity(EntityCtxPb {
+                            ConfigId: cfg32,
+                            IncId: net_id,
+                        })),
+                    }
+                };
+                sink.push(
+                    EntityAddDynamicInteractNotify::MSG_ID,
+                    &EntityAddDynamicInteractNotify {
+                        GameCtx: Some(game_ctx),
+                        EntityId: net_id,
+                        DelayRemove: false,
+                        Text: opt.text.as_bytes().to_vec(),
+                        OptionGuid: opt.guid.as_bytes().to_vec(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn sync_active_dynamic_interact_options<S: PushSink + ?Sized>(

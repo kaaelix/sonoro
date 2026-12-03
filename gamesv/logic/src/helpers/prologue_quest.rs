@@ -88,6 +88,20 @@ pub fn spawn_quest_entity<S: PushSink + ?Sized>(
     basic_comp: &PlayerBasicComponent,
     entity_id: i64,
 ) {
+    spawn_quest_entity_with_progress(events, scene, fs, assets, sink, basic_comp, None, entity_id);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_quest_entity_with_progress<S: PushSink + ?Sized>(
+    events: &mut EventQueue,
+    scene: &mut Scene,
+    fs: &FileSystem,
+    assets: &Assets,
+    sink: &mut S,
+    basic_comp: &PlayerBasicComponent,
+    progress_info: Option<&sonoro_gamesv_fs::progress_info::ProgressInfo>,
+    entity_id: i64,
+) {
     if scene.debug_spawn_route(entity_id).is_some() {
         return;
     }
@@ -99,20 +113,40 @@ pub fn spawn_quest_entity<S: PushSink + ?Sized>(
         return;
     };
 
-    let _ = entity_cmd::spawn_with_location(
-        events,
-        scene,
-        fs,
-        assets,
-        sink,
-        basic_comp,
-        entity_id,
-        None,
-        None,
-        Some(cfg.MapId),
-        Some(pos),
-        true,
-    );
+    if let Some(pi) = progress_info {
+        let _ = entity_cmd::spawn_with_location_and_progress(
+            events,
+            scene,
+            fs,
+            assets,
+            sink,
+            basic_comp,
+            entity_id,
+            None,
+            None,
+            Some(cfg.MapId),
+            Some(pos),
+            true,
+            pi,
+            false,
+            false,
+        );
+    } else {
+        let _ = entity_cmd::spawn_with_location(
+            events,
+            scene,
+            fs,
+            assets,
+            sink,
+            basic_comp,
+            entity_id,
+            None,
+            None,
+            Some(cfg.MapId),
+            Some(pos),
+            true,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
