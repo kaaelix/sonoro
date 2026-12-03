@@ -3137,7 +3137,6 @@ struct PendingWorldSpawn {
     cfg_id: Option<i32>,
     net_id: Option<i64>,
     gravity_type: Option<GravityFlipType>,
-    state_tag_upd: Option<crate::scene::StateTagUpdate>,
     lift_target_floor: Option<i32>,
     is_lift: bool,
     is_passerby_spawner: bool,
@@ -3594,17 +3593,14 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                         location: target_loc,
                     });
                 }
-                let mut state_tag_upd = None;
                 if let Some(state_name) =
                     saved_spawn_state(assets, quest_comp, map_comp, map_id, cfg.EntityId)
-                    && let Some(upd) = scene.update_entity_state_tag(
+                {
+                    let _ = scene.update_entity_state_tag(
                         &assets.tables.gameplay_tag_remap,
                         net_id,
                         state_name,
-                    )
-                    && upd.old_tag_id != upd.new_tag_id
-                {
-                    state_tag_upd = Some(upd);
+                    );
                 }
                 quest_engine::register_dynamic_interact_options_for_entity(
                     scene,
@@ -3622,7 +3618,6 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     cfg_id: Some(cfg_id),
                     net_id: Some(net_id),
                     gravity_type,
-                    state_tag_upd,
                     lift_target_floor,
                     is_lift,
                     is_passerby_spawner,
@@ -3635,7 +3630,6 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     cfg_id: None,
                     net_id: None,
                     gravity_type: None,
-                    state_tag_upd: None,
                     lift_target_floor,
                     is_lift,
                     is_passerby_spawner: merged_comps
@@ -3813,15 +3807,6 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                 sink,
                 Some(cfg_id),
             );
-            if let Some(upd) = item.state_tag_upd {
-                quest_actions::emit_entity_state_tag_update_checked(
-                    scene,
-                    Some(assets),
-                    sink,
-                    net_id,
-                    upd,
-                );
-            }
         }
     }
     Ok(group_trigger_members)

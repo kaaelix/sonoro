@@ -4871,6 +4871,22 @@ fn clear_lp_bt_booted<S: PushSink + ?Sized>(
     }
 }
 
+fn clear_lp_awake_node<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    level_play_id: i32,
+    node_id_filter: Option<i32>,
+    pc_dirty: &mut bool,
+) {
+    let key = format!("lp_awake_node:{level_play_id}");
+    if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        let cur = pc.info.get_key_int(&key);
+        if cur != 0 && node_id_filter.is_none_or(|nid| cur == i64::from(nid)) {
+            pc.info.set_key_int(&key, 0);
+            *pc_dirty = true;
+        }
+    }
+}
+
 fn is_lp_descendant_or_self(nodes: &[NodeEntry], node_id: i32, ancestor_id: i32) -> bool {
     if ancestor_id <= 0 {
         return true;
@@ -5078,6 +5094,7 @@ pub fn on_level_play_enabled<S: PushSink + ?Sized>(
             pc_dirty = true;
         }
         clear_lp_bt_booted(ctx, level_play_id, &mut pc_dirty);
+        clear_lp_awake_node(ctx, level_play_id, None, &mut pc_dirty);
         let removed_dyn = clear_lp_scene_runtime_state(ctx.scene, level_play_id);
         push_removed_dynamic_interacts(ctx.sink, removed_dyn);
 
@@ -5758,6 +5775,7 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
                 }
             }
             let mut dirty_pc = false;
+            clear_lp_awake_node(ctx, lp_id, None, &mut dirty_pc);
             let mut reset_nodes = Vec::new();
             for node in nodes.iter() {
                 set_lp_node_active(ctx, lp_id, node.id, false, &mut dirty_pc);
@@ -5850,6 +5868,7 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
         }
         if in_reset_subtree {
             clear_lp_node_finished(ctx, lp_id, node.id, &mut dirty_pc);
+            clear_lp_awake_node(ctx, lp_id, Some(node.id), &mut dirty_pc);
             reset_nodes.push(node);
         } else if let Some(arr) = node.data.get("EnterActions").and_then(Value::as_array) {
             for act in arr {

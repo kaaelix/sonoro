@@ -336,6 +336,7 @@ pub struct Scene {
     pub last_server_rollback_ms: i64,
     pub last_lp_rollback: (i32, i32, i64),
     pub pre_flow_player_pos: Option<([f32; 3], [f32; 3])>,
+    pub pre_flow_player_gravity: Option<[f32; 3]>,
     pub flow_teleported_player: bool,
     pub last_void_respawn_ms: i64,
     pub summoned_entities: HashMap<String, Vec<i64>>,
@@ -465,6 +466,7 @@ impl Scene {
             last_server_rollback_ms: 0,
             last_lp_rollback: (0, 0, 0),
             pre_flow_player_pos: None,
+            pre_flow_player_gravity: None,
             flow_teleported_player: false,
             last_void_respawn_ms: 0,
             summoned_entities: HashMap::new(),
@@ -582,6 +584,11 @@ impl Scene {
         } else {
             self.instance.players.first().map(|p| (p.location, p.rotation))
         };
+        let saved_pre_flow_grav = if self.active_flow_inc_id != 0 {
+            self.pre_flow_player_gravity
+        } else {
+            self.current_role_gravity()
+        };
         let saved_teleported = if self.active_flow_inc_id != 0 {
             self.flow_teleported_player
         } else {
@@ -589,6 +596,7 @@ impl Scene {
         };
         self.clear_active_flow();
         self.pre_flow_player_pos = saved_pre_flow;
+        self.pre_flow_player_gravity = saved_pre_flow_grav;
         self.flow_teleported_player = saved_teleported;
         self.active_flow_inc_id = inc_id;
         self.active_flow_bt_type = bt_type;
@@ -627,6 +635,7 @@ impl Scene {
         self.active_flow_owner_entity_id = 0;
         self.flow_next_state_id = 0;
         self.pre_flow_player_pos = None;
+        self.pre_flow_player_gravity = None;
         self.flow_teleported_player = false;
         self.executed_flow_action_ids.clear();
         self.flow_deferred_awake_ids.clear();
@@ -2129,6 +2138,15 @@ impl Scene {
             });
         }
         true
+    }
+
+    pub fn current_role_gravity(&self) -> Option<[f32; 3]> {
+        let role_eid = self.current_role_entity_id();
+        if role_eid <= 0 {
+            return None;
+        }
+        let &idx = self.net_id_map.get(&role_eid)?;
+        self.entities[idx].world_item.gravity.map(|g| g.location)
     }
 
     pub fn set_current_role_gravity(&mut self, gravity_dir: [f32; 3]) {

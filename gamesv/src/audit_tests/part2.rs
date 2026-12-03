@@ -19245,3 +19245,443 @@ fn audit_163_avinoleum_flow_vehicle_gondola_lift_and_lp_rollback() {
         "out-of-range LevelPlay 169000002 must leave entered_level_plays cleanly"
     );
 }
+
+#[test]
+fn audit_164_avinoleum_lift_noop_state_lp169000002_offmap_login_and_leveld_gravity() {
+    use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+    use sonoro_gamesv_logic::helpers::gameplay_tags;
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_proto::enums::{BtType, TeleportReason};
+    use sonoro_proto::pb::{
+        EntityAddNotify, EntityCommonTagNotify, EntityComponentPbComponentPbOneof,
+        EntityStateReadyNotify, FlowEndRequest, FlowStartNotify, JoinSceneNotify, TeleportNotify,
+    };
+
+    let mut h = TestHarness::new("audit_164_avinoleum_fixes", Some(903));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+
+    role_helper::repair_account_roles_and_weapons(
+        &h.state.fs,
+        &h.state.assets,
+        h.state.scene.as_mut(),
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+    )
+    .expect("repair default role");
+
+    let seq_cfg_id = 109_750_109i32;
+    let normal_tag_id = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "关卡.Common.状态.常态",
+    )
+    .expect("normal state tag id");
+    let active_tag_id = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "关卡.Common.状态.激活",
+    )
+    .expect("active state tag id");
+
+    // 1. Saved-state world spawn of 109750109 carries StateTagComponentPb in EntityAddNotify
+    //    without emitting a duplicate EntityStateReadyNotify, and same-state ChangeEntityState
+    //    is a no-op until the state actually changes.
+    let seq_pos = entity_world_pos(
+        &h.state
+            .assets
+            .find_level_entity(903, i64::from(seq_cfg_id))
+            .expect("109750109 in Map 903"),
+    )
+    .expect("109750109 world pos");
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_state_in_map(903, i64::from(seq_cfg_id), "关卡.Common.状态.常态", false);
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.instance.players.push(ScenePlayer {
+            id: pid,
+            group_type: 1,
+            location: seq_pos,
+            rotation: [0.0; 3],
+        });
+    }
+    let _ = h.drain_count();
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("notify_join_scene near 109750109");
+
+    let joins: Vec<JoinSceneNotify> = h.drain_decoded(JoinSceneNotify::MSG_ID);
+    let seq_pb = joins
+        .iter()
+        .filter_map(|j| j.SceneInfo.as_ref())
+        .filter_map(|si| si.AoiData.as_ref())
+        .flat_map(|aoi| aoi.Entities.iter())
+        .find(|e| e.ConfigId == seq_cfg_id)
+        .expect("109750109 must be spawned in JoinSceneNotify AoiData");
+    let seq_nid = seq_pb.Id;
+    let spawned_state_tag = seq_pb.ComponentPbs.iter().find_map(|c| {
+        if let Some(EntityComponentPbComponentPbOneof::StateTagComponentPb(st)) = &c.ComponentPb {
+            Some(st.StateTagId)
+        } else {
+            None
+        }
+    });
+    assert_eq!(
+        spawned_state_tag,
+        Some(normal_tag_id),
+        "JoinSceneNotify AoiData for 109750109 must bake saved 常态 state"
+    );
+    let spawn_ready: Vec<EntityStateReadyNotify> = h.drain_decoded(EntityStateReadyNotify::MSG_ID);
+    assert!(
+        !spawn_ready.iter().any(|n| n.EntityId == seq_nid),
+        "JoinSceneNotify must not emit redundant EntityStateReadyNotify for {seq_nid}: {spawn_ready:?}"
+    );
+    let _ = h.drain_count();
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::sync_world_state_on_join(&mut qctx).expect("sync_world_state_on_join");
+    }
+    let sync_ready: Vec<EntityStateReadyNotify> = h.drain_decoded(EntityStateReadyNotify::MSG_ID);
+    assert!(
+        !sync_ready.iter().any(|n| n.EntityId == seq_nid),
+        "sync_world_state_on_join must not emit duplicate EntityStateReadyNotify when already 常态: {sync_ready:?}"
+    );
+    let _ = h.drain_count();
+
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.remove(&h.state.fs, seq_nid)
+            .expect("remove 109750109 for spatial respawn check");
+        sc.last_spatial_check_loc = [0.0; 3];
+    }
+    scene_logic::handle_spatial_spawns_check(
+        seq_pos,
+        &mut events,
+        h.state.scene.as_mut().unwrap(),
+        Some(&mut h.state.player_components.scene),
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        Some(&mut h.state.player_components.guide),
+        Some(&mut h.state.player_components.mail),
+        &mut h.state.player_components.progress,
+        &mut h.state.player_components.role,
+        None,
+    )
+    .expect("spatial respawn of 109750109");
+    let adds: Vec<EntityAddNotify> = h.drain_decoded(EntityAddNotify::MSG_ID);
+    let spatial_pb = adds
+        .iter()
+        .flat_map(|a| a.EntityPbs.iter())
+        .find(|e| e.ConfigId == seq_cfg_id)
+        .expect("109750109 must respawn in EntityAddNotify");
+    let seq_nid = spatial_pb.Id;
+    let spatial_state_tag = spatial_pb.ComponentPbs.iter().find_map(|c| {
+        if let Some(EntityComponentPbComponentPbOneof::StateTagComponentPb(st)) = &c.ComponentPb {
+            Some(st.StateTagId)
+        } else {
+            None
+        }
+    });
+    assert_eq!(
+        spatial_state_tag,
+        Some(normal_tag_id),
+        "EntityAddNotify for 109750109 must bake saved 常态 state"
+    );
+    let spatial_ready: Vec<EntityStateReadyNotify> = h.drain_decoded(EntityStateReadyNotify::MSG_ID);
+    assert!(
+        !spatial_ready.iter().any(|n| n.EntityId == seq_nid),
+        "spatial spawn must not emit redundant EntityStateReadyNotify for {seq_nid}: {spatial_ready:?}"
+    );
+    let _ = h.drain_count();
+
+    let noop_act = serde_json::json!({
+        "Name": "ChangeEntityState",
+        "Params": {
+            "EntityId": seq_cfg_id,
+            "State": "关卡.Common.状态.常态",
+            "Type": "Directly"
+        }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        quest_actions::execute_action(&mut qctx, &mut cbs, 145_000_005, 326, &noop_act)
+            .expect("same-state ChangeEntityState");
+    }
+    let noop_ready: Vec<EntityStateReadyNotify> = h.drain_decoded(EntityStateReadyNotify::MSG_ID);
+    let noop_tags: Vec<EntityCommonTagNotify> = h.drain_decoded(EntityCommonTagNotify::MSG_ID);
+    assert!(
+        !noop_ready.iter().any(|n| n.EntityId == seq_nid),
+        "same-state ChangeEntityState must not emit EntityStateReadyNotify: {noop_ready:?}"
+    );
+    assert!(
+        !noop_tags.iter().any(|n| n.Id == seq_nid),
+        "same-state ChangeEntityState must not emit EntityCommonTagNotify: {noop_tags:?}"
+    );
+
+    let activate_act = serde_json::json!({
+        "Name": "ChangeEntityState",
+        "Params": {
+            "EntityId": seq_cfg_id,
+            "State": "关卡.Common.状态.激活",
+            "Type": "Directly"
+        }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        quest_actions::execute_action(&mut qctx, &mut cbs, 145_000_005, 326, &activate_act)
+            .expect("activating ChangeEntityState");
+    }
+    let act_ready: Vec<EntityStateReadyNotify> = h.drain_decoded(EntityStateReadyNotify::MSG_ID);
+    assert!(
+        act_ready
+            .iter()
+            .any(|n| n.EntityId == seq_nid && n.TagId == active_tag_id && n.Ready),
+        "actual state transition must still emit EntityStateReadyNotify: {act_ready:?}"
+    );
+
+    // 2. LP 169000002: disabling clears stale lp_awake_node, and entering LP 169000002 stops
+    //    at DoInteract Node 80 without auto-completing Node 82 or locking time to 19:00.
+    let lp_169 = 169_000_002i32;
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        qctx.quest_comp.info.env.time_locked = true;
+        qctx.quest_comp.info.env.time_lock_hour = 12;
+        qctx.quest_comp.info.env.time_lock_minute = 0;
+        let pc = qctx.progress_comp.as_deref_mut().unwrap();
+        pc.info.set_key_int("lp_awake_node:169000002", 82);
+        pc.info.set_key_int("lp_state:169000002", 2);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_level_play_enabled(&mut lp_ctx, lp_169, false)
+            .expect("disable LP 169000002");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_awake_node:169000002"),
+        0,
+        "disabling LP 169000002 must clear stale lp_awake_node"
+    );
+    h.state
+        .scene
+        .as_mut()
+        .unwrap()
+        .suppressed_auto_enter_lps
+        .remove(&lp_169);
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_level_play_enabled(&mut lp_ctx, lp_169, true)
+            .expect("enter LP 169000002");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_act:169000002:80"),
+        1,
+        "LP 169000002 must activate DoInteract Node 80 first"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_act:169000002:82"),
+        0,
+        "LP 169000002 must NOT activate Node 82 before Node 80 DoInteract completes"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_node:169000002:82"),
+        0,
+        "LP 169000002 must NOT finish Node 82 automatically"
+    );
+    assert_eq!(
+        h.state.player_components.quest.info.env.time_lock_hour, 12,
+        "LP 169000002 must NOT overwrite noon 12:00 with Node 82 SetTime 19:00"
+    );
+
+    // 3. Cross-map login in Map 903 must NOT re-enter save blocks or play flows for off-map
+    //    side quests (196700000 / 196700001 in Map 906, 151000000 in Map 8).
+    {
+        let qi = &mut h.state.player_components.quest.info;
+        qi.tracked_quest_id = 145_000_005;
+        let _ = qi.get_or_add_active_quest(145_000_005);
+        let q0 = qi.get_or_add_active_quest(196_700_000);
+        q0.active_nodes = vec![2];
+        let q1 = qi.get_or_add_active_quest(196_700_001);
+        q1.active_nodes = vec![6];
+        let q2 = qi.get_or_add_active_quest(151_000_000);
+        q2.active_nodes.clear();
+        h.state.player_components.scene.last_scene_info.instance_id = 903;
+    }
+    let saved_scene = h.state.scene.take();
+    quest_engine::sync_on_login(&mut h.state.quest_context(&mut events)).expect("sync_on_login 903");
+    h.state.scene = saved_scene;
+    for off_qid in [196_700_000i32, 196_700_001, 151_000_000] {
+        assert!(
+            !h.state
+                .player_components
+                .quest
+                .login_restore
+                .reenter_quests
+                .contains(&off_qid),
+            "off-map quest {off_qid} must not queue save-block re-entry while in Map 903"
+        );
+    }
+    let _ = h.drain_count();
+    quest_engine::on_scene_loading_finish(&mut h.state.quest_context(&mut events))
+        .expect("on_scene_loading_finish 903");
+    let login_flows: Vec<FlowStartNotify> = h.drain_decoded(FlowStartNotify::MSG_ID);
+    assert!(
+        !login_flows.iter().any(|f| {
+            let name = String::from_utf8_lossy(&f.FlowListName);
+            name.contains("拦路任务") || name.contains("黑海岸洄游鱼")
+        }),
+        "off-map side quests must not start FlowStartNotify in Map 903: {login_flows:?}"
+    );
+
+    // 4a. LevelD flow ending >50m away must NOT trigger BtRollbackFailed teleport.
+    let _ = h.drain_count();
+    let free_flow_inc = {
+        let mut qctx = h.state.quest_context(&mut events);
+        qctx.quest_comp.info.active_quests.clear();
+        let sc = qctx.scene.as_deref_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.deferred_join_sync_pending = false;
+        sc.pending_transition_instance_id = None;
+        sc.deferred_teleport_notify = None;
+        sc.clear_active_flow();
+        sc.flow_teleported_player = false;
+        assert!(!sc.is_scene_loading_or_transitioning());
+        sc.set_current_role_gravity([0.0, 0.0, 1.0]);
+        sc.instance.players[0].location = [1_000.0, 2_000.0, 300.0];
+        quest_engine::triggers::start_flow_params_bt(
+            &mut qctx,
+            196_700_001,
+            6,
+            BtType::BtTypeQuest,
+            "剧情_3_0_支线_拦路任务",
+            4,
+            1,
+            false,
+            false,
+        )
+        .expect("start LevelD flow");
+        qctx.scene.as_deref().unwrap().active_flow_inc_id
+    };
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.instance.players[0].location = [210_000.0, 2_000.0, 300.0];
+    }
+    let _ = h.drain_count();
+    crate::network::handlers::flow::handle_flow_end_request(
+        &mut h.state,
+        &mut events,
+        FlowEndRequest {
+            FlowIncId: free_flow_inc,
+            ..Default::default()
+        },
+    )
+    .expect("end LevelD flow");
+    let leveld_tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert!(
+        leveld_tps.is_empty()
+            && h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .deferred_teleport_notify
+                .is_none(),
+        "LevelD flow must not rollback-teleport free-moving player: {leveld_tps:?}"
+    );
+    assert!(
+        (h.state.scene.as_ref().unwrap().instance.players[0].location[0] - 210_000.0).abs() < 1.0,
+        "player must keep moved position after LevelD flow ends"
+    );
+
+    // 4b. Non-LevelD cutscene flow >50m rollback in inverted gravity must preserve Gravity (0,0,+1).
+    let cutscene_inc = {
+        let mut qctx = h.state.quest_context(&mut events);
+        let sc = qctx.scene.as_deref_mut().unwrap();
+        sc.clear_active_flow();
+        sc.set_current_role_gravity([0.0, 0.0, 1.0]);
+        sc.instance.players[0].location = [1_000.0, 2_000.0, 300.0];
+        quest_engine::triggers::start_flow_params_bt(
+            &mut qctx,
+            145_000_005,
+            10,
+            BtType::BtTypeQuest,
+            "TestFlow",
+            1,
+            1,
+            false,
+            false,
+        )
+        .expect("start cutscene flow");
+        qctx.scene.as_deref().unwrap().active_flow_inc_id
+    };
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.instance.players[0].location = [210_000.0, 2_000.0, 300.0];
+    }
+    let _ = h.drain_count();
+    crate::network::handlers::flow::handle_flow_end_request(
+        &mut h.state,
+        &mut events,
+        FlowEndRequest {
+            FlowIncId: cutscene_inc,
+            ..Default::default()
+        },
+    )
+    .expect("end cutscene flow");
+    let cutscene_tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    let rb_tp = cutscene_tps
+        .iter()
+        .find(|tp| tp.Reason == Some(TeleportReason::BtRollbackFailed))
+        .expect("cutscene >50m rollback must emit TeleportNotify");
+    let grav = rb_tp
+        .Gravity
+        .as_ref()
+        .expect("cutscene rollback TeleportNotify must preserve Gravity");
+    assert!(
+        grav.X.abs() < 1e-4 && grav.Y.abs() < 1e-4 && (grav.Z - 1.0).abs() < 1e-4,
+        "cutscene rollback Gravity must stay (0, 0, +1), got {grav:?}"
+    );
+}

@@ -950,6 +950,30 @@ pub fn start_flow_params<S: PushSink + ?Sized>(
     )
 }
 
+pub(super) fn is_free_movement_plot_mode(
+    assets: &Assets,
+    flow_name: &str,
+    flow_id: i32,
+    state_id: i32,
+) -> bool {
+    let Ok(Some(state_val)) = assets.flow_states.get_flow_state(flow_name, flow_id, state_id) else {
+        return false;
+    };
+    let Some(Value::Array(acts)) = state_val.get("Actions") else {
+        return false;
+    };
+    acts.iter().any(|act| {
+        act.as_object()
+            .filter(|obj| json_str(obj.get("Name")) == Some("SetPlotMode"))
+            .and_then(|obj| obj.get("Params"))
+            .and_then(Value::as_object)
+            .and_then(|p| json_str(p.get("Mode")))
+            .is_some_and(|mode| {
+                matches!(mode, "LevelD" | "PhoneMessage" | "Prompt" | "SystemViewText")
+            })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn start_flow_params_bt<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
@@ -985,6 +1009,11 @@ pub fn start_flow_params_bt<S: PushSink + ?Sized>(
 
     let inc_id = ctx.quest_comp.info.alloc_flow_inc_id();
     if !is_async {
+        let was_idle = ctx
+            .scene
+            .as_deref()
+            .is_some_and(|s| s.active_flow_inc_id == 0);
+        let free_move = is_free_movement_plot_mode(ctx.assets, flow_name, flow_id, state_id);
         if let Some(scene) = ctx.scene.as_deref_mut() {
             scene.set_active_flow_for_bt(
                 inc_id,
@@ -995,6 +1024,10 @@ pub fn start_flow_params_bt<S: PushSink + ?Sized>(
                 flow_id,
                 state_id,
             );
+            if was_idle && free_move {
+                scene.pre_flow_player_pos = None;
+                scene.pre_flow_player_gravity = None;
+            }
             prepare_flow_state_entities(ctx, flow_name, flow_id, state_id);
         }
     } else if let Some(scene) = ctx.scene.as_deref_mut() {

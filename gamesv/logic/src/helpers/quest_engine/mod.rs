@@ -89,6 +89,54 @@ pub fn action_callbacks<S: PushSink + ?Sized>() -> ActionCallbacks<'static, S> {
     }
 }
 
+fn is_off_map_background_quest<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    quest_id: i32,
+    nodes: &[NodeEntry],
+    active_nodes: &[i32],
+    paused_nodes: &[i32],
+) -> bool {
+    if quest_id == PROLOGUE_QUEST_ID
+        || quest_id == ctx.quest_comp.info.tracked_quest_id
+        || (ctx.quest_comp.info.focus_quest_id > 0
+            && quest_id == ctx.quest_comp.info.focus_quest_id)
+    {
+        return false;
+    }
+    let cur_inst = ctx
+        .scene
+        .as_deref()
+        .map(|s| s.instance_id)
+        .or_else(|| ctx.scene_comp.as_deref().map(|sc| sc.last_scene_info.instance_id))
+        .unwrap_or(0);
+    if cur_inst <= 0 {
+        return false;
+    }
+    let quest_dungeon = ctx
+        .assets
+        .tables
+        .quest_data
+        .get_data_by_id(&quest_id)
+        .map_or(0, |q| q.Data.DungeonId);
+    if quest_dungeon <= 0 || quest_dungeon == cur_inst {
+        return false;
+    }
+    // Keep quests whose currently active/paused node explicitly targets cur_inst.
+    let targets_cur_inst = active_nodes
+        .iter()
+        .chain(paused_nodes.iter())
+        .any(|&nid| {
+            nodes.iter().find(|n| n.id == nid).is_some_and(|n| {
+                n.data
+                    .get("DungeonId")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    == Some(cur_inst)
+            })
+        });
+    !targets_cur_inst
+}
+
 fn discard_save_block_progress_on_login<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
 ) -> io::Result<()> {
@@ -113,6 +161,9 @@ fn discard_save_block_progress_on_login<S: PushSink + ?Sized>(
             .as_deref()
             .map(|s| s.paused_action_node_ids_for_bt(BtType::BtTypeQuest, quest_id))
             .unwrap_or_default();
+        if is_off_map_background_quest(ctx, quest_id, &nodes, &active_nodes, &paused_nodes) {
+            continue;
+        }
         let discard = save_block::plan_login_discard_with_extra(
             &nodes,
             &active_nodes,
@@ -229,8 +280,23 @@ fn reenter_save_blocks_after_login<S: PushSink + ?Sized>(
     }
     let pending = std::mem::take(&mut ctx.quest_comp.login_restore.reenter_quests);
     for quest_id in pending {
-        if !ctx.quest_comp.info.has_active_quest(quest_id) {
+        let Some((active_nodes,)) = ctx
+            .quest_comp
+            .info
+            .find_active_quest(quest_id)
+            .map(|aq| (aq.active_nodes.clone(),))
+        else {
             continue;
+        };
+        if let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(quest_id) {
+            let paused_nodes = ctx
+                .scene
+                .as_deref()
+                .map(|s| s.paused_action_node_ids_for_bt(BtType::BtTypeQuest, quest_id))
+                .unwrap_or_default();
+            if is_off_map_background_quest(ctx, quest_id, &nodes, &active_nodes, &paused_nodes) {
+                continue;
+            }
         }
         tracing::info!(
             target: "quest_engine",
@@ -480,6 +546,11 @@ pub fn on_scene_loading_finish<S: PushSink + ?Sized>(
         .filter_map(|aq| {
             let qid = aq.quest_id;
             if !aq.active_nodes.is_empty() || is_login_reentry_pending(ctx, qid) {
+                return None;
+            }
+            if let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid)
+                && is_off_map_background_quest(ctx, qid, &nodes, &aq.active_nodes, &[])
+            {
                 return None;
             }
             let busy = ctx.scene.as_deref().is_some_and(|s| {

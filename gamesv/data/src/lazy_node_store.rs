@@ -676,6 +676,17 @@ fn parse_const_val(v: &serde_json::Map<String, Value>) -> Option<(String, Option
     Some((s, num))
 }
 
+fn is_zero_pos_obj(obj: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        (
+            obj.get("X").and_then(Value::as_f64),
+            obj.get("Y").and_then(Value::as_f64),
+            obj.get("Z").and_then(Value::as_f64),
+        ),
+        (Some(x), Some(y), Some(z)) if x == 0.0 && y == 0.0 && z == 0.0
+    )
+}
+
 fn push_pos_obj(obj: &serde_json::Map<String, Value>, out: &mut Vec<[f32; 3]>) {
     if let (Some(x), Some(y), Some(z)) = (
         obj.get("X").and_then(Value::as_f64),
@@ -1669,8 +1680,21 @@ impl SlotSemantics {
                 }
             }
             Some("ReachArea") => {
-                if let Some(pos_obj) = obj.get("Pos").and_then(Value::as_object) {
+                let has_entity_ref = obj
+                    .get("EntityId")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|v| v > 0)
+                    || obj
+                        .get("RangeEntities")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| arr.iter().any(|rv| rv.as_i64().is_some_and(|v| v > 0)));
+                let mut pushed_pos = false;
+                if let Some(pos_obj) = obj.get("Pos").and_then(Value::as_object)
+                    && !(has_entity_ref && is_zero_pos_obj(pos_obj))
+                {
+                    let before = self.positions.len();
                     push_pos_obj(pos_obj, &mut self.positions);
+                    pushed_pos = self.positions.len() > before;
                 }
                 if let Some(eid) = obj
                     .get("EntityId")
@@ -1681,6 +1705,21 @@ impl SlotSemantics {
                     push_unique_i32(&mut self.live_entities, eid);
                     if let Some(p) = cache.level_entity_pos(i64::from(eid)) {
                         self.positions.push(p);
+                        pushed_pos = true;
+                    }
+                }
+                if let Some(rids) = obj.get("RangeEntities").and_then(Value::as_array) {
+                    for rv in rids {
+                        if let Some(eid) = rv.as_i64().and_then(|v| i32::try_from(v).ok())
+                            && eid > 0
+                        {
+                            push_unique_i32(&mut self.live_entities, eid);
+                            if !pushed_pos
+                                && let Some(p) = cache.level_entity_pos(i64::from(eid))
+                            {
+                                self.positions.push(p);
+                            }
+                        }
                     }
                 }
             }
@@ -5553,5 +5592,24 @@ mod tests {
             nodes_693.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
         assert!(is_strict_preorder_dfs(&nodes_693, &by_id_693));
         assert_eq!(children_ids(&nodes_693, 28), vec![29, 19]);
+    }
+
+    #[test]
+    fn lp_169000002_keeps_do_interact_node_80_before_awake_sequence_node_81() {
+        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        if !db_path.exists() {
+            return;
+        }
+        let db = AssetsDb::open(db_path).unwrap();
+        let lp_store = LazyNodeStore::with_db(db, 1, "");
+        let nodes = lp_store.get_owner_nodes(169_000_002).unwrap();
+        assert_eq!(
+            children_ids(&nodes, 79),
+            vec![80, 81],
+            "LP 169000002 Node 79 must keep DoInteract(80) before Sequence(81)"
+        );
+        let pos = |id: i32| nodes.iter().position(|n| n.id == id).unwrap();
+        assert!(pos(80) < pos(81));
+        assert!(pos(80) < pos(82));
     }
 }

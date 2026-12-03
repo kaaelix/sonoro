@@ -2813,6 +2813,7 @@ fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
             }
             if let Some(upd) =
                 scene.update_entity_state_tag(&ctx.assets.tables.gameplay_tag_remap, nid, state_str)
+                && upd.old_tag_id != upd.new_tag_id
             {
                 state_updates.push((nid, upd));
             }
@@ -3148,6 +3149,7 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
                         nid,
                         state_name,
                     )
+                    && upd.old_tag_id != upd.new_tag_id
                 {
                     state_updates.push((nid, upd));
                 }
