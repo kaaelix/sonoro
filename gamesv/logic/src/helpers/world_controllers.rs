@@ -1,28 +1,24 @@
 use std::cell::Cell;
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::asset_indexes::{entity_world_pos, entity_world_rot};
 use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
 use sonoro_gamesv_data::tables::level_entity_config::LevelEntityConfig;
-use sonoro_proto::pb::{TimeScheduleIdleNotify, TimeScheduleTriggerNotify};
+use sonoro_proto::pb::{
+    CombatReceivePackNotify, MovePackageNotify, TimeScheduleIdleNotify, TimeScheduleTriggerNotify,
+};
 
 use crate::commands::entity as entity_cmd;
 use crate::helpers::condition::{EvalContext, eval_inline_condition_block};
+use crate::helpers::entity_motion;
 use crate::helpers::quest_types::{QuestContext, json_bool, json_float, json_int, json_str};
 use crate::scene::Scene;
 use sonoro_proto::enums::EAttributeType;
 
 thread_local! {
     static CONTROLLER_TICK_ACTIVE: Cell<bool> = const { Cell::new(false) };
-}
-
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn merged_components(
@@ -51,6 +47,16 @@ fn json_i64_list(val: Option<&Value>) -> Vec<i64> {
         .unwrap_or_default()
 }
 
+fn record_next_due(slot: &mut Option<i64>, due_ms: i64, now_ms: i64) {
+    if due_ms <= now_ms {
+        return;
+    }
+    *slot = Some(match *slot {
+        Some(prev) => prev.min(due_ms),
+        None => due_ms,
+    });
+}
+
 fn is_entity_destroyed_or_dead(
     qctx: &QuestContext<'_, impl crate::sink::PushSink + ?Sized>,
     cfg_id: i32,
@@ -66,9 +72,10 @@ fn is_entity_destroyed_or_dead(
     ) {
         return true;
     }
-    qctx.progress_comp
-        .as_ref()
-        .is_some_and(|p| p.info.get_key_int(&format!("entity_dead:{cfg_id}")) != 0)
+    qctx.progress_comp.as_ref().is_some_and(|p| {
+        p.info.get_key_int(&format!("entity_dead:{cfg_id}")) != 0
+            || p.info.has_claim(&format!("be_ctrl:destroy:{cfg_id}"))
+    })
 }
 
 fn clear_destroyed_entity<S: crate::sink::PushSink + ?Sized>(
@@ -89,6 +96,8 @@ fn clear_destroyed_entity<S: crate::sink::PushSink + ?Sized>(
     );
     if let Some(prog) = qctx.progress_comp.as_deref_mut() {
         prog.info.set_key_int(&format!("entity_dead:{cfg_id}"), 0);
+        prog.info.set_key_int(&format!("be_ctrl:active:{cfg_id}"), 0);
+        prog.info.set_key_int(&format!("item_bb:{cfg_id}:0"), 0);
         prog.info.remove_claim(&format!("be_ctrl:destroy:{cfg_id}"));
         if map_cfg_id > 0 {
             prog.info
@@ -108,9 +117,60 @@ fn try_spawn_level_entity_near_player<S: crate::sink::PushSink + ?Sized>(
     cfg_id: i64,
     loc_override: Option<[f32; 3]>,
 ) -> Option<i64> {
+    let assets = qctx.assets;
     let scene = qctx.scene.as_deref_mut()?;
     let cfg_i32 = i32::try_from(cfg_id).ok()?;
     if let Some(existing) = scene.find_entity_net_id_by_config_id(cfg_i32) {
+        let needs_restore = scene.entity(existing).is_some_and(|st| {
+            !st.visible
+                || !st.actor_visible
+                || st.world_item.be_controlled_player_id.is_some()
+                || st
+                    .world_item
+                    .scene_item
+                    .as_ref()
+                    .and_then(|si| si.manipulatable_state)
+                    .is_some()
+        });
+        if needs_restore {
+            let map_id = assets.resolve_map_config_id(scene.instance_id);
+            let ecfg = assets.find_level_entity(map_id, cfg_id);
+            let pos = loc_override.or_else(|| ecfg.as_deref().and_then(entity_world_pos));
+            let rot = ecfg.as_deref().map(entity_world_rot);
+            if let Some(st) = scene.entity_mut(existing) {
+                st.world_item.be_controlled_player_id = None;
+                st.world_item.be_controlled_relation_id = 0;
+                st.world_item.be_controlled_match_index = 0;
+                if let Some(si) = st.world_item.scene_item.as_mut() {
+                    si.manipulatable_state = None;
+                }
+                if let (Some(p), Some(ep)) = (pos, st.position.as_mut()) {
+                    ep.location = p;
+                    if let Some(r) = rot {
+                        ep.rotation = r;
+                    }
+                }
+            }
+            if let Some(p) = pos
+                && entity_motion::entity_supports_move_package(Some(scene), existing)
+            {
+                let notify = entity_motion::build_move_package_notify(
+                    existing,
+                    p,
+                    rot,
+                    crate::scene::now_millis(),
+                    true,
+                );
+                qctx.sink.push(MovePackageNotify::MSG_ID, &notify);
+            }
+            let mut cpack = Vec::new();
+            if scene.set_entity_visibility(existing, true, &mut cpack) && !cpack.is_empty() {
+                qctx.sink.push(
+                    CombatReceivePackNotify::MSG_ID,
+                    &CombatReceivePackNotify { Data: cpack },
+                );
+            }
+        }
         return Some(existing);
     }
     let progress_info = qctx
@@ -156,6 +216,7 @@ fn tick_refresh_groups<S: crate::sink::PushSink + ?Sized>(
     qctx: &mut QuestContext<'_, S>,
     controllers: &[std::sync::Arc<LevelEntityConfig>],
     now_ms: i64,
+    next_due_ms: &mut Option<i64>,
 ) -> bool {
     let mut changed = false;
     for ctrl in controllers {
@@ -218,7 +279,6 @@ fn tick_refresh_groups<S: crate::sink::PushSink + ?Sized>(
                     let _ = try_spawn_level_entity_near_player(qctx, eid, None);
                 }
             }
-            continue;
         }
 
         let any_destroyed = child_ids.iter().any(|&eid| {
@@ -258,10 +318,12 @@ fn tick_refresh_groups<S: crate::sink::PushSink + ?Sized>(
                 prog.info.set_key_int(&due_key, next_due);
                 changed = true;
             }
+            record_next_due(next_due_ms, next_due, now_ms);
             continue;
         }
 
         if now_ms < due_ms {
+            record_next_due(next_due_ms, due_ms, now_ms);
             continue;
         }
 
@@ -548,6 +610,7 @@ fn tick_dynamic_spawn_monsters<S: crate::sink::PushSink + ?Sized>(
     qctx: &mut QuestContext<'_, S>,
     controllers: &[std::sync::Arc<LevelEntityConfig>],
     now_ms: i64,
+    next_due_ms: &mut Option<i64>,
 ) -> bool {
     let mut changed = false;
     let map_id = qctx.scene.as_deref().map_or(0, |s| s.instance_id);
@@ -668,7 +731,9 @@ fn tick_dynamic_spawn_monsters<S: crate::sink::PushSink + ?Sized>(
                 }
 
                 let delay_ms = (json_float(batch.get("DelayTime")).unwrap_or(0.0) * 1000.0) as i64;
-                if b_state == 0 && now_ms < group_start_ms.saturating_add(delay_ms) {
+                let ready_at = group_start_ms.saturating_add(delay_ms);
+                if b_state == 0 && now_ms < ready_at {
+                    record_next_due(next_due_ms, ready_at, now_ms);
                     continue;
                 }
 
@@ -815,7 +880,13 @@ fn tick_dynamic_spawn_monsters<S: crate::sink::PushSink + ?Sized>(
                     1 => {
                         let dur_ms = (cc.and_then(|c| json_float(c.get("Duration"))).unwrap_or(0.0)
                             * 1000.0) as i64;
-                        now_ms >= spawned_at.saturating_add(dur_ms)
+                        let due_at = spawned_at.saturating_add(dur_ms);
+                        if now_ms < due_at {
+                            record_next_due(next_due_ms, due_at, now_ms);
+                            false
+                        } else {
+                            true
+                        }
                     }
                     2 => {
                         let qty = i64::from(cc.and_then(|c| json_int(c.get("Quantity"))).unwrap_or(1));
@@ -1015,11 +1086,15 @@ pub fn tick_world_controllers<S: crate::sink::PushSink + ?Sized>(
         return Ok(());
     }
 
-    let now_ms = now_millis();
+    let now_ms = crate::scene::now_millis();
     let mut changed = false;
-    changed |= tick_refresh_groups(qctx, &controllers, now_ms);
+    let mut next_due_ms: Option<i64> = None;
+    changed |= tick_refresh_groups(qctx, &controllers, now_ms, &mut next_due_ms);
     changed |= tick_entity_batch_refreshes(qctx, &controllers);
-    changed |= tick_dynamic_spawn_monsters(qctx, &controllers, now_ms);
+    changed |= tick_dynamic_spawn_monsters(qctx, &controllers, now_ms, &mut next_due_ms);
+    if let Some(sc) = qctx.scene.as_deref_mut() {
+        sc.world_controller_next_due_ms = next_due_ms;
+    }
     tick_time_schedules(qctx, hour, minute)?;
 
     if changed && let Some(prog) = qctx.progress_comp.as_deref_mut() {

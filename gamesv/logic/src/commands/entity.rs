@@ -121,11 +121,14 @@ fn has_enabled_vehicle_component(
     if entity_type == EntityType::Vehicle {
         return true;
     }
-    components_data
-        .extra
-        .iter()
-        .chain(components_data.template_extra.iter())
-        .any(|entry| matches!(entry, ExtraEntry::VehicleComponent(vc) if !vc.Disabled.unwrap_or(false)))
+    let (ent, tpl) = components_data.find_extra_entry_pair(ExtraKind::VehicleComponent);
+    if let Some(ExtraEntry::VehicleComponent(vc)) = ent {
+        if let Some(d) = vc.Disabled {
+            return !d;
+        }
+        return !matches!(tpl, Some(ExtraEntry::VehicleComponent(tvc)) if tvc.Disabled == Some(true));
+    }
+    matches!(tpl, Some(ExtraEntry::VehicleComponent(tvc)) if !tvc.Disabled.unwrap_or(false))
 }
 
 fn build_monster_passive_ga_skill(assets: &Assets, model_id: i32) -> Option<PassiveGaSkillComponent> {
@@ -1473,30 +1476,58 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
             storage.world_item.monster_weapon_id = Some(w32);
         }
     }
+    let mut has_hook = false;
+    let mut hook_disable_create: Option<bool> = None;
+    let mut hook_disabled_flag: Option<bool> = None;
+    let mut has_eh = false;
+    let mut eh_disabled: Option<bool> = None;
+    let mut has_nt = false;
+    let mut nt_is_enable: Option<bool> = None;
+    let mut nt_disabled: Option<bool> = None;
+    let mut has_doll_machine = false;
+    let mut doll_machine_belong: Option<String> = None;
+    let mut doll_machine_items: Vec<Value> = Vec::new();
+    let mut has_doll_showcase = false;
+    let mut doll_showcase_belong: Option<String> = None;
+
     for entry in components_data
-        .extra
+        .template_extra
         .iter()
-        .chain(components_data.template_extra.iter())
+        .chain(components_data.extra.iter())
     {
         match entry {
             ExtraEntry::FanComponent(fc) => {
-                storage.world_item.fan_turns =
-                    Some(fc.InitCircle.and_then(|v| i32::try_from(v).ok()).unwrap_or(0));
+                if fc.InitCircle.is_some() || storage.world_item.fan_turns.is_none() {
+                    storage.world_item.fan_turns =
+                        Some(fc.InitCircle.and_then(|v| i32::try_from(v).ok()).unwrap_or(0));
+                }
             }
             ExtraEntry::HookLockPoint(hlp) => {
-                storage.world_item.hook_disabled = Some(
-                    hlp.DisableAtCreateStage.unwrap_or(false) || hlp.Disabled.unwrap_or(false),
-                );
+                has_hook = true;
+                if let Some(v) = hlp.DisableAtCreateStage {
+                    hook_disable_create = Some(v);
+                }
+                if let Some(v) = hlp.Disabled {
+                    hook_disabled_flag = Some(v);
+                }
             }
             ExtraEntry::ConnectorComponent(_) => {
                 storage.world_item.connector_initiated = Some(false);
             }
             ExtraEntry::ElementalHolderComponent(eh) => {
-                storage.world_item.elemental_holder_enable = Some(!eh.Disabled.unwrap_or(false));
+                has_eh = true;
+                if let Some(d) = eh.Disabled {
+                    eh_disabled = Some(d);
+                }
             }
             ExtraEntry::NearbyTrackingComponent(nt) => {
-                storage.world_item.nearby_tracking_enable =
-                    Some(nt.IsEnable.unwrap_or(!nt.Disabled.unwrap_or(false)));
+                has_nt = true;
+                if let Some(v) = nt.IsEnable {
+                    nt_is_enable = Some(v);
+                }
+                if let Some(v) = nt.Disabled {
+                    nt_disabled = Some(v);
+                }
             }
             ExtraEntry::FlowerPollutionComponent(_) => {
                 storage.world_item.flower_pollution = true;
@@ -1541,13 +1572,12 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
                     storage.world_item.pulling_relation_id = rel_id.max(0);
                     storage.world_item.pulling_match_index =
                         if rel_id > 0 { midx.max(1) } else { 0 };
-                } else if storage.world_item.pulling_relation_id <= 0
-                    && let Some(init_id) = pof
-                        .Config
-                        .as_ref()
-                        .and_then(|c| c.get("InitMatchEntity"))
-                        .and_then(|v| v.as_i64())
-                        .and_then(|v| i32::try_from(v).ok())
+                } else if let Some(init_id) = pof
+                    .Config
+                    .as_ref()
+                    .and_then(|c| c.get("InitMatchEntity"))
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| i32::try_from(v).ok())
                     && init_id > 0
                 {
                     storage.world_item.pulling_relation_id = init_id;
@@ -1557,37 +1587,40 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
             ExtraEntry::JigsawFoundation(jf) => {
                 storage.world_item.board_present = true;
                 storage.world_item.board_can_move = true;
-                for m in &jf.InitMatchList {
-                    let Some(obj) = m.as_object() else {
-                        continue;
-                    };
-                    let item_cfg = obj
-                        .get("EntityId")
-                        .and_then(|v| v.as_i64())
-                        .and_then(|v| i32::try_from(v).ok())
-                        .unwrap_or(0);
-                    if item_cfg > 0
-                        && let Some(idx) = obj.get("Index").and_then(|v| v.as_object())
-                    {
-                        let row = idx
-                            .get("RowIndex")
+                if !jf.InitMatchList.is_empty() {
+                    storage.world_item.board_occupied.clear();
+                    for m in &jf.InitMatchList {
+                        let Some(obj) = m.as_object() else {
+                            continue;
+                        };
+                        let item_cfg = obj
+                            .get("EntityId")
                             .and_then(|v| v.as_i64())
-                            .unwrap_or(0) as i32;
-                        let col = idx
-                            .get("ColumnIndex")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0) as i32;
-                        storage.world_item.board_occupied.push(
-                            sonoro_proto::pb::OccupiedBoardGridInfo {
-                                Pos: Some(sonoro_proto::pb::BoardGridPositionInfo {
-                                    Row: row,
-                                    Column: col,
-                                    RotAngle: 0,
-                                }),
-                                OccupyingEntityConfigId: item_cfg,
-                                EntityConfigType: 0,
-                            },
-                        );
+                            .and_then(|v| i32::try_from(v).ok())
+                            .unwrap_or(0);
+                        if item_cfg > 0
+                            && let Some(idx) = obj.get("Index").and_then(|v| v.as_object())
+                        {
+                            let row = idx
+                                .get("RowIndex")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0) as i32;
+                            let col = idx
+                                .get("ColumnIndex")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0) as i32;
+                            storage.world_item.board_occupied.push(
+                                sonoro_proto::pb::OccupiedBoardGridInfo {
+                                    Pos: Some(sonoro_proto::pb::BoardGridPositionInfo {
+                                        Row: row,
+                                        Column: col,
+                                        RotAngle: 0,
+                                    }),
+                                    OccupyingEntityConfigId: item_cfg,
+                                    EntityConfigType: 0,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -1622,88 +1655,44 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
                 storage.world_item.furniture = Some((slot_id, furn_id));
             }
             ExtraEntry::DollGrabMachineComponent(dm) => {
-                let belong = dm.BelongType.as_deref().unwrap_or("");
-                let mut can_items: Vec<i32> = Vec::new();
-                for v in &dm.Items {
-                    let uni_id = v
-                        .as_i64()
-                        .or_else(|| v.get("Id").and_then(|x| x.as_i64()))
-                        .or_else(|| v.get("ItemId").and_then(|x| x.as_i64()))
-                        .and_then(|x| i32::try_from(x).ok())
-                        .unwrap_or(0);
-                    let item_id = v
-                        .get("ItemId")
-                        .and_then(|x| x.as_i64())
-                        .and_then(|x| i32::try_from(x).ok())
-                        .unwrap_or(uni_id);
-                    if uni_id <= 0 || can_items.contains(&uni_id) {
-                        continue;
-                    }
-                    let caught_uni = progress_info.is_some_and(|pi| {
-                        pi.get_key_int(&format!("doll:uni:{entity_id}:{uni_id}")) > 0
-                    });
-                    let max_reached = progress_info.is_some_and(|pi| {
-                        let max_cnt = assets
-                            .tables
-                            .doll_grab_items_csv
-                            .get_data_by_id(&item_id)
-                            .map(|c| c.MaxGetCount)
-                            .unwrap_or(0);
-                        max_cnt > 0
-                            && (pi.get_key_int(&format!("doll:cnt:{item_id}")) as i32) >= max_cnt
-                    });
-                    if !caught_uni && !max_reached {
-                        can_items.push(uni_id);
-                    }
+                has_doll_machine = true;
+                if let Some(b) = &dm.BelongType
+                    && !b.is_empty()
+                {
+                    doll_machine_belong = Some(b.clone());
                 }
-                if can_items.is_empty() && dm.Items.is_empty() {
-                    for row in assets.tables.doll_grab_items_csv.as_slice() {
-                        if belong.is_empty() || row.ShowcaseBelongType == belong {
-                            let max_reached = progress_info.is_some_and(|pi| {
-                                row.MaxGetCount > 0
-                                    && (pi.get_key_int(&format!("doll:cnt:{}", row.Id)) as i32)
-                                        >= row.MaxGetCount
-                            });
-                            if !max_reached {
-                                can_items.push(row.Id);
-                            }
-                        }
-                    }
+                if !dm.Items.is_empty() {
+                    doll_machine_items = dm.Items.clone();
                 }
-                let high = progress_info
-                    .map(|pi| pi.get_key_int(&format!("doll:high:{entity_id}")) as i32)
-                    .unwrap_or(0);
-                let acc = progress_info
-                    .map(|pi| pi.get_key_int(&format!("doll:acc:{entity_id}")) as i32)
-                    .unwrap_or(0);
-                storage.world_item.doll_machine = Some((can_items, high, acc));
             }
             ExtraEntry::DollGrabShowcaseComponent(ds) => {
-                let belong = ds.BelongType.as_deref().unwrap_or("LandOfXuanfang");
-                let mut items = Vec::new();
-                if let Some(pi) = progress_info {
-                    for row in assets.tables.doll_grab_items_csv.as_slice() {
-                        if (row.ShowcaseBelongType == belong || belong.is_empty())
-                            && pi.get_key_int(&format!("doll:delivered:{}", row.Id)) > 0
-                        {
-                            items.push(row.Id);
-                        }
-                    }
+                has_doll_showcase = true;
+                if let Some(b) = &ds.BelongType
+                    && !b.is_empty()
+                {
+                    doll_showcase_belong = Some(b.clone());
                 }
-                storage.world_item.doll_showcase_items = Some(items);
             }
             ExtraEntry::SceneItemAttributeComponent(sa) => {
-                if let Some(ids) = crate::component::entity::resolve_scene_item_attribute_ids(sa) {
+                if sa.Disabled == Some(true) {
+                    storage.world_item.scene_item_attributes = None;
+                } else if let Some(ids) =
+                    crate::component::entity::resolve_scene_item_attribute_ids(sa)
+                {
                     storage.world_item.scene_item_attributes = Some(ids);
                 }
             }
             ExtraEntry::TimelineTrackControlComponent(ttc) => {
-                if let Some(tt) = crate::component::entity::resolve_timeline_track_pb_state(
-                    ttc,
-                    progress_info,
-                    entity_id,
-                    entity_id,
-                ) {
+                if ttc.Disabled == Some(true) {
+                    storage.world_item.timeline_track = None;
+                } else if let Some(tt) =
+                    crate::component::entity::resolve_timeline_track_pb_state(
+                        ttc,
+                        progress_info,
+                        entity_id,
+                        entity_id,
+                    )
+                {
                     storage.world_item.timeline_track = Some(tt);
                 }
             }
@@ -1718,6 +1707,87 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
             }
             _ => {}
         }
+    }
+    if has_hook {
+        storage.world_item.hook_disabled =
+            Some(hook_disable_create.unwrap_or(false) || hook_disabled_flag.unwrap_or(false));
+    }
+    if has_eh {
+        storage.world_item.elemental_holder_enable = Some(!eh_disabled.unwrap_or(false));
+    }
+    if has_nt {
+        storage.world_item.nearby_tracking_enable =
+            Some(nt_is_enable.unwrap_or(!nt_disabled.unwrap_or(false)));
+    }
+    if has_doll_machine {
+        let belong = doll_machine_belong.as_deref().unwrap_or("");
+        let mut can_items: Vec<i32> = Vec::new();
+        for v in &doll_machine_items {
+            let uni_id = v
+                .as_i64()
+                .or_else(|| v.get("Id").and_then(|x| x.as_i64()))
+                .or_else(|| v.get("ItemId").and_then(|x| x.as_i64()))
+                .and_then(|x| i32::try_from(x).ok())
+                .unwrap_or(0);
+            let item_id = v
+                .get("ItemId")
+                .and_then(|x| x.as_i64())
+                .and_then(|x| i32::try_from(x).ok())
+                .unwrap_or(uni_id);
+            if uni_id <= 0 || can_items.contains(&uni_id) {
+                continue;
+            }
+            let caught_uni = progress_info
+                .is_some_and(|pi| pi.get_key_int(&format!("doll:uni:{entity_id}:{uni_id}")) > 0);
+            let max_reached = progress_info.is_some_and(|pi| {
+                let max_cnt = assets
+                    .tables
+                    .doll_grab_items_csv
+                    .get_data_by_id(&item_id)
+                    .map(|c| c.MaxGetCount)
+                    .unwrap_or(0);
+                max_cnt > 0
+                    && (pi.get_key_int(&format!("doll:cnt:{item_id}")) as i32) >= max_cnt
+            });
+            if !caught_uni && !max_reached {
+                can_items.push(uni_id);
+            }
+        }
+        if can_items.is_empty() && doll_machine_items.is_empty() {
+            for row in assets.tables.doll_grab_items_csv.as_slice() {
+                if belong.is_empty() || row.ShowcaseBelongType == belong {
+                    let max_reached = progress_info.is_some_and(|pi| {
+                        row.MaxGetCount > 0
+                            && (pi.get_key_int(&format!("doll:cnt:{}", row.Id)) as i32)
+                                >= row.MaxGetCount
+                    });
+                    if !max_reached {
+                        can_items.push(row.Id);
+                    }
+                }
+            }
+        }
+        let high = progress_info
+            .map(|pi| pi.get_key_int(&format!("doll:high:{entity_id}")) as i32)
+            .unwrap_or(0);
+        let acc = progress_info
+            .map(|pi| pi.get_key_int(&format!("doll:acc:{entity_id}")) as i32)
+            .unwrap_or(0);
+        storage.world_item.doll_machine = Some((can_items, high, acc));
+    }
+    if has_doll_showcase {
+        let belong = doll_showcase_belong.as_deref().unwrap_or("LandOfXuanfang");
+        let mut items = Vec::new();
+        if let Some(pi) = progress_info {
+            for row in assets.tables.doll_grab_items_csv.as_slice() {
+                if (row.ShowcaseBelongType == belong || belong.is_empty())
+                    && pi.get_key_int(&format!("doll:delivered:{}", row.Id)) > 0
+                {
+                    items.push(row.Id);
+                }
+            }
+        }
+        storage.world_item.doll_showcase_items = Some(items);
     }
     storage.world_item.interact = interact_state_component;
     if spawn_base.entity_type == EntityType::Npc

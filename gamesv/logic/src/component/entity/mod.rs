@@ -364,11 +364,17 @@ pub fn populate_extended_world_item_from_components(
 
     let mut mg_entity_ids: Vec<i32> = Vec::new();
     let mut mg_monster_type: Option<i32> = None;
+    let mut has_scene_item_ai = false;
+    let mut sai_disabled: Option<bool> = None;
 
-    for entry in components.extra.iter().chain(components.template_extra.iter()) {
+    for entry in components.template_extra.iter().chain(components.extra.iter()) {
         match entry {
-            ExtraEntry::AttachTargetComponent(atc) if !atc.Disabled.unwrap_or(false) => {
-                if let Some(tgt) = atc.AttachTarget.as_ref().and_then(|v| v.as_object()) {
+            ExtraEntry::AttachTargetComponent(atc) => {
+                if atc.Disabled == Some(true) {
+                    wi.dyn_attach = None;
+                } else if !atc.Disabled.unwrap_or(false)
+                    && let Some(tgt) = atc.AttachTarget.as_ref().and_then(|v| v.as_object())
+                {
                     let target_cfg = tgt
                         .get("EntityId")
                         .and_then(|v| v.as_i64())
@@ -388,12 +394,15 @@ pub fn populate_extended_world_item_from_components(
                     }
                 }
             }
-            ExtraEntry::NpcPerformComponent(npc) if !npc.Disabled.unwrap_or(false) => {
-                if let Some(init_state) = npc
-                    .NpcPerformState
-                    .as_ref()
-                    .and_then(|v| v.get("InitState"))
-                    .and_then(|v| v.as_object())
+            ExtraEntry::NpcPerformComponent(npc) => {
+                if npc.Disabled == Some(true) {
+                    wi.npc_perform = None;
+                } else if !npc.Disabled.unwrap_or(false)
+                    && let Some(init_state) = npc
+                        .NpcPerformState
+                        .as_ref()
+                        .and_then(|v| v.get("InitState"))
+                        .and_then(|v| v.as_object())
                 {
                     let ptype = init_state
                         .get("Type")
@@ -408,23 +417,35 @@ pub fn populate_extended_world_item_from_components(
                     }
                 }
             }
-            ExtraEntry::SceneBulletComponent(sb) if !sb.Disabled.unwrap_or(false) => {
-                wi.bullet_constate_id = Some(entity_id);
+            ExtraEntry::SceneBulletComponent(sb) => {
+                if sb.Disabled == Some(true) {
+                    wi.bullet_constate_id = None;
+                } else if !sb.Disabled.unwrap_or(false) {
+                    wi.bullet_constate_id = Some(entity_id);
+                }
             }
             ExtraEntry::SceneItemAiComponent(sai) => {
-                let last_idx = progress_info
-                    .map(|pi| pi.get_key_int(&format!("patrol:pt:{entity_id}")) as i32)
-                    .unwrap_or(0);
-                wi.scene_item_ai = Some((!sai.Disabled.unwrap_or(false), last_idx));
+                has_scene_item_ai = true;
+                if let Some(d) = sai.Disabled {
+                    sai_disabled = Some(d);
+                }
             }
-            ExtraEntry::AnimalComponent(ac) if !ac.Disabled.unwrap_or(false) => {
-                wi.animal_part_ids.get_or_insert_with(Vec::new);
+            ExtraEntry::AnimalComponent(ac) => {
+                if ac.Disabled == Some(true) {
+                    wi.animal_part_ids = None;
+                } else if !ac.Disabled.unwrap_or(false) {
+                    wi.animal_part_ids.get_or_insert_with(Vec::new);
+                }
             }
-            ExtraEntry::JigsawItem(ji) if !ji.Disabled.unwrap_or(false) => {
-                let loc_board = progress_info
-                    .map(|pi| pi.get_key_int(&format!("jigsaw:item_board:{entity_id}")) as i32)
-                    .unwrap_or(0);
-                wi.placement_board_cfg_id = Some(loc_board);
+            ExtraEntry::JigsawItem(ji) => {
+                if ji.Disabled == Some(true) {
+                    wi.placement_board_cfg_id = None;
+                } else if !ji.Disabled.unwrap_or(false) {
+                    let loc_board = progress_info
+                        .map(|pi| pi.get_key_int(&format!("jigsaw:item_board:{entity_id}")) as i32)
+                        .unwrap_or(0);
+                    wi.placement_board_cfg_id = Some(loc_board);
+                }
             }
             ExtraEntry::TemplateEntitySpawnerComponent(_) => {
                 wi.template_spawner = Some(TemplateEntitySpawnerComponentPb {
@@ -479,6 +500,12 @@ pub fn populate_extended_world_item_from_components(
             }
             _ => {}
         }
+    }
+    if has_scene_item_ai {
+        let last_idx = progress_info
+            .map(|pi| pi.get_key_int(&format!("patrol:pt:{entity_id}")) as i32)
+            .unwrap_or(0);
+        wi.scene_item_ai = Some((!sai_disabled.unwrap_or(false), last_idx));
     }
 
     if !mg_entity_ids.is_empty() || mg_monster_type.is_some() {

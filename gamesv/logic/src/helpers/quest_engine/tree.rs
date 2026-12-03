@@ -2014,6 +2014,18 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
             progressed = true;
         }
     }
+    if ctx
+        .scene
+        .as_deref()
+        .and_then(|s| s.world_controller_next_due_ms)
+        .is_some_and(|due| due <= now_ms)
+    {
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene.world_controller_next_due_ms = None;
+        }
+        crate::helpers::world_controllers::tick_world_controllers(ctx)?;
+        progressed = true;
+    }
 
     if progressed {
         finalize_progression(ctx)?;

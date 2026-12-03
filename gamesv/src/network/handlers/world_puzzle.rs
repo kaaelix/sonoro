@@ -5,6 +5,7 @@ use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::asset_indexes::{entity_world_pos, entity_world_rot};
 use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind, HookInteractConfig};
 use crate::network::state::PlayerComponentStorage;
+use sonoro_gamesv_logic::component::entity::part::{Part, PartComponent};
 use sonoro_gamesv_logic::component::entity::small::{
     EntityType, LiftComponent as EntityLiftComponent, MoveSplineComponent, MoveToPointComponent,
     SceneItemComponent,
@@ -22,15 +23,29 @@ use sonoro_gamesv_logic::helpers::quest_engine;
 use sonoro_gamesv_logic::helpers::reward::RewardItem;
 use sonoro_gamesv_logic::helpers::{
     condition, consume, energy, entity_proto, gameplay_tags, gravity, level_play, map as map_helper,
-    pb_kv, reward, role as role_helper, spline_state,
+    pb_kv, reward, role as role_helper, spline_state, world_controllers,
 };
 use sonoro_gamesv_logic::scene::{Scene, now_millis};
 use sonoro_proto::enums::{
-    ArchiveType, EAttributeType, EControlState, EPlayerTeleportState, ERechallengeResultResult,
-    ErrorCode, GameCtxType, GravityFlipType, HookInteractActionType, MoveStatus,
-    PilotThrowOperationType, PlayEnterOrExitPollutionRangeType, SneakFinishType, TeleportReason,
+    ArchiveType, BtType, EAttributeType, EControlState, EPlayerTeleportState,
+    ERechallengeResultResult, ErrorCode, GameCtxType, GravityFlipType, GravityGearOperate,
+    HookInteractActionType, MoveStatus, PilotThrowOperationType,
+    PlayEnterOrExitPollutionRangeType, SneakFinishType, TeleportReason,
 };
 use sonoro_proto::pb::{
+    AddReviveRegionRequest, AddReviveRegionResponse, AttributeInitRequest, AttributeInitResponse,
+    BtObjYuXueModeInfo, CheckGearRequest, CheckGearResponse, GetTraceQuestYuXueModeRequest,
+    GetTraceQuestYuXueModeResponse, GetYuXueModeInfoRequest, GetYuXueModeInfoResponse,
+    GravityGearRequest, GravityGearResponse, MontagePlayRequest, MontagePlayResponse,
+    PartComponentInitRequest, PartComponentInitResponse, PolluteGridCellRequest,
+    PolluteGridCellResponse, RemoveInstanceTimerRequest, RemoveInstanceTimerResponse,
+    RemoveReviveRegionRequest, RemoveReviveRegionResponse, RoleQuestPointStateRequest,
+    RoleQuestPointStateResponse, ScheduleNpcUpdatePosRequest, ScheduleNpcUpdatePosResponse,
+    SetAlertUiVisibleRequest, SetAlertUiVisibleResponse, SetBtObjYuXueModeRequest,
+    SetBtObjYuXueModeResponse, SetPlayerYuXueModeRequest, SetPlayerYuXueModeResponse,
+    SpecialItemEquipRequest, SpecialItemEquipResponse, SpecialItemNotify,
+    SpecialItemUnEquipRequest, SpecialItemUnEquipResponse, UnlockInstEntranceRequest,
+    UnlockInstEntranceResponse, YuXueModeInfoNotify,
     AcceptEntrustRequest, AcceptEntrustResponse, AccessPasserbyNpcSpawnerRequest,
     AccessPasserbyNpcSpawnerResponse, ActionNotify, ActionOperationScreenSuccessRequest,
     ActionOperationScreenSuccessResponse, ActionResetPosPrePerformanceEndRequest,
@@ -1914,11 +1929,24 @@ pub fn handle_scene_item_state_request(
         "",
         i64::from(req.OperateType),
     );
+    if let Some(scene) = state.scene.as_mut() {
+        let nid_opt = if scene.net_id_map.contains_key(&req.EntityId) {
+            Some(req.EntityId)
+        } else {
+            i32::try_from(cfg_id)
+                .ok()
+                .and_then(|cid| scene.find_entity_net_id_by_config_id(cid))
+        };
+        if let Some(nid) = nid_opt {
+            scene.mark_fsm_dirty(nid, wake_reason::BLACKBOARD);
+        }
+    }
     state
         .player_components
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+    flush_quest_condition_changed(state);
     Ok(SceneItemStateResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2673,6 +2701,7 @@ pub fn handle_move_placement_request(
             .save(&state.fs)
             .map_err(|e| e.to_string())?;
     }
+    let mut prev_pos: Option<(i32, i32)> = None;
     if let Some(sc) = state.scene.as_mut()
         && let Some(st) = sc.entity_mut(board_net)
     {
@@ -2682,6 +2711,9 @@ pub fn handle_move_placement_request(
             .iter_mut()
             .find(|e| e.OccupyingEntityConfigId == item_cfg)
         {
+            if let Some(p) = &entry.Pos {
+                prev_pos = Some((p.Row, p.Column));
+            }
             entry.Pos = Some(pos_on_board.clone());
         } else if item_cfg > 0 {
             st.world_item.board_occupied.push(
@@ -2747,7 +2779,10 @@ pub fn handle_move_placement_request(
                         .filter_map(|v| v.as_i64())
                         .any(|id| id == i64::from(item_cfg))
                 });
-            if t_row == pos_on_board.Row && t_col == pos_on_board.Column && item_match {
+            if !item_match {
+                continue;
+            }
+            if t_row == pos_on_board.Row && t_col == pos_on_board.Column {
                 if let Some(acts) = mobj.get("Actions").and_then(|v| v.as_array())
                     && !acts.is_empty()
                 {
@@ -2764,6 +2799,24 @@ pub fn handle_move_placement_request(
                     drain_event_queue_best_effort(&mut events, state);
                 }
                 let _ = idx;
+            } else if let Some((old_r, old_c)) = prev_pos
+                && (old_r, old_c) != (pos_on_board.Row, pos_on_board.Column)
+                && t_row == old_r
+                && t_col == old_c
+                && let Some(acts) = mobj.get("UnmatchedActions").and_then(|v| v.as_array())
+                && !acts.is_empty()
+            {
+                let mut events = EventQueue::new();
+                {
+                    let mut qctx = state.quest_context(&mut events);
+                    let _ = quest_engine::triggers::execute_entity_actions(
+                        &mut qctx,
+                        board_net,
+                        board_cfg,
+                        acts,
+                    );
+                }
+                drain_event_queue_best_effort(&mut events, state);
             }
         }
     }
@@ -4110,7 +4163,17 @@ pub fn handle_be_controlled_throw_request(
             &matched,
         );
     }
-    flush_quest_condition_changed(state);
+    if should_destroy {
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = state.quest_context(&mut events);
+            let _ = world_controllers::tick_world_controllers(&mut qctx);
+            let _ = quest_engine::on_condition_state_changed(&mut qctx);
+        }
+        drain_event_queue_best_effort(&mut events, state);
+    } else {
+        flush_quest_condition_changed(state);
+    }
     Ok(BeControlledThrowResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -4172,7 +4235,13 @@ pub fn handle_be_controlled_destroy_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
-    flush_quest_condition_changed(state);
+    let mut events = EventQueue::new();
+    {
+        let mut qctx = state.quest_context(&mut events);
+        let _ = world_controllers::tick_world_controllers(&mut qctx);
+        let _ = quest_engine::on_condition_state_changed(&mut qctx);
+    }
+    drain_event_queue_best_effort(&mut events, state);
     Ok(BeControlledDestroyResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -8773,17 +8842,56 @@ pub fn handle_scene_item_set_pos_sender_request(
     })
 }
 
-fn resolve_explore_skill_interact(
+fn collect_arrived_condition_actions(
+    opt_obj: &serde_json::Map<String, Value>,
     state: &State,
-    map_id: i32,
-    cfg_id: i64,
-) -> Option<(bool, Option<Value>, Option<Value>)> {
-    let level_cfg = state.assets.find_level_entity(map_id, cfg_id)?;
+    cfg_id: i32,
+    out: &mut Vec<Value>,
+) {
+    let Some(arrived) = opt_obj
+        .get("ThrowInteractConfig")
+        .and_then(Value::as_object)
+        .and_then(|t| t.get("ArrivedConditionActions"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for item in arrived {
+        let Some(item_obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(cond) = item_obj.get("Condition")
+            && cond.is_object()
+        {
+            let mut eval_ctx = state.eval_context();
+            eval_ctx.self_entity_config_id = cfg_id;
+            if !condition::eval_inline_condition_block(&eval_ctx, cond) {
+                continue;
+            }
+        }
+        if let Some(acts) = item_obj
+            .get("Action")
+            .or_else(|| item_obj.get("Actions"))
+            .and_then(Value::as_array)
+        {
+            out.extend(acts.iter().cloned());
+        }
+    }
+}
+
+fn resolve_explore_skill_actions(state: &State, map_id: i32, cfg_id: i32) -> Vec<Value> {
+    let Some(level_cfg) = state.assets.find_level_entity(map_id, i64::from(cfg_id)) else {
+        return Vec::new();
+    };
     let tpl_cfg = state.assets.find_template_config(&level_cfg.BlueprintType);
-    let mut disabled = false;
-    let mut condition: Option<Value> = None;
-    let mut option_obj = serde_json::Map::new();
-    let mut found = false;
+    let mut single_disabled = false;
+    let mut single_condition: Option<Value> = None;
+    let mut single_opt = serde_json::Map::new();
+    let mut single_found = false;
+
+    let mut group_disabled = false;
+    let mut group_list: Vec<Value> = Vec::new();
+    let mut group_found = false;
 
     for extra_slice in [
         tpl_cfg
@@ -8793,35 +8901,79 @@ fn resolve_explore_skill_interact(
         level_cfg.ComponentsData.extra.as_slice(),
     ] {
         for entry in extra_slice {
-            if let ExtraEntry::ExploreSkillInteractComponent(es) = entry {
-                found = true;
-                if let Some(d) = es.Disabled {
-                    disabled = d;
-                }
-                if let Some(cond) = &es.Condition {
-                    condition = Some(cond.clone());
-                }
-                if let Some(Value::Object(obj)) = &es.Option {
-                    for (k, v) in obj {
-                        if !v.is_null() {
-                            option_obj.insert(k.clone(), v.clone());
+            match entry {
+                ExtraEntry::ExploreSkillInteractComponent(es) => {
+                    single_found = true;
+                    if let Some(d) = es.Disabled {
+                        single_disabled = d;
+                    }
+                    if let Some(cond) = &es.Condition {
+                        single_condition = Some(cond.clone());
+                    }
+                    if let Some(Value::Object(obj)) = &es.Option {
+                        for (k, v) in obj {
+                            if !v.is_null() {
+                                single_opt.insert(k.clone(), v.clone());
+                            }
                         }
                     }
                 }
+                ExtraEntry::ExploreSkillInteractGroupComponent(esg) => {
+                    group_found = true;
+                    if let Some(d) = esg.Disabled {
+                        group_disabled = d;
+                    }
+                    if !esg.ExploreSkillInteractList.is_empty() {
+                        group_list = esg.ExploreSkillInteractList.clone();
+                    }
+                }
+                _ => {}
             }
         }
     }
-    found.then(|| (disabled, condition, Some(Value::Object(option_obj))))
-}
 
-fn collect_explore_skill_actions(opt: Option<&Value>) -> Vec<Value> {
-    let Some(Value::Object(obj)) = opt else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for field in ["Actions", "FinishedActions"] {
-        if let Some(Value::Array(arr)) = obj.get(field) {
-            out.extend(arr.iter().cloned());
+    if single_found && !single_disabled {
+        let cond_ok = match single_condition.as_ref() {
+            Some(cond) if cond.is_object() => {
+                let mut eval_ctx = state.eval_context();
+                eval_ctx.self_entity_config_id = cfg_id;
+                condition::eval_inline_condition_block(&eval_ctx, cond)
+            }
+            _ => true,
+        };
+        if cond_ok {
+            for field in ["Actions", "FinishedActions"] {
+                if let Some(Value::Array(arr)) = single_opt.get(field) {
+                    out.extend(arr.iter().cloned());
+                }
+            }
+            collect_arrived_condition_actions(&single_opt, state, cfg_id, &mut out);
+        }
+    }
+
+    if group_found && !group_disabled {
+        for item in &group_list {
+            let Some(item_obj) = item.as_object() else {
+                continue;
+            };
+            if let Some(cond) = item_obj.get("Condition")
+                && cond.is_object()
+            {
+                let mut eval_ctx = state.eval_context();
+                eval_ctx.self_entity_config_id = cfg_id;
+                if !condition::eval_inline_condition_block(&eval_ctx, cond) {
+                    continue;
+                }
+            }
+            if let Some(Value::Object(opt_obj)) = item_obj.get("Option") {
+                for field in ["Actions", "FinishedActions"] {
+                    if let Some(Value::Array(arr)) = opt_obj.get(field) {
+                        out.extend(arr.iter().cloned());
+                    }
+                }
+                collect_arrived_condition_actions(opt_obj, state, cfg_id, &mut out);
+            }
         }
     }
     out
@@ -8863,22 +9015,8 @@ pub(super) fn execute_explore_skill_interact(
         None => (8, entity_id, i32::try_from(entity_id).unwrap_or(0), state.player_id),
     };
 
-    if cfg_id > 0
-        && let Some((disabled, cond_opt, opt_val)) =
-            resolve_explore_skill_interact(state, map_id, i64::from(cfg_id))
-        && !disabled
-    {
-        if let Some(cond) = cond_opt.as_ref()
-            && cond.is_object()
-        {
-            let mut eval_ctx = state.eval_context();
-            eval_ctx.self_entity_config_id = cfg_id;
-            if !condition::eval_inline_condition_block(&eval_ctx, cond) {
-                flush_quest_condition_changed(state);
-                return Ok(());
-            }
-        }
-        let actions = collect_explore_skill_actions(opt_val.as_ref());
+    if cfg_id > 0 {
+        let actions = resolve_explore_skill_actions(state, map_id, cfg_id);
         if !actions.is_empty() {
             let mut events = EventQueue::new();
             {
@@ -8969,5 +9107,486 @@ pub fn handle_explore_skill_custom_request(
     Ok(ExploreSkillCustomResponse {
         EntityId: req.EntityId,
         Code: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_check_gear_request(
+    state: &mut State,
+    req: CheckGearRequest,
+) -> Result<CheckGearResponse, String> {
+    let cfg_id = state
+        .scene
+        .as_ref()
+        .and_then(|s| s.find_config_id_by_net_id(req.EntityId))
+        .or_else(|| i32::try_from(req.EntityId).ok())
+        .unwrap_or(0);
+    if cfg_id > 0 {
+        state
+            .player_components
+            .progress
+            .info
+            .mark_claim(&format!("check_gear:{cfg_id}"));
+    } else {
+        state
+            .player_components
+            .progress
+            .info
+            .mark_claim(&format!("check_gear:{}", req.EntityId));
+    }
+    state
+        .player_components
+        .progress
+        .save(&state.fs)
+        .map_err(|e| e.to_string())?;
+    let mut events = EventQueue::new();
+    {
+        let mut qctx = state.quest_context(&mut events);
+        if cfg_id > 0 {
+            let _ = quest_engine::events::evaluate_target_gear_groups_for_member(&mut qctx, cfg_id);
+            let _ = quest_engine::events::evaluate_entity_group_triggers_for_member(&mut qctx, cfg_id);
+        }
+        let _ = quest_engine::on_condition_state_changed(&mut qctx);
+    }
+    drain_event_queue_best_effort(&mut events, state);
+    Ok(CheckGearResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_gravity_gear_request(
+    state: &mut State,
+    req: GravityGearRequest,
+) -> Result<GravityGearResponse, String> {
+    let is_active = req.GravityGearOperate == Some(GravityGearOperate::Active);
+    pb_kv::persist_int(
+        &state.fs,
+        &mut state.player_components.progress,
+        &format!("gravity_gear:{}", req.EntityConfId),
+        i64::from(is_active),
+    )
+    .map_err(|e| e.to_string())?;
+    if req.EntityConfId > 0 {
+        let target_state = if is_active {
+            "关卡.Common.状态.激活"
+        } else {
+            "关卡.Common.状态.常态"
+        };
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = state.quest_context(&mut events);
+            let cbs = quest_engine::action_callbacks();
+            let _ = quest_actions::apply_entity_state_change(
+                &mut qctx,
+                &cbs,
+                req.EntityConfId,
+                target_state,
+            );
+            let _ = quest_engine::on_condition_state_changed(&mut qctx);
+        }
+        drain_event_queue_best_effort(&mut events, state);
+    } else {
+        flush_quest_condition_changed(state);
+    }
+    Ok(GravityGearResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_pollute_grid_cell_request(
+    state: &mut State,
+    req: PolluteGridCellRequest,
+) -> Result<PolluteGridCellResponse, String> {
+    if let Some(info) = &req.TrapGridPlacementPbInfo {
+        let actor = String::from_utf8_lossy(&info.ActorGuide);
+        pb_kv::persist_int(
+            &state.fs,
+            &mut state.player_components.progress,
+            &format!("pollute_grid:{actor}:{}:{}", info.X, info.Y),
+            i64::from(req.IsPolluted),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    flush_quest_condition_changed(state);
+    Ok(PolluteGridCellResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_add_revive_region_request(
+    state: &mut State,
+    req: AddReviveRegionRequest,
+) -> Result<AddReviveRegionResponse, String> {
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int(&format!("revive_region:{}", req.ReviveId), 1);
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int("region:revive_id", i64::from(req.ReviveId));
+    state
+        .player_components
+        .progress
+        .save(&state.fs)
+        .map_err(|e| e.to_string())?;
+    flush_quest_condition_changed(state);
+    Ok(AddReviveRegionResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_remove_revive_region_request(
+    state: &mut State,
+    req: RemoveReviveRegionRequest,
+) -> Result<RemoveReviveRegionResponse, String> {
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int(&format!("revive_region:{}", req.ReviveId), 0);
+    if state
+        .player_components
+        .progress
+        .info
+        .get_key_int("region:revive_id")
+        == i64::from(req.ReviveId)
+    {
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int("region:revive_id", 0);
+    }
+    state
+        .player_components
+        .progress
+        .save(&state.fs)
+        .map_err(|e| e.to_string())?;
+    flush_quest_condition_changed(state);
+    Ok(RemoveReviveRegionResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_special_item_equip_request(
+    state: &mut State,
+    req: SpecialItemEquipRequest,
+) -> Result<SpecialItemEquipResponse, String> {
+    pb_kv::persist_int(
+        &state.fs,
+        &mut state.player_components.progress,
+        "special_item:equip",
+        i64::from(req.ItemId),
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = state.conn.push_msg(
+        SpecialItemNotify::MSG_ID,
+        &SpecialItemNotify {
+            EquipItemId: req.ItemId,
+        },
+    );
+    flush_quest_condition_changed(state);
+    Ok(SpecialItemEquipResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_special_item_un_equip_request(
+    state: &mut State,
+    _req: SpecialItemUnEquipRequest,
+) -> Result<SpecialItemUnEquipResponse, String> {
+    pb_kv::persist_int(
+        &state.fs,
+        &mut state.player_components.progress,
+        "special_item:equip",
+        0,
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = state
+        .conn
+        .push_msg(SpecialItemNotify::MSG_ID, &SpecialItemNotify { EquipItemId: 0 });
+    flush_quest_condition_changed(state);
+    Ok(SpecialItemUnEquipResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_unlock_inst_entrance_request(
+    state: &mut State,
+    req: UnlockInstEntranceRequest,
+) -> Result<UnlockInstEntranceResponse, String> {
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int(&format!("inst_entrance:unlock:{}", req.EntranceId), 1);
+    pb_kv::persist_claim(
+        &state.fs,
+        &mut state.player_components.progress,
+        &format!("inst_entrance:unlock:{}", req.EntranceId),
+    )
+    .map_err(|e| e.to_string())?;
+    flush_quest_condition_changed(state);
+    Ok(UnlockInstEntranceResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_remove_instance_timer_request(
+    state: &mut State,
+    req: RemoveInstanceTimerRequest,
+) -> Result<RemoveInstanceTimerResponse, String> {
+    pb_kv::persist_int(
+        &state.fs,
+        &mut state.player_components.progress,
+        &format!("inst_timer:{}", req.TimerId),
+        0,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(RemoveInstanceTimerResponse {
+        ErrorCode: Some(ErrorCode::Success),
+        TimerId: req.TimerId,
+    })
+}
+
+pub fn handle_schedule_npc_update_pos_request(
+    state: &mut State,
+    req: ScheduleNpcUpdatePosRequest,
+) -> Result<ScheduleNpcUpdatePosResponse, String> {
+    pb_kv::persist_int(
+        &state.fs,
+        &mut state.player_components.progress,
+        &format!("sched_npc:pos:{}", req.EntityId),
+        i64::from(req.InstId),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(ScheduleNpcUpdatePosResponse {
+        ErrCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_part_component_init_request(
+    state: &mut State,
+    req: PartComponentInitRequest,
+) -> Result<PartComponentInitResponse, String> {
+    if let (Some(scene), Some(pb_comp)) = (state.scene.as_mut(), req.PartComponent)
+        && let Some(storage) = scene.entity_mut(req.EntityId)
+    {
+        let comp = storage.part.get_or_insert_with(PartComponent::default);
+        for info in pb_comp.PartLifeInfos {
+            if let Some(existing) = comp.parts.iter_mut().find(|p| p.index == info.PartIndex) {
+                existing.life = info.LifeValue;
+                existing.life_max = info.LifeMax;
+                existing.activated = info.Activated;
+                existing.part_tag = info.PartTag;
+            } else {
+                comp.parts.push(Part {
+                    index: info.PartIndex,
+                    name: format!("Part_{}", info.PartIndex),
+                    life: info.LifeValue,
+                    life_max: info.LifeMax,
+                    activated: info.Activated,
+                    birth_activated: info.Activated,
+                    part_tag: info.PartTag,
+                    active_tag_id: 0,
+                    combine_socket: String::new(),
+                });
+            }
+        }
+        comp.sync_active_tags(storage.tag.as_mut());
+    }
+    Ok(PartComponentInitResponse {})
+}
+
+pub fn handle_attribute_init_request(
+    state: &mut State,
+    req: AttributeInitRequest,
+) -> Result<AttributeInitResponse, String> {
+    if let Some(scene) = state.scene.as_mut()
+        && let Some(storage) = scene.entity_mut(req.Id)
+        && let Some(attr_comp) = storage.attribute.as_mut()
+    {
+        for entry in req.Attributes {
+            let idx = entry.AttributeType.unwrap_or_default().to_i32();
+            if idx >= 0
+                && let Some(slot) = attr_comp.attributes.get_mut(idx as usize)
+            {
+                slot.base = entry.BaseValue;
+                slot.current = entry.CurrentValue;
+            }
+        }
+    }
+    Ok(AttributeInitResponse {
+        Success: true,
+        Id: req.Id,
+    })
+}
+
+pub fn handle_montage_play_request(
+    state: &mut State,
+    req: MontagePlayRequest,
+) -> Result<MontagePlayResponse, String> {
+    if let Some(scene) = state.scene.as_mut() {
+        let dirty_nids: Vec<i64> = scene
+            .entities
+            .iter()
+            .filter(|e| e.fsm.is_some())
+            .map(|e| e.net_id)
+            .collect();
+        for nid in dirty_nids {
+            scene.mark_fsm_dirty(nid, wake_reason::CLIENT_PASS);
+        }
+    }
+    Ok(MontagePlayResponse {
+        Error: None,
+        MontageIndex: req.MontageIndex,
+        SkillId: 0,
+    })
+}
+
+pub fn handle_set_alert_ui_visible_request(
+    state: &mut State,
+    req: SetAlertUiVisibleRequest,
+) -> Result<SetAlertUiVisibleResponse, String> {
+    pb_kv::persist_int(
+        &state.fs,
+        &mut state.player_components.progress,
+        &format!("alert_ui:vis:{}", req.AreaId),
+        i64::from(req.Visible),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(SetAlertUiVisibleResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+fn push_yuxue_mode_info_notify(state: &mut State) {
+    let info = &state.player_components.progress.info;
+    let global_setting = info.get_key_int("yuxue:global") as i32;
+    let mut bt_infos = Vec::new();
+    for entry in &info.dynamic.ints {
+        let Some(rest) = entry.key.strip_prefix("yuxue:bt:") else {
+            continue;
+        };
+        let mut parts = rest.splitn(2, ':');
+        let Some(bt_ty) = parts.next().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Some(bt_id) = parts.next().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        bt_infos.push(BtObjYuXueModeInfo {
+            BtType: Some(BtType::from_i32_or_default(bt_ty)),
+            BtObjId: bt_id,
+            BtObjSetting: entry.val as i32,
+        });
+    }
+    let _ = state.conn.push_msg(
+        YuXueModeInfoNotify::MSG_ID,
+        &YuXueModeInfoNotify {
+            GlobalSetting: global_setting,
+            BtObjYuXueModeInfos: bt_infos,
+        },
+    );
+}
+
+pub fn handle_set_player_yu_xue_mode_request(
+    state: &mut State,
+    req: SetPlayerYuXueModeRequest,
+) -> Result<SetPlayerYuXueModeResponse, String> {
+    pb_kv::persist_int(
+        &state.fs,
+        &mut state.player_components.progress,
+        "yuxue:global",
+        i64::from(req.GlobalSetting),
+    )
+    .map_err(|e| e.to_string())?;
+    push_yuxue_mode_info_notify(state);
+    Ok(SetPlayerYuXueModeResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_set_bt_obj_yu_xue_mode_request(
+    state: &mut State,
+    req: SetBtObjYuXueModeRequest,
+) -> Result<SetBtObjYuXueModeResponse, String> {
+    let bt_type = req.BtType.unwrap_or_default().to_i32();
+    pb_kv::persist_int(
+        &state.fs,
+        &mut state.player_components.progress,
+        &format!("yuxue:bt:{bt_type}:{}", req.BtObjId),
+        i64::from(req.BtObjSetting),
+    )
+    .map_err(|e| e.to_string())?;
+    push_yuxue_mode_info_notify(state);
+    Ok(SetBtObjYuXueModeResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_get_yu_xue_mode_info_request(
+    state: &mut State,
+    _req: GetYuXueModeInfoRequest,
+) -> Result<GetYuXueModeInfoResponse, String> {
+    push_yuxue_mode_info_notify(state);
+    Ok(GetYuXueModeInfoResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_get_trace_quest_yu_xue_mode_request(
+    state: &mut State,
+    _req: GetTraceQuestYuXueModeRequest,
+) -> Result<GetTraceQuestYuXueModeResponse, String> {
+    let global_on = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("yuxue:global")
+        != 0;
+    let tracked_qid = state.player_components.quest.info.tracked_quest_id;
+    let quest_bt = BtType::BtTypeQuest.to_i32();
+    let tracked_on = if tracked_qid > 0 {
+        state
+            .player_components
+            .progress
+            .info
+            .get_key_int(&format!("yuxue:bt:{quest_bt}:{tracked_qid}"))
+            > 0
+    } else {
+        state
+            .player_components
+            .progress
+            .info
+            .dynamic
+            .ints
+            .iter()
+            .any(|kv| kv.key.starts_with("yuxue:bt:") && kv.val > 0)
+    };
+    Ok(GetTraceQuestYuXueModeResponse {
+        ErrorCode: Some(ErrorCode::Success),
+        InYuXueMode: global_on || tracked_on,
+    })
+}
+
+pub fn handle_role_quest_point_state_request(
+    state: &mut State,
+    _req: RoleQuestPointStateRequest,
+) -> Result<RoleQuestPointStateResponse, String> {
+    let info = &state.player_components.progress.info;
+    let curr = if info.has_claim("role_quest:point_init") {
+        info.get_key_int("role_quest:point").clamp(0, 3) as i32
+    } else {
+        let raw = info.get_key_int("role_quest:point");
+        if raw > 0 { raw.min(3) as i32 } else { 3 }
+    };
+    let last_ts = info.get_key_int("role_quest:last_ts");
+    Ok(RoleQuestPointStateResponse {
+        CurrPoint: curr,
+        MaxPoint: 3,
+        LastAddPointTime: last_ts,
     })
 }

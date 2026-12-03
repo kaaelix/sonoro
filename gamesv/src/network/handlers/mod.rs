@@ -382,6 +382,44 @@ macro_rules! push_noev {
     };
 }
 
+/// Requests handled authoritatively by native Rust scene/quest/progress state rather than `aki_logic`.
+fn bypasses_aki_logic_bridge(msg_id: u16) -> bool {
+    matches!(
+        msg_id,
+        29312
+            | HEARTBEAT_REQUEST
+            | TIME_CHECK_REQUEST
+            | 16076
+            | pb::ExploreSkillPullGiantRequest::MSG_ID
+            | pb::ExploreSkillCustomRequest::MSG_ID
+            | pb::UseDetectionSkillRequest::MSG_ID
+            | pb::CheckGearRequest::MSG_ID
+            | pb::GravityGearRequest::MSG_ID
+            | pb::PolluteGridCellRequest::MSG_ID
+            | pb::AddReviveRegionRequest::MSG_ID
+            | pb::RemoveReviveRegionRequest::MSG_ID
+            | pb::SpecialItemEquipRequest::MSG_ID
+            | pb::SpecialItemUnEquipRequest::MSG_ID
+            | pb::UnlockInstEntranceRequest::MSG_ID
+            | pb::RemoveInstanceTimerRequest::MSG_ID
+            | pb::ScheduleNpcUpdatePosRequest::MSG_ID
+            | pb::PartComponentInitRequest::MSG_ID
+            | pb::AttributeInitRequest::MSG_ID
+            | pb::MontagePlayRequest::MSG_ID
+            | pb::SetAlertUiVisibleRequest::MSG_ID
+            | pb::SetPlayerYuXueModeRequest::MSG_ID
+            | pb::SetBtObjYuXueModeRequest::MSG_ID
+            | pb::GetYuXueModeInfoRequest::MSG_ID
+            | pb::GetTraceQuestYuXueModeRequest::MSG_ID
+            | pb::RoleQuestPointStateRequest::MSG_ID
+            | pb::ActiveDragonPoolRequest::MSG_ID
+            | pb::MapTravelSoarRewardRequest::MSG_ID
+            | pb::MapTravelTaskRewardRequest::MSG_ID
+            | pb::FarmGoldLevelPlayRequest::MSG_ID
+            | pb::FarmGoldPointRequest::MSG_ID
+    )
+}
+
 pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), DispatchError> {
     let msg_id = message.header.message_id();
     let rpc_id = match message.header {
@@ -390,16 +428,9 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
     };
     let payload = &message.payload;
 
-    // 1. Universal primary: delegate requests to AkiLogicService (excluding heartbeat, time check, 16076, 29312,
-    // and world explore-skill interact RPCs handled natively by gamesv)
+    // 1. Universal primary: delegate requests to AkiLogicService unless handled natively by gamesv
     if matches!(message.header, Header::Request(_))
-        && msg_id != 29312
-        && msg_id != HEARTBEAT_REQUEST
-        && msg_id != TIME_CHECK_REQUEST
-        && msg_id != 16076
-        && msg_id != pb::ExploreSkillPullGiantRequest::MSG_ID
-        && msg_id != pb::ExploreSkillCustomRequest::MSG_ID
-        && msg_id != pb::UseDetectionSkillRequest::MSG_ID
+        && !bypasses_aki_logic_bridge(msg_id)
         && let Ok(resp) = aki_logic_bridge::call_player(state.player_id, 0, msg_id, payload)
         && resp.msg_id != 0
     {
@@ -11978,6 +12009,222 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::SceneItemSetPosSenderRequest,
             pb::SceneItemSetPosSenderResponse,
             world_puzzle::handle_scene_item_set_pos_sender_request
+        ),
+        pb::CheckGearRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::CheckGearRequest,
+            pb::CheckGearResponse,
+            world_puzzle::handle_check_gear_request
+        ),
+        pb::GravityGearRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::GravityGearRequest,
+            pb::GravityGearResponse,
+            world_puzzle::handle_gravity_gear_request
+        ),
+        pb::PolluteGridCellRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::PolluteGridCellRequest,
+            pb::PolluteGridCellResponse,
+            world_puzzle::handle_pollute_grid_cell_request
+        ),
+        pb::AddReviveRegionRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::AddReviveRegionRequest,
+            pb::AddReviveRegionResponse,
+            world_puzzle::handle_add_revive_region_request
+        ),
+        pb::RemoveReviveRegionRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::RemoveReviveRegionRequest,
+            pb::RemoveReviveRegionResponse,
+            world_puzzle::handle_remove_revive_region_request
+        ),
+        pb::SpecialItemEquipRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::SpecialItemEquipRequest,
+            pb::SpecialItemEquipResponse,
+            world_puzzle::handle_special_item_equip_request
+        ),
+        pb::SpecialItemUnEquipRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::SpecialItemUnEquipRequest,
+            pb::SpecialItemUnEquipResponse,
+            world_puzzle::handle_special_item_un_equip_request
+        ),
+        pb::UnlockInstEntranceRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::UnlockInstEntranceRequest,
+            pb::UnlockInstEntranceResponse,
+            world_puzzle::handle_unlock_inst_entrance_request
+        ),
+        pb::RemoveInstanceTimerRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::RemoveInstanceTimerRequest,
+            pb::RemoveInstanceTimerResponse,
+            world_puzzle::handle_remove_instance_timer_request
+        ),
+        pb::ScheduleNpcUpdatePosRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::ScheduleNpcUpdatePosRequest,
+            pb::ScheduleNpcUpdatePosResponse,
+            world_puzzle::handle_schedule_npc_update_pos_request
+        ),
+        pb::PartComponentInitRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::PartComponentInitRequest,
+            pb::PartComponentInitResponse,
+            world_puzzle::handle_part_component_init_request
+        ),
+        pb::AttributeInitRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::AttributeInitRequest,
+            pb::AttributeInitResponse,
+            world_puzzle::handle_attribute_init_request
+        ),
+        pb::MontagePlayRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::MontagePlayRequest,
+            pb::MontagePlayResponse,
+            world_puzzle::handle_montage_play_request
+        ),
+        pb::SetAlertUiVisibleRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::SetAlertUiVisibleRequest,
+            pb::SetAlertUiVisibleResponse,
+            world_puzzle::handle_set_alert_ui_visible_request
+        ),
+        pb::SetPlayerYuXueModeRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::SetPlayerYuXueModeRequest,
+            pb::SetPlayerYuXueModeResponse,
+            world_puzzle::handle_set_player_yu_xue_mode_request
+        ),
+        pb::SetBtObjYuXueModeRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::SetBtObjYuXueModeRequest,
+            pb::SetBtObjYuXueModeResponse,
+            world_puzzle::handle_set_bt_obj_yu_xue_mode_request
+        ),
+        pb::GetYuXueModeInfoRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::GetYuXueModeInfoRequest,
+            pb::GetYuXueModeInfoResponse,
+            world_puzzle::handle_get_yu_xue_mode_info_request
+        ),
+        pb::GetTraceQuestYuXueModeRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::GetTraceQuestYuXueModeRequest,
+            pb::GetTraceQuestYuXueModeResponse,
+            world_puzzle::handle_get_trace_quest_yu_xue_mode_request
+        ),
+        pb::RoleQuestPointStateRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::RoleQuestPointStateRequest,
+            pb::RoleQuestPointStateResponse,
+            world_puzzle::handle_role_quest_point_state_request
+        ),
+        pb::ActiveDragonPoolRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::ActiveDragonPoolRequest,
+            pb::ActiveDragonPoolResponse,
+            events_misc::handle_active_dragon_pool_request
+        ),
+        pb::MapTravelSoarRewardRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::MapTravelSoarRewardRequest,
+            pb::MapTravelSoarRewardResponse,
+            events_misc::handle_map_travel_soar_reward_request
+        ),
+        pb::MapTravelTaskRewardRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::MapTravelTaskRewardRequest,
+            pb::MapTravelTaskRewardResponse,
+            events_misc::handle_map_travel_task_reward_request
+        ),
+        pb::FarmGoldLevelPlayRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::FarmGoldLevelPlayRequest,
+            pb::FarmGoldLevelPlayResponse,
+            events_misc::handle_farm_gold_level_play_request
+        ),
+        pb::FarmGoldPointRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::FarmGoldPointRequest,
+            pb::FarmGoldPointResponse,
+            events_misc::handle_farm_gold_point_request
         ),
         _ => Err(DispatchError::HandlerNotFound),
     }

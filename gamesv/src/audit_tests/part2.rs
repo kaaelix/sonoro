@@ -14119,7 +14119,7 @@ fn audit_243_3d_components_level_ai_motion_and_geometry_fixes() {
             "StateComponentPb",
         ),
         (
-            102_750_004,
+            102_750_009,
             |c| matches!(c, EntityComponentPbComponentPbOneof::BulletComponentPb(_)),
             "BulletComponentPb",
         ),
@@ -21266,4 +21266,821 @@ fn world_puzzle_gears_buffs_casket_and_area_mechanics() {
             .get_entity_state_in_map(100, 36_000_046, de_multi),
         Some("关卡.Common.状态.封锁")
     );
+}
+
+#[test]
+fn world_puzzle_complete_mechanics_and_respawn_audit() {
+    use sonoro_gamesv_data::tables::entity_components::extra::{
+        AttachTargetComponent, FanComponent, HookLockPoint, JigsawFoundation,
+    };
+    use sonoro_gamesv_logic::component::entity::populate_extended_world_item_from_components;
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::GravityGearOperate;
+    use sonoro_proto::pb::{
+        ActiveDragonPoolRequest, ActiveDragonPoolResponse, AddReviveRegionRequest,
+        AddReviveRegionResponse, AttributeInitRequest, AttributeInitResponse,
+        BeControlledDestroyRequest, BoardGridPositionInfo, CheckGearRequest, CheckGearResponse,
+        CommitBoardRequest, CommitBoardResponse, CommitBoardSuccessNotify,
+        ExploreSkillActionRequest, ExploreSkillActionResponse, FarmGoldLevelPlayRequest,
+        FarmGoldLevelPlayResponse, FarmGoldPointRequest, FarmGoldPointResponse,
+        GameplayAttributeData, GetTraceQuestYuXueModeRequest, GetTraceQuestYuXueModeResponse,
+        GetYuXueModeInfoRequest, GetYuXueModeInfoResponse, GravityGearRequest,
+        GravityGearResponse, GridPlacementPbInfo, MapTravelSoarRewardRequest,
+        MapTravelSoarRewardResponse, MapTravelTaskRewardRequest, MapTravelTaskRewardResponse,
+        MontagePlayRequest, MontagePlayResponse, MovePlacementRequest,
+        PartComponentInitRequest, PartComponentInitResponse, PartComponentPb, PartInformation,
+        PolluteGridCellRequest, PolluteGridCellResponse, RemoveInstanceTimerRequest,
+        RemoveInstanceTimerResponse, RemoveReviveRegionRequest, RemoveReviveRegionResponse,
+        RoleQuestPointStateRequest, RoleQuestPointStateResponse, ScheduleNpcUpdatePosRequest,
+        ScheduleNpcUpdatePosResponse, SetAlertUiVisibleRequest, SetAlertUiVisibleResponse,
+        SetBtObjYuXueModeRequest, SetBtObjYuXueModeResponse, SetPlayerYuXueModeRequest,
+        SetPlayerYuXueModeResponse, SpecialItemEquipRequest, SpecialItemEquipResponse,
+        SpecialItemNotify, SpecialItemUnEquipRequest, SpecialItemUnEquipResponse,
+        UnlockInstEntranceRequest, UnlockInstEntranceResponse, YuXueModeInfoNotify,
+    };
+
+    let send_req = |h: &mut TestHarness, msg_id: u16, payload: Vec<u8>, rpc_id: u16| -> Vec<(u16, Vec<u8>)> {
+        let req_msg = crate::network::message::Message {
+            header: crate::network::message::Header::Request(
+                crate::network::message::RequestHeader {
+                    seq_no: u32::from(rpc_id),
+                    rpc_id,
+                    msg_id,
+                },
+            ),
+            payload,
+        };
+        crate::network::handlers::dispatch_message(&mut h.state, &req_msg)
+            .expect("dispatch request");
+        let mut frames = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                frames.push((msg.header.message_id(), msg.payload));
+            }
+        }
+        frames
+    };
+
+    // 1) Template vs Level override precedence on spawn, persisted restore, and extended world_item.
+    let mut tpl_comps = Components::default();
+    tpl_comps.extra.push(ExtraEntry::AttachTargetComponent(Box::new(
+        AttachTargetComponent {
+            Disabled: Some(false),
+            AttachTarget: Some(serde_json::json!({ "EntityId": 42 })),
+            ..Default::default()
+        },
+    )));
+    tpl_comps.extra.push(ExtraEntry::HookLockPoint(Box::new(HookLockPoint {
+        Disabled: Some(true),
+        DisableAtCreateStage: Some(true),
+        ..Default::default()
+    })));
+    tpl_comps.extra.push(ExtraEntry::FanComponent(Box::new(FanComponent {
+        InitCircle: Some(2),
+        ..Default::default()
+    })));
+    tpl_comps.extra.push(ExtraEntry::JigsawFoundation(Box::new(
+        JigsawFoundation {
+            InitMatchList: vec![serde_json::json!({
+                "EntityId": 1001,
+                "Index": { "RowIndex": 0, "ColumnIndex": 0 }
+            })],
+            ..Default::default()
+        },
+    )));
+
+    let mut lvl_comps = Components::default();
+    lvl_comps.extra.push(ExtraEntry::AttachTargetComponent(Box::new(
+        AttachTargetComponent {
+            Disabled: Some(true),
+            ..Default::default()
+        },
+    )));
+    lvl_comps.extra.push(ExtraEntry::HookLockPoint(Box::new(HookLockPoint {
+        Disabled: Some(false),
+        DisableAtCreateStage: Some(false),
+        ..Default::default()
+    })));
+    lvl_comps.extra.push(ExtraEntry::FanComponent(Box::new(FanComponent {
+        InitCircle: None,
+        ..Default::default()
+    })));
+    lvl_comps.extra.push(ExtraEntry::JigsawFoundation(Box::new(
+        JigsawFoundation {
+            InitMatchList: vec![serde_json::json!({
+                "EntityId": 2002,
+                "Index": { "RowIndex": 1, "ColumnIndex": 1 }
+            })],
+            ..Default::default()
+        },
+    )));
+    tpl_comps.merge_into(&mut lvl_comps);
+    let mut test_storage = EntityComponentStorage::new(
+        999,
+        ConfigComponent {
+            camp: 0,
+            config_id: 999,
+            config_type: ConfigType::Level,
+            entity_type: EntityType::SceneItem,
+            state: EntityState::Default,
+        },
+    );
+    populate_extended_world_item_from_components(&mut test_storage, 999, &lvl_comps, None);
+    assert!(
+        test_storage.world_item.dyn_attach.is_none(),
+        "level AttachTargetComponent.Disabled=true must suppress template AttachTarget"
+    );
+    assert_eq!(lvl_comps.find_extra_entry_pair(ExtraKind::HookLockPoint).0.is_some(), true);
+
+    let mut h8 = TestHarness::new("wp_complete_m8", Some(8));
+    let mut ev8 = EventQueue::new();
+    sonoro_gamesv_logic::handlers::weapon::ensure_role_weapons(
+        &mut ev8,
+        &h8.state.fs,
+        &h8.state.assets,
+        &mut h8.state.player_components.role,
+        &mut h8.state.player_components.weapon,
+    )
+    .expect("ensure starter role weapons");
+    let fan_pos = sonoro_gamesv_data::asset_indexes::entity_world_pos(
+        &h8.state.assets.find_level_entity(8, 106_002_504).unwrap(),
+    );
+    {
+        let mut sc = h8.state.scene.take().unwrap();
+        // Real entity 106002504 (Gameplay162): template InitCircle=0, level InitCircle=1.
+        entity_cmd::call(
+            &mut ev8,
+            &mut sc,
+            &h8.state.fs,
+            &h8.state.assets,
+            &mut h8.state.conn,
+            &h8.state.player_components.basic,
+            106_002_504,
+            None,
+            None,
+        )
+        .expect("spawn 106002504");
+        let fan_nid_init = sc.find_entity_net_id_by_config_id(106_002_504).unwrap();
+        assert_eq!(
+            sc.entity(fan_nid_init).unwrap().world_item.fan_turns,
+            Some(1),
+            "level FanComponent.InitCircle=1 must override template InitCircle=0 on spawn"
+        );
+        sc.save(&h8.state.fs).expect("save scene");
+        h8.state.scene = Some(sc);
+    }
+    h8.state
+        .player_components
+        .quest
+        .info
+        .set_entity_shown_in_map(8, 106_002_504, false);
+    {
+        let mut ev_join = EventQueue::new();
+        ev_join.enqueue(Event::InitialSceneJoin {
+            player_id: 1,
+            map_config_id: 8,
+            instance_id: 8,
+            location: fan_pos,
+            rotation: None,
+            pending_flow: None,
+        });
+        while let Some(ev) = ev_join.dequeue() {
+            let mut rt = h8.state.as_runtime(
+                &mut ev_join,
+                Some(crate::network::handlers::activity::push_activity_update_notify),
+            );
+            sonoro_gamesv_logic::handlers::dispatch_event(&mut rt, ev)
+                .expect("rejoin map8 event");
+        }
+    }
+    {
+        let mut sc = h8.state.scene.take().unwrap();
+        for cfg_id in [109_700_617i64, 109_005_458i64, 111_005_398i64, 134_000_796i64] {
+            entity_cmd::call(
+                &mut ev8,
+                &mut sc,
+                &h8.state.fs,
+                &h8.state.assets,
+                &mut h8.state.conn,
+                &h8.state.player_components.basic,
+                cfg_id,
+                None,
+                None,
+            )
+            .expect("spawn map8 entity");
+        }
+        h8.state.scene = Some(sc);
+    }
+    let fan_nid = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(106_002_504)
+        .unwrap();
+    assert_eq!(
+        h8.state.scene.as_ref().unwrap().entity(fan_nid).unwrap().world_item.fan_turns,
+        Some(1),
+        "apply_stored_world_entity_overrides must preserve level FanComponent.InitCircle=1 on rejoin"
+    );
+
+    // 2) JigsawFoundation: Place(ToPlace=1 -> Actions), MovePlacement(UnmatchedActions + Actions),
+    //    Place(ToPlace=0 -> UnmatchedActions), CommitBoard(StateChangeBehaviors on 激活).
+    let board_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h8.state.assets,
+        111_901_225,
+    );
+    events_misc::handle_place_item_on_board_request(
+        &mut h8.state,
+        PlaceItemOnBoardRequest {
+            TargetBoardEntityId: 111_005_398,
+            PlacementEntityId: 111_005_406,
+            PosOnBoard: Some(BoardGridPositionInfo {
+                Row: 2,
+                Column: 1,
+                RotAngle: 0,
+            }),
+            ToPlace: 1,
+            ..Default::default()
+        },
+    )
+    .expect("place jigsaw piece");
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 111_901_225, board_multi),
+        Some("关卡.Common.状态.激活")
+    );
+    world_puzzle::handle_move_placement_request(
+        &mut h8.state,
+        MovePlacementRequest {
+            TargetBoardEntityId: 111_005_398,
+            PlacementEntityId: 111_005_406,
+            PosOnBoard: Some(BoardGridPositionInfo {
+                Row: 2,
+                Column: 2,
+                RotAngle: 0,
+            }),
+            ..Default::default()
+        },
+    )
+    .expect("move jigsaw piece");
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 111_901_225, board_multi),
+        Some("关卡.Common.状态.常态"),
+        "MovePlacementRequest leaving matched cell must execute UnmatchedActions"
+    );
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 111_901_226, true),
+        Some("关卡.Common.状态.激活")
+    );
+    events_misc::handle_place_item_on_board_request(
+        &mut h8.state,
+        PlaceItemOnBoardRequest {
+            TargetBoardEntityId: 111_005_398,
+            PlacementEntityId: 111_005_406,
+            PosOnBoard: Some(BoardGridPositionInfo {
+                Row: 2,
+                Column: 2,
+                RotAngle: 0,
+            }),
+            ToPlace: 0,
+            ..Default::default()
+        },
+    )
+    .expect("remove jigsaw piece");
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 111_901_226, true),
+        Some("关卡.Common.状态.常态"),
+        "PlaceItemOnBoard(ToPlace=0) must execute UnmatchedActions"
+    );
+
+    let _ = h8.drain_count();
+    let commit_frames = send_req(
+        &mut h8,
+        CommitBoardRequest::MSG_ID,
+        CommitBoardRequest {
+            BoardEntityId: 134_000_796,
+        }
+        .encode_to_vec(),
+        201,
+    );
+    assert!(
+        commit_frames
+            .iter()
+            .any(|(id, p)| *id == CommitBoardSuccessNotify::MSG_ID
+                && CommitBoardSuccessNotify::decode(p).is_ok())
+    );
+    assert!(
+        commit_frames
+            .iter()
+            .any(|(id, p)| *id == CommitBoardResponse::MSG_ID
+                && CommitBoardResponse::decode(p).is_ok())
+    );
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 134_000_920, true),
+        Some("关卡.Common.状态.激活"),
+        "CommitBoardRequest must run StateChangeBehaviors for 激活"
+    );
+
+    // 3) Timed RefreshGroupComponent exploding-fruit respawn (109700617 watching 109005458, Cd=2).
+    let fruit_nid = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(109_005_458)
+        .unwrap();
+    let before_destroy_ms = sonoro_gamesv_logic::scene::now_millis();
+    world_puzzle::handle_be_controlled_destroy_request(
+        &mut h8.state,
+        BeControlledDestroyRequest {
+            EntityId: fruit_nid,
+        },
+    )
+    .expect("destroy fruit");
+    assert!(
+        h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_005_458)
+            .is_none()
+    );
+    let now_ms = sonoro_gamesv_logic::scene::now_millis();
+    let due_ms = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .world_controller_next_due_ms
+        .expect("BeControlledDestroyRequest must arm world_controller_next_due_ms for RefreshGroup");
+    assert!(
+        due_ms >= before_destroy_ms + 1500 && due_ms <= now_ms + 2500,
+        "unexpected RefreshGroup due_ms={due_ms} (before={before_destroy_ms}, now={now_ms})"
+    );
+    assert!(
+        h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .next_quest_wake_delay_ms(due_ms - 500)
+            .is_some_and(|d| d <= 500),
+        "next_quest_wake_delay_ms must wake on or before world_controller_next_due_ms"
+    );
+    h8.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("refresh:due:109700617", now_ms - 10);
+    h8.state
+        .scene
+        .as_mut()
+        .unwrap()
+        .world_controller_next_due_ms = Some(now_ms - 1);
+    {
+        let mut ev = EventQueue::new();
+        let mut qctx = h8.state.quest_context(&mut ev);
+        quest_engine::tree::on_timers_due(&mut qctx, now_ms).expect("world controller due");
+    }
+    let respawned_fruit_nid = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(109_005_458)
+        .expect("fruit must respawn when RefreshGroup timer expires");
+    assert!(
+        h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(respawned_fruit_nid)
+            .unwrap()
+            .visible
+    );
+    assert!(
+        !h8.state
+            .player_components
+            .progress
+            .info
+            .has_claim("be_ctrl:destroy:109005458")
+    );
+
+    // 4) Map 100: ExploreSkillInteractGroupComponent (36000422 FollowShooterInteractPoint -> ArrivedConditionActions)
+    //    and FollowShooterLeisureInteract action.
+    let mut h100 = TestHarness::new("wp_complete_m100", Some(100));
+    {
+        let sc100 = h100.state.scene.as_mut().unwrap();
+        assert_eq!(sc100.next_quest_wake_delay_ms(due_ms - 500), None);
+        sc100.world_controller_next_due_ms = Some(due_ms);
+        assert_eq!(
+            sc100.next_quest_wake_delay_ms(due_ms - 500),
+            Some(500),
+            "clean Scene::next_quest_wake_delay_ms must reflect world_controller_next_due_ms"
+        );
+        sc100.world_controller_next_due_ms = None;
+    }
+    let mut ev100 = EventQueue::new();
+    {
+        let mut sc = h100.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut ev100,
+            &mut sc,
+            &h100.state.fs,
+            &h100.state.assets,
+            &mut h100.state.conn,
+            &h100.state.player_components.basic,
+            36_000_422,
+            None,
+            None,
+        )
+        .expect("spawn 36000422");
+        h100.state.scene = Some(sc);
+    }
+    let floater_nid = h100
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(36_000_422)
+        .unwrap();
+    let _ = h100.drain_count();
+    let esg_frames = send_req(
+        &mut h100,
+        ExploreSkillActionRequest::MSG_ID,
+        ExploreSkillActionRequest {
+            EntityId: floater_nid,
+        }
+        .encode_to_vec(),
+        301,
+    );
+    assert!(
+        esg_frames
+            .iter()
+            .any(|(id, p)| *id == ExploreSkillActionResponse::MSG_ID
+                && ExploreSkillActionResponse::decode(p)
+                    .is_ok_and(|r| r.Code == Some(ErrorCode::Success)))
+    );
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 36_000_422, true),
+        Some("关卡.Common.状态.激活"),
+        "ExploreSkillInteractGroupComponent ArrivedConditionActions must activate 36000422"
+    );
+    {
+        let mut ev = EventQueue::new();
+        let mut qctx = h100.state.quest_context(&mut ev);
+        let mut cbs = quest_engine::action_callbacks();
+        execute_action(
+            &mut qctx,
+            &mut cbs,
+            0,
+            0,
+            &serde_json::json!({
+                "Name": "FollowShooterLeisureInteract",
+                "Params": {
+                    "Id": 24_000_042,
+                    "InteractType": { "Type": "ResetToPlayer" }
+                }
+            }),
+        )
+        .expect("FollowShooterLeisureInteract");
+    }
+    assert_eq!(
+        h100.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("follow_shooter:leisure:24000042"),
+        0
+    );
+
+    // 5) Full dispatch coverage of all 24 newly registered world/puzzle/gameplay RPCs.
+    let f1 = send_req(
+        &mut h8,
+        CheckGearRequest::MSG_ID,
+        CheckGearRequest {
+            EntityId: 106_002_504,
+        }
+        .encode_to_vec(),
+        401,
+    );
+    assert!(f1.iter().any(|(id, p)| *id == CheckGearResponse::MSG_ID
+        && CheckGearResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+
+    let f2 = send_req(
+        &mut h8,
+        GravityGearRequest::MSG_ID,
+        GravityGearRequest {
+            GravityGearOperate: Some(GravityGearOperate::Active),
+            EntityConfId: 106_002_504,
+        }
+        .encode_to_vec(),
+        402,
+    );
+    assert!(f2.iter().any(|(id, p)| *id == GravityGearResponse::MSG_ID
+        && GravityGearResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 106_002_504, true),
+        Some("关卡.Common.状态.激活")
+    );
+
+    let f3 = send_req(
+        &mut h8,
+        ActiveDragonPoolRequest::MSG_ID,
+        ActiveDragonPoolRequest { DragonPoolId: 1 }.encode_to_vec(),
+        403,
+    );
+    assert!(f3.iter().any(|(id, p)| *id == ActiveDragonPoolResponse::MSG_ID
+        && ActiveDragonPoolResponse::decode(p)
+            .is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success) && r.ActiveStatus == 1)));
+
+    let f4 = send_req(
+        &mut h8,
+        PolluteGridCellRequest::MSG_ID,
+        PolluteGridCellRequest {
+            TrapGridPlacementPbInfo: Some(GridPlacementPbInfo {
+                ActorGuide: b"cell_a".to_vec(),
+                X: 2,
+                Y: 3,
+                ..Default::default()
+            }),
+            IsPolluted: true,
+        }
+        .encode_to_vec(),
+        404,
+    );
+    assert!(f4.iter().any(|(id, p)| *id == PolluteGridCellResponse::MSG_ID
+        && PolluteGridCellResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+
+    let f5 = send_req(
+        &mut h8,
+        AddReviveRegionRequest::MSG_ID,
+        AddReviveRegionRequest { ReviveId: 12 }.encode_to_vec(),
+        405,
+    );
+    assert!(f5.iter().any(|(id, p)| *id == AddReviveRegionResponse::MSG_ID
+        && AddReviveRegionResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+    let f6 = send_req(
+        &mut h8,
+        RemoveReviveRegionRequest::MSG_ID,
+        RemoveReviveRegionRequest { ReviveId: 12 }.encode_to_vec(),
+        406,
+    );
+    assert!(f6.iter().any(|(id, p)| *id == RemoveReviveRegionResponse::MSG_ID
+        && RemoveReviveRegionResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+
+    let f7 = send_req(
+        &mut h8,
+        SpecialItemEquipRequest::MSG_ID,
+        SpecialItemEquipRequest { ItemId: 70_140_001 }.encode_to_vec(),
+        407,
+    );
+    assert!(f7.iter().any(|(id, p)| *id == SpecialItemEquipResponse::MSG_ID
+        && SpecialItemEquipResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+    assert!(f7.iter().any(|(id, p)| *id == SpecialItemNotify::MSG_ID
+        && SpecialItemNotify::decode(p).is_ok_and(|n| n.EquipItemId == 70_140_001)));
+
+    let f8 = send_req(
+        &mut h8,
+        SpecialItemUnEquipRequest::MSG_ID,
+        SpecialItemUnEquipRequest {}.encode_to_vec(),
+        408,
+    );
+    assert!(f8.iter().any(|(id, p)| *id == SpecialItemUnEquipResponse::MSG_ID
+        && SpecialItemUnEquipResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+    assert!(f8.iter().any(|(id, p)| *id == SpecialItemNotify::MSG_ID
+        && SpecialItemNotify::decode(p).is_ok_and(|n| n.EquipItemId == 0)));
+
+    let f9 = send_req(
+        &mut h8,
+        UnlockInstEntranceRequest::MSG_ID,
+        UnlockInstEntranceRequest { EntranceId: 8700 }.encode_to_vec(),
+        409,
+    );
+    assert!(f9.iter().any(|(id, p)| *id == UnlockInstEntranceResponse::MSG_ID
+        && UnlockInstEntranceResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+
+    let f10 = send_req(
+        &mut h8,
+        RemoveInstanceTimerRequest::MSG_ID,
+        RemoveInstanceTimerRequest { TimerId: 7 }.encode_to_vec(),
+        410,
+    );
+    assert!(f10.iter().any(|(id, p)| *id == RemoveInstanceTimerResponse::MSG_ID
+        && RemoveInstanceTimerResponse::decode(p)
+            .is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success) && r.TimerId == 7)));
+
+    let f11 = send_req(
+        &mut h8,
+        ScheduleNpcUpdatePosRequest::MSG_ID,
+        ScheduleNpcUpdatePosRequest {
+            EntityId: fan_nid,
+            InstId: 8,
+        }
+        .encode_to_vec(),
+        411,
+    );
+    assert!(f11.iter().any(|(id, p)| *id == ScheduleNpcUpdatePosResponse::MSG_ID
+        && ScheduleNpcUpdatePosResponse::decode(p).is_ok_and(|r| r.ErrCode == Some(ErrorCode::Success))));
+
+    let f12 = send_req(
+        &mut h8,
+        PartComponentInitRequest::MSG_ID,
+        PartComponentInitRequest {
+            EntityId: fan_nid,
+            PartComponent: Some(PartComponentPb {
+                PartLifeInfos: vec![PartInformation {
+                    PartIndex: 1,
+                    LifeValue: 500.0,
+                    LifeMax: 500.0,
+                    Activated: true,
+                    PartTag: 0,
+                }],
+            }),
+        }
+        .encode_to_vec(),
+        412,
+    );
+    assert!(f12.iter().any(|(id, p)| *id == PartComponentInitResponse::MSG_ID
+        && PartComponentInitResponse::decode(p).is_ok()));
+    assert_eq!(
+        h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(fan_nid)
+            .unwrap()
+            .part
+            .as_ref()
+            .unwrap()
+            .parts
+            .len(),
+        1
+    );
+
+    let f13 = send_req(
+        &mut h8,
+        AttributeInitRequest::MSG_ID,
+        AttributeInitRequest {
+            Id: fan_nid,
+            Attributes: vec![GameplayAttributeData {
+                AttributeType: Some(EAttributeType::Life),
+                BaseValue: 1234,
+                CurrentValue: 1200,
+            }],
+        }
+        .encode_to_vec(),
+        413,
+    );
+    assert!(f13.iter().any(|(id, p)| *id == AttributeInitResponse::MSG_ID
+        && AttributeInitResponse::decode(p).is_ok_and(|r| r.Success && r.Id == fan_nid)));
+
+    let f14 = send_req(
+        &mut h8,
+        MontagePlayRequest::MSG_ID,
+        MontagePlayRequest { MontageIndex: 3 }.encode_to_vec(),
+        414,
+    );
+    assert!(f14.iter().any(|(id, p)| *id == MontagePlayResponse::MSG_ID
+        && MontagePlayResponse::decode(p).is_ok_and(|r| r.MontageIndex == 3)));
+
+    let f15 = send_req(
+        &mut h8,
+        SetAlertUiVisibleRequest::MSG_ID,
+        SetAlertUiVisibleRequest {
+            AreaId: 100,
+            Visible: true,
+        }
+        .encode_to_vec(),
+        415,
+    );
+    assert!(f15.iter().any(|(id, p)| *id == SetAlertUiVisibleResponse::MSG_ID
+        && SetAlertUiVisibleResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+
+    let f16 = send_req(
+        &mut h8,
+        SetPlayerYuXueModeRequest::MSG_ID,
+        SetPlayerYuXueModeRequest { GlobalSetting: 1 }.encode_to_vec(),
+        416,
+    );
+    assert!(f16.iter().any(|(id, p)| *id == SetPlayerYuXueModeResponse::MSG_ID
+        && SetPlayerYuXueModeResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+    assert!(f16.iter().any(|(id, p)| *id == YuXueModeInfoNotify::MSG_ID
+        && YuXueModeInfoNotify::decode(p).is_ok_and(|n| n.GlobalSetting == 1)));
+
+    let f17 = send_req(
+        &mut h8,
+        SetBtObjYuXueModeRequest::MSG_ID,
+        SetBtObjYuXueModeRequest {
+            BtObjSetting: 1,
+            BtType: Some(BtType::BtTypeQuest),
+            BtObjId: 139_000_025,
+        }
+        .encode_to_vec(),
+        417,
+    );
+    assert!(f17.iter().any(|(id, p)| *id == SetBtObjYuXueModeResponse::MSG_ID
+        && SetBtObjYuXueModeResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+
+    let f18 = send_req(
+        &mut h8,
+        GetYuXueModeInfoRequest::MSG_ID,
+        GetYuXueModeInfoRequest {}.encode_to_vec(),
+        418,
+    );
+    assert!(f18.iter().any(|(id, p)| *id == GetYuXueModeInfoResponse::MSG_ID
+        && GetYuXueModeInfoResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+
+    let f19 = send_req(
+        &mut h8,
+        GetTraceQuestYuXueModeRequest::MSG_ID,
+        GetTraceQuestYuXueModeRequest {}.encode_to_vec(),
+        419,
+    );
+    assert!(f19.iter().any(|(id, p)| *id == GetTraceQuestYuXueModeResponse::MSG_ID
+        && GetTraceQuestYuXueModeResponse::decode(p).is_ok_and(|r| r.InYuXueMode)));
+
+    let f20 = send_req(
+        &mut h8,
+        RoleQuestPointStateRequest::MSG_ID,
+        RoleQuestPointStateRequest {}.encode_to_vec(),
+        420,
+    );
+    assert!(f20.iter().any(|(id, p)| *id == RoleQuestPointStateResponse::MSG_ID
+        && RoleQuestPointStateResponse::decode(p)
+            .is_ok_and(|r| r.MaxPoint == 3 && r.CurrPoint == 3)));
+
+    let f21 = send_req(
+        &mut h8,
+        MapTravelSoarRewardRequest::MSG_ID,
+        MapTravelSoarRewardRequest { TaskId: 1 }.encode_to_vec(),
+        421,
+    );
+    assert!(f21.iter().any(|(id, p)| *id == MapTravelSoarRewardResponse::MSG_ID
+        && MapTravelSoarRewardResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+
+    let f22 = send_req(
+        &mut h8,
+        MapTravelTaskRewardRequest::MSG_ID,
+        MapTravelTaskRewardRequest { TaskId: 1 }.encode_to_vec(),
+        422,
+    );
+    assert!(f22.iter().any(|(id, p)| *id == MapTravelTaskRewardResponse::MSG_ID
+        && MapTravelTaskRewardResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+
+    let f23 = send_req(
+        &mut h8,
+        FarmGoldLevelPlayRequest::MSG_ID,
+        FarmGoldLevelPlayRequest {
+            ActivityId: 103_300_001,
+            InstId: 8701,
+        }
+        .encode_to_vec(),
+        423,
+    );
+    assert!(f23.iter().any(|(id, p)| *id == FarmGoldLevelPlayResponse::MSG_ID
+        && FarmGoldLevelPlayResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+
+    let f24 = send_req(
+        &mut h8,
+        FarmGoldPointRequest::MSG_ID,
+        FarmGoldPointRequest {
+            ActivityId: 103_300_001,
+            Id: 1,
+        }
+        .encode_to_vec(),
+        424,
+    );
+    assert!(f24.iter().any(|(id, p)| *id == FarmGoldPointResponse::MSG_ID
+        && FarmGoldPointResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
 }

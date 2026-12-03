@@ -594,6 +594,8 @@ pub struct ExploreSkillInteractComponent {
 pub struct ExploreSkillInteractGroupComponent {
     #[serde(default)]
     pub Disabled: Option<bool>,
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
+    pub ExploreSkillInteractList: Vec<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]

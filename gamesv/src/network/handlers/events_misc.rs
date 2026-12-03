@@ -12,7 +12,8 @@ use sonoro_gamesv_logic::helpers::reward::RewardItem;
 use sonoro_gamesv_logic::helpers::{condition, consume, energy, level_play, pb_kv, reward};
 use sonoro_proto::enums::{BathCameraType, ConsumptiveTaskType, ErrorCode, GiantEcoNetStatus};
 use sonoro_proto::pb::{
-    ActivityFirstReadRequest, ActivityFirstReadResponse,
+    ActiveDragonPoolRequest, ActiveDragonPoolResponse, ActivityFirstReadRequest,
+    ActivityFirstReadResponse,
     ActivityPayShopBuyRequest, ActivityPayShopBuyResponse, ActivityPreOpenRequest,
     ActivityPreOpenResponse, ActivityResultRewardRequest, ActivityResultRewardResponse,
     AreaTerminalPinOperationRequest, AreaTerminalPinOperationResponse, ArtemisNodeUpdateRequest,
@@ -42,8 +43,9 @@ use sonoro_proto::pb::{
     EncircleChallengeStartRequest, EncircleChallengeStartResponse,
     EntityFoundationCoreChangeNotify, ExhibitionItemSaveRequest, ExhibitionItemSaveResponse,
     FarmGoldLevelDiffRequest, FarmGoldLevelDiffResponse, FarmGoldLevelPlayRepeatedRequest,
-    FarmGoldLevelPlayRepeatedResponse, FarmGoldPointRepeatedRequest,
-    FarmGoldPointRepeatedResponse, FarmGoldResultRequest, FarmGoldResultResponse,
+    FarmGoldLevelPlayRepeatedResponse, FarmGoldLevelPlayRequest, FarmGoldLevelPlayResponse,
+    FarmGoldPointRepeatedRequest, FarmGoldPointRepeatedResponse, FarmGoldPointRequest,
+    FarmGoldPointResponse, FarmGoldResultRequest, FarmGoldResultResponse,
     FeiXuePreheatInfoRewardRequest, FeiXuePreheatInfoRewardResponse, FixToolRequest,
     FixToolResponse, FlagChallengeRewardRequest, FlagChallengeRewardResponse,
     FlowerPollutionRequest, FlowerPollutionResponse, FlowerPollutionSplinePush, FoundationCoreInfo,
@@ -63,7 +65,9 @@ use sonoro_proto::pb::{
     LineCrossChallengeStartRequest, LineCrossChallengeStartResponse, LinkageCheckInRewardRequest,
     LinkageCheckInRewardResponse, LinkageRewardRequest, LinkageRewardResponse,
     LongShanScoreRewardRequest, LongShanScoreRewardResponse, LongShanTaskRewardRequest,
-    LongShanTaskRewardResponse, MatchThreeEndRequest, MatchThreeEndResponse,
+    LongShanTaskRewardResponse, MapTravelSoarRewardRequest, MapTravelSoarRewardResponse,
+    MapTravelTaskRewardRequest, MapTravelTaskRewardResponse, MatchThreeEndRequest,
+    MatchThreeEndResponse,
     MatchThreeStarRequest, MatchThreeStarResponse, MiniWriteLetterSaveContentRequest,
     MiniWriteLetterSaveContentResponse, MixDrinkRoleInviteRequest, MixDrinkRoleInviteResponse,
     MixDrinkRoleRewardRequest, MixDrinkRoleRewardResponse, MixDrinkSettleRequest,
@@ -1689,8 +1693,7 @@ pub fn handle_place_item_on_board_request(
             },
         );
     }
-    if req.ToPlace != 0
-        && board_cfg > 0
+    if board_cfg > 0
         && item_cfg > 0
         && let Some(resolved) =
             level_play::resolve_entity_config(&state.assets, map_id, i64::from(board_cfg))
@@ -1713,6 +1716,11 @@ pub fn handle_place_item_on_board_request(
                 })
             })
     {
+        let action_key = if req.ToPlace != 0 {
+            "Actions"
+        } else {
+            "UnmatchedActions"
+        };
         for mc in matched_cfg {
             let Some(mobj) = mc.as_object() else {
                 continue;
@@ -1736,7 +1744,7 @@ pub fn handle_place_item_on_board_request(
                         .any(|id| id == i64::from(item_cfg))
                 });
             if t_row == pos_on_board.Row && t_col == pos_on_board.Column && item_match
-                && let Some(acts) = mobj.get("Actions").and_then(|v| v.as_array())
+                && let Some(acts) = mobj.get(action_key).and_then(|v| v.as_array())
                 && !acts.is_empty()
             {
                 let mut events = EventQueue::new();
@@ -1781,7 +1789,7 @@ pub fn handle_commit_board_request(
             BoardEntityId: req.BoardEntityId,
         },
     );
-    if let Some(scene) = state.scene.as_mut() {
+    let board_cfg = if let Some(scene) = state.scene.as_ref() {
         let nid_opt = if scene.net_id_map.contains_key(&req.BoardEntityId) {
             Some(req.BoardEntityId)
         } else {
@@ -1789,38 +1797,26 @@ pub fn handle_commit_board_request(
                 .ok()
                 .and_then(|cid32| scene.find_entity_net_id_by_config_id(cid32))
         };
-        if let Some(nid) = nid_opt {
-            let cfg_id = scene
-                .find_config_id_by_net_id(nid)
-                .map(i64::from)
-                .unwrap_or(req.BoardEntityId);
-            if cfg_id > 0 {
-                state.player_components.quest.info.set_entity_state_in_map(
-                    scene.instance_id,
-                    cfg_id,
-                    "关卡.Common.状态.激活",
-                    quest_actions::is_multi_map_entity(&state.assets, cfg_id),
-                );
-                let _ = state.player_components.quest.save(&state.fs);
-            }
-            if let Some(upd) = scene.update_entity_state_tag(
-                &state.assets.tables.gameplay_tag_remap,
-                nid,
-                "关卡.Common.状态.激活",
-            ) {
-                quest_actions::emit_entity_state_tag_update_checked(
-                    scene,
-                    Some(&state.assets),
-                    &mut state.conn,
-                    nid,
-                    upd,
-                );
-            }
-        }
-    }
+        nid_opt
+            .and_then(|nid| scene.find_config_id_by_net_id(nid))
+            .or_else(|| i32::try_from(req.BoardEntityId).ok())
+            .unwrap_or(0)
+    } else {
+        i32::try_from(req.BoardEntityId).unwrap_or(0)
+    };
     let mut events = EventQueue::new();
     {
         let mut qctx = state.quest_context(&mut events);
+        if board_cfg > 0 {
+            let mut cbs = quest_engine::action_callbacks();
+            cbs.self_entity_config_id = board_cfg;
+            let _ = quest_actions::apply_entity_state_change(
+                &mut qctx,
+                &cbs,
+                board_cfg,
+                "关卡.Common.状态.激活",
+            );
+        }
         let _ = quest_engine::on_condition_state_changed(&mut qctx);
     }
     drain_event_queue_best_effort(&mut events, state);
@@ -3781,5 +3777,141 @@ pub fn handle_zither_play_state_request(
     .map_err(|e| e.to_string())?;
     Ok(ZitherPlayStateResponse {
         ErrCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_active_dragon_pool_request(
+    state: &mut State,
+    req: ActiveDragonPoolRequest,
+) -> Result<ActiveDragonPoolResponse, String> {
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int(&format!("dragon_pool:active:{}", req.DragonPoolId), 1);
+    pb_kv::persist_claim(
+        &state.fs,
+        &mut state.player_components.progress,
+        &format!("dragon_pool:active:{}", req.DragonPoolId),
+    )
+    .map_err(|e| e.to_string())?;
+    super::world_puzzle::flush_quest_condition_changed(state);
+    Ok(ActiveDragonPoolResponse {
+        DragonPoolId: req.DragonPoolId,
+        ErrorCode: Some(ErrorCode::Success),
+        ActiveStatus: 1,
+    })
+}
+
+pub fn handle_map_travel_soar_reward_request(
+    state: &mut State,
+    req: MapTravelSoarRewardRequest,
+) -> Result<MapTravelSoarRewardResponse, String> {
+    if state
+        .player_components
+        .progress
+        .info
+        .mark_claim(&format!("map_travel:soar:{}", req.TaskId))
+    {
+        if state
+            .assets
+            .reward_index
+            .get_row("MapTravelTask", i64::from(req.TaskId))
+            .is_some()
+        {
+            let mut rctx = state.reward_context();
+            let _ = reward::grant_table_reward(
+                &mut rctx,
+                "MapTravelTask",
+                i64::from(req.TaskId),
+                false,
+                true,
+                1,
+                &[],
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        state
+            .player_components
+            .progress
+            .save(&state.fs)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(MapTravelSoarRewardResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_map_travel_task_reward_request(
+    state: &mut State,
+    req: MapTravelTaskRewardRequest,
+) -> Result<MapTravelTaskRewardResponse, String> {
+    if state
+        .player_components
+        .progress
+        .info
+        .mark_claim(&format!("map_travel:task:{}", req.TaskId))
+    {
+        if state
+            .assets
+            .reward_index
+            .get_row("MapTravelTask", i64::from(req.TaskId))
+            .is_some()
+        {
+            let mut rctx = state.reward_context();
+            let _ = reward::grant_table_reward(
+                &mut rctx,
+                "MapTravelTask",
+                i64::from(req.TaskId),
+                false,
+                true,
+                1,
+                &[],
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        state
+            .player_components
+            .progress
+            .save(&state.fs)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(MapTravelTaskRewardResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_farm_gold_level_play_request(
+    state: &mut State,
+    req: FarmGoldLevelPlayRequest,
+) -> Result<FarmGoldLevelPlayResponse, String> {
+    pb_kv::persist_int(
+        &state.fs,
+        &mut state.player_components.progress,
+        &format!("farm_gold:lp:{}:{}", req.ActivityId, req.InstId),
+        1,
+    )
+    .map_err(|e| e.to_string())?;
+    super::world_puzzle::flush_quest_condition_changed(state);
+    Ok(FarmGoldLevelPlayResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_farm_gold_point_request(
+    state: &mut State,
+    req: FarmGoldPointRequest,
+) -> Result<FarmGoldPointResponse, String> {
+    let _ = claim_one(
+        state,
+        &format!("farm_gold:pt:{}", req.ActivityId),
+        "FarmGold",
+        req.Id,
+    )?;
+    super::world_puzzle::flush_quest_condition_changed(state);
+    Ok(FarmGoldPointResponse {
+        ErrorCode: Some(ErrorCode::Success),
     })
 }

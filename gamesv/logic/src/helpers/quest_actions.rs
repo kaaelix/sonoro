@@ -689,6 +689,23 @@ pub fn execute_action<S: PushSink + ?Sized>(
             record_progress_int(ctx, "trial:follow_shooter", sid, false)?;
         }
         "RemoveTrialFollowShooter" => record_progress_int(ctx, "trial:follow_shooter", 0, false)?,
+        "FollowShooterLeisureInteract" => {
+            let sid = i64::from(json_int(params.get("Id")).unwrap_or(0));
+            let is_reset = params
+                .get("InteractType")
+                .and_then(Value::as_object)
+                .and_then(|it| json_str(it.get("Type")))
+                .is_some_and(|t| t == "ResetToPlayer");
+            record_progress_int(
+                ctx,
+                &format!("follow_shooter:leisure:{sid}"),
+                i64::from(!is_reset),
+                false,
+            )?;
+            if is_reset {
+                record_progress_int(ctx, "follow_shooter:active_target", 0, false)?;
+            }
+        }
         "ChangeTeamPosition" => {
             if let Some(pid) = json_int(params.get("PositionId")) {
                 record_progress_int(ctx, "team:pos_id", i64::from(pid), false)?;

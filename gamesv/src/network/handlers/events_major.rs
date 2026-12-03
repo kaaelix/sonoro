@@ -697,12 +697,15 @@ pub fn handle_doll_delivery_request(
         if let Some(tpl) = state.assets.find_template_config(&le.BlueprintType) {
             tpl.ComponentsData.merge_into(&mut comps);
         }
-        for entry in comps.extra.iter().chain(comps.template_extra.iter()) {
+        for entry in comps.template_extra.iter().chain(comps.extra.iter()) {
             if let ExtraEntry::DollGrabShowcaseComponent(sc) = entry {
                 if let Some(bt) = &sc.BelongType
                     && !bt.is_empty()
                 {
                     belong_type = Some(bt.clone());
+                }
+                if !sc.DeliveryRewards.is_empty() {
+                    delivery_rewards.clear();
                 }
                 for rw in &sc.DeliveryRewards {
                     let cnt = rw

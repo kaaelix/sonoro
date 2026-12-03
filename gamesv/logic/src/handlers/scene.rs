@@ -437,14 +437,19 @@ fn apply_stored_world_entity_overrides(
             tpl.ComponentsData.merge_into(&mut merged);
         }
         let mut fan_turns_val = None;
+        let mut has_hook = false;
+        let mut hook_disable_create: Option<bool> = None;
+        let mut hook_disabled_flag: Option<bool> = None;
         let mut hook_disabled_val = None;
-        let mut scene_item_attrs_val = None;
+        let mut scene_item_attrs_val: Option<Vec<i32>> = None;
+        let mut clear_scene_item_attrs = false;
         let mut timeline_track_val = None;
+        let mut clear_timeline_track = false;
         let mut road_network_val = None;
         let mut has_buff_producer = false;
         let mut has_buff_consumer = false;
         let mut has_pulling_foundation = false;
-        for extra_slice in [&merged.extra, &merged.template_extra] {
+        for extra_slice in [&merged.template_extra, &merged.extra] {
             for entry in extra_slice {
                 match entry {
                     ExtraEntry::BuffProducerComponent(_) => has_buff_producer = true,
@@ -453,41 +458,39 @@ fn apply_stored_world_entity_overrides(
                     ExtraEntry::FanComponent(fc) => {
                         let stored = opt_key_int(info, &format!("fan_turns:{net_id}"))
                             .or_else(|| opt_key_int(info, &format!("fan_turns:{config_id}")));
-                        let turns = stored
-                            .and_then(|v| i32::try_from(v).ok())
-                            .or_else(|| fc.InitCircle.and_then(|ic| i32::try_from(ic).ok()))
-                            .unwrap_or(0);
-                        fan_turns_val = Some(turns);
+                        if stored.is_some() || fc.InitCircle.is_some() || fan_turns_val.is_none() {
+                            let turns = stored
+                                .and_then(|v| i32::try_from(v).ok())
+                                .or_else(|| fc.InitCircle.and_then(|ic| i32::try_from(ic).ok()))
+                                .unwrap_or(0);
+                            fan_turns_val = Some(turns);
+                        }
                     }
                     ExtraEntry::HookLockPoint(hlp) => {
-                        let is_disabled =
-                            opt_key_int(info, &format!("hook_point:disabled:{net_id}"))
-                                .or_else(|| {
-                                    opt_key_int(info, &format!("hook_point:disabled:{config_id}"))
-                                })
-                                == Some(1);
-                        let is_active = opt_key_int(info, &format!("hook_point:active:{net_id}"))
-                            .or_else(|| opt_key_int(info, &format!("hook_point:active:{config_id}")))
-                            == Some(1);
-                        let default_disabled =
-                            hlp.DisableAtCreateStage.unwrap_or(false) || hlp.Disabled.unwrap_or(false);
-                        hook_disabled_val = Some(if is_disabled {
-                            true
-                        } else if is_active {
-                            false
-                        } else {
-                            default_disabled
-                        });
+                        has_hook = true;
+                        if let Some(v) = hlp.DisableAtCreateStage {
+                            hook_disable_create = Some(v);
+                        }
+                        if let Some(v) = hlp.Disabled {
+                            hook_disabled_flag = Some(v);
+                        }
                     }
                     ExtraEntry::SceneItemAttributeComponent(sa) => {
-                        if let Some(ids) =
+                        if sa.Disabled == Some(true) {
+                            scene_item_attrs_val = None;
+                            clear_scene_item_attrs = true;
+                        } else if let Some(ids) =
                             crate::component::entity::resolve_scene_item_attribute_ids(sa)
                         {
                             scene_item_attrs_val = Some(ids);
+                            clear_scene_item_attrs = false;
                         }
                     }
                     ExtraEntry::TimelineTrackControlComponent(ttc) => {
-                        if let Some(tt) =
+                        if ttc.Disabled == Some(true) {
+                            timeline_track_val = None;
+                            clear_timeline_track = true;
+                        } else if let Some(tt) =
                             crate::component::entity::resolve_timeline_track_pb_state(
                                 ttc,
                                 Some(info),
@@ -496,6 +499,7 @@ fn apply_stored_world_entity_overrides(
                             )
                         {
                             timeline_track_val = Some(tt);
+                            clear_timeline_track = false;
                         }
                     }
                     ExtraEntry::RoadNetworkNavigationComponent(_) => {
@@ -510,6 +514,23 @@ fn apply_stored_world_entity_overrides(
                     _ => {}
                 }
             }
+        }
+        if has_hook {
+            let is_disabled = opt_key_int(info, &format!("hook_point:disabled:{net_id}"))
+                .or_else(|| opt_key_int(info, &format!("hook_point:disabled:{config_id}")))
+                == Some(1);
+            let is_active = opt_key_int(info, &format!("hook_point:active:{net_id}"))
+                .or_else(|| opt_key_int(info, &format!("hook_point:active:{config_id}")))
+                == Some(1);
+            let default_disabled =
+                hook_disable_create.unwrap_or(false) || hook_disabled_flag.unwrap_or(false);
+            hook_disabled_val = Some(if is_disabled {
+                true
+            } else if is_active {
+                false
+            } else {
+                default_disabled
+            });
         }
         let has_reward_comp =
             merged.RewardComponent.is_some() || merged.TreasureBoxComponent.is_some();
@@ -549,9 +570,13 @@ fn apply_stored_world_entity_overrides(
             }
             if let Some(attrs) = scene_item_attrs_val {
                 storage.world_item.scene_item_attributes = Some(attrs);
+            } else if clear_scene_item_attrs {
+                storage.world_item.scene_item_attributes = None;
             }
             if let Some(tt) = timeline_track_val {
                 storage.world_item.timeline_track = Some(tt);
+            } else if clear_timeline_track {
+                storage.world_item.timeline_track = None;
             }
             if let Some(rn) = road_network_val {
                 storage.world_item.road_network = Some(rn);

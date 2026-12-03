@@ -2405,6 +2405,9 @@ fn apply_throw_damage_inner(
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
     let mut qctx = state.quest_context(events);
+    if let Err(err) = sonoro_gamesv_logic::helpers::world_controllers::tick_world_controllers(&mut qctx) {
+        tracing::warn!(target: "combat_sync", "tick_world_controllers after throw damage failed: {err}");
+    }
     if let Err(err) = quest_engine::events::on_condition_state_changed(&mut qctx) {
         tracing::warn!(target: "combat_sync", "on_throw_damage failed: {err}");
     }

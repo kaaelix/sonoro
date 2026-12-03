@@ -266,6 +266,7 @@ pub struct Scene {
     pub next_roll_block_inc_id: i32,
     pub pending_state_changes: Vec<PendingEntityStateChange>,
     pub pending_delayed_actions: Vec<PendingDelayedActions>,
+    pub world_controller_next_due_ms: Option<i64>,
     pub failed_dungeons: Vec<i32>,
     pub current_quest_node: i32,
     pub current_quest_id: i32,
@@ -398,6 +399,7 @@ impl Scene {
             next_roll_block_inc_id: 1,
             pending_state_changes: Vec::new(),
             pending_delayed_actions: Vec::new(),
+            world_controller_next_due_ms: None,
             failed_dungeons: Vec::new(),
             current_quest_node: 19,
             current_quest_id: 139_000_025,
@@ -1913,6 +1915,8 @@ impl Scene {
                 .values()
                 .map(|&ready_ms| (ready_ms - now_ms).max(0))
                 .min(),
+            self.world_controller_next_due_ms
+                .map(|due| (due - now_ms).max(0)),
         ]
         .into_iter()
         .flatten()

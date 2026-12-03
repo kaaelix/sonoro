@@ -1,7 +1,7 @@
 use std::io;
 
 use serde_json::Value;
-use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
+use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind};
 
 use crate::helpers::condition;
 use crate::helpers::entity_motion;
@@ -19,13 +19,20 @@ fn resolve_level_ai_states(ctx: &QuestContext<'_, impl PushSink + ?Sized>, cfg_i
     if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
         tpl.ComponentsData.merge_into(&mut merged);
     }
-    for entry in merged.extra.iter().chain(merged.template_extra.iter()) {
-        if let ExtraEntry::LevelAiComponent(lai) = entry
-            && !lai.Disabled.unwrap_or(false)
-            && !lai.States.is_empty()
-        {
+    let (ent, tpl) = merged.find_extra_entry_pair(ExtraKind::LevelAiComponent);
+    if let Some(ExtraEntry::LevelAiComponent(lai)) = ent {
+        if lai.Disabled == Some(true) {
+            return None;
+        }
+        if !lai.States.is_empty() {
             return Some(lai.States.clone());
         }
+    }
+    if let Some(ExtraEntry::LevelAiComponent(tlai)) = tpl
+        && !tlai.Disabled.unwrap_or(false)
+        && !tlai.States.is_empty()
+    {
+        return Some(tlai.States.clone());
     }
     None
 }

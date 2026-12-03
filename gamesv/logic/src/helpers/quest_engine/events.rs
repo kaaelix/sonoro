@@ -1264,6 +1264,11 @@ pub fn on_entity_killed<S: PushSink + ?Sized>(
     let mut progressed = false;
 
     if resolved_cfg_id > 0 {
+        if let Some(prog) = ctx.progress_comp.as_deref_mut() {
+            prog.info
+                .set_key_int(&format!("entity_dead:{resolved_cfg_id}"), 1);
+            prog.save(ctx.fs)?;
+        }
         let map_id = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
         let active_snapshot = snapshot_active_quest_ids(ctx);
         for qid in active_snapshot {
@@ -1355,6 +1360,7 @@ pub fn on_entity_killed<S: PushSink + ?Sized>(
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
         level_play::on_entity_killed_with_conditions(&mut lp_ctx, killed_net_id, killed_cfg_id_opt)?;
     }
+    crate::helpers::world_controllers::tick_world_controllers(ctx)?;
     Ok(())
 }
 
