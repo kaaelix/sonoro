@@ -441,9 +441,15 @@ fn apply_stored_world_entity_overrides(
         let mut scene_item_attrs_val = None;
         let mut timeline_track_val = None;
         let mut road_network_val = None;
+        let mut has_buff_producer = false;
+        let mut has_buff_consumer = false;
+        let mut has_pulling_foundation = false;
         for extra_slice in [&merged.extra, &merged.template_extra] {
             for entry in extra_slice {
                 match entry {
+                    ExtraEntry::BuffProducerComponent(_) => has_buff_producer = true,
+                    ExtraEntry::BuffConsumerComponent(_) => has_buff_consumer = true,
+                    ExtraEntry::PullingObjectFoundation(_) => has_pulling_foundation = true,
                     ExtraEntry::FanComponent(fc) => {
                         let stored = opt_key_int(info, &format!("fan_turns:{net_id}"))
                             .or_else(|| opt_key_int(info, &format!("fan_turns:{config_id}")));
@@ -509,6 +515,31 @@ fn apply_stored_world_entity_overrides(
             merged.RewardComponent.is_some() || merged.TreasureBoxComponent.is_some();
         let reward_claimed = info.has_claim(&format!("reward_claimed:{config_id}"));
         let bubble_guids = scene.play_bubble_guids_for_entity(config_id);
+        let has_tc2 = merged.TeleControl2.is_some();
+        let ctrl_rel_id = info.get_key_int(&format!("controlled_foundation:{config_id}")) as i32;
+        let ctrl_match_idx = if ctrl_rel_id > 0 {
+            let midx =
+                info.get_key_int(&format!("controlled_foundation_match_idx:{config_id}")) as i32;
+            if midx > 0 { midx } else { 1 }
+        } else {
+            0
+        };
+        let pull_set = info.has_claim(&format!("pull_foundation_set:{config_id}"));
+        let pull_rel = if pull_set {
+            Some(info.get_key_int(&format!("pull_foundation_rel:{config_id}")) as i32)
+        } else {
+            None
+        };
+        let pull_idx = if pull_set {
+            let rel = pull_rel.unwrap_or(0);
+            if rel > 0 {
+                Some((info.get_key_int(&format!("pull_foundation_idx:{config_id}")) as i32).max(1))
+            } else {
+                Some(0)
+            }
+        } else {
+            None
+        };
         if let Some(storage) = scene.entity_mut(net_id) {
             if let Some(t) = fan_turns_val {
                 storage.world_item.fan_turns = Some(t);
@@ -531,7 +562,27 @@ fn apply_stored_world_entity_overrides(
             if !bubble_guids.is_empty() {
                 storage.world_item.bubble_guids = bubble_guids;
             }
-            storage.world_item.be_controlled_present = merged.TeleControl2.is_some();
+            storage.world_item.be_controlled_present = has_tc2;
+            if has_tc2 {
+                storage.world_item.be_controlled_constate_id = i64::from(config_id);
+            }
+            storage.world_item.be_controlled_relation_id = ctrl_rel_id.max(0);
+            storage.world_item.be_controlled_match_index = ctrl_match_idx;
+            if has_buff_producer {
+                storage.world_item.buff_producer_present = true;
+                storage.world_item.buff_producer_constate_id = i64::from(config_id);
+            }
+            if has_buff_consumer {
+                storage.world_item.buff_consumer_present = true;
+                storage.world_item.buff_consumer_constate_id = i64::from(config_id);
+            }
+            if has_pulling_foundation {
+                storage.world_item.pulling_foundation_present = true;
+            }
+            if let (Some(rel), Some(idx)) = (pull_rel, pull_idx) {
+                storage.world_item.pulling_relation_id = rel.max(0);
+                storage.world_item.pulling_match_index = idx;
+            }
         }
     }
 
@@ -2119,6 +2170,10 @@ pub fn handle_spatial_spawns_check<S: PushSink + ?Sized>(
         };
         for member_cfg_id in spawned_members {
             let _ = quest_engine::events::evaluate_entity_group_triggers_for_member(
+                &mut qctx,
+                member_cfg_id,
+            )?;
+            let _ = quest_engine::events::evaluate_target_gear_groups_for_member(
                 &mut qctx,
                 member_cfg_id,
             )?;
@@ -3787,13 +3842,13 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     Some(item.source_map_id),
                 );
             }
+            let group_key = sonoro_gamesv_data::asset_indexes::MapEntityKey {
+                map_id,
+                entity_id: i64::from(cfg_id),
+            };
             if item.is_lift
-                || assets.indexes.entity_groups_by_member.contains_key(
-                    &sonoro_gamesv_data::asset_indexes::MapEntityKey {
-                        map_id,
-                        entity_id: i64::from(cfg_id),
-                    },
-                )
+                || assets.indexes.entity_groups_by_member.contains_key(&group_key)
+                || assets.indexes.target_gear_groups_by_member.contains_key(&group_key)
             {
                 group_trigger_members.push(cfg_id);
             }

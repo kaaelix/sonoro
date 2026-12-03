@@ -112,11 +112,16 @@ pub struct WorldItemState {
     pub patrol_dir: Option<bool>,
     pub monster_weapon_id: Option<i32>,
     pub buff_producer_present: bool,
+    pub buff_producer_constate_id: i64,
     pub buff_consumer_present: bool,
+    pub buff_consumer_constate_id: i64,
     pub listener_present: bool,
     pub listener_constate_id: i64,
     pub batch_bullet_cast_present: bool,
     pub be_controlled_present: bool,
+    pub be_controlled_relation_id: i32,
+    pub be_controlled_match_index: i32,
+    pub be_controlled_constate_id: i64,
     pub drop_present: bool,
     pub hacking_present: bool,
     pub hack_target_present: bool,
@@ -200,11 +205,16 @@ impl Default for WorldItemState {
             patrol_dir: None,
             monster_weapon_id: None,
             buff_producer_present: false,
+            buff_producer_constate_id: 0,
             buff_consumer_present: false,
+            buff_consumer_constate_id: 0,
             listener_present: false,
             listener_constate_id: 0,
             batch_bullet_cast_present: false,
             be_controlled_present: false,
+            be_controlled_relation_id: 0,
+            be_controlled_match_index: 0,
+            be_controlled_constate_id: 0,
             drop_present: false,
             hacking_present: false,
             hack_target_present: false,
@@ -860,7 +870,9 @@ impl EntityComponentStorage {
             push(
                 &mut entity.ComponentPbs,
                 EntityComponentPbComponentPbOneof::BuffProducerComponentPb(
-                    BuffProducerComponentPb::default(),
+                    BuffProducerComponentPb {
+                        ConstateId: wi.buff_producer_constate_id,
+                    },
                 ),
             );
         }
@@ -868,7 +880,9 @@ impl EntityComponentStorage {
             push(
                 &mut entity.ComponentPbs,
                 EntityComponentPbComponentPbOneof::BuffConsumerComponentPb(
-                    BuffConsumerComponentPb::default(),
+                    BuffConsumerComponentPb {
+                        ConstateId: wi.buff_consumer_constate_id,
+                    },
                 ),
             );
         }
@@ -1072,15 +1086,20 @@ impl EntityComponentStorage {
                 EntityComponentPbComponentPbOneof::RbItemComponentPb(rb_item.clone()),
             );
         }
-        if wi.be_controlled_present || wi.be_controlled_player_id.is_some() || wi.be_controlled_show
+        if wi.be_controlled_present
+            || wi.be_controlled_player_id.is_some()
+            || wi.be_controlled_show
+            || wi.be_controlled_relation_id != 0
         {
             push(
                 &mut entity.ComponentPbs,
                 EntityComponentPbComponentPbOneof::BeControlledComponentPb(
                     BeControlledComponentPb {
                         PlayerEntityId: wi.be_controlled_player_id.unwrap_or(0),
+                        RelationId: wi.be_controlled_relation_id,
                         IsShow: wi.be_controlled_show,
-                        ..Default::default()
+                        MatchIndex: wi.be_controlled_match_index,
+                        ConstateId: wi.be_controlled_constate_id,
                     },
                 ),
             );

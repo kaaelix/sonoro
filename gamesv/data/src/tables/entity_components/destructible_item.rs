@@ -20,6 +20,23 @@ pub struct WeaponDamageConfig {
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct SkillDamageConfig {
+    #[serde(default)]
+    pub DefaultValue: Option<i32>,
+    #[serde(default)]
+    pub ExploreVersion: Option<i32>,
+    #[serde(default)]
+    pub NormalSkill: Option<i32>,
+    #[serde(default)]
+    pub QteAttack: Option<i32>,
+    #[serde(default)]
+    pub SuperSkill: Option<i32>,
+    #[serde(default)]
+    pub FightVersion: Option<i32>,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct DestructibleItem {
     #[serde(default, deserialize_with = "super::super::de_present_bool")]
     pub Disabled: Option<bool>,
@@ -29,6 +46,8 @@ pub struct DestructibleItem {
     pub DurabilityId: Option<i32>,
     #[serde(default)]
     pub WeaponDamage: Option<WeaponDamageConfig>,
+    #[serde(default)]
+    pub SkillDamage: Option<SkillDamageConfig>,
     #[serde(default)]
     pub DurabilityStateConfig: serde_json::Value,
     #[serde(default)]

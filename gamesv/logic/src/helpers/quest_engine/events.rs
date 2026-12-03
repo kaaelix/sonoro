@@ -24,7 +24,7 @@ use crate::helpers::morale::{self, DEFAULT_KEEP_ITEM_ID, DEFAULT_TEMP_ITEM_ID};
 use crate::helpers::prologue_quest;
 use crate::helpers::quest_actions;
 use crate::helpers::quest_types::{
-    QuestContext, json_bool, json_int, json_str, parse_int_list, resolve_var_name,
+    QuestContext, json_bool, json_i64, json_int, json_str, parse_int_list, resolve_var_name,
 };
 use crate::helpers::reward;
 use crate::scene::now_millis;
@@ -1463,7 +1463,9 @@ pub fn on_entity_state_changed<S: PushSink + ?Sized>(
         level_play::on_entity_state_changed(&mut lp_ctx, entity_config_id, state_name)?;
         reevaluate_condition_listeners(ctx)?;
     }
-    if evaluate_entity_group_triggers_for_member(ctx, entity_config_id)? {
+    let eg_changed = evaluate_entity_group_triggers_for_member(ctx, entity_config_id)?;
+    let tg_changed = evaluate_target_gear_groups_for_member(ctx, entity_config_id)?;
+    if eg_changed || tg_changed {
         finalize_progression(ctx)?;
     }
     Ok(())
@@ -1720,6 +1722,133 @@ pub fn evaluate_entity_group_triggers_for_member<S: PushSink + ?Sized>(
                     changed = true;
                 }
             }
+        }
+    }
+    Ok(changed)
+}
+
+/// Evaluates `TargetGearGroupComponent` `GroupConfigs` for all gear groups watching `member_cfg_id`.
+pub fn evaluate_target_gear_groups_for_member<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    member_cfg_id: i32,
+) -> io::Result<bool> {
+    if member_cfg_id <= 0 {
+        return Ok(false);
+    }
+    let Some(_guard) = EntityGroupDepthGuard::try_enter() else {
+        return Ok(false);
+    };
+    let Some(map_id) = ctx
+        .scene
+        .as_deref()
+        .map(|s| ctx.assets.resolve_map_config_id(s.instance_id))
+    else {
+        return Ok(false);
+    };
+    let specs = ctx
+        .assets
+        .indexes
+        .target_gear_groups_by_member
+        .get(&MapEntityKey {
+            map_id,
+            entity_id: i64::from(member_cfg_id),
+        })
+        .cloned()
+        .unwrap_or_default();
+    if specs.is_empty() {
+        return Ok(false);
+    }
+
+    let mut changed = false;
+    let mut cbs = super::action_callbacks::<S>();
+    for spec in specs {
+        let gid = spec.group_entity_id;
+        let Ok(gid32) = i32::try_from(gid) else {
+            continue;
+        };
+        if gid32 <= 0 {
+            continue;
+        }
+        let cur_group_state = resolve_entity_state_for_group_cond(ctx, map_id, gid);
+        if cur_group_state == "关卡.Common.状态.完成" {
+            continue;
+        }
+        let mut succeeded = false;
+        for gcfg in &spec.component.GroupConfigs {
+            let Some(gobj) = gcfg.as_object() else {
+                continue;
+            };
+            let Some(sc) = gobj.get("SuccessCondition").and_then(Value::as_object) else {
+                continue;
+            };
+            match json_str(sc.get("Type")) {
+                Some("SameSpecificState") => {
+                    let Some(want) = json_str(sc.get("State")) else {
+                        continue;
+                    };
+                    let Some(Value::Array(entities)) =
+                        gobj.get("Entitys").or_else(|| gobj.get("Entities"))
+                    else {
+                        continue;
+                    };
+                    let mut any_id = false;
+                    let all_ok = entities.iter().filter_map(|v| json_i64(Some(v))).all(|eid| {
+                        any_id = true;
+                        resolve_entity_state_for_group_cond(ctx, map_id, eid) == want
+                    });
+                    if any_id && all_ok {
+                        succeeded = true;
+                        break;
+                    }
+                }
+                Some("SpecificTargetState") => {
+                    let Some(Value::Array(conds)) = sc.get("Conditions") else {
+                        continue;
+                    };
+                    let mut any_cond = false;
+                    let all_ok = conds.iter().filter_map(Value::as_object).all(|cobj| {
+                        let (Some(eid), Some(want)) =
+                            (json_i64(cobj.get("EntityId")), json_str(cobj.get("State")))
+                        else {
+                            return false;
+                        };
+                        any_cond = true;
+                        resolve_entity_state_for_group_cond(ctx, map_id, eid) == want
+                    });
+                    if any_cond && all_ok {
+                        succeeded = true;
+                        break;
+                    }
+                }
+                Some("CountDownState") => {
+                    let Some(Value::Array(entities)) =
+                        gobj.get("Entitys").or_else(|| gobj.get("Entities"))
+                    else {
+                        continue;
+                    };
+                    let mut any_id = false;
+                    let all_ok = entities.iter().filter_map(|v| json_i64(Some(v))).all(|eid| {
+                        any_id = true;
+                        let st = resolve_entity_state_for_group_cond(ctx, map_id, eid);
+                        st != "关卡.Common.状态.常态" && !st.contains("未激活")
+                    });
+                    if any_id && all_ok {
+                        succeeded = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if succeeded {
+            cbs.self_entity_config_id = gid32;
+            quest_actions::apply_entity_state_change(
+                ctx,
+                &cbs,
+                gid32,
+                "关卡.Common.状态.完成",
+            )?;
+            changed = true;
         }
     }
     Ok(changed)

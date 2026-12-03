@@ -891,7 +891,62 @@ pub fn execute_action<S: PushSink + ?Sized>(
         }
         "RecoverDurability" => {
             if let Some(eid) = resolve_action_entity_cfg_id(ctx.scene.as_deref(), params) {
-                record_progress_int(ctx, &format!("durability:{eid}"), 100, false)?;
+                let inst_id = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
+                let map_id = ctx.assets.resolve_map_config_id(inst_id);
+                let eid64 = i64::from(eid);
+                let multi_map = is_multi_map_entity(ctx.assets, eid64);
+                let full_dur = ctx
+                    .assets
+                    .find_level_entity(inst_id, eid64)
+                    .and_then(|lcfg| {
+                        let mut comps = lcfg.ComponentsData.clone();
+                        if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
+                            tpl.ComponentsData.merge_into(&mut comps);
+                        }
+                        comps
+                            .DestructibleItem
+                            .map(|di| crate::helpers::destructible::initial_durability(di.Durability, 0))
+                    })
+                    .unwrap_or(100);
+                if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                    crate::helpers::entity_motion::set_scoped_progress_int(
+                        &mut pc.info,
+                        Some(ctx.assets),
+                        map_id,
+                        "durability",
+                        eid64,
+                        "",
+                        i64::from(full_dur),
+                    );
+                    if map_id > 0 {
+                        let _ = pc
+                            .info
+                            .remove_claim(&format!("durability_empty:m{map_id}:{eid64}"));
+                    }
+                    if map_id <= 0 || !multi_map {
+                        let _ = pc.info.remove_claim(&format!("durability_empty:{eid64}"));
+                    }
+                    let _ = pc
+                        .info
+                        .remove_claim(&format!("explore:durability_empty:{eid64}"));
+                    pc.save(ctx.fs)?;
+                }
+                let net_id_opt = ctx.scene.as_deref_mut().and_then(|scene| {
+                    let nid = scene.find_entity_net_id_by_config_id(eid)?;
+                    if let Some(st) = scene.entity_mut(nid) {
+                        st.world_item.durability = full_dur;
+                    }
+                    Some(nid)
+                });
+                if let Some(nid) = net_id_opt {
+                    ctx.sink.push(
+                        sonoro_proto::pb::ThrowDamageNotify::MSG_ID,
+                        &sonoro_proto::pb::ThrowDamageNotify {
+                            EntityId: nid,
+                            Durability: full_dur,
+                        },
+                    );
+                }
             }
         }
         "ScanEnrichmentArea" => {
@@ -8340,6 +8395,33 @@ fn apply_modify_scene_tag_action<S: PushSink + ?Sized>(
             continue;
         };
         apply_entity_gameplay_tag_change(ctx, net_id, &tags, is_add);
+        if let Some(scene) = ctx.scene.as_deref_mut()
+            && let Some(storage) = scene.entity_mut(net_id)
+        {
+            let attrs = storage
+                .world_item
+                .scene_item_attributes
+                .get_or_insert_with(Vec::new);
+            if is_add {
+                for &t in &tags {
+                    if !attrs.contains(&t) {
+                        attrs.push(t);
+                    }
+                }
+            } else {
+                attrs.retain(|id| !tags.contains(id));
+            }
+        }
+        for &t in &tags {
+            ctx.sink.push(
+                sonoro_proto::pb::SceneItemAttributeChangeNotify::MSG_ID,
+                &sonoro_proto::pb::SceneItemAttributeChangeNotify {
+                    EntityId: net_id,
+                    IsAdd: is_add,
+                    AttributeId: t,
+                },
+            );
+        }
         if is_add {
             let upd = ctx
                 .scene

@@ -1211,19 +1211,27 @@ pub fn handle_entity_follow_track_request(
                 i64::from(cfg_id),
             )
     {
-        for entry in &resolved.components.extra {
+        for entry in resolved
+            .components
+            .extra
+            .iter()
+            .chain(resolved.components.template_extra.iter())
+        {
             if let sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry::FollowTrackComponent(
                 ft,
             ) = entry
             {
-                foundation_id = ft
+                let fid = ft
                     .EndType
                     .as_ref()
                     .and_then(|v| v.get("FoundationId"))
                     .and_then(|v| v.as_i64())
                     .and_then(|v| i32::try_from(v).ok())
                     .unwrap_or(0);
-                break;
+                if fid > 0 {
+                    foundation_id = fid;
+                    break;
+                }
             }
         }
     }

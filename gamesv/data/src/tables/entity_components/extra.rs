@@ -411,6 +411,10 @@ pub struct ElementalBoxFoundationComponent {
     pub LoopTeleportMappingFoundationId: Option<i64>,
     #[serde(default)]
     pub MaxCarryRange: Option<i64>,
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
+    pub OnObtainNucleusActions: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
+    pub OnReturnNucleusActions: Vec<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -420,6 +424,10 @@ pub struct ElementalEffectComponent {
     pub Disabled: Option<bool>,
     #[serde(default)]
     pub MatchConfig: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
+    pub OnActiveEffectActions: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
+    pub OnLoseEffectActions: Vec<serde_json::Value>,
     #[serde(default)]
     pub Range: Option<serde_json::Value>,
 }
@@ -1550,6 +1558,8 @@ pub struct TargetGearGroupComponent {
     pub Disabled: Option<bool>,
     #[serde(default)]
     pub Type: Option<String>,
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
+    pub GroupConfigs: Vec<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]

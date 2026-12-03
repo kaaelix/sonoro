@@ -1354,6 +1354,16 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     }
     if components_data.TeleControl2.is_some() {
         storage.world_item.be_controlled_present = true;
+        storage.world_item.be_controlled_constate_id = entity_id;
+        if let Some(pi) = progress_info {
+            let rel_id = pi.get_key_int(&format!("controlled_foundation:{entity_id}")) as i32;
+            if rel_id > 0 {
+                storage.world_item.be_controlled_relation_id = rel_id;
+                let midx =
+                    pi.get_key_int(&format!("controlled_foundation_match_idx:{entity_id}")) as i32;
+                storage.world_item.be_controlled_match_index = if midx > 0 { midx } else { 1 };
+            }
+        }
     }
     if matches!(
         blueprint_config.EntityType,
@@ -1502,9 +1512,11 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
             }
             ExtraEntry::BuffProducerComponent(_) => {
                 storage.world_item.buff_producer_present = true;
+                storage.world_item.buff_producer_constate_id = entity_id;
             }
             ExtraEntry::BuffConsumerComponent(_) => {
                 storage.world_item.buff_consumer_present = true;
+                storage.world_item.buff_consumer_constate_id = entity_id;
             }
             ExtraEntry::SceneItemEventListenerComponent(_) => {
                 storage.world_item.listener_present = true;
@@ -1521,12 +1533,21 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
             }
             ExtraEntry::PullingObjectFoundation(pof) => {
                 storage.world_item.pulling_foundation_present = true;
-                if let Some(init_id) = pof
-                    .Config
-                    .as_ref()
-                    .and_then(|c| c.get("InitMatchEntity"))
-                    .and_then(|v| v.as_i64())
-                    .and_then(|v| i32::try_from(v).ok())
+                if let Some(pi) = progress_info
+                    && pi.has_claim(&format!("pull_foundation_set:{entity_id}"))
+                {
+                    let rel_id = pi.get_key_int(&format!("pull_foundation_rel:{entity_id}")) as i32;
+                    let midx = pi.get_key_int(&format!("pull_foundation_idx:{entity_id}")) as i32;
+                    storage.world_item.pulling_relation_id = rel_id.max(0);
+                    storage.world_item.pulling_match_index =
+                        if rel_id > 0 { midx.max(1) } else { 0 };
+                } else if storage.world_item.pulling_relation_id <= 0
+                    && let Some(init_id) = pof
+                        .Config
+                        .as_ref()
+                        .and_then(|c| c.get("InitMatchEntity"))
+                        .and_then(|v| v.as_i64())
+                        .and_then(|v| i32::try_from(v).ok())
                     && init_id > 0
                 {
                     storage.world_item.pulling_relation_id = init_id;

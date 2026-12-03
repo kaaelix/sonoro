@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::asset_indexes::{entity_world_pos, entity_world_rot};
-use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, HookInteractConfig};
+use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind, HookInteractConfig};
 use crate::network::state::PlayerComponentStorage;
 use sonoro_gamesv_logic::component::entity::small::{
     EntityType, LiftComponent as EntityLiftComponent, MoveSplineComponent, MoveToPointComponent,
@@ -880,70 +880,99 @@ pub fn handle_entity_beam_receive_request(
         if cfg_id > 0
             && let Some(resolved) =
                 level_play::resolve_entity_config(&state.assets, map_id, i64::from(cfg_id))
-            && let Some(br) = resolved.components.extra.iter().find_map(|e| match e {
+            && let (ent_opt, tpl_opt) = resolved
+                .components
+                .find_extra_entry_pair(ExtraKind::BeamReceiveComponent)
+            && let Some(primary) = ent_opt.or(tpl_opt).and_then(|e| match e {
                 ExtraEntry::BeamReceiveComponent(b) => Some(b),
                 _ => None,
             })
-            && br.Disabled != Some(true)
         {
-            let (actions, act_ty) = match rt {
-                sonoro_proto::enums::EntityBeamReceiveType::BeginAction => (
-                    &br.BeginActions,
-                    sonoro_proto::enums::BeamReceiveActionType::BeginAction,
-                ),
-                sonoro_proto::enums::EntityBeamReceiveType::CompleteAction => (
-                    &br.CompleteActions,
-                    sonoro_proto::enums::BeamReceiveActionType::CompleteAction,
-                ),
-                sonoro_proto::enums::EntityBeamReceiveType::StopAction => (
-                    &br.StopActions,
-                    sonoro_proto::enums::BeamReceiveActionType::StopAction,
-                ),
-            };
-            if !actions.is_empty() {
-                let mut events = EventQueue::new();
-                {
-                    let mut qctx = state.quest_context(&mut events);
-                    let mut cbs = quest_engine::action_callbacks();
-                    let _ = quest_actions::execute_state_actions_with_wait(
-                        &mut qctx,
-                        &mut cbs,
-                        0,
-                        0,
-                        cfg_id,
-                        actions,
-                    );
-                }
-                drain_event_queue_best_effort(&mut events, state);
-                for (start_idx, end_idx) in quest_actions::collect_client_action_ranges(actions) {
-                    let inc_id = state
-                        .scene
-                        .as_mut()
-                        .map(|s| s.alloc_action_inc_id())
-                        .unwrap_or(0);
-                    let _ = state.conn.push_msg(
-                        ActionNotify::MSG_ID,
-                        &ActionNotify {
-                            GameCtx: Some(GameCtxPb {
-                                CtxType: Some(GameCtxType::EntityBeamReceiveAction),
-                                CtxInfo: Some(GameCtxPbCtxInfoOneof::EntityBeamReceiveAction(
-                                    sonoro_proto::pb::BeamReceiveAction {
-                                        ReceiveType: Some(act_ty),
-                                        EntityCtx: Some(EntityCtxPb {
-                                            ConfigId: cfg_id,
-                                            IncId: net_id,
-                                        }),
-                                    },
-                                )),
-                            }),
-                            TotalCount: actions.len() as i32,
-                            PlayerId: player_id,
-                            StartIndex: start_idx as i32,
-                            EndIndex: end_idx as i32,
-                            NeedFinishReq: false,
-                            IncId: inc_id,
-                        },
-                    );
+            let ent_br = ent_opt.and_then(|e| match e {
+                ExtraEntry::BeamReceiveComponent(b) => Some(b),
+                _ => None,
+            });
+            let tpl_br = tpl_opt.and_then(|e| match e {
+                ExtraEntry::BeamReceiveComponent(b) => Some(b),
+                _ => None,
+            });
+            let disabled = ent_br
+                .and_then(|b| b.Disabled)
+                .or_else(|| tpl_br.and_then(|b| b.Disabled));
+            if disabled != Some(true) {
+                let (actions, act_ty) = match rt {
+                    sonoro_proto::enums::EntityBeamReceiveType::BeginAction => (
+                        ent_br
+                            .map(|b| &b.BeginActions)
+                            .filter(|a| !a.is_empty())
+                            .or_else(|| tpl_br.map(|b| &b.BeginActions))
+                            .unwrap_or(&primary.BeginActions),
+                        sonoro_proto::enums::BeamReceiveActionType::BeginAction,
+                    ),
+                    sonoro_proto::enums::EntityBeamReceiveType::CompleteAction => (
+                        ent_br
+                            .map(|b| &b.CompleteActions)
+                            .filter(|a| !a.is_empty())
+                            .or_else(|| tpl_br.map(|b| &b.CompleteActions))
+                            .unwrap_or(&primary.CompleteActions),
+                        sonoro_proto::enums::BeamReceiveActionType::CompleteAction,
+                    ),
+                    sonoro_proto::enums::EntityBeamReceiveType::StopAction => (
+                        ent_br
+                            .map(|b| &b.StopActions)
+                            .filter(|a| !a.is_empty())
+                            .or_else(|| tpl_br.map(|b| &b.StopActions))
+                            .unwrap_or(&primary.StopActions),
+                        sonoro_proto::enums::BeamReceiveActionType::StopAction,
+                    ),
+                };
+                if !actions.is_empty() {
+                    let mut events = EventQueue::new();
+                    {
+                        let mut qctx = state.quest_context(&mut events);
+                        let mut cbs = quest_engine::action_callbacks();
+                        cbs.self_entity_config_id = cfg_id;
+                        let _ = quest_actions::execute_state_actions_with_wait(
+                            &mut qctx,
+                            &mut cbs,
+                            0,
+                            0,
+                            cfg_id,
+                            actions,
+                        );
+                    }
+                    drain_event_queue_best_effort(&mut events, state);
+                    for (start_idx, end_idx) in quest_actions::collect_client_action_ranges(actions)
+                    {
+                        let inc_id = state
+                            .scene
+                            .as_mut()
+                            .map(|s| s.alloc_action_inc_id())
+                            .unwrap_or(0);
+                        let _ = state.conn.push_msg(
+                            ActionNotify::MSG_ID,
+                            &ActionNotify {
+                                GameCtx: Some(GameCtxPb {
+                                    CtxType: Some(GameCtxType::EntityBeamReceiveAction),
+                                    CtxInfo: Some(GameCtxPbCtxInfoOneof::EntityBeamReceiveAction(
+                                        sonoro_proto::pb::BeamReceiveAction {
+                                            ReceiveType: Some(act_ty),
+                                            EntityCtx: Some(EntityCtxPb {
+                                                ConfigId: cfg_id,
+                                                IncId: net_id,
+                                            }),
+                                        },
+                                    )),
+                                }),
+                                TotalCount: actions.len() as i32,
+                                PlayerId: player_id,
+                                StartIndex: start_idx as i32,
+                                EndIndex: end_idx as i32,
+                                NeedFinishReq: false,
+                                IncId: inc_id,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -978,12 +1007,22 @@ pub fn handle_entity_camera_alert_request(
         && let Some(resolved) =
             level_play::resolve_entity_config(&state.assets, map_id, i64::from(config_id))
     {
-        let monitor = resolved.components.extra.iter().find_map(|e| match e {
+        let (ent_m, tpl_m) = resolved
+            .components
+            .find_extra_entry_pair(ExtraKind::MonitorComponent);
+        let ent_mc = ent_m.and_then(|e| match e {
             ExtraEntry::MonitorComponent(m) => Some(m),
             _ => None,
         });
-        if let Some(mc) = monitor {
-            if mc.Disabled == Some(true) {
+        let tpl_mc = tpl_m.and_then(|e| match e {
+            ExtraEntry::MonitorComponent(m) => Some(m),
+            _ => None,
+        });
+        if ent_mc.is_some() || tpl_mc.is_some() {
+            let disabled = ent_mc
+                .and_then(|m| m.Disabled)
+                .or_else(|| tpl_mc.and_then(|m| m.Disabled));
+            if disabled == Some(true) {
                 return Ok(EntityCameraAlertResponse {
                     EntityId: req.EntityId,
                     ErrorCode: Some(ErrorCode::Success),
@@ -1010,14 +1049,24 @@ pub fn handle_entity_camera_alert_request(
                 })
                 .unwrap_or_else(|| "关卡.Common.状态.常态".to_string());
             let target_state = if req.IsAlert {
-                mc.StateAfterTriggered
-                    .as_deref()
+                ent_mc
+                    .and_then(|m| m.StateAfterTriggered.as_deref())
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        tpl_mc
+                            .and_then(|m| m.StateAfterTriggered.as_deref())
+                            .filter(|s| !s.is_empty())
+                    })
                     .unwrap_or("关卡.Common.状态.激活")
             } else {
-                mc.StateAfterLeaved
-                    .as_deref()
+                ent_mc
+                    .and_then(|m| m.StateAfterLeaved.as_deref())
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        tpl_mc
+                            .and_then(|m| m.StateAfterLeaved.as_deref())
+                            .filter(|s| !s.is_empty())
+                    })
                     .unwrap_or("关卡.Common.状态.常态")
             };
             if cur_state == target_state {
@@ -1030,15 +1079,21 @@ pub fn handle_entity_camera_alert_request(
                 && cur_state != "关卡.Common.状态.完成"
                 && cur_state != "关卡.Common.状态.销毁"
             {
-                let allowed = mc
-                    .AvailableStates
-                    .as_ref()
-                    .is_none_or(|avail| avail.is_empty() || avail.iter().any(|s| s == target_state));
+                let allowed = ent_mc
+                    .and_then(|m| m.AvailableStates.as_ref())
+                    .filter(|a| !a.is_empty())
+                    .or_else(|| {
+                        tpl_mc
+                            .and_then(|m| m.AvailableStates.as_ref())
+                            .filter(|a| !a.is_empty())
+                    })
+                    .is_none_or(|avail| avail.iter().any(|s| s == target_state));
                 if allowed {
                     let mut events = EventQueue::new();
                     {
                         let mut qctx = state.quest_context(&mut events);
-                        let cbs = quest_engine::action_callbacks();
+                        let mut cbs = quest_engine::action_callbacks();
+                        cbs.self_entity_config_id = config_id;
                         let _ = quest_actions::apply_entity_state_change(
                             &mut qctx,
                             &cbs,
@@ -1485,6 +1540,36 @@ pub fn handle_progress_bar_finish_request(
         &format!("prog_bar:{}", req.EntityId),
     )
     .map_err(|e| e.to_string())?;
+    let (cfg_id, map_id, in_scene) = match state.scene.as_ref() {
+        Some(sc) => {
+            let cid = sc
+                .find_config_id_by_net_id(req.EntityId)
+                .or_else(|| i32::try_from(req.EntityId).ok())
+                .unwrap_or(0);
+            let live = sc.net_id_map.contains_key(&req.EntityId)
+                || (cid > 0 && sc.find_entity_net_id_by_config_id(cid).is_some());
+            (cid, state.assets.resolve_map_config_id(sc.instance_id), live)
+        }
+        None => (i32::try_from(req.EntityId).unwrap_or(0), 8, false),
+    };
+    if cfg_id > 0
+        && (in_scene || level_play::resolve_entity_config(&state.assets, map_id, i64::from(cfg_id)).is_some())
+    {
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = state.quest_context(&mut events);
+            let mut cbs = quest_engine::action_callbacks();
+            cbs.self_entity_config_id = cfg_id;
+            let _ = quest_actions::apply_entity_state_change(
+                &mut qctx,
+                &cbs,
+                cfg_id,
+                "关卡.Common.状态.完成",
+            );
+            let _ = quest_engine::on_condition_state_changed(&mut qctx);
+        }
+        drain_event_queue_best_effort(&mut events, state);
+    }
     Ok(ProgressBarFinishResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2621,12 +2706,26 @@ pub fn handle_move_placement_request(
         && item_cfg > 0
         && let Some(resolved) =
             level_play::resolve_entity_config(&state.assets, map_id, i64::from(board_cfg))
-        && let Some(jf) = resolved.components.extra.iter().find_map(|e| match e {
-            ExtraEntry::JigsawFoundation(j) => Some(j),
-            _ => None,
-        })
+        && let (ent_jf, tpl_jf) = resolved
+            .components
+            .find_extra_entry_pair(ExtraKind::JigsawFoundation)
+        && let Some(matched_cfg) = ent_jf
+            .and_then(|e| match e {
+                ExtraEntry::JigsawFoundation(j) if !j.MatchedConfig.is_empty() => {
+                    Some(&j.MatchedConfig)
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                tpl_jf.and_then(|e| match e {
+                    ExtraEntry::JigsawFoundation(j) if !j.MatchedConfig.is_empty() => {
+                        Some(&j.MatchedConfig)
+                    }
+                    _ => None,
+                })
+            })
     {
-        for (idx, mc) in jf.MatchedConfig.iter().enumerate() {
+        for (idx, mc) in matched_cfg.iter().enumerate() {
             let Some(mobj) = mc.as_object() else {
                 continue;
             };
@@ -3577,11 +3676,99 @@ pub fn handle_connector_can_connect_request(
     })
 }
 
+fn extract_connector_target_state(
+    cc: &sonoro_gamesv_data::tables::entity_components::extra::ConnectorComponent,
+    key: &str,
+) -> Option<String> {
+    let lt = cc.LogicType.as_ref()?;
+    lt.get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            lt.get("Receiver")
+                .and_then(|r| r.get(key))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToString::to_string)
+}
+
 pub fn handle_connector_connect_entity_request(
     state: &mut State,
     req: ConnectorConnectEntityRequest,
 ) -> Result<ConnectorConnectEntityResponse, String> {
     if let Some(ci) = req.ConnectEntityInfo {
+        let (src_cfg, map_id) = match state.scene.as_ref() {
+            Some(sc) => (
+                sc.find_config_id_by_net_id(ci.SrcEntityId)
+                    .or_else(|| i32::try_from(ci.SrcEntityId).ok())
+                    .unwrap_or(0),
+                state.assets.resolve_map_config_id(sc.instance_id),
+            ),
+            None => (i32::try_from(ci.SrcEntityId).unwrap_or(0), 8),
+        };
+        if let Some(sc) = state.scene.as_mut() {
+            let src_net = if sc.net_id_map.contains_key(&ci.SrcEntityId) {
+                Some(ci.SrcEntityId)
+            } else {
+                (src_cfg > 0)
+                    .then(|| sc.find_entity_net_id_by_config_id(src_cfg))
+                    .flatten()
+            };
+            if let Some(nid) = src_net
+                && let Some(st) = sc.entity_mut(nid)
+            {
+                st.world_item.connector_initiated = Some(ci.IsConnect);
+            }
+        }
+        let state_key = if ci.IsConnect {
+            "ConnectedState"
+        } else {
+            "DisconnectedState"
+        };
+        let mut target_changes: Vec<(i32, String)> = Vec::new();
+        for tgt in &ci.TargetEntityInfos {
+            let target_cfg = state
+                .scene
+                .as_ref()
+                .and_then(|sc| sc.find_config_id_by_net_id(tgt.TargetId))
+                .or_else(|| i32::try_from(tgt.TargetId).ok())
+                .unwrap_or(0);
+            if target_cfg <= 0 {
+                continue;
+            }
+            if src_cfg > 0 {
+                state.player_components.progress.info.set_key_int(
+                    &format!("connector:conn:{src_cfg}:{target_cfg}"),
+                    i64::from(ci.IsConnect),
+                );
+            }
+            if let Some(resolved) =
+                level_play::resolve_entity_config(&state.assets, map_id, i64::from(target_cfg))
+            {
+                let (ent_c, tpl_c) = resolved
+                    .components
+                    .find_extra_entry_pair(ExtraKind::ConnectorComponent);
+                let ent_cc = ent_c.and_then(|e| match e {
+                    ExtraEntry::ConnectorComponent(c) => Some(c),
+                    _ => None,
+                });
+                let tpl_cc = tpl_c.and_then(|e| match e {
+                    ExtraEntry::ConnectorComponent(c) => Some(c),
+                    _ => None,
+                });
+                let disabled = ent_cc
+                    .and_then(|c| c.Disabled)
+                    .or_else(|| tpl_cc.and_then(|c| c.Disabled));
+                if disabled != Some(true)
+                    && let Some(st) = ent_cc
+                        .and_then(|c| extract_connector_target_state(c, state_key))
+                        .or_else(|| tpl_cc.and_then(|c| extract_connector_target_state(c, state_key)))
+                {
+                    target_changes.push((target_cfg, st));
+                }
+            }
+        }
         pb_kv::persist_claim(
             &state.fs,
             &mut state.player_components.progress,
@@ -3594,6 +3781,17 @@ pub fn handle_connector_connect_entity_request(
                 ConnectEntityInfos: vec![ci],
             },
         );
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = state.quest_context(&mut events);
+            let mut cbs = quest_engine::action_callbacks();
+            for (tcid, st) in &target_changes {
+                cbs.self_entity_config_id = *tcid;
+                let _ = quest_actions::apply_entity_state_change(&mut qctx, &cbs, *tcid, st);
+            }
+            let _ = quest_engine::on_condition_state_changed(&mut qctx);
+        }
+        drain_event_queue_best_effort(&mut events, state);
     }
     Ok(ConnectorConnectEntityResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -3624,6 +3822,10 @@ pub fn handle_be_controlled_request(
         if let Some(&idx) = scene.net_id_map.get(&req.EntityId) {
             scene.entities[idx].world_item.be_controlled_player_id =
                 req.IsControl.then_some(cur_role_nid);
+            if req.IsControl {
+                scene.entities[idx].world_item.be_controlled_relation_id = 0;
+                scene.entities[idx].world_item.be_controlled_match_index = 0;
+            }
         }
     }
     let linked_foundation = if req.IsControl && item_cfg_id > 0 {
@@ -3631,6 +3833,11 @@ pub fn handle_be_controlled_request(
         let fid = state.player_components.progress.info.get_key_int(&k) as i32;
         if fid > 0 {
             state.player_components.progress.info.set_key_int(&k, 0);
+            state
+                .player_components
+                .progress
+                .info
+                .set_key_int(&format!("controlled_foundation_match_idx:{item_cfg_id}"), 0);
             state
                 .player_components
                 .progress
@@ -3658,54 +3865,20 @@ pub fn handle_be_controlled_request(
                 MatchIndex: -1,
             },
         );
-        if let Some(resolved) =
-            level_play::resolve_entity_config(&state.assets, map_id, i64::from(linked_foundation))
-            && let Some(if2) = resolved.components.extra.iter().find_map(|e| match e {
-                ExtraEntry::ItemFoundation2(c) => Some(c),
-                _ => None,
-            })
-            && let Some(mcs) = if2
-                .Config
-                .as_ref()
-                .and_then(|c| c.get("MatchingConfigs"))
-                .and_then(|v| v.as_array())
-        {
-            for mc in mcs {
-                if let Some(cb) = mc.get("Callback").and_then(|v| v.as_object()) {
-                    let mut events = EventQueue::new();
-                    {
-                        let mut qctx = state.quest_context(&mut events);
-                        let cbs = quest_engine::action_callbacks();
-                        if let Some(s) = cb
-                            .get("ChangeSelfStateAfterDischarged")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            let _ = quest_actions::apply_entity_state_change(
-                                &mut qctx,
-                                &cbs,
-                                linked_foundation,
-                                s,
-                            );
-                        }
-                        if let Some(s) = cb
-                            .get("ChangeItemStateAfterDischarged")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            let _ = quest_actions::apply_entity_state_change(
-                                &mut qctx,
-                                &cbs,
-                                item_cfg_id,
-                                s,
-                            );
-                        }
-                    }
-                    drain_event_queue_best_effort(&mut events, state);
-                    break;
-                }
-            }
-        }
+        let matched = super::events_misc::resolve_foundation_match(
+            state,
+            map_id,
+            linked_foundation,
+            item_cfg_id,
+            ExtraKind::ItemFoundation2,
+            false,
+        );
+        super::events_misc::apply_foundation_match_callbacks(
+            state,
+            linked_foundation,
+            item_cfg_id,
+            &matched,
+        );
     }
     flush_quest_condition_changed(state);
     Ok(BeControlledResponse {
@@ -3817,9 +3990,12 @@ fn tele_control2_destroy_triggers(state: &State, inst_id: i32, cfg_id: i32, is_l
     };
     let wanted = if is_let_go { "LetGo" } else { "Throw" };
     conds.iter().any(|c| {
-        c.get("Type")
+        let ty_ok = c
+            .get("Type")
             .and_then(Value::as_str)
-            .is_some_and(|t| t == wanted)
+            .is_some_and(|t| t == wanted);
+        let delay = c.get("DelayTime").and_then(Value::as_f64).unwrap_or(0.0);
+        ty_ok && delay <= 0.0
     })
 }
 
@@ -3828,7 +4004,12 @@ pub fn handle_be_controlled_throw_request(
     req: BeControlledThrowRequest,
 ) -> Result<BeControlledThrowResponse, String> {
     let is_let_go = req.ControlState == Some(EControlState::LetGo);
-    let bb_state = if is_let_go { 11i32 } else { 6i32 };
+    let bb_state = match req.ControlState {
+        Some(EControlState::LetGo) => 11,
+        Some(EControlState::LockBaseThrowing) => 7,
+        Some(EControlState::LockEntityThrowing) => 8,
+        Some(EControlState::FreeThrowing) | None => 6,
+    };
     let mut item_cfg_id = i32::try_from(req.EntityId).unwrap_or(0);
     let mut inst_id = 8i32;
 
@@ -3839,6 +4020,8 @@ pub fn handle_be_controlled_throw_request(
         }
         if let Some(&idx) = scene.net_id_map.get(&req.EntityId) {
             scene.entities[idx].world_item.be_controlled_player_id = None;
+            scene.entities[idx].world_item.be_controlled_relation_id = 0;
+            scene.entities[idx].world_item.be_controlled_match_index = 0;
             let mut sc_item = scene.entities[idx]
                 .world_item
                 .scene_item
@@ -3851,6 +4034,7 @@ pub fn handle_be_controlled_throw_request(
         }
     }
 
+    let mut discharged_foundation = 0i32;
     {
         let info = &mut state.player_components.progress.info;
         info.set_key_int(&format!("be_ctrl:throw:{}", req.EntityId), i64::from(req.ThrowType));
@@ -3861,7 +4045,9 @@ pub fn handle_be_controlled_throw_request(
             let f_key = format!("controlled_foundation:{item_cfg_id}");
             let fid = info.get_key_int(&f_key) as i32;
             if fid > 0 {
+                discharged_foundation = fid;
                 info.set_key_int(&f_key, 0);
+                info.set_key_int(&format!("controlled_foundation_match_idx:{item_cfg_id}"), 0);
                 info.set_key_int(&format!("foundation_match:{fid}"), 0);
             }
         }
@@ -3898,6 +4084,32 @@ pub fn handle_be_controlled_throw_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+    if discharged_foundation > 0 && item_cfg_id > 0 {
+        let map_id = state.assets.resolve_map_config_id(inst_id);
+        let _ = state.conn.push_msg(
+            sonoro_proto::pb::BeControlledPosInFoundationNotify::MSG_ID,
+            &sonoro_proto::pb::BeControlledPosInFoundationNotify {
+                FoundationEntityId: 0,
+                BeControlledEntityId: i64::from(item_cfg_id),
+                InstId: inst_id,
+                MatchIndex: -1,
+            },
+        );
+        let matched = super::events_misc::resolve_foundation_match(
+            state,
+            map_id,
+            discharged_foundation,
+            item_cfg_id,
+            ExtraKind::ItemFoundation2,
+            false,
+        );
+        super::events_misc::apply_foundation_match_callbacks(
+            state,
+            discharged_foundation,
+            item_cfg_id,
+            &matched,
+        );
+    }
     flush_quest_condition_changed(state);
     Ok(BeControlledThrowResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -4121,6 +4333,17 @@ pub fn handle_attach_entity_request(
                 persist_world_entity_transform(state, req.EntityId, world_pos, Some(world_rot))?;
         }
     }
+    let _ = state.conn.push_msg(
+        sonoro_proto::pb::EntityAttachChangeNotify::MSG_ID,
+        &sonoro_proto::pb::EntityAttachChangeNotify {
+            AttachPath: req.AttachPath,
+            AttachEntity: req.AttachEntity,
+            RelateRot: req.RelateRot,
+            TargetType: req.TargetType,
+            RelatePos: req.RelatePos,
+            EntityId: req.EntityId,
+        },
+    );
     flush_quest_condition_changed(state);
     Ok(AttachEntityResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -4411,8 +4634,15 @@ pub fn handle_timeline_trace_start_request(
         .and_then(|s| s.find_config_id_by_net_id(req.EntityId).map(i64::from))
         .unwrap_or(req.EntityId);
     if let Some(resolved) = level_play::resolve_entity_config(&state.assets, map_id, cfg_id) {
-        for entry in &resolved.components.extra {
-            if let ExtraEntry::TimelineTrackControlComponent(ttc) = entry {
+        for entry in resolved
+            .components
+            .extra
+            .iter()
+            .chain(resolved.components.template_extra.iter())
+        {
+            if let ExtraEntry::TimelineTrackControlComponent(ttc) = entry
+                && !ttc.ControlGroups.is_empty()
+            {
                 let idx = req.Index.max(0) as usize;
                 if let Some(group) = ttc.ControlGroups.get(idx) {
                     for cfg in &group.ControlConfigs {
@@ -4564,8 +4794,14 @@ pub fn handle_timeline_trace_control_request(
     if cfg_id > 0
         && let Some(resolved) = level_play::resolve_entity_config(&state.assets, map_id, cfg_id)
     {
-        for entry in &resolved.components.extra {
+        for entry in resolved
+            .components
+            .extra
+            .iter()
+            .chain(resolved.components.template_extra.iter())
+        {
             if let ExtraEntry::TimelineTrackControlComponent(ttc) = entry
+                && !ttc.ControlGroups.is_empty()
                 && let Some(group) = ttc.ControlGroups.get(group_idx.max(0) as usize)
             {
                 for cfg in &group.ControlConfigs {

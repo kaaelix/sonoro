@@ -1471,30 +1471,42 @@ pub fn handle_beam_cast_hit_player_request(
         && let Some(resolved) =
             level_play::resolve_entity_config(&state.assets, map_id, i64::from(cfg_id))
     {
-        for entry in &resolved.components.extra {
-            if let sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry::BeamCastComponent(
-                bc,
-            ) = entry
-                && bc.Disabled != Some(true)
-                && !bc.TriggerActions.is_empty()
+        let (ent_bc, tpl_bc) = resolved
+            .components
+            .find_extra_entry_pair(ExtraKind::BeamCastComponent);
+        let ent_bc = ent_bc.and_then(|e| match e {
+            ExtraEntry::BeamCastComponent(b) => Some(b),
+            _ => None,
+        });
+        let tpl_bc = tpl_bc.and_then(|e| match e {
+            ExtraEntry::BeamCastComponent(b) => Some(b),
+            _ => None,
+        });
+        let disabled = ent_bc
+            .and_then(|b| b.Disabled)
+            .or_else(|| tpl_bc.and_then(|b| b.Disabled));
+        if disabled != Some(true)
+            && let Some(actions) = ent_bc
+                .map(|b| &b.TriggerActions)
+                .filter(|a| !a.is_empty())
+                .or_else(|| tpl_bc.map(|b| &b.TriggerActions).filter(|a| !a.is_empty()))
+        {
+            let mut events = EventQueue::new();
             {
-                let mut events = EventQueue::new();
-                {
-                    let mut qctx = state.quest_context(&mut events);
-                    let mut cbs = quest_engine::action_callbacks();
-                    let _ = quest_actions::execute_state_actions_with_wait(
-                        &mut qctx,
-                        &mut cbs,
-                        0,
-                        0,
-                        cfg_id,
-                        &bc.TriggerActions,
-                    );
-                    let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
-                }
-                super::super::connection::drain_event_queue_best_effort(&mut events, state);
-                break;
+                let mut qctx = state.quest_context(&mut events);
+                let mut cbs = quest_engine::action_callbacks();
+                cbs.self_entity_config_id = cfg_id;
+                let _ = quest_actions::execute_state_actions_with_wait(
+                    &mut qctx,
+                    &mut cbs,
+                    0,
+                    0,
+                    cfg_id,
+                    actions,
+                );
+                let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
             }
+            super::super::connection::drain_event_queue_best_effort(&mut events, state);
         }
     }
     let _ = state
@@ -1525,12 +1537,264 @@ pub fn handle_deadeye_shoot_hit_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+
+    let mut events = EventQueue::new();
+    let inst_id = if req.InstId > 0 {
+        req.InstId
+    } else {
+        state.scene.as_ref().map_or(8, |s| s.instance_id)
+    };
+    let map_id = state.assets.resolve_map_config_id(inst_id);
+    for &eid in &req.EntityIds {
+        let mut net_id_opt = None;
+        let mut cfg_id = i32::try_from(eid).unwrap_or(0);
+        let mut is_monster = false;
+        let mut monster_pack = Vec::new();
+        if let Some(scene) = state.scene.as_mut() {
+            if let Some(cid) = scene.find_config_id_by_net_id(eid) {
+                net_id_opt = Some(eid);
+                cfg_id = cid;
+            } else if cfg_id > 0
+                && let Some(nid) = scene.find_entity_net_id_by_config_id(cfg_id)
+            {
+                net_id_opt = Some(nid);
+            }
+            if let Some(nid) = net_id_opt
+                && let Some(&idx) = scene.net_id_map.get(&nid)
+                && scene.entities[idx].config.entity_type == EntityType::Monster
+            {
+                is_monster = true;
+                if let Some(attr) = scene.entities[idx].attribute.as_mut() {
+                    let ch = attributes::change_attr(
+                        attr,
+                        EAttributeType::Life,
+                        AttributeChangeType::Override,
+                        AttributeValueType::Current,
+                        0,
+                    );
+                    attributes::generate_attr_messages(&mut monster_pack, nid, attr, &ch);
+                }
+                scene.entities[idx].dead_notified = true;
+                monster_pack.push(CombatReceiveData {
+                    Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
+                        CombatNotifyData {
+                            CombatCommon: Some(CombatCommon {
+                                EntityId: nid,
+                                ..Default::default()
+                            }),
+                            Message: Some(CombatNotifyDataMessageOneof::EntityLivingStatusNotify(
+                                EntityLivingStatusNotify {
+                                    Id: nid,
+                                    LivingStatus: Some(LivingStatus::Dead),
+                                    DropVisionItem: Vec::new(),
+                                },
+                            )),
+                        },
+                    )),
+                });
+            }
+        }
+        if is_monster && let Some(nid) = net_id_opt {
+            if !monster_pack.is_empty() {
+                let _ = state.conn.push_msg(
+                    CombatReceivePackNotify::MSG_ID,
+                    &CombatReceivePackNotify { Data: monster_pack },
+                );
+            }
+            let cfg_opt = (cfg_id > 0).then_some(cfg_id);
+            let mut qctx = state.quest_context(&mut events);
+            let _ = quest_engine::events::on_entity_killed(&mut qctx, nid, cfg_opt);
+            if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx) {
+                let _ = level_play::on_entity_killed_with_conditions(&mut lp_ctx, nid, cfg_opt);
+            }
+            continue;
+        }
+        if cfg_id <= 0 {
+            continue;
+        }
+        let Some(resolved) =
+            level_play::resolve_entity_config(&state.assets, map_id, i64::from(cfg_id))
+        else {
+            continue;
+        };
+        if resolved
+            .components
+            .DestructibleItem
+            .as_ref()
+            .is_some_and(|di| !di.Disabled.unwrap_or(false))
+        {
+            let _ = apply_throw_damage_inner(state, &mut events, eid, 0, Some(i32::MAX));
+            continue;
+        }
+        let (ent_tg, tpl_tg) = resolved
+            .components
+            .find_extra_entry_pair(ExtraKind::TargetGearComponent);
+        let has_enabled_tg = (ent_tg.is_some() || tpl_tg.is_some())
+            && ent_tg
+                .and_then(|e| match e {
+                    ExtraEntry::TargetGearComponent(t) => t.Disabled,
+                    _ => None,
+                })
+                .or_else(|| {
+                    tpl_tg.and_then(|e| match e {
+                        ExtraEntry::TargetGearComponent(t) => t.Disabled,
+                        _ => None,
+                    })
+                })
+                != Some(true);
+        if has_enabled_tg {
+            let _ = handle_target_gear_hit_request(
+                state,
+                &mut events,
+                TargetGearHitRequest {
+                    EntityId: eid,
+                    BulletTypes: vec![2],
+                    ..Default::default()
+                },
+            );
+            continue;
+        }
+        let target_state = if resolved
+            .components
+            .EntityStateComponent
+            .as_ref()
+            .and_then(|e| e.Type.as_deref())
+            == Some("激活态")
+        {
+            "关卡.Common.状态.激活"
+        } else {
+            "关卡.Common.状态.完成"
+        };
+        let mut qctx = state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        cbs.self_entity_config_id = cfg_id;
+        let _ =
+            quest_actions::apply_entity_state_change(&mut qctx, &cbs, cfg_id, target_state);
+    }
+    if !req.EntityIds.is_empty() {
+        let mut qctx = state.quest_context(&mut events);
+        let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
+    }
+    super::super::connection::drain_event_queue_best_effort(&mut events, state);
     Ok(DeadeyeShootHitResponse {
         ErrCode: Some(ErrorCode::Success),
     })
 }
 
-fn resolve_target_gear_next_state(state: &State, map_id: i32, cfg_id: i64, multi_map: bool) -> String {
+enum TargetGearResolution {
+    NoOp,
+    State(String),
+    Actions(Vec<serde_json::Value>),
+}
+
+fn hit_bullet_matches(hb: &serde_json::Value, bullet_types: &[i32], bullet_id: i32) -> bool {
+    let expected = match hb.get("Type").and_then(|v| v.as_str()) {
+        Some("OnlyDropAttack") => 0,
+        Some("CrystalAttack") => 1,
+        Some("PlayerAttack") => 2,
+        Some("FixedBulletId") => 3,
+        Some("AllCharacterAttack") => 4,
+        Some("PlayerOrThrenodianAttack") => 5,
+        None | Some(_) => return true,
+    };
+    if expected == 3
+        && bullet_id > 0
+        && hb
+            .get("BulletId")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_i64())
+                    .any(|id| id == i64::from(bullet_id))
+            })
+    {
+        return true;
+    }
+    if bullet_types.is_empty() {
+        return expected != 3
+            || bullet_id <= 0
+            || hb
+                .get("BulletId")
+                .and_then(|v| v.as_array())
+                .is_none_or(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_i64())
+                        .any(|id| id == i64::from(bullet_id))
+                });
+    }
+    bullet_types.contains(&expected)
+        || (expected == 4 && bullet_types.contains(&2))
+        || (expected == 5 && bullet_types.contains(&2))
+}
+
+fn eval_target_gear_condition(
+    state: &State,
+    cfg_id32: i32,
+    cur_state: &str,
+    cond: &serde_json::Value,
+) -> bool {
+    if let Some(conds) = cond.get("Conditions").and_then(|v| v.as_array())
+        && !conds.is_empty()
+    {
+        let mode = cond.get("Type").and_then(|v| v.as_i64()).unwrap_or(0);
+        let check_one = |c: &serde_json::Value| -> bool {
+            if c.get("Type").and_then(|v| v.as_str()) == Some("CompareEntitySelfState") {
+                let want = c.get("State").and_then(|v| v.as_str()).unwrap_or("");
+                let cmp = c.get("Compare").and_then(|v| v.as_str()).unwrap_or("Eq");
+                return if cmp == "Ne" || cmp == "NotEq" {
+                    cur_state != want
+                } else {
+                    cur_state == want
+                };
+            }
+            let mut eval_ctx = state.eval_context();
+            eval_ctx.self_entity_config_id = cfg_id32;
+            sonoro_gamesv_logic::helpers::condition::eval_inline_condition_block(&eval_ctx, c)
+        };
+        if mode == 1 {
+            return conds.iter().any(check_one);
+        }
+        return conds.iter().all(check_one);
+    }
+    let mut eval_ctx = state.eval_context();
+    eval_ctx.self_entity_config_id = cfg_id32;
+    sonoro_gamesv_logic::helpers::condition::eval_inline_condition_block(&eval_ctx, cond)
+}
+
+fn advance_target_gear_cycle(
+    cur_state: &str,
+    cycle: &[String],
+    is_cycle: bool,
+    target_state: Option<&str>,
+) -> String {
+    if !cycle.is_empty() {
+        if let Some(idx) = cycle.iter().position(|s| s == cur_state) {
+            if idx + 1 < cycle.len() {
+                return cycle[idx + 1].clone();
+            }
+            if is_cycle {
+                return cycle[0].clone();
+            }
+            if let Some(ts) = target_state {
+                return ts.to_string();
+            }
+            return cur_state.to_string();
+        }
+        return cycle[0].clone();
+    }
+    if let Some(ts) = target_state {
+        return ts.to_string();
+    }
+    "关卡.Common.状态.激活".to_string()
+}
+
+fn resolve_target_gear_hit(
+    state: &State,
+    map_id: i32,
+    cfg_id: i64,
+    multi_map: bool,
+    req: &TargetGearHitRequest,
+) -> TargetGearResolution {
     let mut default_state = "关卡.Common.状态.常态".to_string();
     let mut ent_tg = None;
     let mut tpl_tg = None;
@@ -1558,16 +1822,35 @@ fn resolve_target_gear_next_state(state: &State, map_id: i32, cfg_id: i64, multi
         .map(str::to_string)
         .unwrap_or(default_state);
     if ent_tg.is_none() && tpl_tg.is_none() {
-        return "关卡.Common.状态.激活".to_string();
+        return TargetGearResolution::State("关卡.Common.状态.激活".to_string());
     }
-    let hit_logic = ent_tg
+    if ent_tg
         .as_ref()
-        .and_then(|t| t.HitLogicType.as_ref())
-        .or_else(|| tpl_tg.as_ref().and_then(|t| t.HitLogicType.as_ref()));
-    let target_state = hit_logic
+        .and_then(|t| t.Disabled)
+        .or_else(|| tpl_tg.as_ref().and_then(|t| t.Disabled))
+        == Some(true)
+    {
+        return TargetGearResolution::NoOp;
+    }
+
+    let cfg_id32 = i32::try_from(cfg_id).unwrap_or(0);
+    let ent_hl = ent_tg.as_ref().and_then(|t| t.HitLogicType.as_ref());
+    let tpl_hl = tpl_tg.as_ref().and_then(|t| t.HitLogicType.as_ref());
+    let hl_type = ent_hl
+        .and_then(|h| h.get("Type"))
+        .and_then(|v| v.as_str())
+        .or_else(|| tpl_hl.and_then(|h| h.get("Type")).and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let target_state = ent_hl
         .and_then(|h| h.get("TargetState"))
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            tpl_hl
+                .and_then(|h| h.get("TargetState"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        });
     let cycle = ent_tg
         .as_ref()
         .and_then(|t| t.CycleStates.as_deref())
@@ -1579,25 +1862,147 @@ fn resolve_target_gear_next_state(state: &State, map_id: i32, cfg_id: i64, multi
         .and_then(|t| t.IsCycle)
         .or_else(|| tpl_tg.as_ref().and_then(|t| t.IsCycle))
         .unwrap_or(false);
-    if !cycle.is_empty() {
-        if let Some(idx) = cycle.iter().position(|s| s == &cur_state) {
-            if idx + 1 < cycle.len() {
-                return cycle[idx + 1].clone();
+
+    let hl_array = |field: &str| -> Option<&Vec<serde_json::Value>> {
+        ent_hl
+            .and_then(|h| h.get(field))
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+            .or_else(|| {
+                tpl_hl
+                    .and_then(|h| h.get(field))
+                    .and_then(|v| v.as_array())
+                    .filter(|a| !a.is_empty())
+            })
+    };
+
+    match hl_type {
+        "ChangeTargetState" => {
+            if let Some(cfgs) = hl_array("TargetBulletHitConfigs") {
+                for entry in cfgs {
+                    let bullet_ok = entry
+                        .get("HitBullets")
+                        .is_none_or(|hb| hit_bullet_matches(hb, &req.BulletTypes, req.BulletId));
+                    let cond_ok = entry
+                        .get("Conditions")
+                        .or_else(|| entry.get("Condition"))
+                        .is_none_or(|c| eval_target_gear_condition(state, cfg_id32, &cur_state, c));
+                    if bullet_ok
+                        && cond_ok
+                        && let Some(st) = entry
+                            .get("State")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                    {
+                        return TargetGearResolution::State(st.to_string());
+                    }
+                }
             }
-            if is_cycle {
-                return cycle[0].clone();
+            if let Some(other_cfgs) = hl_array("OtherBulletsHitConfig") {
+                for entry in other_cfgs {
+                    let cond_ok = entry
+                        .get("Conditions")
+                        .or_else(|| entry.get("Condition"))
+                        .is_none_or(|c| eval_target_gear_condition(state, cfg_id32, &cur_state, c));
+                    if cond_ok
+                        && let Some(st) = entry
+                            .get("State")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                    {
+                        return TargetGearResolution::State(st.to_string());
+                    }
+                }
             }
-            if let Some(ts) = target_state {
-                return ts.to_string();
+            if hl_array("TargetBulletHitConfigs").is_some()
+                || hl_array("OtherBulletsHitConfig").is_some()
+            {
+                return TargetGearResolution::NoOp;
             }
-            return cur_state;
+            TargetGearResolution::State(advance_target_gear_cycle(
+                &cur_state,
+                cycle,
+                is_cycle,
+                target_state,
+            ))
         }
-        return cycle[0].clone();
+        "ChangeNextAndLockTargetState" => {
+            if target_state.is_some_and(|ts| ts == cur_state) {
+                TargetGearResolution::NoOp
+            } else {
+                TargetGearResolution::State(advance_target_gear_cycle(
+                    &cur_state,
+                    cycle,
+                    is_cycle,
+                    target_state,
+                ))
+            }
+        }
+        "ChangeByPartHit" => {
+            let mut actions = Vec::new();
+            if let Some(cfgs) = hl_array("PartHitConfig") {
+                let hit_parts: Vec<&str> = req
+                    .HitParts
+                    .iter()
+                    .filter_map(|b| std::str::from_utf8(b).ok())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for entry in cfgs {
+                    let part_name = entry
+                        .get("PartName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let part_ok = hit_parts.is_empty()
+                        || (!part_name.is_empty() && hit_parts.contains(&part_name));
+                    let bullet_ok = entry
+                        .get("HitBullets")
+                        .is_none_or(|hb| hit_bullet_matches(hb, &req.BulletTypes, req.BulletId));
+                    if part_ok
+                        && bullet_ok
+                        && let Some(arr) = entry.get("Actions").and_then(|v| v.as_array())
+                    {
+                        actions.extend(arr.iter().cloned());
+                    }
+                }
+            }
+            if actions.is_empty() {
+                TargetGearResolution::NoOp
+            } else {
+                TargetGearResolution::Actions(actions)
+            }
+        }
+        "ActionByHitType" => {
+            let mut actions = Vec::new();
+            if let Some(cfgs) = hl_array("Configs") {
+                for entry in cfgs {
+                    let bullet_ok = entry
+                        .get("HitBullets")
+                        .is_none_or(|hb| hit_bullet_matches(hb, &req.BulletTypes, req.BulletId));
+                    let cond_ok = entry
+                        .get("Condition")
+                        .or_else(|| entry.get("Conditions"))
+                        .is_none_or(|c| eval_target_gear_condition(state, cfg_id32, &cur_state, c));
+                    if bullet_ok
+                        && cond_ok
+                        && let Some(arr) = entry.get("Actions").and_then(|v| v.as_array())
+                    {
+                        actions.extend(arr.iter().cloned());
+                    }
+                }
+            }
+            if actions.is_empty() {
+                TargetGearResolution::NoOp
+            } else {
+                TargetGearResolution::Actions(actions)
+            }
+        }
+        _ => TargetGearResolution::State(advance_target_gear_cycle(
+            &cur_state,
+            cycle,
+            is_cycle,
+            target_state,
+        )),
     }
-    if let Some(ts) = target_state {
-        return ts.to_string();
-    }
-    "关卡.Common.状态.激活".to_string()
 }
 
 pub fn handle_target_gear_hit_request(
@@ -1629,41 +2034,69 @@ pub fn handle_target_gear_hit_request(
         .map_err(|e| e.to_string())?;
     let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
     let multi_map = cfg_id > 0 && quest_actions::is_multi_map_entity(&state.assets, cfg_id);
-    let next_state = if cfg_id > 0 {
-        resolve_target_gear_next_state(state, map_id, cfg_id, multi_map)
+    let resolution = if cfg_id > 0 {
+        resolve_target_gear_hit(state, map_id, cfg_id, multi_map, &req)
     } else {
-        "关卡.Common.状态.激活".to_string()
+        TargetGearResolution::State("关卡.Common.状态.激活".to_string())
     };
-    if let (Some(scene), Some(net_id)) = (state.scene.as_mut(), net_id_opt) {
-        if let Some(upd) = scene.update_entity_state_tag(
-            &state.assets.tables.gameplay_tag_remap,
-            net_id,
-            &next_state,
-        ) {
-            quest_actions::emit_entity_state_tag_update_checked(
-                scene,
-                Some(&state.assets),
-                &mut state.conn,
-                net_id,
-                upd,
-            );
+    match resolution {
+        TargetGearResolution::NoOp => {}
+        TargetGearResolution::State(next_state) => {
+            if let (Some(scene), Some(net_id)) = (state.scene.as_mut(), net_id_opt) {
+                if let Some(upd) = scene.update_entity_state_tag(
+                    &state.assets.tables.gameplay_tag_remap,
+                    net_id,
+                    &next_state,
+                ) {
+                    quest_actions::emit_entity_state_tag_update_checked(
+                        scene,
+                        Some(&state.assets),
+                        &mut state.conn,
+                        net_id,
+                        upd,
+                    );
+                }
+                scene.mark_fsm_dirty(net_id, wake_reason::TAG | wake_reason::STATE);
+            }
+            if cfg_id > 0 {
+                state.player_components.quest.info.set_entity_state_in_map(
+                    map_id,
+                    cfg_id,
+                    &next_state,
+                    multi_map,
+                );
+                let _ = state.player_components.quest.save(&state.fs);
+                if let Ok(cid32) = i32::try_from(cfg_id) {
+                    let mut qctx = state.quest_context(events);
+                    let mut cbs = quest_engine::action_callbacks();
+                    cbs.self_entity_config_id = cid32;
+                    let _ =
+                        quest_actions::apply_entity_state_change(&mut qctx, &cbs, cid32, &next_state);
+                    let _ = quest_engine::on_condition_state_changed(&mut qctx);
+                }
+            }
         }
-        scene.mark_fsm_dirty(net_id, wake_reason::TAG | wake_reason::STATE);
-    }
-    if cfg_id > 0 {
-        state.player_components.quest.info.set_entity_state_in_map(
-            map_id,
-            cfg_id,
-            &next_state,
-            multi_map,
-        );
-        let _ = state.player_components.quest.save(&state.fs);
-        if let Ok(cid32) = i32::try_from(cfg_id) {
-            let mut qctx = state.quest_context(events);
-            let cbs = quest_engine::action_callbacks();
-            let _ = quest_actions::apply_entity_state_change(&mut qctx, &cbs, cid32, &next_state);
-            let _ = quest_engine::on_entity_state_changed(&mut qctx, cid32, &next_state);
-            let _ = quest_engine::on_condition_state_changed(&mut qctx);
+        TargetGearResolution::Actions(actions) => {
+            if let Ok(cid32) = i32::try_from(cfg_id)
+                && cid32 > 0
+                && !actions.is_empty()
+            {
+                if let (Some(scene), Some(net_id)) = (state.scene.as_mut(), net_id_opt) {
+                    scene.mark_fsm_dirty(net_id, wake_reason::TAG | wake_reason::STATE);
+                }
+                let mut qctx = state.quest_context(events);
+                let mut cbs = quest_engine::action_callbacks();
+                cbs.self_entity_config_id = cid32;
+                let _ = quest_actions::execute_state_actions_with_wait(
+                    &mut qctx,
+                    &mut cbs,
+                    0,
+                    0,
+                    cid32,
+                    &actions,
+                );
+                let _ = quest_engine::on_condition_state_changed(&mut qctx);
+            }
         }
     }
     Ok(TargetGearHitResponse {
@@ -1692,11 +2125,20 @@ pub fn handle_throw_damage_request(
     events: &mut EventQueue,
     req: ThrowDamageRequest,
 ) -> Result<ThrowDamageResponse, String> {
-    let eid = req.EntityId;
+    apply_throw_damage_inner(state, events, req.EntityId, req.CalculateId, None)
+}
+
+fn apply_throw_damage_inner(
+    state: &mut State,
+    events: &mut EventQueue,
+    eid: i64,
+    calculate_id: i64,
+    damage_override: Option<i32>,
+) -> Result<ThrowDamageResponse, String> {
     let mut net_id = eid;
     let mut cfg_id = eid;
     let mut max_dur = 1i32;
-    let mut hit_damage = 1i32;
+    let mut hit_damage = damage_override.unwrap_or(1);
     let mut found_in_scene = false;
 
     if let Some(scene) = state.scene.as_ref() {
@@ -1716,10 +2158,27 @@ pub fn handle_throw_damage_request(
             && let Some(di) = res.components.DestructibleItem
         {
             max_dur = destructible::initial_durability(di.Durability, 0);
-            hit_damage = destructible::hit_damage(
-                di.WeaponDamage.as_ref(),
-                current_role_weapon_kind(scene, &state.assets),
-            );
+            if let Some(ov) = damage_override {
+                hit_damage = ov;
+            } else {
+                let damage_type = (calculate_id > 0)
+                    .then(|| {
+                        state
+                            .assets
+                            .tables
+                            .damage
+                            .get_data_by_id(&calculate_id)
+                            .map(|d| d.Type)
+                    })
+                    .flatten();
+                hit_damage = destructible::hit_damage_with_skill(
+                    di.WeaponDamage.as_ref(),
+                    di.SkillDamage.as_ref(),
+                    current_role_weapon_kind(scene, &state.assets),
+                    damage_type,
+                    calculate_id,
+                );
+            }
         }
     }
 
@@ -1984,6 +2443,45 @@ pub fn handle_entity_buff_producer_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+    let (cfg_id, map_id, has_live_consumer) = if let Some(scene) = state.scene.as_ref() {
+        let cfg = scene
+            .find_config_id_by_net_id(req.BuffConsumerId)
+            .or_else(|| i32::try_from(req.BuffConsumerId).ok())
+            .unwrap_or(0);
+        let live = scene
+            .entity(req.BuffConsumerId)
+            .or_else(|| {
+                (cfg > 0)
+                    .then(|| scene.find_entity_net_id_by_config_id(cfg))
+                    .flatten()
+                    .and_then(|nid| scene.entity(nid))
+            })
+            .is_some_and(|e| e.world_item.buff_consumer_present);
+        (cfg, state.assets.resolve_map_config_id(scene.instance_id), live)
+    } else {
+        (i32::try_from(req.BuffConsumerId).unwrap_or(0), 8, false)
+    };
+    if cfg_id > 0 {
+        let has_comp = has_live_consumer
+            || level_play::resolve_entity_config(&state.assets, map_id, i64::from(cfg_id))
+                .is_some_and(|r| r.components.has_extra(ExtraKind::BuffConsumerComponent));
+        if has_comp {
+            let mut events = EventQueue::new();
+            {
+                let mut qctx = state.quest_context(&mut events);
+                let mut cbs = quest_engine::action_callbacks();
+                cbs.self_entity_config_id = cfg_id;
+                let _ = quest_actions::apply_entity_state_change(
+                    &mut qctx,
+                    &cbs,
+                    cfg_id,
+                    "关卡.Common.状态.完成",
+                );
+                let _ = quest_engine::on_condition_state_changed(&mut qctx);
+            }
+            super::super::connection::drain_event_queue_best_effort(&mut events, state);
+        }
+    }
     Ok(EntityBuffProducerResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2010,22 +2508,74 @@ pub fn handle_entity_buff_producer_operate_request(
         let resolved_cfg = scene
             .find_config_id_by_net_id(req.OpEntityId)
             .map_or(req.OpEntityId, i64::from);
-        if let Some(lcfg) = state
-            .assets
-            .find_level_entity(scene.instance_id, resolved_cfg)
+        if let Some(resolved) =
+            level_play::resolve_entity_config(&state.assets, scene.instance_id, resolved_cfg)
         {
-            let mut comps = lcfg.ComponentsData.clone();
-            if let Some(tpl) = state.assets.find_template_config(&lcfg.BlueprintType) {
-                tpl.ComponentsData.merge_into(&mut comps);
-            }
-            let mut buff_id = 0i64;
-            for entry in comps.extra.iter().chain(comps.template_extra.iter()) {
-                if let ExtraEntry::BuffProducerComponent(bp) = entry
-                    && !bp.Disabled.unwrap_or(false)
-                    && let Some(bid) = bp.BuffId
-                    && bid > 0
+            let (ent_bp, tpl_bp) = resolved
+                .components
+                .find_extra_entry_pair(ExtraKind::BuffProducerComponent);
+            let ent_bp = ent_bp.and_then(|e| match e {
+                ExtraEntry::BuffProducerComponent(b) => Some(b),
+                _ => None,
+            });
+            let tpl_bp = tpl_bp.and_then(|e| match e {
+                ExtraEntry::BuffProducerComponent(b) => Some(b),
+                _ => None,
+            });
+            let bp_disabled = ent_bp
+                .and_then(|b| b.Disabled)
+                .or_else(|| tpl_bp.and_then(|b| b.Disabled))
+                .unwrap_or(false);
+            let mut buff_id = if !bp_disabled {
+                ent_bp
+                    .and_then(|b| b.BuffId)
+                    .filter(|&id| id > 0)
+                    .or_else(|| tpl_bp.and_then(|b| b.BuffId).filter(|&id| id > 0))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if buff_id <= 0 {
+                let (ent_bc, tpl_bc) = resolved
+                    .components
+                    .find_extra_entry_pair(ExtraKind::BuffConsumerComponent);
+                let ent_bc = ent_bc.and_then(|e| match e {
+                    ExtraEntry::BuffConsumerComponent(c) => Some(c),
+                    _ => None,
+                });
+                let tpl_bc = tpl_bc.and_then(|e| match e {
+                    ExtraEntry::BuffConsumerComponent(c) => Some(c),
+                    _ => None,
+                });
+                buff_id = ent_bc
+                    .and_then(|c| c.BuffId)
+                    .filter(|&id| id > 0)
+                    .or_else(|| tpl_bc.and_then(|c| c.BuffId).filter(|&id| id > 0))
+                    .unwrap_or(0);
+                if buff_id <= 0
+                    && let Some(pid) = ent_bc
+                        .and_then(|c| c.ProducerEntityId)
+                        .or_else(|| tpl_bc.and_then(|c| c.ProducerEntityId))
+                        .filter(|&id| id > 0)
+                    && let Some(prod_res) =
+                        level_play::resolve_entity_config(&state.assets, scene.instance_id, pid)
                 {
-                    buff_id = bid;
+                    let (p_ent, p_tpl) = prod_res
+                        .components
+                        .find_extra_entry_pair(ExtraKind::BuffProducerComponent);
+                    buff_id = p_ent
+                        .and_then(|e| match e {
+                            ExtraEntry::BuffProducerComponent(b) => b.BuffId,
+                            _ => None,
+                        })
+                        .filter(|&id| id > 0)
+                        .or_else(|| {
+                            p_tpl.and_then(|e| match e {
+                                ExtraEntry::BuffProducerComponent(b) => b.BuffId,
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or(0);
                 }
             }
             if buff_id > 0 {
@@ -2139,26 +2689,41 @@ pub fn handle_quick_hack_skill_request(
                 .and_then(|e| e.State.clone());
         }
         let state_str = cur_state.as_deref().unwrap_or("关卡.Common.状态.常态");
-        for entry in &resolved.components.extra {
-            if let sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry::QuickHackComponent(
-                qh,
-            ) = entry
-                && qh.Disabled != Some(true)
-                && let Some(skill) = qh.Skills.iter().find(|s| s.Id == req.SkillId)
-                && let Some(content) = skill
-                    .Content
-                    .iter()
-                    .find(|c| c.EntityState == state_str)
-                    .or_else(|| {
-                        skill
-                            .Content
-                            .iter()
-                            .find(|c| c.EntityState == "关卡.Common.状态.常态")
-                    })
-                    .or_else(|| skill.Content.first())
-            {
-                matched_actions = Some(content.Actions.clone());
-                break;
+        let (ent_qh, tpl_qh) = resolved
+            .components
+            .find_extra_entry_pair(ExtraKind::QuickHackComponent);
+        let ent_qh = ent_qh.and_then(|e| match e {
+            ExtraEntry::QuickHackComponent(q) => Some(q),
+            _ => None,
+        });
+        let tpl_qh = tpl_qh.and_then(|e| match e {
+            ExtraEntry::QuickHackComponent(q) => Some(q),
+            _ => None,
+        });
+        let disabled = ent_qh
+            .and_then(|q| q.Disabled)
+            .or_else(|| tpl_qh.and_then(|q| q.Disabled));
+        if disabled != Some(true) {
+            for qh in ent_qh.into_iter().chain(tpl_qh.into_iter()) {
+                if qh.Disabled == Some(true) {
+                    continue;
+                }
+                if let Some(skill) = qh.Skills.iter().find(|s| s.Id == req.SkillId)
+                    && let Some(content) = skill
+                        .Content
+                        .iter()
+                        .find(|c| c.EntityState == state_str)
+                        .or_else(|| {
+                            skill
+                                .Content
+                                .iter()
+                                .find(|c| c.EntityState == "关卡.Common.状态.常态")
+                        })
+                        .or_else(|| skill.Content.first())
+                {
+                    matched_actions = Some(content.Actions.clone());
+                    break;
+                }
             }
         }
     }
@@ -2167,12 +2732,14 @@ pub fn handle_quick_hack_skill_request(
         if !acts.is_empty() {
             let mut qctx = state.quest_context(events);
             let mut cbs = quest_engine::action_callbacks();
+            let cfg_id32 = i32::try_from(cfg_id).unwrap_or(0);
+            cbs.self_entity_config_id = cfg_id32;
             let _ = quest_actions::execute_state_actions_with_wait(
                 &mut qctx,
                 &mut cbs,
                 0,
                 0,
-                i32::try_from(cfg_id).unwrap_or(0),
+                cfg_id32,
                 &acts,
             );
             let _ = quest_engine::on_condition_state_changed(&mut qctx);

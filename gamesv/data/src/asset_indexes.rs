@@ -4,7 +4,9 @@ use std::hash::Hash;
 use crate::assets_db::AssetsDb;
 use crate::data_tables::{DataTables, TableRef};
 use crate::tables::blueprint_config::{BlueprintConfig, EntityLogic, EntityType};
-use crate::tables::entity_components::extra::{EntityGroupComponent, ExtraEntry, ExtraKind};
+use crate::tables::entity_components::extra::{
+    EntityGroupComponent, ExtraEntry, ExtraKind, TargetGearGroupComponent,
+};
 use crate::tables::instance_dungeon::InstanceDungeon;
 use crate::tables::level_entity_config::LevelEntityConfig;
 use crate::tables::level_play_data::LevelPlayData;
@@ -112,6 +114,12 @@ pub struct EntityGroupSpec {
     pub component: EntityGroupComponent,
 }
 
+#[derive(Debug, Clone)]
+pub struct TargetGearGroupSpec {
+    pub group_entity_id: i64,
+    pub component: TargetGearGroupComponent,
+}
+
 #[derive(Default)]
 pub struct AssetIndexes {
     pub entity_by_map_pair: HashMap<MapEntityKey, u32>,
@@ -129,6 +137,7 @@ pub struct AssetIndexes {
     pub blueprint_by_type: HashMap<String, u32>,
     pub template_by_type: HashMap<String, u32>,
     pub entity_groups_by_member: HashMap<MapEntityKey, Vec<EntityGroupSpec>>,
+    pub target_gear_groups_by_member: HashMap<MapEntityKey, Vec<TargetGearGroupSpec>>,
     pub action_opened_functions: HashSet<i32>,
 }
 
@@ -629,7 +638,124 @@ fn build_level_entity_indexes_from_db(
             }
         }
     }
+    if let Ok(tgg_rows) = db.query_target_gear_group_rows() {
+        for (map_id, group_entity_id, raw) in tgg_rows {
+            if let Ok(cfg) = serde_json::from_str::<LevelEntityConfig>(&raw) {
+                let tpl_opt = out
+                    .template_by_type
+                    .get(&cfg.BlueprintType)
+                    .and_then(|&ti| tables.template_config.as_slice().get(ti as usize));
+                if let Some(merged) = merge_target_gear_group(&cfg, tpl_opt) {
+                    register_target_gear_group_spec(
+                        map_id,
+                        group_entity_id,
+                        merged,
+                        &mut out.target_gear_groups_by_member,
+                    );
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+fn merge_target_gear_group(
+    cfg: &LevelEntityConfig,
+    tpl: Option<&TemplateConfig>,
+) -> Option<TargetGearGroupComponent> {
+    let ent_tgg = cfg
+        .ComponentsData
+        .find_extra_entry(ExtraKind::TargetGearGroupComponent)
+        .and_then(|e| match e {
+            ExtraEntry::TargetGearGroupComponent(t) => Some((**t).clone()),
+            _ => None,
+        });
+    let tpl_tgg = tpl.and_then(|t| {
+        t.ComponentsData
+            .find_extra_entry(ExtraKind::TargetGearGroupComponent)
+            .and_then(|e| match e {
+                ExtraEntry::TargetGearGroupComponent(c) => Some((**c).clone()),
+                _ => None,
+            })
+    });
+    match (ent_tgg, tpl_tgg) {
+        (Some(mut ent), Some(t)) => {
+            if ent.Disabled.is_none() {
+                ent.Disabled = t.Disabled;
+            }
+            if ent.Type.is_none() {
+                ent.Type = t.Type;
+            }
+            if ent.GroupConfigs.is_empty() {
+                ent.GroupConfigs = t.GroupConfigs;
+            }
+            Some(ent)
+        }
+        (Some(ent), None) => Some(ent),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
+}
+
+fn register_target_gear_group_spec(
+    map_id: i32,
+    group_entity_id: i64,
+    component: TargetGearGroupComponent,
+    map: &mut HashMap<MapEntityKey, Vec<TargetGearGroupSpec>>,
+) {
+    if component.Disabled == Some(true) || component.GroupConfigs.is_empty() {
+        return;
+    }
+    let mut member_ids = HashSet::new();
+    for g in &component.GroupConfigs {
+        if let Some(arr) = g.get("Entitys").and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(id) = v.as_i64()
+                    && id > 0
+                {
+                    member_ids.insert(id);
+                }
+            }
+        }
+        if let Some(conds) = g
+            .get("SuccessCondition")
+            .and_then(|s| s.get("Conditions"))
+            .and_then(|v| v.as_array())
+        {
+            for c in conds {
+                if let Some(id) = c.get("EntityId").and_then(|v| v.as_i64())
+                    && id > 0
+                {
+                    member_ids.insert(id);
+                }
+            }
+        }
+        if let Some(fails) = g.get("FailureConditions").and_then(|v| v.as_array()) {
+            for fc in fails {
+                if let Some(arr) = fc.get("EntityIds").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(id) = v.as_i64()
+                            && id > 0
+                        {
+                            member_ids.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let spec = TargetGearGroupSpec {
+        group_entity_id,
+        component,
+    };
+    for member_id in member_ids {
+        map.entry(MapEntityKey {
+            map_id,
+            entity_id: member_id,
+        })
+        .or_default()
+        .push(spec.clone());
+    }
 }
 
 fn register_entity_group_spec(
@@ -710,6 +836,18 @@ fn build_level_entity_indexes(
                 cfg.EntityId,
                 (**egc).clone(),
                 &mut out.entity_groups_by_member,
+            );
+        }
+        let tpl_opt = out
+            .template_by_type
+            .get(&cfg.BlueprintType)
+            .and_then(|&ti| templates.get(ti as usize));
+        if let Some(merged) = merge_target_gear_group(cfg, tpl_opt) {
+            register_target_gear_group_spec(
+                cfg.MapId,
+                cfg.EntityId,
+                merged,
+                &mut out.target_gear_groups_by_member,
             );
         }
         if let Some(cell) = spawnable_cell {

@@ -425,6 +425,7 @@ impl MergeFields for super::destructible_item::DestructibleItem {
         if self.Durability.is_none() { self.Durability = template.Durability.clone(); }
         if self.DurabilityId.is_none() { self.DurabilityId = template.DurabilityId.clone(); }
         if self.WeaponDamage.is_none() { self.WeaponDamage = template.WeaponDamage.clone(); }
+        if self.SkillDamage.is_none() { self.SkillDamage = template.SkillDamage.clone(); }
         if self.DurabilityStateConfig.is_null() {
             self.DurabilityStateConfig = template.DurabilityStateConfig.clone();
         }

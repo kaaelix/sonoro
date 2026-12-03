@@ -561,7 +561,7 @@ fn resolve_doll_machine_cfg_and_item(
     if let Some(tpl) = state.assets.find_template_config(&le.BlueprintType) {
         tpl.ComponentsData.merge_into(&mut comps);
     }
-    for entry in &comps.extra {
+    for entry in comps.extra.iter().chain(comps.template_extra.iter()) {
         if let ExtraEntry::DollGrabMachineComponent(dm) = entry {
             for v in &dm.Items {
                 let entry_uni = v
@@ -697,7 +697,7 @@ pub fn handle_doll_delivery_request(
         if let Some(tpl) = state.assets.find_template_config(&le.BlueprintType) {
             tpl.ComponentsData.merge_into(&mut comps);
         }
-        for entry in &comps.extra {
+        for entry in comps.extra.iter().chain(comps.template_extra.iter()) {
             if let ExtraEntry::DollGrabShowcaseComponent(sc) = entry {
                 if let Some(bt) = &sc.BelongType
                     && !bt.is_empty()

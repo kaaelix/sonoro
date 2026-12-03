@@ -20380,3 +20380,890 @@ fn audit_207_map903_buff_handle_vehicle_destructible_and_refresh_fixes() {
         "destroyed/asleep RefreshGroup 161750359 must NOT respawn 161750449"
     );
 }
+
+#[test]
+fn world_puzzle_template_foundation_and_destructible_mechanics() {
+    use sonoro_proto::enums::{EControlState, ErrorCode};
+    use sonoro_proto::pb::{
+        BeControlledPosInFoundationNotify, BeControlledRequest, BeControlledThrowRequest,
+        EntityCameraAlertRequest, EntityComponentPbComponentPbOneof, FoundationRequest,
+        ThrowDamageNotify, ThrowDamageRequest,
+    };
+
+    // 1. Template extra fallback: MonitorComponent inherited from template Gameplay806 (map 100, eid 36000046).
+    let mut h = TestHarness::new("wp_tpl_found_destr", Some(100));
+    let mut events = EventQueue::new();
+    let cam_resp = world_puzzle::handle_entity_camera_alert_request(
+        &mut h.state,
+        EntityCameraAlertRequest {
+            EntityId: 36_000_046,
+            IsAlert: true,
+        },
+    )
+    .expect("camera alert request");
+    assert_eq!(cam_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(
+                100,
+                36_000_046,
+                sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+                    &h.state.assets,
+                    36_000_046,
+                ),
+            ),
+        Some("关卡.Common.状态.激活")
+    );
+
+    // 2. TeleControl2 DestroyCfg with DelayTime > 0 (Gameplay346: 29000180) must NOT destroy immediately on Throw,
+    //    and LockBaseThrowing sets scene_item manipulatable_state = 7.
+    {
+        let mut sc = h.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut events,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            29_000_180,
+            None,
+            None,
+        )
+        .expect("spawn 29000180");
+        h.state.scene = Some(sc);
+    }
+    let seed_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(29_000_180)
+        .expect("seed net_id");
+    let seed_pb = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(seed_nid)
+        .unwrap()
+        .to_proto(&h.state.assets, 0);
+    assert!(seed_pb.ComponentPbs.iter().any(|c| matches!(
+        &c.ComponentPb,
+        Some(EntityComponentPbComponentPbOneof::BeControlledComponentPb(bc)) if bc.ConstateId == 29_000_180
+    )));
+    world_puzzle::handle_be_controlled_throw_request(
+        &mut h.state,
+        BeControlledThrowRequest {
+            EntityId: seed_nid,
+            ControlState: Some(EControlState::LockBaseThrowing),
+            ThrowType: 1,
+        },
+    )
+    .expect("throw LockBaseThrowing");
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("item_bb:29000180:0"),
+        7
+    );
+    assert!(
+        !h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("be_ctrl:destroy:29000180"),
+        "Throw with DelayTime=2 must not destroy immediately before projectile hit"
+    );
+
+    // 3. ItemFoundation2 RangeAdsorption (map 100: 14000575 Gameplay037 + 14000418 Gameplay378).
+    let fad_resp = events_misc::handle_foundation_request(
+        &mut h.state,
+        FoundationRequest {
+            EntityId: 14_000_575,
+            AccusedEntityId: 14_000_418,
+            ActiveOperate: 1,
+            ..Default::default()
+        },
+    )
+    .expect("range adsorption foundation attach");
+    assert_eq!(fad_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(
+                100,
+                14_000_575,
+                sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+                    &h.state.assets,
+                    14_000_575,
+                ),
+            ),
+        Some("关卡.Common.状态.激活")
+    );
+
+    // 4. DestructibleItem SkillDamage (branch2.2_Gameplay004: 109000053, WeaponDamage=None, SkillDamage=100)
+    //    + RecoverDurability restoring full durability & clearing empty claims.
+    {
+        let mut sc = h.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut events,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            109_000_053,
+            None,
+            None,
+        )
+        .expect("spawn 109000053");
+        h.state.scene = Some(sc);
+    }
+    let bramble_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(109_000_053)
+        .expect("bramble nid");
+    let _ = h.drain_count();
+    combat_sync::handle_throw_damage_request(
+        &mut h.state,
+        &mut events,
+        ThrowDamageRequest {
+            EntityId: bramble_nid,
+            CalculateId: 200_000_023,
+            ..Default::default()
+        },
+    )
+    .expect("throw damage on bramble barrier");
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(
+                100,
+                109_000_053,
+                sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+                    &h.state.assets,
+                    109_000_053,
+                ),
+            ),
+        Some("物体.物体阶段.完全破坏")
+    );
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("durability_empty:m100:109000053")
+    );
+
+    let mut events_rec = EventQueue::new();
+    {
+        let mut sc = h.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut events_rec,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            109_000_053,
+            None,
+            None,
+        )
+        .expect("respawn 109000053 for recover");
+        h.state.scene = Some(sc);
+    }
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events_rec);
+        let mut cbs = quest_engine::action_callbacks();
+        execute_action(
+            &mut qctx,
+            &mut cbs,
+            0,
+            0,
+            &serde_json::json!({
+                "Name": "RecoverDurability",
+                "Params": { "EntityId": 109_000_053 }
+            }),
+        )
+        .expect("RecoverDurability");
+    }
+    assert!(
+        !h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("durability_empty:m100:109000053")
+    );
+    assert!(
+        h.drain_decoded::<ThrowDamageNotify>(ThrowDamageNotify::MSG_ID)
+            .iter()
+            .any(|n| n.Durability == 1)
+    );
+
+    // 5. Map 8 Category+State matching on ItemFoundation2 (134000755) + live BeControlledComponentPb + discharge on throw.
+    let mut h8 = TestHarness::new("wp_found_cat_m8", Some(8));
+    let mut ev8 = EventQueue::new();
+    {
+        let mut sc = h8.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut ev8,
+            &mut sc,
+            &h8.state.fs,
+            &h8.state.assets,
+            &mut h8.state.conn,
+            &h8.state.player_components.basic,
+            109_005_540,
+            None,
+            None,
+        )
+        .expect("spawn battery 109005540");
+        h8.state.scene = Some(sc);
+    }
+    let bat_nid = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(109_005_540)
+        .expect("battery nid");
+    // Match 2nd slot (高压) when battery state is 高压, and 1st slot (低压 -> 激活) when 低压!
+    let bat_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h8.state.assets,
+        109_005_540,
+    );
+    h8.state.player_components.quest.info.set_entity_state_in_map(
+        8,
+        109_005_540,
+        "关卡.Common.状态.高压",
+        bat_multi,
+    );
+    let _ = h8.drain_count();
+    events_misc::handle_foundation_request(
+        &mut h8.state,
+        FoundationRequest {
+            EntityId: 134_000_755,
+            AccusedEntityId: bat_nid,
+            ActiveOperate: 1,
+            ..Default::default()
+        },
+    )
+    .expect("attach high voltage battery");
+    let notifies = h8.drain_decoded::<BeControlledPosInFoundationNotify>(
+        BeControlledPosInFoundationNotify::MSG_ID,
+    );
+    assert_eq!(notifies.last().map(|n| n.MatchIndex), Some(2));
+    let bat_pb = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(bat_nid)
+        .unwrap()
+        .to_proto(&h8.state.assets, 0);
+    assert!(bat_pb.ComponentPbs.iter().any(|c| matches!(
+        &c.ComponentPb,
+        Some(EntityComponentPbComponentPbOneof::BeControlledComponentPb(bc))
+            if bc.RelationId == 134_000_755 && bc.MatchIndex == 2 && bc.ConstateId == 109_005_540
+    )));
+    // Throwing discharges foundation and clears RelationId/MatchIndex.
+    world_puzzle::handle_be_controlled_throw_request(
+        &mut h8.state,
+        BeControlledThrowRequest {
+            EntityId: bat_nid,
+            ControlState: Some(EControlState::FreeThrowing),
+            ThrowType: 1,
+        },
+    )
+    .expect("throw from foundation");
+    assert_eq!(
+        h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(bat_nid)
+            .unwrap()
+            .world_item
+            .be_controlled_relation_id,
+        0
+    );
+    assert_eq!(
+        h8.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("controlled_foundation:109005540"),
+        0
+    );
+    let disc = h8.drain_decoded::<BeControlledPosInFoundationNotify>(
+        BeControlledPosInFoundationNotify::MSG_ID,
+    );
+    assert!(disc.iter().any(|n| n.MatchIndex == -1));
+    // Re-pick sanity: harmless call.
+    let _ = world_puzzle::handle_be_controlled_request(
+        &mut h8.state,
+        BeControlledRequest {
+            EntityId: bat_nid,
+            IsControl: false,
+        },
+    );
+}
+
+#[test]
+fn world_puzzle_gears_buffs_casket_and_area_mechanics() {
+    use sonoro_proto::enums::{AccessRangeType, BuffOperateType, ErrorCode};
+    use sonoro_proto::pb::{
+        AttachEntityRequest, AttachTargetEntityInfo, ConnectEntityInfo, ConnectEntityTarget,
+        ConnectorConnectEntityRequest, DeadeyeShootHitRequest, EntityAttachChangeNotify,
+        EntityBuffProducerOperateRequest, EntityBuffProducerRequest,
+        EntityComponentPbComponentPbOneof, FlowerPollutionRequest, FoundationCoreOperateRequest,
+        PlayerAccessCasketRequest, PlayerAccessRangeRequest, PlayerHandFoundationCoreChangeNotify,
+        ProgressBarFinishRequest, SceneItemAttributeChangeNotify, TargetGearHitRequest, Vector,
+    };
+
+    // 1. Map 8: TargetGear (ChangeNextAndLockTargetState), TargetGearGroup, BuffConsumer, EffectArea BuffArea.
+    let mut h8 = TestHarness::new("wp_gears_buff_m8", Some(8));
+    let mut events = EventQueue::new();
+    {
+        let mut sc = h8.state.scene.take().unwrap();
+        let mut role_storage = EntityComponentStorage::new(
+            110_201,
+            ConfigComponent {
+                camp: 1,
+                config_id: 1102,
+                config_type: ConfigType::Character,
+                entity_type: EntityType::Player,
+                state: EntityState::Default,
+            },
+        );
+        role_storage.direct_control = true;
+        let role_ent = sc.spawn_with_net_id(110_201, role_storage).unwrap();
+        sc.formation_info.cur_formation = 0;
+        sc.formation_info.formations[0].cur_role = 1102;
+        sc.formation_info.formations[0].roles[0] = Some(FormationRole {
+            role_id: 1102,
+            entity_id: role_ent.net_id,
+            ..Default::default()
+        });
+        entity_cmd::call(
+            &mut events,
+            &mut sc,
+            &h8.state.fs,
+            &h8.state.assets,
+            &mut h8.state.conn,
+            &h8.state.player_components.basic,
+            106_003_277,
+            None,
+            None,
+        )
+        .expect("spawn BuffConsumer 106003277");
+        h8.state.scene = Some(sc);
+    }
+
+    // ChangeNextAndLockTargetState (102001708) advances "启动" -> "闭合", then stays locked on subsequent hit!
+    let tg_lock_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h8.state.assets,
+        102_001_708,
+    );
+    h8.state.player_components.quest.info.set_entity_state_in_map(
+        8,
+        102_001_708,
+        "关卡.屏障生成机关.启动",
+        tg_lock_multi,
+    );
+    combat_sync::handle_target_gear_hit_request(
+        &mut h8.state,
+        &mut events,
+        TargetGearHitRequest {
+            EntityId: 102_001_708,
+            BulletTypes: vec![2],
+            ..Default::default()
+        },
+    )
+    .expect("lock gear 1st hit");
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 102_001_708, tg_lock_multi),
+        Some("关卡.屏障生成机关.闭合")
+    );
+    combat_sync::handle_target_gear_hit_request(
+        &mut h8.state,
+        &mut events,
+        TargetGearHitRequest {
+            EntityId: 102_001_708,
+            BulletTypes: vec![2],
+            ..Default::default()
+        },
+    )
+    .expect("lock gear 2nd hit stays locked");
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 102_001_708, tg_lock_multi),
+        Some("关卡.屏障生成机关.闭合")
+    );
+
+    // TargetGearGroup (102002537 watching [102002269, 102002270, 102002271] all in "关卡.打击机关.状态5").
+    for eid in [102_002_269, 102_002_270] {
+        let m = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+            &h8.state.assets,
+            i64::from(eid),
+        );
+        h8.state.player_components.quest.info.set_entity_state_in_map(
+            8,
+            i64::from(eid),
+            "关卡.打击机关.状态5",
+            m,
+        );
+    }
+    let m271 = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h8.state.assets,
+        102_002_271,
+    );
+    h8.state.player_components.quest.info.set_entity_state_in_map(
+        8,
+        102_002_271,
+        "关卡.打击机关.状态1",
+        m271,
+    );
+    {
+        let mut qctx = h8.state.quest_context(&mut events);
+        let cbs = quest_engine::action_callbacks();
+        sonoro_gamesv_logic::helpers::quest_actions::apply_entity_state_change(
+            &mut qctx,
+            &cbs,
+            102_002_271,
+            "关卡.打击机关.状态5",
+        )
+        .expect("complete last member of TargetGearGroup");
+    }
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(
+                8,
+                102_002_537,
+                sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+                    &h8.state.assets,
+                    102_002_537,
+                ),
+            ),
+        Some("关卡.Common.状态.完成"),
+        "TargetGearGroup 102002537 must complete when all members reach 状态5"
+    );
+
+    // BuffConsumer ConstateId + Operate (640003001) + ProducerRequest completes 106003277.
+    let bc_nid = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(106_003_277)
+        .unwrap();
+    let bc_pb = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(bc_nid)
+        .unwrap()
+        .to_proto(&h8.state.assets, 0);
+    assert!(bc_pb.ComponentPbs.iter().any(|c| matches!(
+        &c.ComponentPb,
+        Some(EntityComponentPbComponentPbOneof::BuffConsumerComponentPb(b)) if b.ConstateId == 106_003_277
+    )));
+    events.clear();
+    combat_sync::handle_entity_buff_producer_operate_request(
+        &mut h8.state,
+        &mut events,
+        EntityBuffProducerOperateRequest {
+            OpEntityId: bc_nid,
+            OpType: Some(BuffOperateType::RemoveBuff),
+        },
+    )
+    .expect("operate BuffConsumer remove buff");
+    assert!(
+        events
+            .drain_all()
+            .any(|e| matches!(e, Event::BuffRemovalById { buff_id: 640_003_001, .. }))
+    );
+    combat_sync::handle_entity_buff_producer_request(
+        &mut h8.state,
+        EntityBuffProducerRequest {
+            BuffConsumerId: bc_nid,
+        },
+    )
+    .expect("complete BuffConsumer");
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 106_003_277, true),
+        Some("关卡.Common.状态.完成")
+    );
+
+    // ProgressBarFinishRequest completes ProgressBar entity (111900130).
+    let pb_resp = world_puzzle::handle_progress_bar_finish_request(
+        &mut h8.state,
+        ProgressBarFinishRequest {
+            EntityId: 111_900_130,
+        },
+    )
+    .expect("progress bar finish");
+    assert_eq!(pb_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 111_900_130, true),
+        Some("关卡.Common.状态.完成")
+    );
+
+    // EffectAreaComponent BuffArea (2000046, inherits Type="BuffArea" from template, State="激活" -> Buff 631060003).
+    let area_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h8.state.assets,
+        2_000_046,
+    );
+    h8.state.player_components.quest.info.set_entity_state_in_map(
+        8,
+        2_000_046,
+        "关卡.Common.状态.激活",
+        area_multi,
+    );
+    events.clear();
+    map::handle_player_access_range_request(
+        &mut h8.state,
+        &mut events,
+        PlayerAccessRangeRequest {
+            RangeEntityId: 2_000_046,
+            AccessRangeType: Some(AccessRangeType::RangeEnter),
+        },
+    )
+    .expect("enter BuffArea");
+    let area_enter: Vec<_> = events.drain_all().collect();
+    assert!(
+        area_enter.iter().any(|e| matches!(
+            e,
+            Event::BuffAddition { buffs, .. } if buffs.iter().any(|b| b.id == 631_060_003)
+        )),
+        "entering active BuffArea 2000046 must enqueue BuffAddition(631060003)"
+    );
+    map::handle_player_access_range_request(
+        &mut h8.state,
+        &mut events,
+        PlayerAccessRangeRequest {
+            RangeEntityId: 2_000_046,
+            AccessRangeType: Some(AccessRangeType::RangeLeave),
+        },
+    )
+    .expect("exit BuffArea");
+    let area_exit: Vec<_> = events.drain_all().collect();
+    assert!(
+        area_exit.iter().any(|e| matches!(
+            e,
+            Event::BuffRemovalById { buff_id: 631_060_003, .. }
+        )),
+        "exiting BuffArea 2000046 must enqueue BuffRemovalById(631060003)"
+    );
+
+    // 2. Map 100: ChangeByPartHit + SceneItemAttributeChangeNotify, ChangeTargetState, ElementalBoxFoundation,
+    //    ElementalEffect, FlowerPollution, Connector, AttachEntity, Deadeye.
+    let mut h100 = TestHarness::new("wp_m100_puzzles", Some(100));
+    let mut ev100 = EventQueue::new();
+    {
+        let mut sc = h100.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut ev100,
+            &mut sc,
+            &h100.state.fs,
+            &h100.state.assets,
+            &mut h100.state.conn,
+            &h100.state.player_components.basic,
+            36_750_001,
+            None,
+            None,
+        )
+        .expect("spawn 36750001");
+        h100.state.scene = Some(sc);
+    }
+    let part_nid = h100
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(36_750_001)
+        .unwrap();
+    let _ = h100.drain_count();
+    combat_sync::handle_target_gear_hit_request(
+        &mut h100.state,
+        &mut ev100,
+        TargetGearHitRequest {
+            EntityId: part_nid,
+            BulletTypes: vec![2],
+            HitParts: vec![b"Collision1".to_vec()],
+            ..Default::default()
+        },
+    )
+    .expect("ChangeByPartHit Collision1");
+    assert!(
+        h100.drain_decoded::<SceneItemAttributeChangeNotify>(SceneItemAttributeChangeNotify::MSG_ID)
+            .iter()
+            .any(|n| n.EntityId == part_nid && n.IsAdd && n.AttributeId == -800_575_087),
+        "ChangeByPartHit Collision1 must run ModifySceneItemAttributeTag and push SceneItemAttributeChangeNotify"
+    );
+
+    // ChangeTargetState (17850125) requires CompareEntitySelfState == 激活 -> 完成.
+    let tg_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h100.state.assets,
+        17_850_125,
+    );
+    h100.state.player_components.quest.info.set_entity_state_in_map(
+        100,
+        17_850_125,
+        "关卡.Common.状态.激活",
+        tg_multi,
+    );
+    combat_sync::handle_target_gear_hit_request(
+        &mut h100.state,
+        &mut ev100,
+        TargetGearHitRequest {
+            EntityId: 17_850_125,
+            BulletTypes: vec![2],
+            ..Default::default()
+        },
+    )
+    .expect("ChangeTargetState hit");
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 17_850_125, tg_multi),
+        Some("关卡.Common.状态.完成")
+    );
+
+    // FoundationCoreOperate (13850174): TakeOut -> PlayerHandFoundationCoreChangeNotify + OnObtainNucleusActions -> 激活;
+    // return -> OnReturnNucleusActions -> 常态.
+    let _ = h100.drain_count();
+    events_misc::handle_foundation_core_operate_request(
+        &mut h100.state,
+        FoundationCoreOperateRequest {
+            FoundationEntityIncId: 13_850_174,
+            IsTakeOut: true,
+        },
+    )
+    .expect("take out nucleus");
+    assert!(
+        h100.drain_decoded::<PlayerHandFoundationCoreChangeNotify>(
+            PlayerHandFoundationCoreChangeNotify::MSG_ID
+        )
+        .iter()
+        .any(|n| n.FromFoundationEntityId == 13_850_174 && n.FoundationCoreInfo.is_some())
+    );
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 13_850_174, true),
+        Some("关卡.Common.状态.激活")
+    );
+    events_misc::handle_foundation_core_operate_request(
+        &mut h100.state,
+        FoundationCoreOperateRequest {
+            FoundationEntityIncId: 13_850_174,
+            IsTakeOut: false,
+        },
+    )
+    .expect("return nucleus");
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 13_850_174, true),
+        Some("关卡.Common.状态.常态")
+    );
+
+    // ElementalEffect (40850037): PlayerAccessCasket enter -> OnActiveEffectActions (激活), exit -> OnLoseEffectActions (常态).
+    explore::handle_player_access_casket_request(
+        &mut h100.state,
+        PlayerAccessCasketRequest {
+            AccessEntityIncIds: vec![40_850_037],
+            IsEnter: true,
+            ..Default::default()
+        },
+    )
+    .expect("enter elemental casket");
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 40_850_037, true),
+        Some("关卡.Common.状态.激活")
+    );
+    explore::handle_player_access_casket_request(
+        &mut h100.state,
+        PlayerAccessCasketRequest {
+            AccessEntityIncIds: vec![40_850_037],
+            IsEnter: false,
+            ..Default::default()
+        },
+    )
+    .expect("exit elemental casket");
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 40_850_037, true),
+        Some("关卡.Common.状态.常态")
+    );
+
+    // ConnectorConnectEntityRequest (17850157 connects -> level "激活" -> ConditionListener -> "解锁";
+    // disconnecting inherits template DisconnectedState "常态").
+    world_puzzle::handle_connector_connect_entity_request(
+        &mut h100.state,
+        ConnectorConnectEntityRequest {
+            ConnectEntityInfo: Some(ConnectEntityInfo {
+                SrcEntityId: 17_850_156,
+                TargetEntityInfos: vec![ConnectEntityTarget {
+                    TargetId: 17_850_157,
+                    ConnectPortalIds: Vec::new(),
+                }],
+                IsConnect: true,
+            }),
+        },
+    )
+    .expect("connector connect");
+    let conn_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h100.state.assets,
+        17_850_157,
+    );
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 17_850_157, conn_multi),
+        Some("关卡.Common.状态.解锁")
+    );
+    world_puzzle::handle_connector_connect_entity_request(
+        &mut h100.state,
+        ConnectorConnectEntityRequest {
+            ConnectEntityInfo: Some(ConnectEntityInfo {
+                SrcEntityId: 17_850_156,
+                TargetEntityInfos: vec![ConnectEntityTarget {
+                    TargetId: 17_850_157,
+                    ConnectPortalIds: Vec::new(),
+                }],
+                IsConnect: false,
+            }),
+        },
+    )
+    .expect("connector disconnect");
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 17_850_157, conn_multi),
+        Some("关卡.Common.状态.常态")
+    );
+
+    // FlowerPollutionRequest applies SwitchToTargetState.
+    events_misc::handle_flower_pollution_request(
+        &mut h100.state,
+        FlowerPollutionRequest {
+            SourceEntityId: 17_850_156,
+            TargetEntityId: 17_850_157,
+            ManagerEntityId: 124_339,
+            SwitchToTargetState: "关卡.Common.状态.完成".as_bytes().to_vec(),
+        },
+    )
+    .expect("flower pollution");
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 17_850_157, true),
+        Some("关卡.Common.状态.完成")
+    );
+
+    // AttachEntityRequest pushes EntityAttachChangeNotify.
+    let _ = h100.drain_count();
+    world_puzzle::handle_attach_entity_request(
+        &mut h100.state,
+        AttachEntityRequest {
+            EntityId: part_nid,
+            AttachEntity: Some(AttachTargetEntityInfo {
+                TargetConfigId: 17_850_156,
+                Actor: Vec::new(),
+            }),
+            RelatePos: Some(Vector {
+                X: 10.0,
+                Y: 20.0,
+                Z: 30.0,
+            }),
+            ..Default::default()
+        },
+    )
+    .expect("attach entity");
+    assert!(
+        h100.drain_decoded::<EntityAttachChangeNotify>(EntityAttachChangeNotify::MSG_ID)
+            .iter()
+            .any(|n| n.EntityId == part_nid)
+    );
+
+    // DeadeyeShootHitRequest advances hit entities (36000046).
+    let de_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h100.state.assets,
+        36_000_046,
+    );
+    h100.state.player_components.quest.info.set_entity_state_in_map(
+        100,
+        36_000_046,
+        "关卡.Common.状态.常态",
+        de_multi,
+    );
+    combat_sync::handle_deadeye_shoot_hit_request(
+        &mut h100.state,
+        DeadeyeShootHitRequest {
+            InstId: 100,
+            EntityIds: vec![36_000_046],
+        },
+    )
+    .expect("deadeye shoot hit");
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 36_000_046, de_multi),
+        Some("关卡.Common.状态.封锁")
+    );
+}

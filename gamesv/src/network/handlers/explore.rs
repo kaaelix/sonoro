@@ -657,6 +657,114 @@ pub fn handle_remove_summon_entity_request(
     })
 }
 
+fn trigger_casket_access_effects(state: &mut State, access_ids: &[i64], is_enter: bool) {
+    use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind};
+    use sonoro_gamesv_logic::helpers::{condition, level_play, quest_actions};
+
+    for &inc_id in access_ids {
+        if inc_id <= 0 {
+            continue;
+        }
+        let (cfg_id, map_id) = match state.scene.as_ref() {
+            Some(sc) => {
+                let cid = sc
+                    .find_config_id_by_net_id(inc_id)
+                    .or_else(|| i32::try_from(inc_id).ok())
+                    .unwrap_or(0);
+                (cid, state.assets.resolve_map_config_id(sc.instance_id))
+            }
+            None => (i32::try_from(inc_id).unwrap_or(0), 8),
+        };
+        if cfg_id <= 0 {
+            continue;
+        }
+        let Some(resolved) =
+            level_play::resolve_entity_config(&state.assets, map_id, i64::from(cfg_id))
+        else {
+            continue;
+        };
+        let (ent_e, tpl_e) = resolved
+            .components
+            .find_extra_entry_pair(ExtraKind::ElementalEffectComponent);
+        let ent_ee = ent_e.and_then(|e| match e {
+            ExtraEntry::ElementalEffectComponent(c) => Some(c),
+            _ => None,
+        });
+        let tpl_ee = tpl_e.and_then(|e| match e {
+            ExtraEntry::ElementalEffectComponent(c) => Some(c),
+            _ => None,
+        });
+        if ent_ee.is_none() && tpl_ee.is_none() {
+            continue;
+        }
+        let disabled = ent_ee
+            .and_then(|c| c.Disabled)
+            .or_else(|| tpl_ee.and_then(|c| c.Disabled));
+        if disabled == Some(true) {
+            continue;
+        }
+        let raw_entries = if is_enter {
+            ent_ee
+                .map(|c| &c.OnActiveEffectActions)
+                .filter(|a| !a.is_empty())
+                .or_else(|| {
+                    tpl_ee
+                        .map(|c| &c.OnActiveEffectActions)
+                        .filter(|a| !a.is_empty())
+                })
+        } else {
+            ent_ee
+                .map(|c| &c.OnLoseEffectActions)
+                .filter(|a| !a.is_empty())
+                .or_else(|| {
+                    tpl_ee
+                        .map(|c| &c.OnLoseEffectActions)
+                        .filter(|a| !a.is_empty())
+                })
+        };
+        let Some(entries) = raw_entries else {
+            continue;
+        };
+        let mut actions_to_run = Vec::new();
+        for entry in entries {
+            let cond_ok = entry
+                .get("Condition")
+                .filter(|c| c.is_object())
+                .is_none_or(|cond| {
+                    let mut eval_ctx = state.eval_context();
+                    eval_ctx.self_entity_config_id = cfg_id;
+                    condition::eval_inline_condition_block(&eval_ctx, cond)
+                });
+            if !cond_ok {
+                continue;
+            }
+            if let Some(arr) = entry.get("Actions").and_then(|v| v.as_array()) {
+                actions_to_run.extend(arr.iter().cloned());
+            } else if entry.get("Name").is_some() {
+                actions_to_run.push(entry.clone());
+            }
+        }
+        if !actions_to_run.is_empty() {
+            let mut events = EventQueue::new();
+            {
+                let mut qctx = state.quest_context(&mut events);
+                let mut cbs = quest_engine::action_callbacks();
+                cbs.self_entity_config_id = cfg_id;
+                let _ = quest_actions::execute_state_actions_with_wait(
+                    &mut qctx,
+                    &mut cbs,
+                    0,
+                    0,
+                    cfg_id,
+                    &actions_to_run,
+                );
+                let _ = quest_engine::on_condition_state_changed(&mut qctx);
+            }
+            super::super::connection::drain_event_queue_best_effort(&mut events, state);
+        }
+    }
+}
+
 pub fn handle_player_access_casket_request(
     state: &mut State,
     req: PlayerAccessCasketRequest,
@@ -682,6 +790,15 @@ pub fn handle_player_access_casket_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+
+    let target_ids: Vec<i64> = if !req.AccessEntityIncIds.is_empty() {
+        req.AccessEntityIncIds.clone()
+    } else if req.CasketEntityIncId != 0 {
+        vec![req.CasketEntityIncId]
+    } else {
+        Vec::new()
+    };
+    trigger_casket_access_effects(state, &target_ids, req.IsEnter);
 
     let resp_inc = req
         .AccessEntityIncIds
@@ -718,6 +835,15 @@ pub fn handle_entity_access_casket_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+
+    let target_ids: Vec<i64> = if !req.AccessEntityIncIds.is_empty() {
+        req.AccessEntityIncIds.clone()
+    } else if req.CasketEntityIncId != 0 {
+        vec![req.CasketEntityIncId]
+    } else {
+        Vec::new()
+    };
+    trigger_casket_access_effects(state, &target_ids, req.IsEnter);
 
     let resp_inc = req
         .AccessEntityIncIds

@@ -3,14 +3,16 @@ use std::sync::OnceLock;
 
 use serde_json::Value;
 use sonoro_gamesv_data::asset_indexes::entity_world_rot;
+use sonoro_gamesv_data::tables::buff::FormationPolicy;
 use sonoro_gamesv_data::tables::entity_components::components::gravity_flip_from_default;
 use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
 use sonoro_gamesv_fs::map_info::MapInfo;
 use sonoro_gamesv_logic::component::comp_util;
-use sonoro_gamesv_logic::component::entity::small::GravityComponent;
+use sonoro_gamesv_logic::component::entity::small::{EntityType, GravityComponent};
 use sonoro_gamesv_logic::event_queue::EventQueue;
+use sonoro_gamesv_logic::events::{BuffAdditionEntry, Event};
 use sonoro_gamesv_logic::helpers::consume::{self, CostItem};
-use sonoro_gamesv_logic::helpers::{gravity as gravity_helper, quest_engine, reward::{self, RewardItem}};
+use sonoro_gamesv_logic::helpers::{gravity as gravity_helper, quest_actions, quest_engine, reward::{self, RewardItem}};
 use sonoro_proto::enums::{AccessRangeType, ErrorCode, InfrStatusPb, InfrV2StatusPb};
 use sonoro_proto::pb::{
     AccessRangeResultMessage, AreaExploreInfo, CountryExploreLevel, CountryExploreScoreInfoRequest,
@@ -536,6 +538,10 @@ fn track_range_area(
     let mut trample_comp = None;
     let mut trigger_comp = None;
     let mut client_trigger_comp = None;
+    let mut effect_area_comp: Option<
+        sonoro_gamesv_data::tables::entity_components::extra::EffectAreaComponent,
+    > = None;
+    let mut range_default_state = "关卡.Common.状态.常态".to_string();
 
     if let Some(scene) = state.scene.as_mut() {
         if scene.net_id_map.contains_key(&range_entity_id) {
@@ -592,6 +598,14 @@ fn track_range_area(
             trigger_comp = components.TriggerComponent.clone();
             has_air_passage = lcfg.BlueprintType.contains("AirPassage");
             has_roll_block = lcfg.BlueprintType.contains("RollBlock");
+            if let Some(st) = components
+                .EntityStateComponent
+                .as_ref()
+                .and_then(|e| e.State.as_ref())
+                .filter(|s| !s.is_empty())
+            {
+                range_default_state = st.clone();
+            }
             for entry in components.template_extra.iter().chain(components.extra.iter()) {
                 match entry {
                     ExtraEntry::TrampleComponent(tc) => {
@@ -599,6 +613,30 @@ fn track_range_area(
                             merge_trample_component(existing, tc);
                         } else {
                             trample_comp = Some((**tc).clone());
+                        }
+                    }
+                    ExtraEntry::EffectAreaComponent(ea) => {
+                        if let Some(ref mut existing) = effect_area_comp {
+                            if ea.Disabled.is_some() {
+                                existing.Disabled = ea.Disabled;
+                            }
+                            if let Some(new_cfg) = &ea.Config {
+                                match (&mut existing.Config, new_cfg) {
+                                    (
+                                        Some(Value::Object(base_map)),
+                                        Value::Object(override_map),
+                                    ) => {
+                                        for (k, v) in override_map {
+                                            if !v.is_null() {
+                                                base_map.insert(k.clone(), v.clone());
+                                            }
+                                        }
+                                    }
+                                    _ => existing.Config = Some(new_cfg.clone()),
+                                }
+                            }
+                        } else {
+                            effect_area_comp = Some((**ea).clone());
                         }
                     }
                     ExtraEntry::AirPassageComponent(_) => has_air_passage = true,
@@ -610,6 +648,12 @@ fn track_range_area(
                     }
                     _ => {}
                 }
+            }
+            if effect_area_comp
+                .as_ref()
+                .is_some_and(|ea| ea.Disabled.unwrap_or(false))
+            {
+                effect_area_comp = None;
             }
             if trample_comp
                 .as_ref()
@@ -646,6 +690,90 @@ fn track_range_area(
                     } else {
                         None
                     };
+                }
+            }
+            if let Some(ref ea) = effect_area_comp
+                && let Some(cfg) = ea.Config.as_ref()
+                && cfg.get("Type").and_then(Value::as_str) == Some("BuffArea")
+                && let Some(buff_cfgs) = cfg.get("BuffConfigs").and_then(Value::as_array)
+            {
+                let cur_state = if cfg_id > 0 {
+                    let cid64 = i64::from(cfg_id);
+                    state
+                        .player_components
+                        .quest
+                        .info
+                        .get_entity_state_in_map(
+                            scene.instance_id,
+                            cid64,
+                            quest_actions::is_multi_map_entity(&state.assets, cid64),
+                        )
+                        .unwrap_or(&range_default_state)
+                } else {
+                    range_default_state.as_str()
+                };
+                let mut buff_ids = Vec::new();
+                for bc in buff_cfgs {
+                    let state_ok = if is_enter {
+                        bc.get("State")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|want| want == cur_state)
+                    } else {
+                        true
+                    };
+                    if state_ok
+                        && let Some(ids) = bc.get("BuffIds").and_then(Value::as_array)
+                    {
+                        for bid in ids.iter().filter_map(Value::as_i64) {
+                            if bid > 0 && !buff_ids.contains(&bid) {
+                                buff_ids.push(bid);
+                            }
+                        }
+                    }
+                }
+                let role_handle = scene.entity_handle(scene.current_role_entity_id());
+                let player_handle = scene
+                    .entities
+                    .iter()
+                    .find(|e| e.config.entity_type == EntityType::Player)
+                    .and_then(|e| scene.entity_handle(e.net_id));
+                for bid in buff_ids {
+                    let use_player_target = state
+                        .assets
+                        .tables
+                        .buff
+                        .get_data_by_id(&bid)
+                        .is_some_and(|bd| {
+                            matches!(
+                                bd.FormationPolicy,
+                                FormationPolicy::FormationBuff | FormationPolicy::SharedByFormation
+                            )
+                        });
+                    let target_ent = if use_player_target {
+                        player_handle.or(role_handle)
+                    } else {
+                        role_handle
+                    };
+                    if let Some(ent) = target_ent {
+                        if is_enter {
+                            events.enqueue(Event::BuffAddition {
+                                target: ent,
+                                instigator: ent,
+                                buffs: vec![BuffAdditionEntry {
+                                    id: bid,
+                                    stack_count: 1,
+                                    is_active: true,
+                                    ..Default::default()
+                                }],
+                            });
+                        } else {
+                            events.enqueue(Event::BuffRemovalById {
+                                entity: ent,
+                                buff_id: bid,
+                            });
+                        }
+                    }
                 }
             }
             let mut qctx = state.quest_context(events);
