@@ -1723,12 +1723,36 @@ pub fn handle_throw_damage_request(
         }
     }
 
-    let dur_key = format!("durability:{cfg_id}");
-    let empty_key = format!("durability_empty:{cfg_id}");
-    let cur_dur = if state.player_components.progress.info.has_claim(&empty_key) {
+    let scene_instance_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
+    let map_id = state
+        .scene
+        .as_ref()
+        .map_or(0, |s| state.assets.resolve_map_config_id(s.instance_id));
+    let multi_map = cfg_id > 0 && quest_actions::is_multi_map_entity(&state.assets, cfg_id);
+    let was_empty = (map_id > 0
+        && state
+            .player_components
+            .progress
+            .info
+            .has_claim(&format!("durability_empty:m{map_id}:{cfg_id}")))
+        || (!multi_map
+            && state
+                .player_components
+                .progress
+                .info
+                .has_claim(&format!("durability_empty:{cfg_id}")));
+    let cur_dur = if was_empty {
         0
     } else {
-        let saved = state.player_components.progress.info.get_key_int(&dur_key);
+        let saved = sonoro_gamesv_logic::helpers::entity_motion::get_scoped_progress_int(
+            &state.player_components.progress.info,
+            Some(&state.assets),
+            map_id,
+            "durability",
+            cfg_id,
+            "",
+        )
+        .unwrap_or(0);
         if saved > 0 && saved <= i64::from(i32::MAX) {
             saved as i32
         } else {
@@ -1736,13 +1760,30 @@ pub fn handle_throw_damage_request(
         }
     };
     let next_dur = destructible::after_hit(cur_dur, hit_damage);
-    state
-        .player_components
-        .progress
-        .info
-        .set_key_int(&dur_key, i64::from(next_dur));
+    sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+        &mut state.player_components.progress.info,
+        Some(&state.assets),
+        map_id,
+        "durability",
+        cfg_id,
+        "",
+        i64::from(next_dur),
+    );
     if next_dur <= 0 {
-        let _ = state.player_components.progress.info.mark_claim(&empty_key);
+        if map_id > 0 {
+            let _ = state
+                .player_components
+                .progress
+                .info
+                .mark_claim(&format!("durability_empty:m{map_id}:{cfg_id}"));
+        }
+        if map_id <= 0 || !multi_map {
+            let _ = state
+                .player_components
+                .progress
+                .info
+                .mark_claim(&format!("durability_empty:{cfg_id}"));
+        }
     }
     if let Some(scene) = state.scene.as_mut()
         && let Some(storage) = scene.entity_mut(net_id)
@@ -1763,6 +1804,56 @@ pub fn handle_throw_damage_request(
         },
     );
 
+    let match_dur_state = |arr: &[serde_json::Value], dur: i32| -> Option<String> {
+        arr.iter()
+            .filter_map(|entry| {
+                let d = entry.get("Durability").and_then(|v| v.as_i64())?;
+                let st = entry.get("State").and_then(|v| v.as_str())?;
+                (d >= i64::from(dur)).then_some((d, st))
+            })
+            .min_by_key(|(d, _)| *d)
+            .map(|(_, st)| st.to_string())
+    };
+    let (non_destructable, prev_matched_state, matched_state, destruction_actions) = if cfg_id > 0
+        && scene_instance_id > 0
+        && let Some(res) =
+            level_play::resolve_entity_config(&state.assets, scene_instance_id, cfg_id)
+        && let Some(di) = res.components.DestructibleItem
+    {
+        let non_destructable = di
+            .DurabilityStateConfig
+            .get("NonDestructable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let dur_states = di
+            .DurabilityStateConfig
+            .get("DurabilityStates")
+            .and_then(|v| v.as_array());
+        let prev_matched = dur_states.and_then(|arr| match_dur_state(arr, cur_dur));
+        let matched = dur_states.and_then(|arr| match_dur_state(arr, next_dur));
+        let acts = di
+            .DestructionActions
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        (non_destructable, prev_matched, matched, acts)
+    } else {
+        (false, None, None, Vec::new())
+    };
+
+    if found_in_scene
+        && let Ok(cid32) = i32::try_from(cfg_id)
+        && cid32 > 0
+        && let Some(ref target_state) = matched_state
+        && ((next_dur < cur_dur && prev_matched_state.as_deref() != Some(target_state.as_str()))
+            || (next_dur <= 0 && !was_empty))
+    {
+        let mut cbs = quest_engine::action_callbacks();
+        cbs.self_entity_config_id = cid32;
+        let mut qctx = state.quest_context(events);
+        let _ = quest_actions::apply_entity_state_change(&mut qctx, &cbs, cid32, target_state);
+    }
+
     if next_dur <= 0 {
         state
             .player_components
@@ -1774,48 +1865,81 @@ pub fn handle_throw_damage_request(
             .progress
             .info
             .set_key_int("explore:durability_empty", 1);
-        let state_upd = if found_in_scene
-            && let Some(scene) = state.scene.as_mut()
-            && scene.net_id_map.contains_key(&net_id)
+        if found_in_scene
+            && let Ok(cid32) = i32::try_from(cfg_id)
+            && cid32 > 0
         {
-            if let Some(upd) = scene.update_entity_state_tag(
-                &state.assets.tables.gameplay_tag_remap,
-                net_id,
-                "关卡.Common.状态.销毁",
-            ) {
-                quest_actions::emit_entity_state_tag_update_checked(
-                    scene,
-                    Some(&state.assets),
-                    &mut state.conn,
-                    net_id,
-                    upd,
+            if !was_empty && !destruction_actions.is_empty() {
+                let mut cbs = quest_engine::action_callbacks();
+                cbs.self_entity_config_id = cid32;
+                let mut qctx = state.quest_context(events);
+                let _ = quest_actions::execute_action_list(
+                    &mut qctx,
+                    &mut cbs,
+                    0,
+                    0,
+                    &destruction_actions,
                 );
             }
-            let _ = scene.remove(&state.fs, net_id);
-            let _ = state.conn.push_msg(
-                EntityRemoveNotify::MSG_ID,
-                &EntityRemoveNotify {
-                    IsRemove: true,
-                    RemoveInfos: vec![EntityRemoveInfo {
-                        EntityId: net_id,
-                        ..Default::default()
-                    }],
-                },
-            );
-            i32::try_from(cfg_id).ok()
-        } else {
-            None
-        };
-        if let Some(cid32) = state_upd {
-            let mut qctx = state.quest_context(events);
-            let _ = quest_engine::events::on_entity_state_changed(
-                &mut qctx,
-                cid32,
-                "关卡.Common.状态.销毁",
-            );
+            if !non_destructable
+                && state
+                    .scene
+                    .as_ref()
+                    .is_some_and(|s| s.net_id_map.contains_key(&net_id))
+            {
+                let mut fallback_destroyed = false;
+                if matched_state.is_none()
+                    && let Some(scene) = state.scene.as_mut()
+                    && let Some(upd) = scene.update_entity_state_tag(
+                        &state.assets.tables.gameplay_tag_remap,
+                        net_id,
+                        "关卡.Common.状态.销毁",
+                    )
+                {
+                    quest_actions::emit_entity_state_tag_update_checked(
+                        scene,
+                        Some(&state.assets),
+                        &mut state.conn,
+                        net_id,
+                        upd,
+                    );
+                    fallback_destroyed = true;
+                }
+                state.player_components.quest.info.set_entity_hidden_in_map(
+                    scene_instance_id,
+                    cid32,
+                    multi_map,
+                );
+                if let Some(scene) = state.scene.as_mut() {
+                    let _ = scene.remove(&state.fs, net_id);
+                }
+                let _ = state.conn.push_msg(
+                    EntityRemoveNotify::MSG_ID,
+                    &EntityRemoveNotify {
+                        IsRemove: true,
+                        RemoveInfos: vec![EntityRemoveInfo {
+                            EntityId: net_id,
+                            ..Default::default()
+                        }],
+                    },
+                );
+                if fallback_destroyed {
+                    let mut qctx = state.quest_context(events);
+                    let _ = quest_engine::events::on_entity_state_changed(
+                        &mut qctx,
+                        cid32,
+                        "关卡.Common.状态.销毁",
+                    );
+                }
+            }
         }
     }
 
+    state
+        .player_components
+        .quest
+        .save(&state.fs)
+        .map_err(|e| e.to_string())?;
     state
         .player_components
         .progress

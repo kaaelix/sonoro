@@ -316,6 +316,7 @@ fn apply_tune_break_buffs(
                 stack_count: 1,
                 duration_seconds: None,
                 fsm_bind_source: None,
+                client_handle: None,
                 message_id: -1,
                 skill_id: 0,
                 level: 1,

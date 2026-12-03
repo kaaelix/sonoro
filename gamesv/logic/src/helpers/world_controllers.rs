@@ -75,14 +75,31 @@ fn clear_destroyed_entity<S: crate::sink::PushSink + ?Sized>(
     qctx: &mut QuestContext<'_, S>,
     cfg_id: i32,
 ) {
-    let map_id = qctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let scene_instance_id = qctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let map_cfg_id = qctx
+        .scene
+        .as_deref()
+        .map_or(0, |s| qctx.assets.resolve_map_config_id(s.instance_id));
+    let multi_map =
+        crate::helpers::quest_actions::is_multi_map_entity(qctx.assets, i64::from(cfg_id));
     qctx.quest_comp.info.clear_entity_visibility_in_map(
-        map_id,
+        scene_instance_id,
         cfg_id,
-        crate::helpers::quest_actions::is_multi_map_entity(qctx.assets, i64::from(cfg_id)),
+        multi_map,
     );
     if let Some(prog) = qctx.progress_comp.as_deref_mut() {
         prog.info.set_key_int(&format!("entity_dead:{cfg_id}"), 0);
+        prog.info.remove_claim(&format!("be_ctrl:destroy:{cfg_id}"));
+        if map_cfg_id > 0 {
+            prog.info
+                .remove_claim(&format!("durability_empty:m{map_cfg_id}:{cfg_id}"));
+            prog.info
+                .set_key_int(&format!("durability:m{map_cfg_id}:{cfg_id}"), 0);
+        }
+        if map_cfg_id <= 0 || !multi_map {
+            prog.info.remove_claim(&format!("durability_empty:{cfg_id}"));
+            prog.info.set_key_int(&format!("durability:{cfg_id}"), 0);
+        }
     }
 }
 
@@ -169,16 +186,21 @@ fn tick_refresh_groups<S: crate::sink::PushSink + ?Sized>(
             child_ids.push(ctrl.EntityId);
         }
 
-        let init_key = format!("refresh:init:{}", ctrl.EntityId);
-        let ctrl_awake_in_scene = ctrl.InSleep
-            && i32::try_from(ctrl.EntityId)
-                .is_ok_and(|cid| !is_entity_destroyed_or_dead(qctx, cid))
+        let ctrl_cid = i32::try_from(ctrl.EntityId).unwrap_or(0);
+        if ctrl_cid > 0 && is_entity_destroyed_or_dead(qctx, ctrl_cid) {
+            continue;
+        }
+        let ctrl_in_scene = ctrl_cid > 0
             && qctx
                 .scene
                 .as_deref()
-                .and_then(|s| i32::try_from(ctrl.EntityId).ok().map(|cid| s.find_entity_net_id_by_config_id(cid).is_some()))
-                .unwrap_or(false);
-        let needs_initial_wake = ctrl_awake_in_scene
+                .is_some_and(|s| s.find_entity_net_id_by_config_id(ctrl_cid).is_some());
+        if ctrl.InSleep && !ctrl_in_scene {
+            continue;
+        }
+        let init_key = format!("refresh:init:{}", ctrl.EntityId);
+        let needs_initial_wake = ctrl.InSleep
+            && ctrl_in_scene
             && qctx
                 .progress_comp
                 .as_ref()

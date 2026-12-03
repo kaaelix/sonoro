@@ -429,6 +429,23 @@ fn apply_vehicle_transition(
     exit_type: Option<ExitVehicleType>,
     client_predicted: bool,
 ) -> Result<ErrorCode, String> {
+    let cur_veh_cfg = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("vehicle:cur");
+    let motor_riding = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("motor:riding")
+        > 0;
+    let motor_eid = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("motor:entity_id");
+
     let (player_loc, veh_cfg_id, veh_net_id) = {
         let Some(scene) = state.scene.as_mut() else {
             return Ok(if is_entering {
@@ -445,9 +462,58 @@ fn apply_vehicle_transition(
                 .filter(|&cid| cid > 0)
                 .and_then(|cid| scene.find_entity_net_id_by_config_id(cid))
         };
+        if !is_entering && entity_id > 0 {
+            let cur_veh_nid = i32::try_from(cur_veh_cfg)
+                .ok()
+                .filter(|&cid| cid > 0)
+                .and_then(|cid| scene.find_entity_net_id_by_config_id(cid))
+                .or_else(|| {
+                    scene
+                        .entities
+                        .iter()
+                        .find(|e| {
+                            e.vehicle.as_ref().is_some_and(|v| v.occupied)
+                                && e.player_id.is_none_or(|pid| pid == state.player_id)
+                        })
+                        .map(|e| e.net_id)
+                })
+                .or_else(|| (motor_riding && motor_eid > 0).then_some(motor_eid));
+            match resolved_nid {
+                None => {
+                    if cur_veh_nid.is_some() || (cur_veh_cfg == 0 && !motor_riding) {
+                        return Ok(ErrorCode::Success);
+                    }
+                }
+                Some(target_nid) => {
+                    if cur_veh_nid.is_some_and(|cur_nid| cur_nid != target_nid) {
+                        return Ok(ErrorCode::Success);
+                    }
+                    let target_occupied = scene
+                        .entity(target_nid)
+                        .and_then(|s| s.vehicle.as_ref())
+                        .is_some_and(|v| v.occupied);
+                    if cur_veh_nid.is_none()
+                        && cur_veh_cfg == 0
+                        && !motor_riding
+                        && !target_occupied
+                    {
+                        return Ok(ErrorCode::Success);
+                    }
+                }
+            }
+        }
         if let Some(target_nid) = resolved_nid
             && let Some(&idx) = scene.net_id_map.get(&target_nid)
         {
+            if is_entering {
+                for ent in &mut scene.entities {
+                    if ent.net_id != target_nid
+                        && let Some(veh) = ent.vehicle.as_mut()
+                    {
+                        veh.occupied = false;
+                    }
+                }
+            }
             let storage = &mut scene.entities[idx];
             if storage.vehicle.is_none() {
                 storage.vehicle = Some(VehicleComponent {
@@ -482,21 +548,23 @@ fn apply_vehicle_transition(
         }
     };
 
-    let effective_exit_type = if is_entering {
-        Some(ExitVehicleType::ExitVehicleTypeNormal)
-    } else {
-        exit_type.or(Some(ExitVehicleType::ExitVehicleTypeNormal))
-    };
-    let _ = state.conn.push_msg(
-        VehicleUpdateNotify::MSG_ID,
-        &VehicleUpdateNotify {
-            EntityId: if is_entering { veh_net_id } else { 0 },
-            PlayerId: state.player_id,
-            SeatId: if is_entering { seat } else { -1 },
-            ExitType: effective_exit_type,
-            ClientPredicted: client_predicted,
-        },
-    );
+    if is_entering || !client_predicted {
+        let effective_exit_type = if is_entering {
+            Some(ExitVehicleType::ExitVehicleTypeNormal)
+        } else {
+            exit_type.or(Some(ExitVehicleType::ExitVehicleTypeNormal))
+        };
+        let _ = state.conn.push_msg(
+            VehicleUpdateNotify::MSG_ID,
+            &VehicleUpdateNotify {
+                EntityId: veh_net_id,
+                PlayerId: state.player_id,
+                SeatId: if is_entering { seat } else { -1 },
+                ExitType: effective_exit_type,
+                ClientPredicted: client_predicted,
+            },
+        );
+    }
 
     state.player_components.progress.info.set_key_int(
         "vehicle:cur",

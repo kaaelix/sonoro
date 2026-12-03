@@ -3908,23 +3908,42 @@ pub fn handle_be_controlled_destroy_request(
     state: &mut State,
     req: BeControlledDestroyRequest,
 ) -> Result<BeControlledDestroyResponse, String> {
-    let mut cfg_id = 0i32;
-    if let Some(scene) = state.scene.as_mut() {
-        cfg_id = scene.find_config_id_by_net_id(req.EntityId).unwrap_or(0);
-        let mut cpack = Vec::new();
-        if scene.set_entity_visibility(req.EntityId, false, &mut cpack) && !cpack.is_empty() {
-            let _ = state.conn.push_msg(
-                sonoro_proto::pb::CombatReceivePackNotify::MSG_ID,
-                &sonoro_proto::pb::CombatReceivePackNotify { Data: cpack },
-            );
+    let Some((scene_instance_id, cfg_id)) = state.scene.as_mut().and_then(|scene| {
+        if !scene.net_id_map.contains_key(&req.EntityId) {
+            return None;
         }
-    }
+        let instance_id = scene.instance_id;
+        let cfg_id = scene.find_config_id_by_net_id(req.EntityId).unwrap_or(0);
+        let _ = scene.remove(&state.fs, req.EntityId);
+        Some((instance_id, cfg_id))
+    }) else {
+        return Ok(BeControlledDestroyResponse {
+            ErrorCode: Some(ErrorCode::Success),
+        });
+    };
+
+    let _ = state.conn.push_msg(
+        EntityRemoveNotify::MSG_ID,
+        &EntityRemoveNotify {
+            IsRemove: true,
+            RemoveInfos: vec![EntityRemoveInfo {
+                EntityId: req.EntityId,
+                ..Default::default()
+            }],
+        },
+    );
     let _ = state
         .player_components
         .progress
         .info
         .mark_claim(&format!("be_ctrl:destroy:{}", req.EntityId));
     if cfg_id > 0 {
+        let multi_map = quest_actions::is_multi_map_entity(&state.assets, i64::from(cfg_id));
+        state
+            .player_components
+            .quest
+            .info
+            .set_entity_hidden_in_map(scene_instance_id, cfg_id, multi_map);
         let _ = state
             .player_components
             .progress
@@ -3933,9 +3952,15 @@ pub fn handle_be_controlled_destroy_request(
     }
     state
         .player_components
+        .quest
+        .save(&state.fs)
+        .map_err(|e| e.to_string())?;
+    state
+        .player_components
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+    flush_quest_condition_changed(state);
     Ok(BeControlledDestroyResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

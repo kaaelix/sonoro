@@ -8806,6 +8806,13 @@ fn apply_vehicle_enter_for_player<S: PushSink + ?Sized>(
     let found = ctx.scene.as_deref_mut().and_then(|scene| {
         let inst_id = scene.instance_id;
         let veh_nid = scene.find_entity_net_id_by_config_id(veh_cid)?;
+        for ent in &mut scene.entities {
+            if ent.net_id != veh_nid
+                && let Some(veh) = ent.vehicle.as_mut()
+            {
+                veh.occupied = false;
+            }
+        }
         let mut tp_pos = None;
         if let Some(storage) = scene.entity_mut(veh_nid) {
             storage.vehicle.get_or_insert_with(Default::default).occupied = true;

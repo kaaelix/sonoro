@@ -1527,6 +1527,12 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
                     None,
                     is_quest_target,
                     explicitly_shown,
+                ) || is_destructible_already_destroyed(
+                    assets,
+                    scene.instance_id,
+                    join_eval_ctx.progress_comp.map(|p| &p.info),
+                    &lcfg,
+                    None,
                 ))
             {
                 should_remove = true;
@@ -2579,6 +2585,91 @@ fn insert_spawn_candidate(buf: &mut Vec<SpawnCandidate>, cap: usize, cand: Spawn
     }
 }
 
+fn is_destructible_already_destroyed(
+    assets: &Assets,
+    instance_id: i32,
+    progress_info: Option<&ProgressInfo>,
+    cfg: &LevelEntityConfig,
+    tpl_opt: Option<&sonoro_gamesv_data::tables::template_config::TemplateConfig>,
+) -> bool {
+    let Some(info) = progress_info else {
+        return false;
+    };
+    let eid = cfg.EntityId;
+    if eid <= 0 {
+        return false;
+    }
+    let map_id = assets.resolve_map_config_id(instance_id);
+    let multi_map = assets.indexes.level_entity_indices_by_id(eid).len() > 1;
+    let is_empty = (map_id > 0 && info.has_claim(&format!("durability_empty:m{map_id}:{eid}")))
+        || (!multi_map && info.has_claim(&format!("durability_empty:{eid}")));
+    if !is_empty {
+        return false;
+    }
+
+    let mut comps = cfg.ComponentsData.clone();
+    let resolved_tpl;
+    let tpl_ref = if tpl_opt.is_some() {
+        tpl_opt
+    } else {
+        resolved_tpl = assets.find_template_config(&cfg.BlueprintType);
+        resolved_tpl.as_deref()
+    };
+    if let Some(tpl) = tpl_ref {
+        tpl.ComponentsData.merge_into(&mut comps);
+    }
+    let Some(di) = comps.DestructibleItem.as_ref() else {
+        return false;
+    };
+    if di.Disabled.unwrap_or(false) {
+        return false;
+    }
+    let non_destructable = di
+        .DurabilityStateConfig
+        .get("NonDestructable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !non_destructable {
+        return true;
+    }
+    let has_destroy_action = di.DestructionActions.as_array().is_some_and(|acts| {
+        acts.iter()
+            .any(|a| a.get("Name").and_then(|n| n.as_str()) == Some("DestroySelf"))
+    });
+    if has_destroy_action {
+        return true;
+    }
+    let zero_state = di
+        .DurabilityStateConfig
+        .get("DurabilityStates")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    let d = entry.get("Durability").and_then(|v| v.as_i64())?;
+                    let st = entry.get("State").and_then(|v| v.as_str())?;
+                    (d >= 0).then_some((d, st))
+                })
+                .min_by_key(|(d, _)| *d)
+                .map(|(_, st)| st)
+        });
+    let Some(zero_state) = zero_state else {
+        return false;
+    };
+    comps.EntityStateComponent.as_ref().is_some_and(|esc| {
+        esc.StateChangeBehaviors.iter().any(|beh| {
+            beh.get("State").and_then(|s| s.as_str()) == Some(zero_state)
+                && beh
+                    .get("Action")
+                    .and_then(|a| a.as_array())
+                    .is_some_and(|acts| {
+                        acts.iter()
+                            .any(|a| a.get("Name").and_then(|n| n.as_str()) == Some("DestroySelf"))
+                    })
+        })
+    })
+}
+
 fn passes_entity_visible_conditions(
     assets: &Assets,
     eval_ctx: &EvalContext<'_>,
@@ -2879,6 +2970,12 @@ fn consider_spawn_candidates(
             tpl_opt.as_deref(),
             is_quest_target,
             explicitly_shown,
+        ) || is_destructible_already_destroyed(
+            assets,
+            scene.instance_id,
+            eval_ctx.progress_comp.map(|p| &p.info),
+            &cfg,
+            tpl_opt.as_deref(),
         ) {
             continue;
         }

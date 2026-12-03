@@ -115,6 +115,7 @@ fn apply_buff_request_impl(
     stack_count: i32,
     is_active: bool,
     duration_seconds: Option<f32>,
+    client_handle: Option<i32>,
     announce_client: bool,
     receive_data_pack: &mut Vec<CombatReceiveData>,
 ) -> bool {
@@ -192,6 +193,7 @@ fn apply_buff_request_impl(
             stack_count,
             is_active,
             duration_seconds,
+            client_handle,
             level: effective_level,
             notify_client: announce_client,
             ..Default::default()
@@ -228,6 +230,7 @@ pub fn handle_order_apply_buff_request(
         req.StackCount,
         true,
         duration_seconds,
+        None,
         true,
         &mut pack,
     );
@@ -276,6 +279,7 @@ pub fn handle_apply_gameplay_effect_request(
         req.StackCount,
         req.IsActive,
         duration_seconds,
+        None,
         true,
         &mut pack,
     );
@@ -322,6 +326,7 @@ pub fn handle_apply_gameplay_effect_push(
         stack_count,
         push.IsActive,
         duration_seconds,
+        (push.Handle > 0).then_some(push.Handle),
         false,
         receive_data_pack,
     );

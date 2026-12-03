@@ -188,10 +188,41 @@ impl FightBuffComponent {
         Some(FsmBindBuffRelease::Remove(handle_id))
     }
 
-    fn clear_fsm_bind_handle(&mut self, handle_id: i32) {
+    pub fn clear_fsm_bind_handle(&mut self, handle_id: i32) {
         self.fsm_bind_buff_leases
             .retain(|l| l.handle_id != handle_id);
         self.fsm_owned_buff_handles.retain(|&h| h != handle_id);
+    }
+
+    pub fn rebind_handle(&mut self, old_handle: i32, new_handle: i32) {
+        if old_handle == new_handle {
+            return;
+        }
+        for (h, _) in &mut self.fsm_bind_sources {
+            if *h == old_handle {
+                *h = new_handle;
+            }
+        }
+        for lease in &mut self.fsm_bind_buff_leases {
+            if lease.handle_id == old_handle {
+                lease.handle_id = new_handle;
+            }
+        }
+        for h in &mut self.fsm_owned_buff_handles {
+            if *h == old_handle {
+                *h = new_handle;
+            }
+        }
+        for h in &mut self.prebaked_handles {
+            if *h == old_handle {
+                *h = new_handle;
+            }
+        }
+        for s in &mut self.shields {
+            if s.buff_handle_id == old_handle {
+                s.buff_handle_id = new_handle;
+            }
+        }
     }
 
     pub fn mark_prebaked_handle(&mut self, handle_id: i32) {

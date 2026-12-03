@@ -387,6 +387,7 @@ pub fn add_buff_to_entity<S: PushSink + ?Sized>(
                 stack_count: 1,
                 duration_seconds: None,
                 fsm_bind_source: None,
+                client_handle: None,
                 message_id: -1,
                 skill_id: 0,
                 level: 1,
@@ -453,6 +454,11 @@ pub fn add_buff_to_entity<S: PushSink + ?Sized>(
         }
 
         let existing_handle_id: Option<i32> = scene.entities[handle.index].buffs.as_ref().and_then(|b| {
+            if let Some(ch) = entry.client_handle.filter(|&h| h > 0)
+                && let Some(info) = b.find_by_handle(ch)
+            {
+                return Some(info.HandleId);
+            }
             let found = match buff_data.StackingType {
                 StackingType::None => None,
                 StackingType::ByInstigator => b.get_by_buff_id_and_instigator(entry.id, instigator.net_id),
@@ -574,6 +580,22 @@ pub fn add_buff_to_entity<S: PushSink + ?Sized>(
             next_buff.IsActive = entry.is_active;
             next_buff.MessageId = -1;
 
+            let mut stored_handle_id = existing_hid;
+            if !entry.notify_client
+                && let Some(ch) = entry.client_handle.filter(|&h| h > 0)
+                && ch != existing_hid
+                && scene.entities[handle.index]
+                    .buffs
+                    .as_ref()
+                    .is_some_and(|b| b.find_by_handle(ch).is_none())
+            {
+                buff_timers.cancel_handle(target.net_id, existing_hid);
+                if let Some(buffs) = scene.entities[handle.index].buffs.as_mut() {
+                    buffs.rebind_handle(existing_hid, ch);
+                }
+                next_buff.HandleId = ch;
+                stored_handle_id = ch;
+            }
             if entry.notify_client {
                 append_stack_count_notify(&mut notify_data, &combat_common, &next_buff, disposition);
                 if was_active != next_buff.IsActive
@@ -593,6 +615,13 @@ pub fn add_buff_to_entity<S: PushSink + ?Sized>(
                 .buffs
                 .as_mut()
                 .and_then(|b| b.find_by_handle_mut(existing_hid))
+            {
+                *slot = next_buff.clone();
+            } else if stored_handle_id != existing_hid
+                && let Some(slot) = scene.entities[handle.index]
+                    .buffs
+                    .as_mut()
+                    .and_then(|b| b.find_by_handle_mut(stored_handle_id))
             {
                 *slot = next_buff.clone();
             }
@@ -623,8 +652,17 @@ pub fn add_buff_to_entity<S: PushSink + ?Sized>(
                 1
             };
             let init_stacks = raw_init_stacks.min(stack_limit).max(1);
-            scene.instance.buff_handle += 1;
-            let handle_id = scene.instance.buff_handle;
+            let handle_id = if let Some(ch) = entry.client_handle.filter(|&h| h > 0)
+                && scene.entities[handle.index]
+                    .buffs
+                    .as_ref()
+                    .is_none_or(|b| b.find_by_handle(ch).is_none())
+            {
+                ch
+            } else {
+                scene.instance.buff_handle += 1;
+                scene.instance.buff_handle
+            };
             let mut new_buff = create_buff_information(
                 handle_id,
                 entry.id,

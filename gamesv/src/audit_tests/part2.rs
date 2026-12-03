@@ -19685,3 +19685,698 @@ fn audit_164_avinoleum_lift_noop_state_lp169000002_offmap_login_and_leveld_gravi
         "cutscene rollback Gravity must stay (0, 0, +1), got {grav:?}"
     );
 }
+
+#[test]
+fn audit_207_map903_buff_handle_vehicle_destructible_and_refresh_fixes() {
+    use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+    use sonoro_gamesv_logic::helpers::{quest_actions, world_controllers};
+    use sonoro_proto::enums::ExitVehicleType;
+    use sonoro_proto::pb::{
+        ApplyGameplayEffectPush, BeControlledDestroyRequest, EntityRemoveNotify,
+        RemoveGameplayEffectPush, ThrowDamageRequest, VehicleRequest, VehicleUpdateNotify,
+    };
+
+    let mut h = TestHarness::new("audit_207_map903_fixes", Some(903));
+    let mut events = EventQueue::default();
+
+    // Setup active role entity in Map 903 scene.
+    let role_nid = {
+        let sc = h.state.scene.as_mut().expect("scene");
+        let role_ent = sc
+            .spawn_with_net_id(
+                110_201,
+                EntityComponentStorage::new(
+                    110_201,
+                    ConfigComponent {
+                        camp: 1,
+                        config_id: 1102,
+                        entity_type: EntityType::Player,
+                        config_type: ConfigType::Character,
+                        state: EntityState::Default,
+                    },
+                ),
+            )
+            .expect("spawn active role 1102");
+        let nid = role_ent.net_id;
+        if let Some(st) = sc.entity_mut(nid) {
+            st.buffs = Some(FightBuffComponent::default());
+            st.attribute = Some(AttributeComponent::default());
+        }
+        sc.formation_info.cur_formation = 0;
+        sc.formation_info.formations[0] = Formation {
+            cur_role: 1102,
+            name: None,
+            roles: [
+                Some(FormationRole {
+                    role_id: 1102,
+                    entity_id: nid,
+                    ..Default::default()
+                }),
+                None,
+                None,
+            ],
+        };
+        sc.instance.players = vec![ScenePlayer {
+            id: 1,
+            location: [-37_543.58, 37_174.37, 62_998.93],
+            rotation: [0.0, 0.0, 0.0],
+            ..Default::default()
+        }];
+        nid
+    };
+
+    // (a) Client-predicted buff handle sync (1101009002) and UsingVehicle self-scoping.
+    combat_sync::handle_apply_gameplay_effect_push(
+        &mut h.state,
+        &mut events,
+        ApplyGameplayEffectPush {
+            Id: 1_101_009_002,
+            InstigatorId: role_nid,
+            Handle: 268_435_490,
+            IsActive: true,
+            StackCount: 1,
+            Level: 1,
+            ..Default::default()
+        },
+    )
+    .expect("apply client buff 1101009002");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    {
+        let sc = h.state.scene.as_ref().unwrap();
+        let buffs = sc.entity(role_nid).unwrap().buffs.as_ref().unwrap();
+        let info = buffs
+            .get_by_buff_id(1_101_009_002)
+            .expect("buff 1101009002 present on active role");
+        assert_eq!(
+            info.HandleId, 268_435_490,
+            "server must preserve client buff handle 268435490"
+        );
+    }
+    let has_buff_ne = serde_json::json!({
+        "Type": "HasBuff",
+        "BuffId": 1_101_009_002,
+        "Compare": "Ne"
+    });
+    {
+        let qctx = h.state.quest_context(&mut events);
+        let ectx = qctx.make_eval_context();
+        assert!(
+            !eval_single_inline_condition(&ectx, &has_buff_ne),
+            "HasBuff(1101009002, Ne) must be false while buff is active"
+        );
+    }
+    combat_sync::handle_remove_gameplay_effect_push(
+        &mut h.state,
+        &mut events,
+        RemoveGameplayEffectPush {
+            EntityId: role_nid,
+            Handle: 268_435_490,
+            InstigatorId: role_nid,
+            ..Default::default()
+        },
+    )
+    .expect("remove client buff 1101009002");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    {
+        let sc = h.state.scene.as_ref().unwrap();
+        let buffs = sc.entity(role_nid).unwrap().buffs.as_ref().unwrap();
+        assert!(
+            buffs.get_by_buff_id(1_101_009_002).is_none(),
+            "RemoveGameplayEffectPush with client handle must remove buff 1101009002"
+        );
+        let qctx = h.state.quest_context(&mut events);
+        let ectx = qctx.make_eval_context();
+        assert!(
+            eval_single_inline_condition(&ectx, &has_buff_ne),
+            "HasBuff(1101009002, Ne) must be true after removing buff"
+        );
+    }
+
+    // Spawn gondolas 145750027 and 145750125 on Map 903.
+    for gid in [145_750_027i64, 145_750_125i64] {
+        entity_cmd::spawn_with_location(
+            &mut events,
+            h.state.scene.as_mut().unwrap(),
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            gid,
+            Some(false),
+            Some(false),
+            Some(903),
+            None,
+            true,
+        )
+        .expect("spawn gondola");
+    }
+    let gondola_027_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(145_750_027)
+        .expect("145750027 net id");
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("vehicle:cur", 145_750_027);
+    let using_self_cond = serde_json::json!({
+        "Type": "CheckVehicleCondition",
+        "Condition": {
+            "Type": "UsingVehicle",
+            "CheckIsBeingUsed": true,
+            "Seat": 0
+        }
+    });
+    {
+        let qctx = h.state.quest_context(&mut events);
+        let mut ectx = qctx.make_eval_context();
+        ectx.self_entity_config_id = 145_750_125;
+        assert!(
+            !eval_single_inline_condition(&ectx, &using_self_cond),
+            "UsingVehicle without TargetVehicle on 145750125 must be false when riding 145750027"
+        );
+    }
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("vehicle:cur", 145_750_125);
+    {
+        let qctx = h.state.quest_context(&mut events);
+        let mut ectx = qctx.make_eval_context();
+        ectx.self_entity_config_id = 145_750_125;
+        assert!(
+            eval_single_inline_condition(&ectx, &using_self_cond),
+            "UsingVehicle without TargetVehicle on 145750125 must be true when riding 145750125"
+        );
+    }
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("vehicle:cur", 0);
+
+    // (b) Stale/mismatched VehicleRequest(IsGetOn=false) must not eject from current gondola.
+    scene::handle_vehicle_request(
+        &mut h.state,
+        &mut events,
+        VehicleRequest {
+            EntityId: gondola_027_nid,
+            IsGetOn: true,
+            SeatId: 0,
+            ..Default::default()
+        },
+    )
+    .expect("enter gondola 145750027");
+    assert_eq!(
+        h.state.player_components.progress.info.get_key_int("vehicle:cur"),
+        145_750_027
+    );
+    let _ = h.drain_count();
+    scene::handle_vehicle_request(
+        &mut h.state,
+        &mut events,
+        VehicleRequest {
+            EntityId: 999_999,
+            IsGetOn: false,
+            ExitType: Some(ExitVehicleType::ExitVehicleTypeLaunch),
+            ClientPredicted: true,
+            ..Default::default()
+        },
+    )
+    .expect("stale leave request");
+    assert_eq!(
+        h.state.player_components.progress.info.get_key_int("vehicle:cur"),
+        145_750_027,
+        "stale leave for nonexistent vehicle must not clear active gondola"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(gondola_027_nid)
+            .unwrap()
+            .vehicle
+            .as_ref()
+            .unwrap()
+            .occupied,
+        "gondola occupied flag must stay true after stale leave"
+    );
+    assert!(
+        h.drain_decoded::<VehicleUpdateNotify>(VehicleUpdateNotify::MSG_ID)
+            .is_empty(),
+        "stale leave must not emit VehicleUpdateNotify"
+    );
+    scene::handle_vehicle_request(
+        &mut h.state,
+        &mut events,
+        VehicleRequest {
+            EntityId: gondola_027_nid,
+            IsGetOn: false,
+            ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
+            ClientPredicted: false,
+            ..Default::default()
+        },
+    )
+    .expect("normal leave gondola 145750027");
+    assert_eq!(
+        h.state.player_components.progress.info.get_key_int("vehicle:cur"),
+        0
+    );
+    assert!(
+        !h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(gondola_027_nid)
+            .unwrap()
+            .vehicle
+            .as_ref()
+            .unwrap()
+            .occupied,
+        "gondola occupied must clear on normal leave"
+    );
+    let leave_notifies: Vec<VehicleUpdateNotify> = h.drain_decoded(VehicleUpdateNotify::MSG_ID);
+    assert_eq!(leave_notifies.len(), 1);
+    assert_eq!(leave_notifies[0].EntityId, gondola_027_nid);
+    assert_eq!(leave_notifies[0].SeatId, -1);
+
+    scene::handle_vehicle_request(
+        &mut h.state,
+        &mut events,
+        VehicleRequest {
+            EntityId: gondola_027_nid,
+            IsGetOn: false,
+            ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
+            ClientPredicted: false,
+            ..Default::default()
+        },
+    )
+    .expect("duplicate leave gondola");
+    assert!(
+        h.drain_decoded::<VehicleUpdateNotify>(VehicleUpdateNotify::MSG_ID)
+            .is_empty(),
+        "duplicate leave must not emit VehicleUpdateNotify"
+    );
+
+    // (c) Destructible barrier 161750356 executes DurabilityStates DestroySelf and blocks respawn.
+    let res_356 = level_play::resolve_entity_config(&h.state.assets, 903, 161_750_356)
+        .expect("resolve 161750356");
+    let di_356 = res_356
+        .components
+        .DestructibleItem
+        .as_ref()
+        .expect("161750356 DestructibleItem");
+    assert_eq!(
+        di_356
+            .DurabilityStateConfig
+            .get("NonDestructable")
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "161750356 must merge template DurabilityStateConfig"
+    );
+    let multi_356 = quest_actions::is_multi_map_entity(&h.state.assets, 161_750_356);
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_shown_in_map(903, 161_750_356, multi_356);
+    entity_cmd::spawn_with_location(
+        &mut events,
+        h.state.scene.as_mut().unwrap(),
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        &h.state.player_components.basic,
+        161_750_356,
+        Some(false),
+        Some(false),
+        Some(903),
+        None,
+        true,
+    )
+    .expect("spawn 161750356");
+    let nid_356 = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(161_750_356)
+        .expect("161750356 net id");
+    combat_sync::handle_throw_damage_request(
+        &mut h.state,
+        &mut events,
+        ThrowDamageRequest {
+            EntityId: nid_356,
+            ..Default::default()
+        },
+    )
+    .expect("throw damage 161750356");
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(161_750_356)
+            .is_none(),
+        "161750356 must be removed via DurabilityStates DestroySelf"
+    );
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_hidden_in_map(903, 161_750_356, multi_356),
+        "161750356 must be marked hidden in Map 903"
+    );
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("durability_empty:m903:161750356"),
+        "161750356 must mark durability_empty claim"
+    );
+
+    // Even if hidden_entities was never recorded (pre-fix save), durability_empty blocks spatial respawn.
+    h.state
+        .player_components
+        .quest
+        .info
+        .clear_entity_visibility_in_map(903, 161_750_356, multi_356);
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_shown_in_map(903, 161_750_356, multi_356);
+    let pos_356 = h
+        .state
+        .assets
+        .find_level_entity(903, 161_750_356)
+        .and_then(|c| entity_world_pos(&c))
+        .expect("161750356 world pos");
+    {
+        let mut sc = h.state.scene.take().unwrap();
+        sc.instance.players[0].location = pos_356;
+        scene_logic::handle_spatial_spawns_check(
+            pos_356,
+            &mut events,
+            &mut sc,
+            Some(&mut h.state.player_components.scene),
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut h.state.player_components.basic,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.map,
+            &mut h.state.player_components.quest,
+            Some(&mut h.state.player_components.guide),
+            Some(&mut h.state.player_components.mail),
+            &mut h.state.player_components.progress,
+            &mut h.state.player_components.role,
+            None,
+        )
+        .expect("spatial check near 161750356");
+        assert!(
+            sc.find_entity_net_id_by_config_id(161_750_356).is_none(),
+            "destroyed 161750356 must not respawn on spatial check"
+        );
+        h.state.scene = Some(sc);
+    }
+
+    // NonDestructable=true without DestroySelf (109008235, branch2.2_Gameplay010) stays alive at 0 durability.
+    let multi_235 = quest_actions::is_multi_map_entity(&h.state.assets, 109_008_235);
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_shown_in_map(903, 109_008_235, multi_235);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("durability:m903:109008235", 1);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("durability:109008235", 1);
+    entity_cmd::spawn_with_location(
+        &mut events,
+        h.state.scene.as_mut().unwrap(),
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        &h.state.player_components.basic,
+        109_008_235,
+        Some(false),
+        Some(false),
+        Some(903),
+        None,
+        true,
+    )
+    .expect("spawn 109008235");
+    let nid_235 = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(109_008_235)
+        .expect("109008235 net id");
+    combat_sync::handle_throw_damage_request(
+        &mut h.state,
+        &mut events,
+        ThrowDamageRequest {
+            EntityId: nid_235,
+            ..Default::default()
+        },
+    )
+    .expect("throw damage 109008235");
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_008_235)
+            .is_some(),
+        "NonDestructable=true item without DestroySelf must remain in scene"
+    );
+    let pos_235 = h
+        .state
+        .assets
+        .find_level_entity(903, 109_008_235)
+        .and_then(|c| entity_world_pos(&c))
+        .expect("109008235 world pos");
+    {
+        let mut sc = h.state.scene.take().unwrap();
+        let _ = sc.remove(&h.state.fs, nid_235);
+        sc.instance.players[0].location = pos_235;
+        scene_logic::handle_spatial_spawns_check(
+            pos_235,
+            &mut events,
+            &mut sc,
+            Some(&mut h.state.player_components.scene),
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut h.state.player_components.basic,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.map,
+            &mut h.state.player_components.quest,
+            Some(&mut h.state.player_components.guide),
+            Some(&mut h.state.player_components.mail),
+            &mut h.state.player_components.progress,
+            &mut h.state.player_components.role,
+            None,
+        )
+        .expect("spatial check near 109008235");
+        assert!(
+            sc.find_entity_net_id_by_config_id(109_008_235).is_some(),
+            "NonDestructable=true item without DestroySelf must not be blocked from spawning"
+        );
+        h.state.scene = Some(sc);
+    }
+
+    // (d) BeControlledDestroyRequest removes fireball 161750449 and RefreshGroup 161750359 respects awake/destroyed state.
+    let pos_359 = h
+        .state
+        .assets
+        .find_level_entity(903, 161_750_359)
+        .and_then(|c| entity_world_pos(&c))
+        .expect("161750359 world pos");
+    h.state.scene.as_mut().unwrap().instance.players[0].location = pos_359;
+    for eid in [161_750_359i64, 161_750_449i64] {
+        entity_cmd::spawn_with_location(
+            &mut events,
+            h.state.scene.as_mut().unwrap(),
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            eid,
+            Some(false),
+            Some(false),
+            Some(903),
+            None,
+            true,
+        )
+        .expect("spawn 161750359 / 161750449");
+    }
+    let ctrl_359_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(161_750_359)
+        .expect("161750359 net id");
+    let fire_449_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(161_750_449)
+        .expect("161750449 net id");
+    let _ = h.drain_count();
+
+    world_puzzle::handle_be_controlled_destroy_request(
+        &mut h.state,
+        BeControlledDestroyRequest {
+            EntityId: fire_449_nid,
+            ..Default::default()
+        },
+    )
+    .expect("destroy fireball 161750449");
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(161_750_449)
+            .is_none(),
+        "BeControlledDestroyRequest must remove 161750449 from scene"
+    );
+    let fire_removes: Vec<EntityRemoveNotify> = h.drain_decoded(EntityRemoveNotify::MSG_ID);
+    assert!(
+        fire_removes
+            .iter()
+            .any(|n| n.RemoveInfos.iter().any(|r| r.EntityId == fire_449_nid)),
+        "BeControlledDestroyRequest must push EntityRemoveNotify"
+    );
+    let multi_449 = quest_actions::is_multi_map_entity(&h.state.assets, 161_750_449);
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_hidden_in_map(903, 161_750_449, multi_449)
+    );
+    let _ = h.drain_count();
+    world_puzzle::handle_be_controlled_destroy_request(
+        &mut h.state,
+        BeControlledDestroyRequest {
+            EntityId: fire_449_nid,
+            ..Default::default()
+        },
+    )
+    .expect("duplicate destroy fireball 161750449");
+    assert_eq!(
+        h.drain_count(),
+        0,
+        "duplicate BeControlledDestroyRequest must be a silent no-op"
+    );
+
+    // First tick performs initial wake; second schedules refresh:due:161750359.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        world_controllers::tick_world_controllers(&mut qctx).expect("tick 1 initial wake");
+        world_controllers::tick_world_controllers(&mut qctx).expect("tick 2 schedule due");
+    }
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("refresh:due:161750359")
+            > 0,
+        "awake RefreshGroup 161750359 must schedule refresh due when child 161750449 is destroyed"
+    );
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("refresh:due:161750359", 1);
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        world_controllers::tick_world_controllers(&mut qctx).expect("tick 3 respawn child");
+    }
+    let fire_449_respawned = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(161_750_449)
+        .expect("161750449 must respawn after RefreshGroup CD expires");
+    assert!(
+        !h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("be_ctrl:destroy:161750449"),
+        "RefreshGroup respawn must clear be_ctrl:destroy:161750449"
+    );
+    assert!(
+        !h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_hidden_in_map(903, 161_750_449, multi_449),
+        "RefreshGroup respawn must clear hidden flag on 161750449"
+    );
+
+    // Destroy controller 161750359 and child 161750449: sleeping/destroyed controller must NOT respawn child.
+    let multi_359 = quest_actions::is_multi_map_entity(&h.state.assets, 161_750_359);
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        let _ = sc.remove(&h.state.fs, ctrl_359_nid);
+    }
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_hidden_in_map(903, 161_750_359, multi_359);
+    world_puzzle::handle_be_controlled_destroy_request(
+        &mut h.state,
+        BeControlledDestroyRequest {
+            EntityId: fire_449_respawned,
+            ..Default::default()
+        },
+    )
+    .expect("destroy respawned fireball");
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("refresh:due:161750359", 1);
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        world_controllers::tick_world_controllers(&mut qctx)
+            .expect("tick while controller destroyed");
+    }
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(161_750_449)
+            .is_none(),
+        "destroyed/asleep RefreshGroup 161750359 must NOT respawn 161750449"
+    );
+}

@@ -6,7 +6,7 @@ use sonoro_gamesv_data::asset_indexes;
 use sonoro_gamesv_data::tables::condition::Condition;
 use sonoro_gamesv_data::tables::entity_components::base_info::GravityDirection;
 use sonoro_gamesv_data::tables::entity_components::components::Components;
-use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
+use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind};
 use sonoro_gamesv_data::tables::entity_components::range::ShapeConfig;
 use sonoro_gamesv_data::tables::function_condition::FunctionCondition;
 use sonoro_gamesv_fs::progress_info::ProgressInfo;
@@ -2657,6 +2657,28 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
                         .or_else(|| json_int(tv.get("EntityId")))
                         .unwrap_or(0),
                 );
+            }
+            if target_vid == 0 && ctx.self_entity_config_id > 0 {
+                let is_self_vehicle = ctx.scene.is_some_and(|sc| {
+                    sc.find_entity_net_id_by_config_id(ctx.self_entity_config_id)
+                        .and_then(|nid| sc.entity(nid))
+                        .is_some_and(|e| e.vehicle.is_some())
+                }) || ctx.assets.is_some_and(|assets| {
+                    let map_id = ctx.scene.map_or(8, |sc| sc.instance_id);
+                    assets
+                        .find_level_entity(map_id, i64::from(ctx.self_entity_config_id))
+                        .is_some_and(|cfg| {
+                            cfg.ComponentsData.has_extra(ExtraKind::VehicleComponent)
+                                || assets
+                                    .find_template_config(&cfg.BlueprintType)
+                                    .is_some_and(|tpl| {
+                                        tpl.ComponentsData.has_extra(ExtraKind::VehicleComponent)
+                                    })
+                        })
+                });
+                if is_self_vehicle {
+                    target_vid = i64::from(ctx.self_entity_config_id);
+                }
             }
             let want_seat = json_int(obj.get("Seat")).unwrap_or(999);
             let cur_vid = ctx.progress_comp.map_or(0, |pc| pc.info.get_key_int("vehicle:cur"));
