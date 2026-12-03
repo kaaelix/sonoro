@@ -1373,6 +1373,25 @@ pub fn push_role_metadata_notifies<S: PushSink + ?Sized>(
     );
 }
 
+/// Keeps the active role's `logic_state.position_state` synchronized with vehicle mount/dismount.
+pub fn sync_player_vehicle_position_state(scene: &mut Scene, in_vehicle: bool) {
+    let role_entity_id = scene.current_role_entity_id();
+    if role_entity_id <= 0 {
+        return;
+    }
+    let Some(&idx) = scene.net_id_map.get(&role_entity_id) else {
+        return;
+    };
+    let ls = scene.entities[idx]
+        .logic_state
+        .get_or_insert_with(Default::default);
+    if in_vehicle {
+        ls.position_state = 5;
+    } else if ls.position_state == 5 {
+        ls.position_state = 0;
+    }
+}
+
 /// Forces any mounted vehicle or motorcycle to dismount via `VehicleUpdateNotify` before teleporting.
 pub fn dismount_active_vehicle<S: PushSink + ?Sized>(
     sink: &mut S,
@@ -1389,6 +1408,7 @@ pub fn dismount_active_vehicle<S: PushSink + ?Sized>(
     let vehicle_cur = progress.info.get_key_int("vehicle:cur");
 
     if let Some(sc) = scene {
+        sync_player_vehicle_position_state(sc, false);
         let mut motor_fallback_id: Option<i64> = None;
         let mut cur_fallback_id: Option<i64> = None;
         for storage in &mut sc.entities {

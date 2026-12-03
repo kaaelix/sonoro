@@ -210,6 +210,7 @@ pub struct ActionCallbacks<'a, S: PushSink + ?Sized> {
     pub on_var_changed: Option<StateCallbackFn<S>>,
     pub on_alert_changed: Option<VoidCallbackFn<S>>,
     pub self_entity_config_id: i32,
+    pub force_destroy_entities: bool,
 }
 
 impl<S: PushSink + ?Sized> Default for ActionCallbacks<'_, S> {
@@ -237,6 +238,7 @@ impl<S: PushSink + ?Sized> Default for ActionCallbacks<'_, S> {
             on_var_changed: None,
             on_alert_changed: None,
             self_entity_config_id: 0,
+            force_destroy_entities: false,
         }
     }
 }

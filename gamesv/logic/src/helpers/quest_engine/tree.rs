@@ -14,14 +14,14 @@ use sonoro_proto::enums::{
 };
 use sonoro_proto::pb::{
     BehaviorTreeInfoNotify, BtRollbackInfo, BtRollbackInfoNotify, BtRollbackNotify,
-    BtRollbackStartNotify, BtSuspendNotify, FailRollbackData, LowMemoryChangeSceneStartNotify,
-    OccupationPbInfo, OperationRestrictionNotify, QuestFinishListNotify, QuestListNotify,
-    QuestRollBackEndNotify, QuestShowListNotify, QuestInfo as PbQuestInfo, RemoveGuestNotify,
-    TraceQuestNotify, UpdateNodeStatusNotify,
+    BtRollbackStartNotify, BtSuspendNotify, ElevatorMoveNotify, FailRollbackData,
+    LowMemoryChangeSceneStartNotify, OccupationPbInfo, OperationRestrictionNotify,
+    QuestFinishListNotify, QuestInfo as PbQuestInfo, QuestListNotify, QuestRollBackEndNotify,
+    QuestShowListNotify, RemoveGuestNotify, TraceQuestNotify, UpdateNodeStatusNotify,
 };
 use sonoro_proto::wire::PbEnum;
 
-use crate::component::entity::small::EntityType;
+use crate::component::entity::small::{EntityType, LiftComponent};
 use crate::helpers::condition;
 use crate::helpers::level_play::{self, LevelPlayContext};
 use crate::helpers::quest_actions;
@@ -938,6 +938,9 @@ fn step_node_inner<S: PushSink + ?Sized>(
         return Ok(StepResult::QuestEnded);
     };
     if aq.is_node_finished(node.id) {
+        if has_blocking_active_flow_for_node(ctx, quest_id, node.id) {
+            return Ok(StepResult::Running);
+        }
         return Ok(StepResult::Completed);
     }
 
@@ -1674,6 +1677,9 @@ fn step_child_quest<S: PushSink + ?Sized>(
 
     if should_auto_complete_child_quest(ctx, quest_id, node) {
         complete_child_quest_without_advance(ctx, quest_id, node, push_updates)?;
+        if has_blocking_active_flow_for_node(ctx, quest_id, node.id) {
+            return Ok(StepResult::Running);
+        }
         return Ok(StepResult::Completed);
     }
     Ok(StepResult::Running)
@@ -1693,10 +1699,7 @@ fn has_blocking_active_flow_for_node<S: PushSink + ?Sized>(
     node_id: i32,
 ) -> bool {
     ctx.scene.as_deref().is_some_and(|s| {
-        s.active_flow_inc_id != 0
-            && s.active_flow_bt_type == BtType::BtTypeQuest
-            && s.active_flow_quest_id == quest_id
-            && s.active_flow_node_id == node_id
+        s.has_pending_or_deferred_flow_for_bt_node(BtType::BtTypeQuest, quest_id, node_id)
     })
 }
 
@@ -1833,10 +1836,41 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
         let Some(due) = due else {
             break;
         };
-        if ctx.quest_comp.info.has_active_quest(due.quest_id) {
-            rollback_quest_to_node(ctx, due.quest_id, due.node_id, FailReason::TimeoutFail, false)?;
-            progressed = true;
+        let Some(aq) = ctx.quest_comp.info.find_active_quest(due.quest_id).cloned() else {
+            continue;
+        };
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(due.quest_id) else {
+            continue;
+        };
+        let Some(fnode) = find_node_by_id(&nodes, due.node_id) else {
+            continue;
+        };
+        if aq.is_node_finished(fnode.id)
+            || (fnode.parent_id > 0 && aq.is_node_finished(fnode.parent_id))
+        {
+            continue;
         }
+        let monitor_nodes = active_monitor_nodes_for_quest(ctx, due.quest_id, &aq);
+        if !is_subtree_active_for_monitor(&nodes, &monitor_nodes, fnode.parent_id) {
+            continue;
+        }
+        let blocking_quest_flow_active = ctx.scene.as_deref().is_some_and(|s| {
+            s.active_flow_inc_id != 0
+                && s.active_flow_bt_type == BtType::BtTypeQuest
+                && s.active_flow_quest_id == due.quest_id
+        });
+        let has_spatial_fail = fnode
+            .data
+            .get("FailedCondition")
+            .and_then(Value::as_object)
+            .is_some_and(|fc| {
+                fc.contains_key("EntityDistanceLimiting") || fc.contains_key("RangeLimiting")
+            });
+        if blocking_quest_flow_active && has_spatial_fail {
+            continue;
+        }
+        rollback_quest_to_node(ctx, due.quest_id, due.node_id, FailReason::TimeoutFail, false)?;
+        progressed = true;
     }
 
     loop {
@@ -2352,6 +2386,12 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
     let Some(Value::Object(fc)) = node.data.get("FailedCondition") else {
         return Ok(None);
     };
+    let blocking_quest_flow_active = bt_type == BtType::BtTypeQuest
+        && ctx.scene.as_deref().is_some_and(|s| {
+            s.active_flow_inc_id != 0
+                && s.active_flow_bt_type == BtType::BtTypeQuest
+                && s.active_flow_quest_id == quest_id
+        });
 
     if let Some(Value::Object(tval)) = fc.get("Timer") {
         let secs = json_float(tval.get("Time")).unwrap_or(0.0);
@@ -2366,7 +2406,10 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
     }
 
     if let Some(Value::Object(rl_val)) = fc.get("RangeLimiting") {
-        let pt_obj = rl_val.get("Point").and_then(|p| p.as_object());
+        if blocking_quest_flow_active {
+            fail_queue.cancel(quest_id, node.id);
+        } else {
+            let pt_obj = rl_val.get("Point").and_then(|p| p.as_object());
         let range = json_float(rl_val.get("Range")).unwrap_or(0.0);
         let has_point = pt_obj.is_some_and(|pt| {
             let px = json_float(pt.get("X")).unwrap_or(0.0);
@@ -2466,6 +2509,7 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
                 }
             }
         }
+        }
     }
 
     if let Some(Value::Object(cv_val)) = fc.get("CompareVar")
@@ -2475,57 +2519,76 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
     }
 
     if let Some(Value::Object(edl_val)) = fc.get("EntityDistanceLimiting") {
-        let target_eid = json_int(edl_val.get("EntityId")).unwrap_or(0);
-        let max_dist = json_float(edl_val.get("MaxDistance")).unwrap_or(0.0);
-        if target_eid > 0 && max_dist > 0.0 {
-            let riding_target = ctx
-                .progress_comp
-                .as_deref()
-                .is_some_and(|pc| pc.info.get_key_int("vehicle:cur") == i64::from(target_eid))
-                || ctx.scene.as_deref().is_some_and(|sc| {
-                    sc.find_entity_net_id_by_config_id(target_eid)
-                        .and_then(|nid| sc.entity(nid))
-                        .and_then(|e| e.vehicle.as_ref())
-                        .is_some_and(|v| v.occupied)
-                });
-            let entered_marker_id = node.id + 1_500_000_000;
-            if riding_target {
-                if let Some(scene) = ctx.scene.as_deref_mut() {
-                    scene.mark_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id);
-                    if edl_val.get("OverMaxCountdown").is_some() {
-                        fail_queue.cancel(quest_id, node.id);
-                    }
-                }
-            } else {
-                let ppos_opt = player_pos_opt.or_else(|| {
-                    condition::current_player_pos_3d(&ctx.make_eval_context_for_bt(bt_type, quest_id))
-                });
-                let epos_opt = resolve_scene_or_asset_entity_pos_3d(ctx, target_eid);
-                if let (Some(ppos), Some(epos)) = (ppos_opt, epos_opt)
-                    && let Some(scene) = ctx.scene.as_deref_mut()
-                {
-                    let dx = ppos[0] - epos[0];
-                    let dy = ppos[1] - epos[1];
-                    let dz = ppos[2] - epos[2];
-                    let inside = (dx * dx + dy * dy + dz * dz) <= (max_dist * max_dist);
-                    if inside {
+        if blocking_quest_flow_active {
+            fail_queue.cancel(quest_id, node.id);
+        } else {
+            let target_eid = json_int(edl_val.get("EntityId")).unwrap_or(0);
+            let max_dist = json_float(edl_val.get("MaxDistance")).unwrap_or(0.0);
+            if target_eid > 0 && max_dist > 0.0 {
+                let riding_target = ctx
+                    .progress_comp
+                    .as_deref()
+                    .is_some_and(|pc| pc.info.get_key_int("vehicle:cur") == i64::from(target_eid))
+                    || ctx.scene.as_deref().is_some_and(|sc| {
+                        sc.find_entity_net_id_by_config_id(target_eid)
+                            .and_then(|nid| sc.entity(nid))
+                            .and_then(|e| e.vehicle.as_ref())
+                            .is_some_and(|v| v.occupied)
+                    });
+                let entered_marker_id = node.id + 1_500_000_000;
+                if riding_target {
+                    if let Some(scene) = ctx.scene.as_deref_mut() {
                         scene.mark_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id);
                         if edl_val.get("OverMaxCountdown").is_some() {
                             fail_queue.cancel(quest_id, node.id);
                         }
-                    } else if scene.has_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id) {
-                        let countdown = json_float(edl_val.get("OverMaxCountdown")).unwrap_or(0.0);
-                        if countdown > 0.0 {
-                            if !fail_queue.contains(quest_id, node.id) {
-                                let delay_ms = (f64::from(countdown) * 1000.0).round() as i64;
-                                fail_queue.upsert(QuestTimerEntry {
-                                    quest_id,
-                                    node_id: node.id,
-                                    due_ms: now_millis() + delay_ms,
-                                });
+                    }
+                } else {
+                    let missing_after_tracking = ctx.scene.as_deref().is_some_and(|sc| {
+                        if sc.find_entity_net_id_by_config_id(target_eid).is_some() {
+                            return false;
+                        }
+                        let hidden = ctx.quest_comp.info.is_entity_hidden_in_map(
+                            sc.instance_id,
+                            target_eid,
+                            quest_actions::is_multi_map_entity(ctx.assets, i64::from(target_eid)),
+                        );
+                        hidden || sc.has_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id)
+                    });
+                    if missing_after_tracking {
+                        fail_queue.cancel(quest_id, node.id);
+                    } else {
+                        let ppos_opt = player_pos_opt.or_else(|| {
+                            condition::current_player_pos_3d(&ctx.make_eval_context_for_bt(bt_type, quest_id))
+                        });
+                        let epos_opt = resolve_scene_or_asset_entity_pos_3d(ctx, target_eid);
+                        if let (Some(ppos), Some(epos)) = (ppos_opt, epos_opt)
+                            && let Some(scene) = ctx.scene.as_deref_mut()
+                        {
+                            let dx = ppos[0] - epos[0];
+                            let dy = ppos[1] - epos[1];
+                            let dz = ppos[2] - epos[2];
+                            let inside = (dx * dx + dy * dy + dz * dz) <= (max_dist * max_dist);
+                            if inside {
+                                scene.mark_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id);
+                                if edl_val.get("OverMaxCountdown").is_some() {
+                                    fail_queue.cancel(quest_id, node.id);
+                                }
+                            } else if scene.has_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id) {
+                                let countdown = json_float(edl_val.get("OverMaxCountdown")).unwrap_or(0.0);
+                                if countdown > 0.0 {
+                                    if !fail_queue.contains(quest_id, node.id) {
+                                        let delay_ms = (f64::from(countdown) * 1000.0).round() as i64;
+                                        fail_queue.upsert(QuestTimerEntry {
+                                            quest_id,
+                                            node_id: node.id,
+                                            due_ms: now_millis() + delay_ms,
+                                        });
+                                    }
+                                } else {
+                                    return Ok(Some(FailReason::OutRangeFail));
+                                }
                             }
-                        } else {
-                            return Ok(Some(FailReason::OutRangeFail));
                         }
                     }
                 }
@@ -3001,6 +3064,7 @@ pub fn active_monitor_nodes_for_quest<S: PushSink + ?Sized>(
             && scene.active_flow_bt_type == BtType::BtTypeQuest
             && scene.active_flow_quest_id == quest_id
             && scene.active_flow_node_id > 0
+            && !aq.is_node_finished(scene.active_flow_node_id)
             && !out.contains(&scene.active_flow_node_id)
         {
             out.push(scene.active_flow_node_id);
@@ -3053,7 +3117,9 @@ pub fn check_active_quest_failed_monitors<S: PushSink + ?Sized>(
             if node.node_type != "QuestFailed" {
                 continue;
             }
-            if aq.is_node_finished(node.id) {
+            if aq.is_node_finished(node.id)
+                || (node.parent_id > 0 && aq.is_node_finished(node.parent_id))
+            {
                 continue;
             }
             if !is_subtree_active_for_monitor(&nodes, &monitor_nodes, node.parent_id) {
@@ -3177,6 +3243,16 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
         (best_id, best_seq)
     };
 
+    let ckpt_is_active_block = latest_ckpt_id > 0
+        && ctx.quest_comp.info.find_active_quest(quest_id).is_some_and(|aq| {
+            !aq.is_node_finished(latest_ckpt_id)
+                || (fail_node_id > 0
+                    && crate::helpers::save_block::is_in_block(&nodes, fail_node_id, latest_ckpt_id))
+                || aq.active_nodes.iter().any(|&aid| {
+                    crate::helpers::save_block::is_in_block(&nodes, aid, latest_ckpt_id)
+                })
+        });
+
     let fail_node_opt = if fail_node_id > 0 {
         find_node_by_id(&nodes, fail_node_id).cloned()
     } else {
@@ -3188,7 +3264,7 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
         .and_then(|fc| fc.get("FailedTeleport"))
         .and_then(Value::as_object);
     let has_pos_rollback = failed_tp_obj.is_some()
-        || (latest_ckpt_id > 0
+        || (ckpt_is_active_block
             && crate::helpers::save_block::pos_rollback_of(&nodes, latest_ckpt_id).is_some());
 
     let mut revive_target: Option<([f32; 3], Option<[f32; 3]>, Option<[f32; 3]>)> = None;
@@ -3229,7 +3305,7 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
             revive_target = Some((pos, trot, tgrav));
             let _ = quest_actions::apply_quest_rollback_teleport(ctx, pos, trot, tgrav);
         }
-    } else if latest_ckpt_id > 0
+    } else if ckpt_is_active_block
         && let Some(rb) = crate::helpers::save_block::pos_rollback_of(&nodes, latest_ckpt_id)
         && let Some(inst_id) = ctx.scene.as_deref().map(|s| s.instance_id)
         && let Some(cfg) = ctx
@@ -3331,9 +3407,15 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
                 .copied()
                 .filter(|&fid| match (latest_ckpt_id, latest_ckpt_seq) {
                     (cid, Some(cseq)) if cid > 0 => {
-                        fid != cid
-                            && (crate::helpers::save_block::is_in_block(&nodes, fid, cid)
-                                || seq_of(fid).is_none_or(|fs| fs > cseq))
+                        if ckpt_is_active_block {
+                            fid != cid
+                                && (crate::helpers::save_block::is_in_block(&nodes, fid, cid)
+                                    || seq_of(fid).is_none_or(|fs| fs > cseq))
+                        } else {
+                            fid != cid
+                                && !crate::helpers::save_block::is_in_block(&nodes, fid, cid)
+                                && seq_of(fid).is_none_or(|fs| fs > cseq)
+                        }
                     }
                     _ => true,
                 })
@@ -3465,21 +3547,46 @@ fn collect_flow_refs_in_json(val: &Value, out: &mut Vec<(String, i32, i32)>) {
     }
 }
 
+fn collect_change_lift_target_ids(val: &Value, out: &mut Vec<i32>) {
+    match val {
+        Value::Object(obj) => {
+            if obj.get("Name").and_then(Value::as_str) == Some("ChangeLiftTarget")
+                && let Some(p) = obj.get("Params").and_then(Value::as_object)
+                && let Some(eid) = json_int(p.get("EntityId")).filter(|&id| id > 0)
+            {
+                append_unique_int(out, eid);
+            }
+            for child in obj.values() {
+                collect_change_lift_target_ids(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_change_lift_target_ids(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_node_awakened_and_guests(
     assets: &sonoro_gamesv_data::Assets,
     node: &NodeEntry,
     awake_out: &mut Vec<i32>,
     guests_out: &mut Vec<i32>,
+    lift_out: &mut Vec<i32>,
 ) {
     let mut raw_awake = Vec::new();
     lazy_flow_store::collect_awake_entity_ids(&node.data, &mut raw_awake);
     collect_guest_ids_in_json(&node.data, guests_out);
+    collect_change_lift_target_ids(&node.data, lift_out);
     let mut flow_refs = Vec::new();
     collect_flow_refs_in_json(&node.data, &mut flow_refs);
     for (fname, fid, sid) in flow_refs {
         if let Ok(Some(state_val)) = assets.flow_states.get_flow_state(&fname, fid, sid) {
             lazy_flow_store::collect_awake_entity_ids(&state_val, &mut raw_awake);
             collect_guest_ids_in_json(&state_val, guests_out);
+            collect_change_lift_target_ids(&state_val, lift_out);
         }
     }
     for eid in raw_awake {
@@ -3531,6 +3638,7 @@ fn cleanup_rolled_back_quest_entities<S: PushSink + ?Sized>(
 
     let mut rolled_back_awake = Vec::new();
     let mut rolled_back_guests = Vec::new();
+    let mut rolled_back_lifts = Vec::new();
     for &nid in active_ids.iter().chain(reset_ids.iter()) {
         if let Some(node) = find_node_by_id(nodes, nid) {
             collect_node_awakened_and_guests(
@@ -3538,12 +3646,14 @@ fn cleanup_rolled_back_quest_entities<S: PushSink + ?Sized>(
                 node,
                 &mut rolled_back_awake,
                 &mut rolled_back_guests,
+                &mut rolled_back_lifts,
             );
         }
     }
 
     let mut surviving_awake = Vec::new();
     let mut surviving_guests = Vec::new();
+    let mut surviving_lifts = Vec::new();
     for &sid in surviving_ids {
         if let Some(node) = find_node_by_id(nodes, sid) {
             collect_node_awakened_and_guests(
@@ -3551,6 +3661,7 @@ fn cleanup_rolled_back_quest_entities<S: PushSink + ?Sized>(
                 node,
                 &mut surviving_awake,
                 &mut surviving_guests,
+                &mut surviving_lifts,
             );
         }
     }
@@ -3604,6 +3715,44 @@ fn cleanup_rolled_back_quest_entities<S: PushSink + ?Sized>(
             ctx.sink.push(
                 RemoveGuestNotify::MSG_ID,
                 &RemoveGuestNotify { GuestId: gid },
+            );
+        }
+    }
+    for lid in rolled_back_lifts {
+        if surviving_lifts.contains(&lid) {
+            continue;
+        }
+        if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            crate::helpers::entity_motion::clear_scoped_lift_progress(
+                &mut pc.info,
+                Some(ctx.assets),
+                map_id,
+                i64::from(lid),
+            );
+        }
+        let init_floor = crate::helpers::entity_motion::resolve_initial_lift_floor(
+            ctx.assets,
+            map_id,
+            i64::from(lid),
+        )
+        .unwrap_or(1);
+        let reset_nid = ctx.scene.as_deref_mut().and_then(|scene| {
+            let nid = scene.find_entity_net_id_by_config_id(lid)?;
+            let storage = scene.entity_mut(nid)?;
+            let prev = storage.world_item.lift.map(|l| l.location);
+            storage.world_item.lift = Some(LiftComponent {
+                location: init_floor,
+            });
+            (prev != Some(init_floor)).then_some(nid)
+        });
+        if let Some(nid) = reset_nid {
+            ctx.sink.push(
+                ElevatorMoveNotify::MSG_ID,
+                &ElevatorMoveNotify {
+                    EntityId: nid,
+                    Location: init_floor,
+                    ..Default::default()
+                },
             );
         }
     }

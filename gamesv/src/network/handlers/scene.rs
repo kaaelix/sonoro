@@ -467,6 +467,7 @@ fn apply_vehicle_transition(
                 .players
                 .first()
                 .map_or([0.0, 0.0, 0.0], |p| p.location);
+            sonoro_gamesv_logic::helpers::role::sync_player_vehicle_position_state(scene, is_entering);
             (loc, cfg_id, target_nid)
         } else if is_entering {
             return Ok(ErrorCode::ErrVehicleEntityNotExist);
@@ -476,6 +477,7 @@ fn apply_vehicle_transition(
                 .players
                 .first()
                 .map_or([0.0, 0.0, 0.0], |p| p.location);
+            sonoro_gamesv_logic::helpers::role::sync_player_vehicle_position_state(scene, false);
             (loc, 0, entity_id)
         }
     };

@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 
 use serde_json::{Map, Value};
@@ -22,7 +23,9 @@ use crate::helpers::level_play::{self, LevelPlayContext};
 use crate::helpers::morale::{self, DEFAULT_KEEP_ITEM_ID, DEFAULT_TEMP_ITEM_ID};
 use crate::helpers::prologue_quest;
 use crate::helpers::quest_actions;
-use crate::helpers::quest_types::{QuestContext, json_bool, json_int, json_str, resolve_var_name};
+use crate::helpers::quest_types::{
+    QuestContext, json_bool, json_int, json_str, parse_int_list, resolve_var_name,
+};
 use crate::helpers::reward;
 use crate::scene::now_millis;
 use crate::sink::PushSink;
@@ -3079,12 +3082,127 @@ fn scan_flow_actions_for_finish_do_interact(items: &[Value]) -> bool {
     false
 }
 
+fn collect_destroyed_entities_from_action(act: &Value, out: &mut HashSet<i32>) {
+    let Some(obj) = act.as_object() else {
+        return;
+    };
+    let Some(name) = json_str(obj.get("Name")) else {
+        return;
+    };
+    let Some(params) = obj.get("Params").and_then(Value::as_object) else {
+        return;
+    };
+    match name {
+        "DestroyEntity" => {
+            if let Some(eid) = json_int(params.get("EntityId"))
+                && eid > 0
+            {
+                out.insert(eid);
+            }
+            for eid in parse_int_list(params.get("EntityIds")) {
+                if eid > 0 {
+                    out.insert(eid);
+                }
+            }
+        }
+        "RunActions" => {
+            if let Some(Value::Array(al)) = params.get("ActionList") {
+                for sub_act in al {
+                    collect_destroyed_entities_from_action(sub_act, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn suffix_later_destroyed_entities(acts: &[Value], base: &HashSet<i32>) -> Vec<HashSet<i32>> {
+    let mut out = vec![base.clone(); acts.len()];
+    let mut running = base.clone();
+    for (idx, act) in acts.iter().enumerate().rev() {
+        out[idx] = running.clone();
+        collect_destroyed_entities_from_action(act, &mut running);
+    }
+    out
+}
+
+/// Filters out entities destroyed later in the same flow state so replaying/skipping
+/// earlier `AwakeEntity`/`ShowSpecificEntities`/`SetEntityVisible` does not re-enable them.
+fn filter_replay_action_for_later_destroyed<'a>(
+    act: &'a Value,
+    later_destroyed: &HashSet<i32>,
+) -> Option<Cow<'a, Value>> {
+    if later_destroyed.is_empty() {
+        return Some(Cow::Borrowed(act));
+    }
+    let Some(obj) = act.as_object() else {
+        return Some(Cow::Borrowed(act));
+    };
+    let Some(name) = json_str(obj.get("Name")) else {
+        return Some(Cow::Borrowed(act));
+    };
+    if !matches!(
+        name,
+        "AwakeEntity" | "ShowSpecificEntities" | "SetEntityVisible"
+    ) {
+        return Some(Cow::Borrowed(act));
+    }
+    let Some(params) = obj.get("Params").and_then(Value::as_object) else {
+        return Some(Cow::Borrowed(act));
+    };
+    if name == "SetEntityVisible" && !json_bool(params.get("Visible")).unwrap_or(true) {
+        return Some(Cow::Borrowed(act));
+    }
+
+    let orig_single = if name == "AwakeEntity" {
+        json_int(params.get("EntityId")).filter(|&eid| eid > 0)
+    } else {
+        None
+    };
+    let orig_list: Vec<i32> = parse_int_list(params.get("EntityIds"))
+        .into_iter()
+        .filter(|&eid| eid > 0)
+        .collect();
+
+    let single_removed = orig_single.is_some_and(|eid| later_destroyed.contains(&eid));
+    let any_list_removed = orig_list.iter().any(|eid| later_destroyed.contains(eid));
+    if !single_removed && !any_list_removed {
+        return Some(Cow::Borrowed(act));
+    }
+
+    let kept_single = orig_single.filter(|eid| !later_destroyed.contains(eid));
+    let kept_list: Vec<i32> = orig_list
+        .into_iter()
+        .filter(|eid| !later_destroyed.contains(eid))
+        .collect();
+    if kept_single.is_none() && kept_list.is_empty() {
+        return None;
+    }
+
+    let mut cloned = obj.clone();
+    let mut new_params = params.clone();
+    if single_removed {
+        new_params.remove("EntityId");
+    }
+    if any_list_removed {
+        new_params.insert(
+            "EntityIds".to_owned(),
+            Value::Array(kept_list.into_iter().map(Value::from).collect()),
+        );
+    }
+    cloned.insert("Params".to_owned(), Value::Object(new_params));
+    Some(Cow::Owned(Value::Object(cloned)))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_single_flow_replay_action<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     bt_type: BtType,
     qid: i32,
     nid: i32,
     act: &Value,
+    is_skip: bool,
+    later_destroyed_entities: &HashSet<i32>,
     outcome: &mut FlowEndReplayOutcome,
 ) -> io::Result<()> {
     let Some(obj) = act.as_object() else {
@@ -3115,8 +3233,18 @@ fn execute_single_flow_replay_action<S: PushSink + ?Sized>(
         if let Some(Value::Object(p)) = obj.get("Params")
             && let Some(Value::Array(al)) = p.get("ActionList")
         {
-            for sub_act in al {
-                execute_single_flow_replay_action(ctx, bt_type, qid, nid, sub_act, outcome)?;
+            let nested_later = suffix_later_destroyed_entities(al, later_destroyed_entities);
+            for (sub_idx, sub_act) in al.iter().enumerate() {
+                execute_single_flow_replay_action(
+                    ctx,
+                    bt_type,
+                    qid,
+                    nid,
+                    sub_act,
+                    is_skip,
+                    &nested_later[sub_idx],
+                    outcome,
+                )?;
             }
         }
         if action_id > 0
@@ -3129,11 +3257,22 @@ fn execute_single_flow_replay_action<S: PushSink + ?Sized>(
     if !is_flow_replay_server_action(name) {
         return Ok(());
     }
+    let Some(filtered_act) =
+        filter_replay_action_for_later_destroyed(act, later_destroyed_entities)
+    else {
+        if action_id > 0
+            && let Some(scene) = ctx.scene.as_deref_mut()
+        {
+            scene.mark_flow_action_executed(action_id);
+        }
+        return Ok(());
+    };
     let mut cbs = super::action_callbacks();
     cbs.bt_type = bt_type;
     cbs.is_flow_action = true;
     cbs.defer_flow_transition = true;
-    quest_actions::execute_action(ctx, &mut cbs, qid, nid, act)?;
+    cbs.force_destroy_entities = is_skip;
+    quest_actions::execute_action(ctx, &mut cbs, qid, nid, &filtered_act)?;
     if action_id > 0
         && let Some(scene) = ctx.scene.as_deref_mut()
     {
@@ -3168,7 +3307,11 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
         scene.flow_next_state_id = 0;
     }
 
-    for act in acts {
+    let empty_set = HashSet::new();
+    let later_destroyed = suffix_later_destroyed_entities(acts, &empty_set);
+
+    for (idx, act) in acts.iter().enumerate() {
+        let later_set = &later_destroyed[idx];
         let Some(obj) = act.as_object() else {
             continue;
         };
@@ -3210,14 +3353,28 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
                     if let Some(Value::Array(iacts)) = ti_obj.get("IntroActions") {
                         for iact in iacts {
                             execute_single_flow_replay_action(
-                                ctx, bt_type, qid, nid, iact, &mut outcome,
+                                ctx,
+                                bt_type,
+                                qid,
+                                nid,
+                                iact,
+                                is_skip,
+                                later_set,
+                                &mut outcome,
                             )?;
                         }
                     }
                     if let Some(Value::Array(tacts)) = ti_obj.get("Actions") {
                         for tact in tacts {
                             execute_single_flow_replay_action(
-                                ctx, bt_type, qid, nid, tact, &mut outcome,
+                                ctx,
+                                bt_type,
+                                qid,
+                                nid,
+                                tact,
+                                is_skip,
+                                later_set,
+                                &mut outcome,
                             )?;
                         }
                     }
@@ -3245,6 +3402,8 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
                                     qid,
                                     nid,
                                     oact,
+                                    is_skip,
+                                    later_set,
                                     &mut outcome,
                                 )?;
                             }
@@ -3254,7 +3413,16 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
             }
             continue;
         }
-        execute_single_flow_replay_action(ctx, bt_type, qid, nid, act, &mut outcome)?;
+        execute_single_flow_replay_action(
+            ctx,
+            bt_type,
+            qid,
+            nid,
+            act,
+            is_skip,
+            later_set,
+            &mut outcome,
+        )?;
     }
 
     outcome.next_state_id = ctx.scene.as_deref().map_or(0, |s| s.flow_next_state_id);

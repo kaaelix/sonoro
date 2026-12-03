@@ -94,6 +94,43 @@ pub fn clear_scoped_world_pos(
     info.dynamic.ints.retain(|e| !prefixes.contains(&e.key));
 }
 
+pub fn clear_scoped_lift_progress(
+    info: &mut ProgressInfo,
+    assets: Option<&Assets>,
+    map_id: i32,
+    cfg_id: i64,
+) {
+    if cfg_id <= 0 {
+        return;
+    }
+    let multi_map = assets.is_some_and(|a| a.indexes.level_entity_indices_by_id(cfg_id).len() > 1);
+    let mut keys = Vec::with_capacity(4);
+    for prefix in ["lift_target", "elevator"] {
+        if map_id > 0 {
+            keys.push(scoped_entity_key(map_id, prefix, cfg_id, ""));
+        }
+        if map_id <= 0 || !multi_map {
+            keys.push(format!("{prefix}:{cfg_id}"));
+        }
+    }
+    info.dynamic.ints.retain(|e| !keys.contains(&e.key));
+}
+
+pub fn resolve_initial_lift_floor(assets: &Assets, map_id: i32, cfg_id: i64) -> Option<i32> {
+    let lcfg = assets
+        .find_level_entity(map_id, cfg_id)
+        .or_else(|| assets.find_level_entity_any_map(cfg_id))?;
+    let mut comps = lcfg.ComponentsData.clone();
+    if let Some(tpl) = assets.find_template_config(&lcfg.BlueprintType) {
+        tpl.ComponentsData.merge_into(&mut comps);
+    }
+    let lc = comps.LiftComponent.as_ref()?;
+    if lc.Disabled.unwrap_or(false) {
+        return None;
+    }
+    Some(lc.InitialFloor.unwrap_or(1))
+}
+
 pub fn parse_scoped_entity_key_id(
     assets: &Assets,
     cur_map_id: i32,

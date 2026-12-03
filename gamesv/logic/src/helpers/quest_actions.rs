@@ -369,7 +369,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
 
     match name {
         "AwakeEntity" => apply_awake_entity(ctx, params)?,
-        "DestroyEntity" => apply_destroy_entity(ctx, params)?,
+        "DestroyEntity" => apply_destroy_entity(ctx, params, callbacks.force_destroy_entities)?,
         "DestroySelf" => {
             if callbacks.self_entity_config_id > 0 {
                 destroy_config_ids(ctx, &[callbacks.self_entity_config_id])?;
@@ -5986,6 +5986,7 @@ pub fn spawn_default_passengers_for_vehicle<S: PushSink + ?Sized>(
 fn apply_destroy_entity<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     params: &Map<String, Value>,
+    force_remove: bool,
 ) -> io::Result<()> {
     let mut ids = Vec::new();
     if let Some(eid) = json_int(params.get("EntityId"))
@@ -5998,7 +5999,7 @@ fn apply_destroy_entity<S: PushSink + ?Sized>(
             ids.push(eid);
         }
     }
-    destroy_config_ids(ctx, &ids)
+    destroy_config_ids_with_remove_type(ctx, &ids, force_remove)
 }
 
 pub(crate) fn apply_destroy_self<S: PushSink + ?Sized>(
@@ -6801,6 +6802,20 @@ pub(crate) fn remove_entities_by_config_ids<S: PushSink + ?Sized>(
     ids: &[i32],
     detach_npc_passengers: bool,
 ) -> io::Result<()> {
+    remove_entities_by_config_ids_with_type(
+        ctx,
+        ids,
+        detach_npc_passengers,
+        ERemoveEntityType::RemoveTypeNormal,
+    )
+}
+
+pub(crate) fn remove_entities_by_config_ids_with_type<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    ids: &[i32],
+    detach_npc_passengers: bool,
+    remove_type: ERemoveEntityType,
+) -> io::Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -6848,7 +6863,7 @@ pub(crate) fn remove_entities_by_config_ids<S: PushSink + ?Sized>(
         scene.remove(ctx.fs, net_id)?;
         remove_infos.push(EntityRemoveInfo {
             EntityId: net_id,
-            Type: Some(ERemoveEntityType::RemoveTypeNormal),
+            Type: Some(remove_type),
         });
     }
     ctx.sink.push(
@@ -6865,6 +6880,14 @@ fn destroy_config_ids<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     ids: &[i32],
 ) -> io::Result<()> {
+    destroy_config_ids_with_remove_type(ctx, ids, false)
+}
+
+fn destroy_config_ids_with_remove_type<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    ids: &[i32],
+    force_remove: bool,
+) -> io::Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -6875,7 +6898,12 @@ fn destroy_config_ids<S: PushSink + ?Sized>(
             .info
             .set_entity_hidden_in_map(map_id, target_cfg, multi_map);
     }
-    remove_entities_by_config_ids(ctx, ids, false)
+    let remove_type = if force_remove {
+        ERemoveEntityType::RemoveTypeForce
+    } else {
+        ERemoveEntityType::RemoveTypeNormal
+    };
+    remove_entities_by_config_ids_with_type(ctx, ids, false, remove_type)
 }
 
 fn parse_vector_pos(val_opt: Option<&Value>) -> Option<[f32; 3]> {
@@ -8054,6 +8082,7 @@ pub fn execute_state_actions_with_wait<S: PushSink + ?Sized>(
             } else {
                 callbacks.self_entity_config_id
             },
+            force_destroy_entities: callbacks.force_destroy_entities,
         };
         execute_action(ctx, &mut child_cbs, owner_id, node_id, item)?;
     }
@@ -8819,6 +8848,9 @@ fn apply_vehicle_enter_for_player<S: PushSink + ?Sized>(
                 ..Default::default()
             },
         );
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            crate::helpers::role::sync_player_vehicle_position_state(scene, true);
+        }
     }
     Ok(())
 }
@@ -8981,6 +9013,9 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                                 ..Default::default()
                             },
                         );
+                        if let Some(scene) = ctx.scene.as_deref_mut() {
+                            crate::helpers::role::sync_player_vehicle_position_state(scene, true);
+                        }
                     }
                 }
             }
@@ -9017,6 +9052,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                 let mut veh_nid = 0i64;
                 let mut was_occupied = false;
                 if let Some(scene) = ctx.scene.as_deref_mut() {
+                    crate::helpers::role::sync_player_vehicle_position_state(scene, false);
                     if vehicle_id > 0
                         && let Some(nid) = scene.find_entity_net_id_by_config_id(vehicle_id)
                     {

@@ -5783,20 +5783,41 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
     let post_pos = current_player_pos(ctx);
     let still_immediately_failed = if !teleported
         && fail_node_id > 0
-        && reason == FailReason::DefaultFail
+        && matches!(
+            reason,
+            FailReason::DefaultFail
+                | FailReason::OutRangeFail
+                | FailReason::TransferFail
+                | FailReason::LeaveInstFail
+        )
         && let Some(fail_node) = find_lp_node_by_id(&nodes, fail_node_id)
     {
-        let mut dummy_timers = crate::schedulers::quest_timer_queue::QuestTimerQueue::default();
-        let mut qctx = ctx.as_quest_ctx();
-        quest_engine::eval_quest_failed_condition_for_bt_pub(
-            &mut qctx,
+        ctx.scene.mark_save_node_entered_for_bt(
             BtType::BtTypeLevelPlay,
             lp_id,
-            fail_node,
-            post_pos,
-            &mut dummy_timers,
-        )?
-        .is_some()
+            fail_node_id + 1_000_000_000,
+        );
+        ctx.scene.mark_save_node_entered_for_bt(
+            BtType::BtTypeLevelPlay,
+            lp_id,
+            fail_node_id + 1_500_000_000,
+        );
+        let mut dummy_timers = crate::schedulers::quest_timer_queue::QuestTimerQueue::default();
+        let eval_res = {
+            let mut qctx = ctx.as_quest_ctx();
+            quest_engine::eval_quest_failed_condition_for_bt_pub(
+                &mut qctx,
+                BtType::BtTypeLevelPlay,
+                lp_id,
+                fail_node,
+                post_pos,
+                &mut dummy_timers,
+            )?
+        };
+        ctx.scene
+            .clear_save_nodes_for_bt(BtType::BtTypeLevelPlay, lp_id);
+        eval_res.is_some()
+            || (reason == FailReason::OutRangeFail && dummy_timers.contains(lp_id, fail_node_id))
     } else {
         false
     };

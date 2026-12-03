@@ -18659,3 +18659,589 @@ fn audit_122_vehicle_finish_train_distance_gacha_pre40_and_lp_rollback_dedupe() 
         "LevelPlay 169000002 must stay entered after deduped echo"
     );
 }
+
+#[test]
+fn audit_163_avinoleum_flow_vehicle_gondola_lift_and_lp_rollback() {
+    use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+    use sonoro_gamesv_logic::component::entity::small::LiftComponent;
+    use sonoro_gamesv_logic::helpers::condition::eval_player_motion_state;
+    use sonoro_gamesv_logic::helpers::entity_motion;
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_gamesv_logic::schedulers::quest_timer_queue::{QuestTimerEntry, QuestTimerQueue};
+    use sonoro_proto::enums::{ERemoveEntityType, FailReason};
+    use sonoro_proto::pb::{
+        BtRollbackInfoNotify, BtRollbackNotify, BtRollbackStartNotify, ElevatorMoveNotify,
+        EntityIsVisibleNotify, EntityRemoveNotify, TeleportNotify,
+    };
+
+    let mut h = TestHarness::new("audit_163_avinoleum", Some(903));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+
+    role_helper::repair_account_roles_and_weapons(
+        &h.state.fs,
+        &h.state.assets,
+        h.state.scene.as_mut(),
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+    )
+    .expect("repair default role");
+
+    let start_pos = entity_world_pos(
+        &h.state
+            .assets
+            .find_level_entity(903, 145_000_240)
+            .expect("145000240 in Map 903"),
+    )
+    .expect("145000240 world pos");
+    if let Some(sc) = h.state.scene.as_mut() {
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = start_pos;
+        } else {
+            sc.instance.players.push(ScenePlayer {
+                id: pid,
+                group_type: 1,
+                location: start_pos,
+                rotation: [0.0; 3],
+            });
+        }
+    }
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("notify_join_scene 903");
+    scene::handle_scene_loading_finish_request(
+        &mut h.state,
+        &mut events,
+        SceneLoadingFinishRequest::default(),
+    )
+    .expect("scene loading finish 903");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let _ = h.drain_count();
+
+    let qid = 145_000_005i32;
+    let q_nodes = h
+        .state
+        .assets
+        .quest_nodes
+        .get_owner_nodes(qid)
+        .expect("Quest 145000005 nodes");
+    let node_474 = q_nodes.iter().find(|n| n.id == 474).cloned().unwrap();
+    let node_68 = q_nodes.iter().find(|n| n.id == 68).cloned().unwrap();
+
+    // (a) Node 474 FinishActions starts sync Flow 5/4: tree must stay paused until Flow 5/4 ends,
+    //     and Node 68 distance fail/timer must not trigger during active flow or once 145750026 is gone.
+    {
+        let qi = &mut h.state.player_components.quest.info;
+        let _ = qi.get_or_add_active_quest(qid);
+        let pos_3 = q_nodes.iter().position(|n| n.id == 3).unwrap();
+        let pos_67 = q_nodes.iter().position(|n| n.id == 67).unwrap();
+        for (idx, n) in q_nodes.iter().enumerate() {
+            if (n.parent_id == 1 && idx < pos_3) || (n.parent_id == 3 && idx < pos_67) {
+                qi.mark_node_finished(qid, n.id);
+            }
+        }
+        for fid in [60, 61, 531, 326, 62, 611, 447, 247, 365, 372] {
+            qi.mark_node_finished(qid, fid);
+        }
+        let aq = qi.get_or_add_active_quest(qid);
+        for aid in [1, 3, 67, 445, 64, 474] {
+            aq.mark_node_active(aid);
+        }
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 145_750_026);
+        if let Some(sc) = qctx.scene.as_deref_mut() {
+            sc.mark_save_node_entered_for_bt(BtType::BtTypeQuest, qid, 68 + 1_500_000_000);
+        }
+        quest_engine::tree::complete_child_quest(&mut qctx, qid, &q_nodes, &node_474)
+            .expect("complete node 474");
+        quest_engine::tree::finalize_progression(&mut qctx)
+            .expect("finalize while Flow 5/4 active");
+    }
+    let flow_5_4_inc = {
+        let sc = h.state.scene.as_ref().unwrap();
+        assert_eq!(sc.active_flow_quest_id, qid);
+        assert_eq!(sc.active_flow_node_id, 474);
+        assert_eq!(sc.active_flow_id, 5);
+        assert_eq!(sc.active_flow_state_id, 4);
+        sc.active_flow_inc_id
+    };
+    assert!(flow_5_4_inc > 0, "Flow 5/4 must be active after Node 474 finishes");
+    {
+        let aq = h
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(qid)
+            .unwrap();
+        assert!(aq.is_node_finished(474));
+        assert!(
+            !aq.is_node_active(63) && !aq.is_node_finished(63),
+            "Node 63 must wait until blocking Flow 5/4 ends, active={:?}",
+            aq.active_nodes
+        );
+    }
+
+    // Distance eval + fail timer for Node 68 must be suppressed while Flow 5/4 is active
+    {
+        let mut timers = QuestTimerQueue::default();
+        let mut qctx = h.state.quest_context(&mut events);
+        let res = quest_engine::eval_quest_failed_condition_for_bt_pub(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            qid,
+            &node_68,
+            Some([999_999.0, 999_999.0, 0.0]),
+            &mut timers,
+        )
+        .expect("eval node 68 during flow");
+        assert_eq!(res, None, "Node 68 must not fail during active Flow 5/4");
+        assert!(!timers.contains(qid, 68), "Node 68 fail timer must not arm during Flow 5/4");
+    }
+    h.state.scene.as_mut().unwrap().fail_timers.upsert(QuestTimerEntry {
+        quest_id: qid,
+        node_id: 68,
+        due_ms: 1,
+    });
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::on_timers_due(&mut qctx, sonoro_gamesv_logic::scene::now_millis() + 1)
+            .expect("on_timers_due during Flow 5/4");
+    }
+    assert!(
+        h.drain_decoded::<BtRollbackStartNotify>(BtRollbackStartNotify::MSG_ID)
+            .is_empty(),
+        "Node 68 fail timer must not roll back Quest 145000005 during active Flow 5/4"
+    );
+
+    // Even outside flow, once 145750026 is removed/hidden after tracking, Node 68 distance fail cancels cleanly
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let saved_inc = qctx.scene.as_deref_mut().unwrap().active_flow_inc_id;
+        qctx.scene.as_deref_mut().unwrap().active_flow_inc_id = 0;
+        let destroy_act: Value = serde_json::json!({
+            "Name": "DestroyEntity",
+            "Params": { "EntityId": 145_750_026 }
+        });
+        let mut cbs = ActionCallbacks::default();
+        execute_action(&mut qctx, &mut cbs, qid, 0, &destroy_act).expect("destroy 145750026");
+        let mut timers = QuestTimerQueue::default();
+        let res = quest_engine::eval_quest_failed_condition_for_bt_pub(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            qid,
+            &node_68,
+            Some([999_999.0, 999_999.0, 0.0]),
+            &mut timers,
+        )
+        .expect("eval node 68 when 145750026 destroyed");
+        assert_eq!(res, None, "destroyed 145750026 must not trigger Node 68 distance fail");
+        assert!(!timers.contains(qid, 68));
+        qctx.scene.as_deref_mut().unwrap().active_flow_inc_id = saved_inc;
+    }
+
+    // Ending Flow 5/4 resumes finished Node 474 -> 472 -> Node 63
+    quest_engine::on_flow_end_with_options(
+        &mut h.state.quest_context(&mut events),
+        flow_5_4_inc,
+        &BTreeMap::new(),
+        false,
+    )
+    .expect("end Flow 5/4");
+    {
+        let aq = h
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(qid)
+            .unwrap();
+        assert!(
+            aq.is_node_active(63),
+            "Node 63 must activate after Flow 5/4 ends, active={:?}",
+            aq.active_nodes
+        );
+    }
+
+    // (b) Ground motion state must be false while riding Gondola 145750027,
+    //     and sync_player_vehicle_position_state toggles role position_state 5 <-> 0.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 145_750_027);
+    }
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("vehicle:cur", 145_750_027);
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        let rnid = sc.current_role_entity_id();
+        if let Some(role) = sc.entity_mut(rnid) {
+            let ls = role.logic_state.get_or_insert_with(Default::default);
+            ls.position_state = 0;
+            ls.position_sub_state = 0;
+        }
+    }
+    assert_eq!(
+        eval_player_motion_state(&h.state.eval_context(), "Ground"),
+        Some(false),
+        "riding 145750027 must suppress Ground condition even if client position_state==0"
+    );
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        role_helper::sync_player_vehicle_position_state(sc, true);
+        let rnid = sc.current_role_entity_id();
+        assert_eq!(
+            sc.entity(rnid).unwrap().logic_state.as_ref().unwrap().position_state,
+            5
+        );
+        role_helper::sync_player_vehicle_position_state(sc, false);
+        assert_eq!(
+            sc.entity(rnid).unwrap().logic_state.as_ref().unwrap().position_state,
+            0
+        );
+    }
+    h.state
+        .player_components
+        .progress
+        .info
+        .dynamic
+        .ints
+        .retain(|e| e.key != "vehicle:cur");
+    if let Some(sc) = h.state.scene.as_mut() {
+        for e in &mut sc.entities {
+            if let Some(v) = e.vehicle.as_mut() {
+                v.occupied = false;
+            }
+        }
+    }
+    assert_eq!(
+        eval_player_motion_state(&h.state.eval_context(), "Ground"),
+        Some(true),
+        "after exiting vehicle, Ground condition must match position_state==0"
+    );
+
+    // (c) Rollback in Node 426 (429 active) with Node 67 finished must NOT teleport to 145750138
+    //     and must keep finished nodes inside Node 67's SaveConfig block.
+    let node426_pos = [-35_107.0_f32, 39_534.1, 63_173.7];
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        qctx.scene.as_deref_mut().unwrap().clear_save_nodes_for_bt(BtType::BtTypeQuest, qid);
+        {
+            let aq = qctx.quest_comp.info.get_or_add_active_quest(qid);
+            aq.active_nodes.clear();
+            aq.finished_nodes.clear();
+        }
+        for fid in [60, 61, 531, 326, 62, 611, 447, 247, 445, 474, 472, 63, 67] {
+            qctx.quest_comp.info.mark_node_finished(qid, fid);
+        }
+        qctx.quest_comp.info.get_or_add_active_quest(qid).mark_node_active(429);
+        update_player_scene_state(&mut qctx, node426_pos, None).expect("set pos for node 426");
+    }
+    let _ = h.drain_count();
+    quest_engine::tree::rollback_quest_to_node(
+        &mut h.state.quest_context(&mut events),
+        qid,
+        429,
+        FailReason::TransferFail,
+        false,
+    )
+    .expect("rollback node 429 inside 426");
+    assert!(
+        h.drain_decoded::<TeleportNotify>(TeleportNotify::MSG_ID)
+            .is_empty(),
+        "rollback inside Node 426 must not teleport player back to finished Node 67's 145750138"
+    );
+    let pos_after_429_rb = h.state.scene.as_ref().unwrap().instance.players[0].location;
+    assert!(
+        (pos_after_429_rb[0] - node426_pos[0]).abs() < 1.0
+            && (pos_after_429_rb[1] - node426_pos[1]).abs() < 1.0,
+        "player must remain near Node 426, got {pos_after_429_rb:?}"
+    );
+    {
+        let aq = h
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(qid)
+            .unwrap();
+        for fid in [326, 62, 611, 67] {
+            assert!(aq.is_node_finished(fid), "node {fid} inside finished block 67 must stay finished");
+        }
+    }
+
+    // (d) Skipping Flow 5/2 must NOT re-enable 145750268/145750016/145750017,
+    //     must emit RemoveTypeForce for 145750268, and must leave 145750026 spawned & visible.
+    let gon_268_nid = {
+        let mut qctx = h.state.quest_context(&mut events);
+        let destroy_act: Value = serde_json::json!({
+            "Name": "DestroyEntity",
+            "Params": { "EntityId": 145_750_026 }
+        });
+        let mut cbs = ActionCallbacks::default();
+        execute_action(&mut qctx, &mut cbs, qid, 0, &destroy_act).expect("destroy old 145750026");
+        for cid in [145_750_268i32, 145_750_016, 145_750_017, 145_750_026] {
+            let multi = quest_actions::is_multi_map_entity(qctx.assets, i64::from(cid));
+            qctx.quest_comp
+                .info
+                .clear_entity_visibility_in_map(903, cid, multi);
+        }
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 145_750_268);
+        let nid = qctx
+            .scene
+            .as_deref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(145_750_268)
+            .expect("145750268 pre-spawned");
+        qctx.scene.as_deref_mut().unwrap().executed_flow_action_ids.clear();
+        {
+            let aq = qctx.quest_comp.info.get_or_add_active_quest(qid);
+            aq.active_nodes.clear();
+            aq.finished_nodes.clear();
+        }
+        for fid in [60, 61, 531, 326, 62] {
+            qctx.quest_comp.info.mark_node_finished(qid, fid);
+        }
+        qctx.quest_comp.info.get_or_add_active_quest(qid).mark_node_active(611);
+        qctx.scene.as_deref_mut().unwrap().set_active_flow_for_bt(
+            9001,
+            BtType::BtTypeQuest,
+            qid,
+            611,
+            "剧情_2_2_阿维纽林主线",
+            5,
+            2,
+        );
+        nid
+    };
+    let _ = h.drain_count();
+    quest_engine::on_flow_end_with_options(
+        &mut h.state.quest_context(&mut events),
+        9001,
+        &BTreeMap::new(),
+        true,
+    )
+    .expect("skip Flow 5/2");
+    let removes: Vec<EntityRemoveNotify> = h.drain_decoded(EntityRemoveNotify::MSG_ID);
+    let added: Vec<EntityAddNotify> = h.drain_decoded(EntityAddNotify::MSG_ID);
+    let vis_updates: Vec<EntityIsVisibleNotify> = h.drain_decoded(EntityIsVisibleNotify::MSG_ID);
+    assert!(
+        removes.iter().any(|r| {
+            r.RemoveInfos.iter().any(|info| {
+                info.EntityId == gon_268_nid
+                    && info.Type == Some(ERemoveEntityType::RemoveTypeForce)
+            })
+        }),
+        "skipping Flow 5/2 must emit RemoveTypeForce for actor gondola 145750268: {removes:?}"
+    );
+    for (nid_added, pb_cfg) in added
+        .iter()
+        .flat_map(|a| a.EntityPbs.iter().map(|e| (e.Id, e.ConfigId)))
+    {
+        assert!(
+            ![145_750_268, 145_750_016, 145_750_017].contains(&pb_cfg),
+            "skipped Flow 5/2 must not re-add {pb_cfg} (nid={nid_added})"
+        );
+    }
+    let bad_vis_ids: Vec<i64> = vis_updates
+        .iter()
+        .filter(|v| v.IsVisible && v.Id == gon_268_nid)
+        .map(|v| v.Id)
+        .collect();
+    assert!(
+        bad_vis_ids.is_empty(),
+        "skipped Flow 5/2 must not re-show actor gondola 145750268: {vis_updates:?}"
+    );
+    for cid in [145_750_268i32, 145_750_016, 145_750_017] {
+        let multi = quest_actions::is_multi_map_entity(&h.state.assets, i64::from(cid));
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .is_entity_hidden_in_map(903, cid, multi),
+            "skipped Flow 5/2 must mark {cid} hidden in Map 903"
+        );
+    }
+    {
+        let sc = h.state.scene.as_ref().unwrap();
+        assert!(
+            sc.find_entity_net_id_by_config_id(145_750_268).is_none(),
+            "actor gondola 145750268 must be removed from scene"
+        );
+        let boat_nid = sc
+            .find_entity_net_id_by_config_id(145_750_026)
+            .expect("driveable gondola 145750026 must remain spawned");
+        assert!(sc.entity(boat_nid).unwrap().visible);
+    }
+
+    // (e.1) Quest rollback clears stale lift 161750603 target/floor and emits ElevatorMoveNotify.
+    let lift_nid = {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 161_750_603);
+        let pc = qctx.progress_comp.as_deref_mut().unwrap();
+        pc.info.set_key_int("lift_target:m903:161750603", 2);
+        pc.info.set_key_int("elevator:m903:161750603", 2);
+        let sc = qctx.scene.as_deref_mut().unwrap();
+        let nid = sc
+            .find_entity_net_id_by_config_id(161_750_603)
+            .expect("161750603 spawned");
+        sc.entity_mut(nid).unwrap().world_item.lift = Some(LiftComponent { location: 2 });
+        {
+            let aq = qctx.quest_comp.info.get_or_add_active_quest(qid);
+            aq.active_nodes.clear();
+            aq.finished_nodes.clear();
+        }
+        for fid in [60, 61, 531, 67] {
+            qctx.quest_comp.info.mark_node_finished(qid, fid);
+        }
+        qctx.quest_comp.info.get_or_add_active_quest(qid).mark_node_active(326);
+        nid
+    };
+    let expected_lift_floor =
+        entity_motion::resolve_initial_lift_floor(&h.state.assets, 903, 161_750_603).unwrap_or(1);
+    let _ = h.drain_count();
+    quest_engine::tree::rollback_quest_to_node(
+        &mut h.state.quest_context(&mut events),
+        qid,
+        326,
+        FailReason::TransferFail,
+        false,
+    )
+    .expect("rollback node 326 with lift 161750603");
+    let elev_notifies: Vec<ElevatorMoveNotify> = h.drain_decoded(ElevatorMoveNotify::MSG_ID);
+    assert!(
+        elev_notifies
+            .iter()
+            .any(|m| m.EntityId == lift_nid && m.Location == expected_lift_floor),
+        "rollback must reset lift 161750603 via ElevatorMoveNotify to floor {expected_lift_floor}: {elev_notifies:?}"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("elevator:m903:161750603"),
+        0,
+        "rollback must clear stale elevator:m903:161750603 state"
+    );
+    assert_ne!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lift_target:m903:161750603"),
+        2,
+        "rollback must clear stale floor 2 target on lift 161750603"
+    );
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(lift_nid)
+            .unwrap()
+            .world_item
+            .lift
+            .map(|l| l.location),
+        Some(expected_lift_floor)
+    );
+
+    // (e.2) LevelPlay 169000002 OutRangeFail (Node 98) while out of range must suppress
+    //       auto-reenter and leave cleanly without emitting BtRollbackStartNotify.
+    let lp_169 = 169_000_002i32;
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        update_player_scene_state(&mut qctx, [9_000_000.0, 9_000_000.0, 0.0], None)
+            .expect("move far out of 169000002 range");
+        let sc = qctx.scene.as_deref_mut().unwrap();
+        sc.last_lp_rollback = (0, 0, 0);
+        sc.suppressed_auto_enter_lps.remove(&lp_169);
+        if !qctx
+            .quest_comp
+            .info
+            .progress
+            .entered_level_plays
+            .contains(&lp_169)
+        {
+            qctx.quest_comp.info.progress.entered_level_plays.push(lp_169);
+        }
+        qctx.progress_comp
+            .as_deref_mut()
+            .unwrap()
+            .info
+            .set_key_int("lp_node:169000002:18", 1);
+    }
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_bt_rollback_with_select(
+            &mut lp_ctx,
+            lp_169,
+            98,
+            FailReason::OutRangeFail,
+            2,
+        )
+        .expect("LP 169000002 OutRangeFail");
+    }
+    assert!(
+        h.drain_decoded::<BtRollbackStartNotify>(BtRollbackStartNotify::MSG_ID)
+            .is_empty(),
+        "out-of-range LevelPlay 169000002 must not emit BtRollbackStartNotify"
+    );
+    assert!(
+        h.drain_decoded::<BtRollbackNotify>(BtRollbackNotify::MSG_ID)
+            .is_empty(),
+        "out-of-range LevelPlay 169000002 must not emit BtRollbackNotify"
+    );
+    assert!(
+        h.drain_decoded::<BtRollbackInfoNotify>(BtRollbackInfoNotify::MSG_ID)
+            .is_empty(),
+        "out-of-range LevelPlay 169000002 must not emit BtRollbackInfoNotify"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .suppressed_auto_enter_lps
+            .contains(&lp_169),
+        "out-of-range LevelPlay 169000002 must suppress auto-reenter"
+    );
+    assert!(
+        !h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .contains(&lp_169),
+        "out-of-range LevelPlay 169000002 must leave entered_level_plays cleanly"
+    );
+}

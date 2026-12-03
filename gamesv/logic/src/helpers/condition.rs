@@ -4422,12 +4422,18 @@ pub fn eval_player_motion_state(ctx: &EvalContext<'_>, motion: &str) -> Option<b
     }
     let &entity_index = scene.net_id_map.get(&role_entity_id)?;
     let entity = scene.entities.get(entity_index)?;
+    let in_vehicle = ctx.progress_comp.is_some_and(|pc| {
+        pc.info.get_key_int("vehicle:cur") > 0 || pc.info.get_key_int("motor:riding") > 0
+    }) || scene
+        .entities
+        .iter()
+        .any(|e| e.vehicle.as_ref().is_some_and(|v| v.occupied));
     let (ps, ms, pss) = match entity.logic_state.as_ref() {
         Some(ls) => (ls.position_state, ls.move_state, ls.position_sub_state),
         None => (0, 0, 0),
     };
     let matched = match motion {
-        "Ground" => ps == 0 && pss == 0,
+        "Ground" => !in_vehicle && ps == 0 && pss == 0,
         "Air" => ps == 2,
         "Climb" => ps == 1,
         "OnClimbing" => ps == 1 && (ms == 0 || ms == 14 || ms == 15),
