@@ -70,6 +70,8 @@ pub struct AsyncFlowEntry {
     pub state_id: i32,
     pub owner_entity_id: i64,
     pub flow_list_name: String,
+    pub is_blocking_plot: bool,
+    pub executed_action_ids: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -330,6 +332,7 @@ pub struct Scene {
     pub fired_condition_listeners: HashSet<u64>,
     pub auto_interact_states: HashMap<i64, bool>,
     pub async_flows: Vec<AsyncFlowEntry>,
+    pub active_async_blocking_flow_inc_id: i64,
     pub action_node_next_idx: HashMap<u64, usize>,
     pub lp_action_node_next_idx: HashMap<u64, usize>,
     pub lp_killed_entities: HashSet<u64>,
@@ -461,6 +464,7 @@ impl Scene {
             fired_condition_listeners: HashSet::new(),
             auto_interact_states: HashMap::new(),
             async_flows: Vec::new(),
+            active_async_blocking_flow_inc_id: 0,
             action_node_next_idx: HashMap::new(),
             lp_action_node_next_idx: HashMap::new(),
             lp_killed_entities: HashSet::new(),
@@ -597,6 +601,7 @@ impl Scene {
             false
         };
         self.clear_active_flow();
+        self.active_async_blocking_flow_inc_id = 0;
         self.pre_flow_player_pos = saved_pre_flow;
         self.pre_flow_player_gravity = saved_pre_flow_grav;
         self.flow_teleported_player = saved_teleported;
@@ -664,12 +669,19 @@ impl Scene {
         flow_id: i32,
         state_id: i32,
         owner_entity_id: i64,
+        is_blocking_plot: bool,
     ) {
         if inc_id == 0 {
             return;
         }
         while self.async_flows.len() >= 32 {
-            self.async_flows.remove(0);
+            let removed = self.async_flows.remove(0);
+            if removed.inc_id == self.active_async_blocking_flow_inc_id {
+                self.active_async_blocking_flow_inc_id = 0;
+            }
+        }
+        if is_blocking_plot {
+            self.active_async_blocking_flow_inc_id = inc_id;
         }
         self.async_flows.push(AsyncFlowEntry {
             inc_id,
@@ -680,6 +692,8 @@ impl Scene {
             state_id,
             owner_entity_id,
             flow_list_name: flow_list_name.to_string(),
+            is_blocking_plot,
+            executed_action_ids: Vec::new(),
         });
     }
 
@@ -695,7 +709,28 @@ impl Scene {
             return None;
         }
         let pos = self.async_flows.iter().position(|af| af.inc_id == inc_id)?;
-        Some(self.async_flows.swap_remove(pos))
+        let entry = self.async_flows.swap_remove(pos);
+        if entry.inc_id == self.active_async_blocking_flow_inc_id {
+            self.active_async_blocking_flow_inc_id = 0;
+        }
+        Some(entry)
+    }
+
+    pub fn mark_async_flow_action_executed(&mut self, inc_id: i64, action_id: i32) {
+        if action_id > 0
+            && let Some(af) = self.find_async_flow(inc_id)
+            && !af.executed_action_ids.contains(&action_id)
+        {
+            af.executed_action_ids.push(action_id);
+        }
+    }
+
+    pub fn has_any_active_blocking_flow(&self) -> bool {
+        self.active_flow_inc_id != 0 || self.active_async_blocking_flow_inc_id != 0
+    }
+
+    pub fn clear_active_async_blocking_flow(&mut self) {
+        self.active_async_blocking_flow_inc_id = 0;
     }
 
     fn action_node_progress_map(&self, bt_type: BtType) -> &HashMap<u64, usize> {

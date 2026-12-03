@@ -1144,8 +1144,11 @@ pub fn handle_black_screen_state_push(
 ) -> Result<(), String> {
     if let Some(scene) = state.scene.as_mut() {
         scene.client_black_screen_open = push.IsOpen;
+        if !push.IsOpen && push.BlackScreenReason.starts_with(b"SkipPlot_") {
+            scene.clear_active_async_blocking_flow();
+        }
         if push.IsOpen
-            && scene.active_flow_inc_id == 0
+            && !scene.has_any_active_blocking_flow()
             && !scene.is_scene_loading_or_transitioning()
             && (push.BlackScreenReason.starts_with(b"SkipPlot_")
                 || push.BlackScreenReason == b"Plot_LastFadeEnd"

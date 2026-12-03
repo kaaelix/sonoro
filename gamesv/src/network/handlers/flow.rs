@@ -17,17 +17,22 @@ pub fn handle_flow_end_request(
         .scene
         .as_ref()
         .map_or((false, String::new(), 0, 0), |scene| {
-            let had = scene.active_flow_inc_id != 0;
-            (
-                had,
-                if had {
-                    scene.active_flow_list_name.clone()
-                } else {
-                    String::new()
-                },
-                scene.active_flow_id,
-                scene.active_flow_state_id,
-            )
+            if scene.active_flow_inc_id != 0
+                && (req.FlowIncId == 0 || scene.active_flow_inc_id == req.FlowIncId)
+            {
+                (
+                    true,
+                    scene.active_flow_list_name.clone(),
+                    scene.active_flow_id,
+                    scene.active_flow_state_id,
+                )
+            } else if req.FlowIncId != 0
+                && let Some(af) = scene.async_flows.iter().find(|af| af.inc_id == req.FlowIncId)
+            {
+                (true, af.flow_list_name.clone(), af.flow_id, af.state_id)
+            } else {
+                (false, String::new(), 0, 0)
+            }
         });
     let prev_instance_id = state.player_components.scene.last_scene_info.instance_id;
 
@@ -56,13 +61,17 @@ pub fn handle_flow_end_request(
         .scene
         .as_ref()
         .map_or(0, |scene| scene.active_flow_inc_id);
+    let has_blocking_flow = state
+        .scene
+        .as_ref()
+        .is_some_and(|scene| scene.has_any_active_blocking_flow());
 
     let client_black_screen_open = state
         .scene
         .as_ref()
         .is_some_and(|s| s.client_black_screen_open);
     let chained_skip = req.IsSkip && had_active_flow && active_flow_inc_id != 0;
-    if (active_flow_inc_id == 0 && client_black_screen_open) || chained_skip {
+    if (!has_blocking_flow && client_black_screen_open) || chained_skip {
         if same_instance {
             push_skip_black_screen_clear(state, prev_flow_list, prev_flow_id, prev_state_id);
         } else if let Some(scene) = state.scene.as_mut() {
@@ -97,10 +106,9 @@ pub(crate) fn push_skip_black_screen_clear(
 }
 
 pub(crate) fn clear_client_black_screen_if_idle(state: &mut State) {
-    let should_clear = state
-        .scene
-        .as_ref()
-        .is_some_and(|scene| scene.client_black_screen_open && scene.active_flow_inc_id == 0);
+    let should_clear = state.scene.as_ref().is_some_and(|scene| {
+        scene.client_black_screen_open && !scene.has_any_active_blocking_flow()
+    });
     if should_clear {
         push_skip_black_screen_clear(state, String::new(), 0, 0);
     }

@@ -190,6 +190,7 @@ pub type LevelPlayCallbackFn<S> =
 pub struct ActionCallbacks<'a, S: PushSink + ?Sized> {
     pub bt_type: sonoro_proto::enums::BtType,
     pub is_flow_action: bool,
+    pub flow_action_ctx: Option<(String, i32, i32)>,
     pub defer_flow_transition: bool,
     pub deferred_bt_vars: Option<&'a mut Vec<DeferredBtVar>>,
     pub start_flow: Option<StartFlowFn<S>>,
@@ -218,6 +219,7 @@ impl<S: PushSink + ?Sized> Default for ActionCallbacks<'_, S> {
         Self {
             bt_type: sonoro_proto::enums::BtType::BtTypeQuest,
             is_flow_action: false,
+            flow_action_ctx: None,
             defer_flow_transition: false,
             deferred_bt_vars: None,
             start_flow: None,
@@ -351,6 +353,14 @@ pub fn scoped_var_key_with_bt(
         }
         if sc.active_flow_id > 0 {
             return Some(format!("FlowSelf:{}:{var_name}", sc.active_flow_id));
+        }
+        if let Some(af) = sc.async_flows.last() {
+            if af.owner_entity_id != 0 {
+                return Some(format!("EntSelf:{}:{var_name}", af.owner_entity_id));
+            }
+            if af.flow_id > 0 {
+                return Some(format!("FlowSelf:{}:{var_name}", af.flow_id));
+            }
         }
     }
     None

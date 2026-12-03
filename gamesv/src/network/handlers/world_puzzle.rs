@@ -6815,9 +6815,24 @@ pub fn handle_flow_teleport_to_plot_pos_request(
 ) -> Result<FlowTeleportToPlotPosResponse, String> {
     let plot_target = state.scene.as_ref().and_then(|scene| {
         let inst_id = scene.instance_id;
-        let flow_name = &scene.active_flow_list_name;
-        let flow_id = scene.active_flow_id;
-        let state_id = scene.active_flow_state_id;
+        let (flow_name, flow_id, state_id) =
+            if req.FlowIncId != 0 && scene.active_flow_inc_id == req.FlowIncId {
+                (
+                    &scene.active_flow_list_name,
+                    scene.active_flow_id,
+                    scene.active_flow_state_id,
+                )
+            } else if req.FlowIncId != 0
+                && let Some(af) = scene.async_flows.iter().find(|af| af.inc_id == req.FlowIncId)
+            {
+                (&af.flow_list_name, af.flow_id, af.state_id)
+            } else {
+                (
+                    &scene.active_flow_list_name,
+                    scene.active_flow_id,
+                    scene.active_flow_state_id,
+                )
+            };
         if flow_name.is_empty() || flow_id <= 0 {
             return None;
         }

@@ -438,18 +438,35 @@ pub fn execute_action<S: PushSink + ?Sized>(
             {
                 if callbacks.defer_flow_transition {
                     scene.flow_next_state_id = sid;
-                } else if callbacks.start_flow_state.is_some()
-                    && !scene.active_flow_list_name.is_empty()
-                {
-                    let bt_type = scene.active_flow_bt_type;
-                    let qid = scene.active_flow_quest_id;
-                    let nid = scene.active_flow_node_id;
-                    let fln = scene.active_flow_list_name.clone();
-                    let fid = scene.active_flow_id;
-                    scene.clear_active_flow();
-                    crate::helpers::quest_engine::triggers::start_flow_params_bt(
-                        ctx, qid, nid, bt_type, &fln, fid, sid, false, false,
-                    )?;
+                } else if callbacks.start_flow_state.is_some() {
+                    if !scene.active_flow_list_name.is_empty() {
+                        let bt_type = scene.active_flow_bt_type;
+                        let qid = scene.active_flow_quest_id;
+                        let nid = scene.active_flow_node_id;
+                        let fln = scene.active_flow_list_name.clone();
+                        let fid = scene.active_flow_id;
+                        scene.clear_active_flow();
+                        crate::helpers::quest_engine::triggers::start_flow_params_bt(
+                            ctx, qid, nid, bt_type, &fln, fid, sid, false, false,
+                        )?;
+                    } else if let Some((fln, fid, _)) = callbacks.flow_action_ctx.as_ref()
+                        && !fln.is_empty()
+                        && *fid > 0
+                    {
+                        let fln = fln.clone();
+                        let fid = *fid;
+                        crate::helpers::quest_engine::triggers::start_flow_params_bt(
+                            ctx,
+                            quest_id,
+                            node_id,
+                            callbacks.bt_type,
+                            &fln,
+                            fid,
+                            sid,
+                            false,
+                            true,
+                        )?;
+                    }
                 }
             }
         }
@@ -564,7 +581,13 @@ pub fn execute_action<S: PushSink + ?Sized>(
         }
         "SetPlayerPos" | "ServerSetPlayerPos" => {
             let action_id = json_int(act_obj.get("ActionId")).unwrap_or(0);
-            teleport_player_from_action(ctx, params, action_id, callbacks.is_flow_action);
+            teleport_player_from_action(
+                ctx,
+                params,
+                action_id,
+                callbacks.is_flow_action,
+                callbacks.flow_action_ctx.as_ref(),
+            );
         }
         "SetVar" => apply_set_var(ctx, callbacks, quest_id, params)?,
         "CalculateVar" => apply_calculate_var(ctx, callbacks, quest_id, params)?,
@@ -4942,6 +4965,7 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
     params: &Map<String, Value>,
     action_id: i32,
     is_flow_action: bool,
+    flow_action_ctx: Option<&(String, i32, i32)>,
 ) {
     let Some(inst_id) = ctx.scene.as_deref().map(|s| s.instance_id) else {
         return;
@@ -5055,18 +5079,29 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
         Reason: Some(TeleportReason::Action),
         ..Default::default()
     };
+    let resolved_flow_ctx = flow_action_ctx
+        .filter(|(name, _, _)| !name.is_empty())
+        .map(|(name, flow_id, state_id)| (name.as_str(), *flow_id, *state_id))
+        .or_else(|| {
+            ctx.scene.as_deref().and_then(|scene| {
+                (!scene.active_flow_list_name.is_empty()).then_some((
+                    scene.active_flow_list_name.as_str(),
+                    scene.active_flow_id,
+                    scene.active_flow_state_id,
+                ))
+            })
+        });
     if is_flow_action
         && action_id > 0
-        && let Some(scene) = ctx.scene.as_deref()
-        && !scene.active_flow_list_name.is_empty()
+        && let Some((flow_list_name, flow_id, state_id)) = resolved_flow_ctx
     {
         notify.Reason = Some(TeleportReason::FlowAction);
         notify.GameCtx = Some(GameCtxPb {
             CtxType: Some(GameCtxType::FlowActionCtx),
             CtxInfo: Some(GameCtxPbCtxInfoOneof::FlowAction(FlowActionCtxPb {
-                FlowListName: scene.active_flow_list_name.as_bytes().to_vec(),
-                FlowId: scene.active_flow_id,
-                StateId: scene.active_flow_state_id,
+                FlowListName: flow_list_name.as_bytes().to_vec(),
+                FlowId: flow_id,
+                StateId: state_id,
                 ActionId: action_id,
             })),
         });
@@ -8132,6 +8167,7 @@ pub fn execute_state_actions_with_wait<S: PushSink + ?Sized>(
         let mut child_cbs = ActionCallbacks {
             bt_type: callbacks.bt_type,
             is_flow_action: callbacks.is_flow_action,
+            flow_action_ctx: callbacks.flow_action_ctx.clone(),
             defer_flow_transition: callbacks.defer_flow_transition,
             deferred_bt_vars: None,
             start_flow: callbacks.start_flow,

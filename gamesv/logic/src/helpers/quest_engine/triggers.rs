@@ -1030,9 +1030,23 @@ pub fn start_flow_params_bt<S: PushSink + ?Sized>(
             }
             prepare_flow_state_entities(ctx, flow_name, flow_id, state_id);
         }
-    } else if let Some(scene) = ctx.scene.as_deref_mut() {
-        scene.record_async_flow(inc_id, quest_id, node_id, bt_type, flow_name, flow_id, state_id, 0);
-        prepare_flow_state_entities(ctx, flow_name, flow_id, state_id);
+    } else {
+        let is_blocking_plot =
+            !is_free_movement_plot_mode(ctx.assets, flow_name, flow_id, state_id);
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene.record_async_flow(
+                inc_id,
+                quest_id,
+                node_id,
+                bt_type,
+                flow_name,
+                flow_id,
+                state_id,
+                0,
+                is_blocking_plot,
+            );
+            prepare_flow_state_entities(ctx, flow_name, flow_id, state_id);
+        }
     }
 
     let bt_inc_id = if quest_id > 0 {

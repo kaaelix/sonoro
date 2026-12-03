@@ -22084,3 +22084,191 @@ fn world_puzzle_complete_mechanics_and_respawn_audit() {
     assert!(f24.iter().any(|(id, p)| *id == FarmGoldPointResponse::MSG_ID
         && FarmGoldPointResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
 }
+
+#[test]
+fn async_flow_set_player_pos_and_black_screen_audit() {
+    use sonoro_gamesv_fs::scene_instance::ScenePlayer;
+    use sonoro_gamesv_logic::event_queue::EventQueue;
+    use sonoro_gamesv_logic::helpers::quest_engine;
+    use sonoro_proto::enums::{BtType, GameCtxType, TeleportReason};
+    use sonoro_proto::pb::{
+        BlackScreenStatePush, FlowActionRequest, FlowEndRequest, FlowServerSkipNotify,
+        FlowStartNotify, GameCtxPbCtxInfoOneof, TeleportNotify,
+    };
+
+    let mut h = TestHarness::new("async_flow_set_player_pos_and_black_screen_audit", Some(903));
+    let mut events = EventQueue::new();
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+        if sc.instance.players.is_empty() {
+            sc.instance.players.push(ScenePlayer {
+                id: 1,
+                group_type: 0,
+                location: [-48310.0, 52584.0, 63100.0],
+                rotation: [0.0, 0.0, 0.0],
+            });
+        }
+    }
+    let _ = h.drain_push_msg_ids();
+
+    // 1. Async LevelA flow (剧情_2_2_阿维纽林主线, FlowId=5, StateId=29, Quest 145000005 Node 139)
+    //    records active_async_blocking_flow_inc_id and suppresses premature black-screen clear.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::start_flow_params_bt(
+            &mut qctx,
+            145_000_005,
+            139,
+            BtType::BtTypeQuest,
+            "剧情_2_2_阿维纽林主线",
+            5,
+            29,
+            false,
+            true,
+        )
+        .expect("start async blocking flow");
+    }
+    let starts: Vec<FlowStartNotify> = h.drain_decoded(FlowStartNotify::MSG_ID);
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0].aAsync, "expected aAsync=true on async PlayFlow");
+    let inc_id = starts[0].FlowIncId;
+    assert_ne!(inc_id, 0);
+    {
+        let sc = h.state.scene.as_ref().unwrap();
+        assert_eq!(sc.active_flow_inc_id, 0);
+        assert_eq!(sc.active_async_blocking_flow_inc_id, inc_id);
+    }
+
+    for reason in [
+        b"FlowActionSetPlotMode_WaitFadeIn".as_slice(),
+        b"Plot_LastFadeEnd".as_slice(),
+    ] {
+        crate::network::handlers::minimal::handle_black_screen_state_push(
+            &mut h.state,
+            BlackScreenStatePush {
+                IsOpen: true,
+                BlackScreenReason: reason.to_vec(),
+                ..Default::default()
+            },
+        )
+        .expect("black screen push during blocking async flow");
+    }
+    let early_skips: Vec<FlowServerSkipNotify> = h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+    assert!(
+        early_skips.is_empty(),
+        "must not push FlowServerSkipNotify while async LevelA flow {inc_id} is active: {early_skips:?}"
+    );
+
+    // 2. FlowActionRequest(inc_id, 5000272 = SetPlayerPos) must attach FlowActionCtx so client finishes!
+    crate::network::handlers::flow::handle_flow_action_request(
+        &mut h.state,
+        &mut events,
+        FlowActionRequest {
+            FlowIncId: inc_id,
+            ActionId: 5_000_272,
+        },
+    )
+    .expect("handle async FlowActionRequest SetPlayerPos");
+    let tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert_eq!(tps.len(), 1, "expected 1 TeleportNotify from SetPlayerPos");
+    assert_eq!(tps[0].Reason, Some(TeleportReason::FlowAction));
+    let gctx = tps[0]
+        .GameCtx
+        .as_ref()
+        .expect("SetPlayerPos in async flow must include GameCtx");
+    assert_eq!(gctx.CtxType, Some(GameCtxType::FlowActionCtx));
+    match gctx.CtxInfo.as_ref() {
+        Some(GameCtxPbCtxInfoOneof::FlowAction(fa)) => {
+            assert_eq!(
+                String::from_utf8_lossy(&fa.FlowListName),
+                "剧情_2_2_阿维纽林主线"
+            );
+            assert_eq!(fa.FlowId, 5);
+            assert_eq!(fa.StateId, 29);
+            assert_eq!(fa.ActionId, 5_000_272);
+        }
+        other => panic!("expected FlowActionCtx, got {other:?}"),
+    }
+
+    // 3. SkipPlot close (IsOpen=false) clears active_async_blocking_flow_inc_id so later orphaned Plot_LastFadeEnd closes cleanly.
+    crate::network::handlers::minimal::handle_black_screen_state_push(
+        &mut h.state,
+        BlackScreenStatePush {
+            IsOpen: false,
+            BlackScreenReason: "SkipPlot_剧情_2_2_阿维纽林主线,5,29"
+                .as_bytes()
+                .to_vec(),
+            ..Default::default()
+        },
+    )
+    .expect("SkipPlot false push");
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .active_async_blocking_flow_inc_id,
+        0
+    );
+
+    crate::network::handlers::minimal::handle_black_screen_state_push(
+        &mut h.state,
+        BlackScreenStatePush {
+            IsOpen: true,
+            BlackScreenReason: b"Plot_LastFadeEnd".to_vec(),
+            ..Default::default()
+        },
+    )
+    .expect("orphaned Plot_LastFadeEnd push");
+    let late_skips: Vec<FlowServerSkipNotify> = h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+    assert!(
+        late_skips.iter().any(|s| s.FadeOutScreen),
+        "orphaned Plot_LastFadeEnd after async blocking flow finishes must push FlowServerSkipNotify"
+    );
+
+    // 4. Ending the async flow later must NOT duplicate already-executed SetPlayerPos (5000272).
+    let _ = h.drain_push_msg_ids();
+    crate::network::handlers::flow::handle_flow_end_request(
+        &mut h.state,
+        &mut events,
+        FlowEndRequest {
+            FlowIncId: inc_id,
+            ..Default::default()
+        },
+    )
+    .expect("end async flow");
+    let dup_tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert!(
+        dup_tps.is_empty(),
+        "already-executed SetPlayerPos 5000272 must not re-fire on async FlowEndRequest: {dup_tps:?}"
+    );
+
+    // 5. Async LevelD flow (剧情_2_2_阿维纽林主线, FlowId=5, StateId=37) must NOT set active_async_blocking_flow_inc_id.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::start_flow_params_bt(
+            &mut qctx,
+            145_000_005,
+            579,
+            BtType::BtTypeQuest,
+            "剧情_2_2_阿维纽林主线",
+            5,
+            37,
+            false,
+            true,
+        )
+        .expect("start async LevelD flow");
+    }
+    let level_d_starts: Vec<FlowStartNotify> = h.drain_decoded(FlowStartNotify::MSG_ID);
+    assert_eq!(level_d_starts.len(), 1);
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .active_async_blocking_flow_inc_id,
+        0
+    );
+}

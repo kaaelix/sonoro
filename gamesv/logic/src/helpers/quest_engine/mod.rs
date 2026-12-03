@@ -50,6 +50,7 @@ pub fn action_callbacks<S: PushSink + ?Sized>() -> ActionCallbacks<'static, S> {
     ActionCallbacks {
         bt_type: BtType::BtTypeQuest,
         is_flow_action: false,
+        flow_action_ctx: None,
         defer_flow_transition: false,
         deferred_bt_vars: None,
         start_flow: Some(triggers::start_flow_with_mode),
@@ -689,12 +690,17 @@ pub fn on_flow_action<S: PushSink + ?Sized>(
     else {
         return Ok(());
     };
-    if is_active && let Some(scene) = ctx.scene.as_deref_mut() {
-        scene.mark_flow_action_executed(action_id);
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        if is_active {
+            scene.mark_flow_action_executed(action_id);
+        } else {
+            scene.mark_async_flow_action_executed(flow_inc_id, action_id);
+        }
     }
     let mut cbs = action_callbacks();
     cbs.bt_type = bt_type;
     cbs.is_flow_action = true;
+    cbs.flow_action_ctx = Some((flow_list_name.clone(), flow_id, state_id));
     quest_actions::execute_action_list(ctx, &mut cbs, quest_id, node_id, &[action_val])?;
     if is_active
         && saved_owner != 0
@@ -1562,6 +1568,7 @@ fn replay_flow_safe_actions_for_skip<S: PushSink + ?Sized>(
             }
             let mut cbs = action_callbacks::<S>();
             cbs.is_flow_action = true;
+            cbs.flow_action_ctx = Some((flow_name.to_owned(), flow_id, state_id));
             cbs.defer_flow_transition = true;
             let _ = quest_actions::execute_action(ctx, &mut cbs, quest_id, node_id, &act);
         }

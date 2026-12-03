@@ -4910,6 +4910,13 @@ fn scoped_var_name(ctx: &EvalContext<'_>, var_obj: &Map<String, Value>, name: &s
                 if ctx.quest_comp.info.has_var(&k) {
                     return k;
                 }
+            } else if let Some(af) = scene.async_flows.last()
+                && af.flow_id > 0
+            {
+                let k = format!("FlowSelf:{}:{name}", af.flow_id);
+                if ctx.quest_comp.info.has_var(&k) {
+                    return k;
+                }
             }
         } else if ctx.self_entity_config_id > 0 {
             let k = format!("Entity:{}:{name}", ctx.self_entity_config_id);

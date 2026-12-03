@@ -3335,9 +3335,11 @@ fn execute_single_flow_replay_action<S: PushSink + ?Sized>(
     bt_type: BtType,
     qid: i32,
     nid: i32,
+    flow_ctx: (&str, i32, i32),
     act: &Value,
     is_skip: bool,
     later_destroyed_entities: &HashSet<i32>,
+    executed_ids: &mut Vec<i32>,
     outcome: &mut FlowEndReplayOutcome,
 ) -> io::Result<()> {
     let Some(obj) = act.as_object() else {
@@ -3347,20 +3349,13 @@ fn execute_single_flow_replay_action<S: PushSink + ?Sized>(
         return Ok(());
     };
     let action_id = json_int(obj.get("ActionId")).unwrap_or(0);
-    if action_id > 0
-        && ctx
-            .scene
-            .as_deref()
-            .is_some_and(|s| s.has_flow_action_executed(action_id))
-    {
+    if action_id > 0 && executed_ids.contains(&action_id) {
         return Ok(());
     }
     if name == "FinishDoInteract" {
         outcome.finish_do_interact_executed = true;
-        if action_id > 0
-            && let Some(scene) = ctx.scene.as_deref_mut()
-        {
-            scene.mark_flow_action_executed(action_id);
+        if action_id > 0 && !executed_ids.contains(&action_id) {
+            executed_ids.push(action_id);
         }
         return Ok(());
     }
@@ -3375,17 +3370,17 @@ fn execute_single_flow_replay_action<S: PushSink + ?Sized>(
                     bt_type,
                     qid,
                     nid,
+                    flow_ctx,
                     sub_act,
                     is_skip,
                     &nested_later[sub_idx],
+                    executed_ids,
                     outcome,
                 )?;
             }
         }
-        if action_id > 0
-            && let Some(scene) = ctx.scene.as_deref_mut()
-        {
-            scene.mark_flow_action_executed(action_id);
+        if action_id > 0 && !executed_ids.contains(&action_id) {
+            executed_ids.push(action_id);
         }
         return Ok(());
     }
@@ -3395,23 +3390,20 @@ fn execute_single_flow_replay_action<S: PushSink + ?Sized>(
     let Some(filtered_act) =
         filter_replay_action_for_later_destroyed(act, later_destroyed_entities)
     else {
-        if action_id > 0
-            && let Some(scene) = ctx.scene.as_deref_mut()
-        {
-            scene.mark_flow_action_executed(action_id);
+        if action_id > 0 && !executed_ids.contains(&action_id) {
+            executed_ids.push(action_id);
         }
         return Ok(());
     };
     let mut cbs = super::action_callbacks();
     cbs.bt_type = bt_type;
     cbs.is_flow_action = true;
+    cbs.flow_action_ctx = Some((flow_ctx.0.to_owned(), flow_ctx.1, flow_ctx.2));
     cbs.defer_flow_transition = true;
     cbs.force_destroy_entities = is_skip;
     quest_actions::execute_action(ctx, &mut cbs, qid, nid, &filtered_act)?;
-    if action_id > 0
-        && let Some(scene) = ctx.scene.as_deref_mut()
-    {
-        scene.mark_flow_action_executed(action_id);
+    if action_id > 0 && !executed_ids.contains(&action_id) {
+        executed_ids.push(action_id);
     }
     Ok(())
 }
@@ -3427,6 +3419,7 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
     nid: i32,
     option_infos: &BTreeMap<i32, FlowOptionInfoList>,
     is_skip: bool,
+    executed_ids: &mut Vec<i32>,
 ) -> io::Result<FlowEndReplayOutcome> {
     let mut outcome = FlowEndReplayOutcome::default();
     let Ok(Some(state_val)) = ctx.assets.flow_states.get_flow_state(flow_name, flow_id, state_id)
@@ -3444,6 +3437,7 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
 
     let empty_set = HashSet::new();
     let later_destroyed = suffix_later_destroyed_entities(acts, &empty_set);
+    let flow_ctx = (flow_name, flow_id, state_id);
 
     for (idx, act) in acts.iter().enumerate() {
         let later_set = &later_destroyed[idx];
@@ -3492,9 +3486,11 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
                                 bt_type,
                                 qid,
                                 nid,
+                                flow_ctx,
                                 iact,
                                 is_skip,
                                 later_set,
+                                executed_ids,
                                 &mut outcome,
                             )?;
                         }
@@ -3506,9 +3502,11 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
                                 bt_type,
                                 qid,
                                 nid,
+                                flow_ctx,
                                 tact,
                                 is_skip,
                                 later_set,
+                                executed_ids,
                                 &mut outcome,
                             )?;
                         }
@@ -3536,9 +3534,11 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
                                     bt_type,
                                     qid,
                                     nid,
+                                    flow_ctx,
                                     oact,
                                     is_skip,
                                     later_set,
+                                    executed_ids,
                                     &mut outcome,
                                 )?;
                             }
@@ -3553,9 +3553,11 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
             bt_type,
             qid,
             nid,
+            flow_ctx,
             act,
             is_skip,
             later_set,
+            executed_ids,
             &mut outcome,
         )?;
     }
@@ -4031,6 +4033,10 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
         let saved_pre_flow = ctx.scene.as_deref().and_then(|s| s.pre_flow_player_pos);
         let saved_pre_flow_grav = ctx.scene.as_deref().and_then(|s| s.pre_flow_player_gravity);
         let replay = if !prev_flow_name.is_empty() && prev_flow_id > 0 && prev_state_id > 0 {
+            let mut executed_ids = ctx
+                .scene
+                .as_deref()
+                .map_or_else(Vec::new, |s| s.executed_flow_action_ids.clone());
             replay_flow_state_on_end(
                 ctx,
                 &prev_flow_name,
@@ -4041,6 +4047,7 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
                 matched_nid,
                 option_infos,
                 is_skip,
+                &mut executed_ids,
             )
             .unwrap_or_default()
         } else {
@@ -4133,7 +4140,7 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
     }
 
     if flow_inc_id != 0
-        && let Some(af) = ctx
+        && let Some(mut af) = ctx
             .scene
             .as_deref_mut()
             .and_then(|s| s.take_async_flow(flow_inc_id))
@@ -4149,6 +4156,7 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
                 af.node_id,
                 option_infos,
                 is_skip,
+                &mut af.executed_action_ids,
             )
             .unwrap_or_default()
         } else {
@@ -4298,6 +4306,7 @@ pub fn on_flow_select_option<S: PushSink + ?Sized>(
                 let mut cbs = super::action_callbacks::<S>();
                 cbs.bt_type = bt_type;
                 cbs.is_flow_action = true;
+                cbs.flow_action_ctx = Some((flow_name.clone(), flow_id, state_id));
                 quest_actions::execute_action_list(ctx, &mut cbs, owner_id, node_id, opt_actions)?;
             }
             return Ok(());
@@ -5291,6 +5300,13 @@ fn start_entity_interact_flow<S: PushSink + ?Sized>(
             return Ok(false);
         }
     }
+    let is_blocking_plot = is_async
+        && !super::triggers::is_free_movement_plot_mode(
+            ctx.assets,
+            flow_name,
+            flow_id,
+            state_id,
+        );
     let flow_inc_id = ctx.quest_comp.info.alloc_flow_inc_id();
     if let Some(scene) = ctx.scene.as_deref_mut() {
         if is_async {
@@ -5303,6 +5319,7 @@ fn start_entity_interact_flow<S: PushSink + ?Sized>(
                 flow_id,
                 state_id,
                 entity_id,
+                is_blocking_plot,
             );
         } else {
             scene.set_active_flow(flow_inc_id, 0, 0, flow_name, flow_id, state_id);

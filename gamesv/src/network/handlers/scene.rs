@@ -269,6 +269,9 @@ pub fn begin_scene_loading_finish(state: &mut State) -> Option<PostLoadSyncPlan>
     scene.scene_loading_finished = true;
     scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
     let run_deferred = scene.deferred_join_sync_pending;
+    if run_deferred {
+        scene.clear_active_async_blocking_flow();
+    }
     scene.deferred_join_sync_pending = false;
     let already_login_synced = std::mem::take(&mut scene.login_world_synced);
     let skip_initial_map_push = std::mem::take(&mut scene.initial_login_map_synced);
