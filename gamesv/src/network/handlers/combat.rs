@@ -97,7 +97,16 @@ fn handle_combat_push(
         }
         CombatPushDataMessageOneof::RTimeStopPush(p) => {
             if let Some(scene) = state.scene.as_mut() {
-                scene.scene_time.set_dilation(now_millis(), f64::from(p.Dilation));
+                let scale = if p.Duration <= 0 || p.Dilation >= 100 {
+                    1.0
+                } else {
+                    (f64::from(p.Dilation) / 100.0).clamp(0.0, 1.0)
+                };
+                scene.scene_time.set_time_stop_dilation(
+                    now_millis(),
+                    scale,
+                    i64::from(p.Duration),
+                );
             }
         }
         CombatPushDataMessageOneof::ClientCurrentRoleReportPush(p) => {
@@ -288,15 +297,19 @@ fn handle_combat_push(
                 let dilation = if p.Duration <= 0 || p.Dilation >= 100 {
                     1.0
                 } else {
-                    (f64::from(p.Dilation) / 100.0).clamp(0.0, 10.0)
+                    (f64::from(p.Dilation) / 100.0).clamp(0.0, 1.0)
                 };
-                scene.scene_time.set_dilation(now_millis(), dilation);
+                scene.scene_time.set_time_stop_dilation(
+                    now_millis(),
+                    dilation,
+                    i64::from(p.Duration),
+                );
             }
         }
         CombatPushDataMessageOneof::RTimeStopInstPush(p) => {
             if let Some(scene) = state.scene.as_mut() {
                 let dilation = if p.Flag { 0.0 } else { 1.0 };
-                scene.scene_time.set_dilation(now_millis(), dilation);
+                scene.scene_time.set_time_stop_dilation(now_millis(), dilation, 0);
             }
         }
         CombatPushDataMessageOneof::TriggerExitSkillPush(p) => {

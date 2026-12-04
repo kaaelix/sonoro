@@ -24201,8 +24201,8 @@ fn audit_183_td_fsm_accuracy_active_replay_and_safe_repair() {
         );
         assert_eq!(resps, vec![(1, ErrorCode::Success, 2)]);
 
-        // Step B: Unseal via tag 1057052684 (server-driven pred=0 2 -> 1), then confirm & advance 1 -> 10031 (pred=0)
-        // followed by batched client-predicted transitions 10032 -> 10039 -> 10291 -> 10056 -> 10292 -> 8.
+        // Step B: Unseal via tag 1057052684 (server-driven pred=0 2 -> 1). Once unsealed, 1 -> 10031 (sleep trap)
+        // must be suppressed while 1 -> 10008 (CondTaskFinish) promotes the knight cleanly into combat.
         let _ = h.drain_count();
         {
             let mut qctx = h.state.quest_context(&mut ev);
@@ -24256,98 +24256,49 @@ fn audit_183_td_fsm_accuracy_active_replay_and_safe_repair() {
         );
         assert_eq!(r1, vec![(10, ErrorCode::Success, 1)]);
         assert!(
-            n1.iter().any(|n| n.FsmId == 10007 && n.FromState == 1 && n.ToState == 10031),
-            "1 -> 10031 (pred=0) must emit server ChangeStateNotify: {n1:?}"
+            n1.is_empty(),
+            "unsealed knight in 10158 (1) must suppress 1 -> 10031 ecology/sleep fallback: {n1:?}"
         );
 
-        let (n2, r2) = send_combat_pack(
+        let (n_standby, r_standby) = send_combat_pack(
             &mut h,
             &mut ev,
-            vec![
-                req_confirm(11, nid, 10007, 10031),
-                push_pass(nid, 10007, 10032, 10039, 1),
-                req_change(12, nid, 10007, 10032, 10039),
-                push_pass(nid, 10007, 10291, 10056, 1),
-                push_pass(nid, 10007, 10291, 10056, 3),
-                req_change(13, nid, 10007, 10291, 10056),
-                push_pass(nid, 10007, 10292, 8, 0),
-                req_change(14, nid, 10007, 10292, 8),
-            ],
+            vec![push_pass(nid, 10007, 1, 10008, 0)],
         );
+        assert!(r_standby.is_empty());
         assert!(
-            n2.is_empty(),
-            "batched client-predicted 10032->10039->10291->10056->10292->8 must NOT emit racing ChangeStateNotify: {n2:?}"
-        );
-        assert_eq!(
-            r2,
-            vec![
-                (11, ErrorCode::Success, 10032),
-                (12, ErrorCode::Success, 10291),
-                (13, ErrorCode::Success, 10292),
-                (14, ErrorCode::Success, 8),
-            ]
-        );
-
-        // Step C: Apply player hate & wake 8 -> 10293 -> 10294 -> 10008 -> 10022 -> 10012 -> 3.
-        let (wake_nots, wake_rs) = send_combat_pack(
-            &mut h,
-            &mut ev,
-            vec![
-                CombatSendData {
-                    Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
-                        RequestId: 20,
-                        CombatCommon: Some(CombatCommon {
-                            EntityId: nid,
-                            ..Default::default()
-                        }),
-                        Message: Some(CombatRequestDataMessageOneof::AiHateRequest(
-                            AiHateRequest {
-                                HateList: vec![AiHateEntity {
-                                    EntityId: 1,
-                                    HatredValue: 100,
-                                }],
-                            },
-                        )),
-                    })),
-                },
-                req_change(21, nid, 10007, 8, 10293),
-            ],
-        );
-        assert!(wake_nots.is_empty(), "knight 8->10293 ChangeStateNotify: {wake_nots:?}");
-        assert_eq!(wake_rs, vec![(21, ErrorCode::Success, 10293)]);
-
-        let (n_10294, r_10294) =
-            send_combat_pack(&mut h, &mut ev, vec![push_pass(nid, 10007, 10293, 10294, 0)]);
-        assert!(r_10294.is_empty());
-        assert!(
-            n_10294.iter().any(|n| n.FromState == 10293 && n.ToState == 10294),
-            "10293->10294 (pred=0) must emit ChangeStateNotify: {n_10294:?}"
-        );
-
-        let (n_cf_294, r_10294_cf) =
-            send_combat_pack(&mut h, &mut ev, vec![req_confirm(22, nid, 10007, 10294)]);
-        assert!(n_cf_294.is_empty());
-        assert_eq!(r_10294_cf, vec![(22, ErrorCode::Success, 10294)]);
-
-        let (n_10008, r_10008) = send_combat_pack(
-            &mut h,
-            &mut ev,
-            vec![
-                push_pass(nid, 10007, 10031, 10008, 2),
-                push_pass(nid, 10007, 10031, 10008, 4),
-            ],
-        );
-        assert!(r_10008.is_empty());
-        assert!(
-            n_10008.iter().any(|n| n.FromState == 10031 && n.ToState == 10008),
-            "10031->10008 (pred=0) must emit ChangeStateNotify: {n_10008:?}"
+            n_standby.iter().any(|n| n.FsmId == 10007 && n.FromState == 1 && n.ToState == 10008),
+            "unsealed knight 1 -> 10008 (CondTaskFinish) must emit ChangeStateNotify: {n_standby:?}"
         );
 
         let (n_c8, r_c8) = send_combat_pack(&mut h, &mut ev, vec![req_confirm(23, nid, 10007, 10008)]);
         assert!(n_c8.is_empty());
         assert_eq!(r_c8, vec![(23, ErrorCode::Success, 10286)]);
 
-        // Advance active timer past MaxTime (1500ms) for 10008 -> 10022 CondTimer deterministically.
+        // Apply player hate & advance timer past MaxTime (1500ms) for 10008 -> 10022 CondTimer + conduit grace.
+        let (hate_nots, _) = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![CombatSendData {
+                Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                    RequestId: 24,
+                    CombatCommon: Some(CombatCommon {
+                        EntityId: nid,
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatRequestDataMessageOneof::AiHateRequest(
+                        AiHateRequest {
+                            HateList: vec![AiHateEntity {
+                                EntityId: 1,
+                                HatredValue: 100,
+                            }],
+                        },
+                    )),
+                })),
+            }],
+        );
+        assert!(hate_nots.is_empty());
+
         {
             let mut sc = h.state.scene.take().unwrap();
             if let Some(st) = sc.entity_mut(nid)
@@ -24401,6 +24352,92 @@ fn audit_183_td_fsm_accuracy_active_replay_and_safe_repair() {
         );
         assert!(combat_nots.is_empty(), "knight 10013->3 ChangeStateNotify: {combat_nots:?}");
         assert_eq!(combat_rs, vec![(32, ErrorCode::Success, 4)]);
+
+        // Step C: Separate non-unsealed sleeping knight exercises batched client-predicted
+        // ecology sleep chain 10032->10039->10291->10056->10292->8 -> AiHate -> 10293->10294->10008.
+        let eco_nid = spawn_cfg(&mut h, &mut ev, 109_008_677);
+        let (n2, r2) = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                push_pass(eco_nid, 10007, 10017, 10031, 0),
+                req_change(39, eco_nid, 10007, 10017, 10031),
+                push_pass(eco_nid, 10007, 10032, 10039, 1),
+                req_change(41, eco_nid, 10007, 10032, 10039),
+                push_pass(eco_nid, 10007, 10291, 10056, 1),
+                push_pass(eco_nid, 10007, 10291, 10056, 3),
+                req_change(42, eco_nid, 10007, 10291, 10056),
+                push_pass(eco_nid, 10007, 10292, 8, 0),
+                req_change(43, eco_nid, 10007, 10292, 8),
+            ],
+        );
+        assert!(
+            n2.is_empty(),
+            "batched client-predicted 10032->10039->10291->10056->10292->8 must NOT emit racing ChangeStateNotify: {n2:?}"
+        );
+        assert_eq!(
+            r2,
+            vec![
+                (39, ErrorCode::Success, 10032),
+                (41, ErrorCode::Success, 10291),
+                (42, ErrorCode::Success, 10292),
+                (43, ErrorCode::Success, 8),
+            ]
+        );
+
+        let (wake_nots, wake_rs) = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                        RequestId: 44,
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: eco_nid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatRequestDataMessageOneof::AiHateRequest(
+                            AiHateRequest {
+                                HateList: vec![AiHateEntity {
+                                    EntityId: 1,
+                                    HatredValue: 100,
+                                }],
+                            },
+                        )),
+                    })),
+                },
+                req_change(45, eco_nid, 10007, 8, 10293),
+            ],
+        );
+        assert!(wake_nots.is_empty(), "knight 8->10293 ChangeStateNotify: {wake_nots:?}");
+        assert_eq!(wake_rs, vec![(45, ErrorCode::Success, 10293)]);
+
+        let (n_10294, r_10294) =
+            send_combat_pack(&mut h, &mut ev, vec![push_pass(eco_nid, 10007, 10293, 10294, 0)]);
+        assert!(r_10294.is_empty());
+        assert!(
+            n_10294.iter().any(|n| n.FromState == 10293 && n.ToState == 10294),
+            "10293->10294 (pred=0) must emit ChangeStateNotify: {n_10294:?}"
+        );
+
+        let (n_cf_294, r_10294_cf) =
+            send_combat_pack(&mut h, &mut ev, vec![req_confirm(46, eco_nid, 10007, 10294)]);
+        assert!(n_cf_294.is_empty());
+        assert_eq!(r_10294_cf, vec![(46, ErrorCode::Success, 10294)]);
+
+        let (n_10008, r_10008) = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                push_pass(eco_nid, 10007, 10031, 10008, 2),
+                push_pass(eco_nid, 10007, 10031, 10008, 4),
+            ],
+        );
+        assert!(r_10008.is_empty());
+        assert!(
+            n_10008.iter().any(|n| n.FromState == 10031 && n.ToState == 10008),
+            "10031->10008 (pred=0) must emit ChangeStateNotify: {n_10008:?}"
+        );
     }
 
     // 3. Normal TD monster (161750354) flow 10017 -> 10010 -> 10376 -> 10008 via CombatSendPackRequest.
@@ -24796,5 +24833,845 @@ fn audit_183_td_fsm_accuracy_active_replay_and_safe_repair() {
         assert_eq!(healed_after_force, 0);
     }
 }
+
+#[test]
+fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
+    use sonoro_gamesv_logic::fsm::{
+        transition_engine,
+        types::{BARRIER_UNLOCK_TAG_ID, ECOLOGY_WAKE_FIGHT_TAG_ID, EvalContext, wake_reason},
+    };
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_gamesv_logic::scene::now_millis;
+    use sonoro_proto::enums::TimerSetType;
+    use sonoro_proto::pb::{
+        AiHateEntity, AiHateRequest, ChangeStateConfirmRequest, ChangeStateRequest, CombatCommon,
+        CombatNotifyDataMessageOneof, CombatPushData, CombatPushDataMessageOneof,
+        CombatReceiveDataMessageOneof, CombatRequestData, CombatRequestDataMessageOneof,
+        CombatSendData, CombatSendDataMessageOneof, CombatSendPackRequest, FsmConditionPassPush,
+        LevelEventNotify, MovePackagePush, MoveReplaySample, MovingEntityData, RTimeStopPush,
+        UpdateTimerInfoNotify, Vector,
+    };
+
+    let spawn_cfg = |h: &mut TestHarness, events: &mut EventQueue, cfg_id: i64| -> i64 {
+        {
+            let mut sc = h.state.scene.take().unwrap();
+            entity_cmd::call(
+                events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut h.state.conn,
+                &h.state.player_components.basic,
+                cfg_id,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("spawn {cfg_id}: {e}"));
+            h.state.scene = Some(sc);
+        }
+        crate::network::connection::drain_event_queue_best_effort(events, &mut h.state);
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(i32::try_from(cfg_id).expect("cfg_id fits i32"))
+            .unwrap_or_else(|| panic!("find net id for {cfg_id}"))
+    };
+
+    // 1. Bug 1: Map 903 LP 109000060 knights must NOT respawn after being killed (both during Node 13
+    //    and after Node 13 finishes), and AwakeEntity / ResetLevelPlay clears their respawn cooldown.
+    {
+        let mut h = TestHarness::new("audit184_bug1_respawn", Some(903));
+        let mut ev = EventQueue::new();
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = true;
+            sc.join_scene_pushed = true;
+        }
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_state:109000060", 2);
+        h.state
+            .player_components
+            .progress
+            .info
+            .mark_claim("lp_bt:109000060");
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(109_000_060);
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_act:109000060:13", 1);
+
+        let knight_cfg = 161_750_635_i32;
+        h.state
+            .player_components
+            .quest
+            .info
+            .set_entity_shown_in_map(903, knight_cfg, false);
+        let knight_nid = spawn_cfg(&mut h, &mut ev, i64::from(knight_cfg));
+        let sib_nid = spawn_cfg(&mut h, &mut ev, 161_750_636);
+        assert!(sib_nid > 0);
+
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_engine::events::on_entity_killed(&mut qctx, knight_nid, Some(knight_cfg))
+                .expect("quest kill");
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::on_entity_killed_with_conditions(&mut lp_ctx, knight_nid, Some(knight_cfg))
+                .expect("lp kill");
+        }
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.remove(&h.state.fs, knight_nid).expect("remove killed knight");
+        }
+
+        assert!(
+            !h.state
+                .player_components
+                .quest
+                .info
+                .is_entity_shown_in_map(903, knight_cfg, false),
+            "killed InSleep knight 161750635 must be unmarked from shown_entities"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .instance
+                .is_on_respawn_cooldown(knight_cfg, now_millis()),
+            "killed knight 161750635 in Map 903 must record respawn_cooldown"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .is_any_lp_entity_killed(knight_cfg),
+            "scene must record lp_kill for 161750635"
+        );
+
+        let role_nid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+        let move_pkt = MovePackagePush {
+            MovingEntities: vec![MovingEntityData {
+                EntityId: role_nid,
+                MoveInfos: vec![MoveReplaySample {
+                    Location: Some(Vector {
+                        X: -52_376.67,
+                        Y: 60_596.67,
+                        Z: 67_003.03,
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        crate::network::handlers::scene::handle_move_package_push(
+            &mut h.state,
+            &mut ev,
+            move_pkt.clone(),
+        )
+        .expect("move near killed knight during node 13");
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(knight_cfg)
+                .is_none(),
+            "killed knight 161750635 must NOT respawn while Node 13 is active"
+        );
+
+        // Even after Node 13 completes, lp_kill + respawn_cooldown prevent ghost respawn.
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_act:109000060:13", 0);
+        h.state
+            .player_components
+            .progress
+            .info
+            .mark_claim("lp_node:109000060:13");
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_node:109000060:13", 1);
+        crate::network::handlers::scene::handle_move_package_push(&mut h.state, &mut ev, move_pkt)
+            .expect("move near killed knight after node 13 completed");
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(knight_cfg)
+                .is_none(),
+            "killed knight 161750635 must NOT respawn after Node 13 completed"
+        );
+
+        // AwakeEntity clears respawn_cooldown explicitly; ResetLevelPlay also clears cooldowns.
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            let mut cbs = ActionCallbacks::default();
+            let awake_act: Value = serde_json::from_str(
+                r#"{"Name":"AwakeEntity","Params":{"EntityIds":[161750635]}}"#,
+            )
+            .unwrap();
+            execute_action(&mut qctx, &mut cbs, 109_000_060, 13, &awake_act).unwrap();
+        }
+        assert!(
+            !h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .instance
+                .is_on_respawn_cooldown(knight_cfg, now_millis()),
+            "AwakeEntity must clear respawn_cooldown"
+        );
+        {
+            let now = now_millis();
+            h.state
+                .scene
+                .as_mut()
+                .unwrap()
+                .instance
+                .set_respawn_cooldown(161_750_636, now, now + 60_000);
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            let mut cbs = ActionCallbacks::default();
+            let reset_act: Value = serde_json::from_str(
+                r#"{"Name":"ResetLevelPlay","Params":{"ResetLevelPlayList":[109000060]}}"#,
+            )
+            .unwrap();
+            execute_action(&mut qctx, &mut cbs, 109_000_060, 13, &reset_act).unwrap();
+        }
+        assert!(
+            !h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .instance
+                .is_on_respawn_cooldown(161_750_636, now_millis()),
+            "ResetLevelPlay must clear LP entity respawn_cooldown"
+        );
+    }
+
+    // 2. Bug 4: RTimeStopPush integer percentage scaling (0->0.0, 100->1.0, never 100.0x) and
+    //    UpdateTimerInfoNotify.TimerInfo.EndTime aligned with ServerFlowTimestamp.
+    {
+        let mut h = TestHarness::new("audit184_bug4_timestop", Some(903));
+        let mut ev = EventQueue::new();
+        let role_nid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+
+        let _ = crate::network::handlers::combat::handle_combat_send_pack_request(
+            &mut h.state,
+            &mut ev,
+            CombatSendPackRequest {
+                Data: vec![CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Push(CombatPushData {
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: role_nid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatPushDataMessageOneof::RTimeStopPush(RTimeStopPush {
+                            IsStopCharacter: false,
+                            Duration: 1800,
+                            Dilation: 0,
+                        })),
+                    })),
+                }],
+                HostPlayerId: 0,
+            },
+        )
+        .expect("RTimeStopPush Dilation=0");
+        assert!(
+            h.state.scene.as_ref().unwrap().scene_time.dilation.abs() < 1e-6,
+            "RTimeStopPush Dilation=0 must freeze scene_time at 0.0"
+        );
+
+        let _ = crate::network::handlers::combat::handle_combat_send_pack_request(
+            &mut h.state,
+            &mut ev,
+            CombatSendPackRequest {
+                Data: vec![CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Push(CombatPushData {
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: role_nid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatPushDataMessageOneof::RTimeStopPush(RTimeStopPush {
+                            IsStopCharacter: false,
+                            Duration: 3000,
+                            Dilation: 100,
+                        })),
+                    })),
+                }],
+                HostPlayerId: 0,
+            },
+        )
+        .expect("RTimeStopPush Dilation=100");
+        {
+            let st = &h.state.scene.as_ref().unwrap().scene_time;
+            assert!(
+                (st.dilation - 1.0).abs() < 1e-6,
+                "RTimeStopPush Dilation=100 must set 1.0x rate, NOT 100.0x: got {}",
+                st.dilation
+            );
+            let t0 = st.monotonic_anchor_timestamp.max(now_millis());
+            let f0 = st.current_flow_timestamp(t0);
+            let f1 = st.current_flow_timestamp(t0 + 1000);
+            assert_eq!(f1 - f0, 1000, "flow time must advance 1:1 (not +100s/s)");
+        }
+
+        // Verify auto-restore on Dilation=0 expiry and wall_to_flow_timestamp timer EndTime alignment.
+        let base_t = 500_000_000_i64;
+        let f_stop_start = {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.scene_time.set_dilation(base_t, 1.0);
+            sc.scene_time.set_time_stop_dilation(base_t + 100, 0.0, 1500);
+            sc.scene_time.current_flow_timestamp(base_t + 100)
+        };
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            assert_eq!(sc.scene_time.current_flow_timestamp(base_t + 1000), f_stop_start);
+            assert_eq!(sc.scene_time.current_flow_timestamp(base_t + 1600), f_stop_start);
+            let f_resumed = sc.scene_time.current_flow_timestamp(base_t + 2600);
+            assert_eq!(f_resumed - f_stop_start, 1000, "dilation must auto-restore after 1500ms");
+        }
+        // Shift live scene_time so flow lags wall by ~1500ms, then create a 30s BT timer.
+        let now = now_millis();
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.scene_time.reset(now - 2000, now - 2000);
+            sc.scene_time.set_time_stop_dilation(now - 2000, 0.0, 1500);
+        }
+        let _ = h.drain_count();
+        let expected_cur_flow = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .scene_time
+            .current_flow_timestamp(now_millis());
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_engine::events::on_bt_set_timer_info(
+                &mut qctx,
+                109_000_060,
+                0,
+                45,
+                "BehaviorTreeTimer1",
+                30,
+                TimerSetType::Set,
+            )
+            .expect("on_bt_set_timer_info");
+        }
+        let timers: Vec<UpdateTimerInfoNotify> =
+            h.drain_decoded(UpdateTimerInfoNotify::MSG_ID);
+        let tinfo = timers
+            .into_iter()
+            .find_map(|n| n.TimerInfo)
+            .expect("UpdateTimerInfoNotify must contain TimerInfo");
+        let remaining_flow = tinfo.EndTime - expected_cur_flow;
+        assert!(
+            (29_000..=31_000).contains(&remaining_flow),
+            "TimerInfoPb.EndTime must align with flow time (~30_000ms ahead, never <= cur_flow / 0s): end={} cur_flow={}",
+            tinfo.EndTime,
+            expected_cur_flow
+        );
+    }
+
+    // 3. Bug 2: Knight statue unsealed 10008 stays awake (no 10008->10031), sleeping sibling wakes
+    //    via ECOLOGY_WAKE_FIGHT_TAG_ID on teammate AiHate, and CONDUIT_PARENT_GRACE_MS holds 500ms.
+    {
+        let mut h = TestHarness::new("audit184_bug2_knight_wake", Some(903));
+        let mut ev = EventQueue::new();
+        let nid1 = spawn_cfg(&mut h, &mut ev, 109_008_676);
+        let nid2 = spawn_cfg(&mut h, &mut ev, 109_008_677);
+
+        let send_combat_pack =
+            |h: &mut TestHarness, events: &mut EventQueue, data: Vec<CombatSendData>| {
+                let resp = crate::network::handlers::combat::handle_combat_send_pack_request(
+                    &mut h.state,
+                    events,
+                    CombatSendPackRequest {
+                        Data: data,
+                        HostPlayerId: 0,
+                    },
+                )
+                .unwrap();
+                crate::network::connection::drain_event_queue_best_effort(events, &mut h.state);
+                let mut notifies = Vec::new();
+                if let Some(pack) = resp.ReceivePackNotify {
+                    for item in pack.Data {
+                        if let Some(CombatReceiveDataMessageOneof::CombatNotifyData(n)) = item.Message
+                            && let Some(CombatNotifyDataMessageOneof::ChangeStateNotify(ch)) = n.Message
+                        {
+                            notifies.push(ch);
+                        }
+                    }
+                }
+                notifies
+            };
+        let push_pass = |nid: i64, from: i32, to: i32, idx: i32| -> CombatSendData {
+            CombatSendData {
+                Message: Some(CombatSendDataMessageOneof::Push(CombatPushData {
+                    CombatCommon: Some(CombatCommon {
+                        EntityId: nid,
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatPushDataMessageOneof::FsmConditionPassPush(
+                        FsmConditionPassPush {
+                            FsmId: 10007,
+                            FromState: from,
+                            ToState: to,
+                            ConditionIndex: idx,
+                            Value: true,
+                        },
+                    )),
+                })),
+            }
+        };
+        let req_change = |req_id: i32, nid: i64, from: i32, to: i32| -> CombatSendData {
+            CombatSendData {
+                Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                    RequestId: req_id,
+                    CombatCommon: Some(CombatCommon {
+                        EntityId: nid,
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatRequestDataMessageOneof::ChangeStateRequest(
+                        ChangeStateRequest {
+                            FsmId: 10007,
+                            FromState: from,
+                            ToState: to,
+                        },
+                    )),
+                })),
+            }
+        };
+        let req_confirm = |req_id: i32, nid: i64, state: i32| -> CombatSendData {
+            CombatSendData {
+                Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                    RequestId: req_id,
+                    CombatCommon: Some(CombatCommon {
+                        EntityId: nid,
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatRequestDataMessageOneof::ChangeStateConfirmRequest(
+                        ChangeStateConfirmRequest {
+                            FsmId: 10007,
+                            State: state,
+                        },
+                    )),
+                })),
+            }
+        };
+
+        // Put nid1 into unsealed 10008 (with BARRIER_UNLOCK_TAG_ID + 1146758956): 10008->10031 must NOT fire.
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_actions::apply_entity_gameplay_tag_change(
+                &mut qctx,
+                nid1,
+                &[BARRIER_UNLOCK_TAG_ID, 1_146_758_956],
+                true,
+            );
+        }
+        let _ = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                push_pass(nid1, 10017, 2, 0),
+                req_change(1, nid1, 10017, 2),
+            ],
+        );
+        let _ = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                req_confirm(2, nid1, 1),
+                push_pass(nid1, 1, 10008, 0),
+            ],
+        );
+        let _ = send_combat_pack(&mut h, &mut ev, vec![req_confirm(3, nid1, 10008)]);
+        let fallback_nots = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![push_pass(nid1, 10008, 10031, 3)],
+        );
+        assert!(
+            fallback_nots.is_empty(),
+            "unsealed knight in 10008 must NOT fall back to 10031: {fallback_nots:?}"
+        );
+
+        // Verify CONDUIT_PARENT_GRACE_MS (500ms) holds parent 10008->10012 right after 10008->10286 entry.
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            let st = sc.entity_mut(nid1).unwrap();
+            let t_now = now_millis();
+            let fsm = st.fsm.as_mut().unwrap();
+            fsm.set_in_hate_at(true, t_now);
+            if let Some(rn) = fsm.runtime_nodes.iter_mut().find(|r| r.fsm_id == 10007) {
+                for ts in &mut rn.active_since_ms {
+                    *ts = t_now;
+                }
+            }
+            let mut attr_map: Vec<i32> = st
+                .attribute
+                .as_ref()
+                .map(|a| a.attributes.iter().map(|e| e.current).collect())
+                .unwrap_or_default();
+            if attr_map.len() < 4 {
+                attr_map.resize(4, 1000);
+            }
+            attr_map[2] = attr_map[2].max(1000);
+            attr_map[3] = attr_map[2] / 2; // 50% HP -> pure server CondAttributeRate on 10008->10012
+            let tag_snap: Vec<i32> = st
+                .tag
+                .as_ref()
+                .map(|t| t.active_tag_ids())
+                .unwrap_or_default();
+            let early_ctx = EvalContext {
+                now_ms: t_now + 100,
+                flags: 0,
+                position_state: Some(0),
+                attributes: &attr_map,
+                tags: &tag_snap,
+                parent_tags: None,
+                buff_stacks: &[],
+                parts: &[],
+                instance_state: Some(0),
+            };
+            transition_engine::refresh_wake_requirements(fsm, t_now + 100);
+            let rn = fsm.runtime_nodes.iter().find(|r| r.fsm_id == 10007).unwrap();
+            assert_ne!(rn.wake_dependencies & wake_reason::TIMER, 0);
+            assert!(
+                rn.next_timer_due_ms.is_some_and(|due| due <= t_now + 500),
+                "TIMER due must include CONDUIT_PARENT_GRACE_MS <= t_now + 500: {:?}",
+                rn.next_timer_due_ms
+            );
+            assert!(
+                fsm.check_transitions(nid1, 10007, &early_ctx).unwrap().is_none(),
+                "CONDUIT_PARENT_GRACE_MS must defer parent 10008->10012 at +100ms while on conduit 10286"
+            );
+
+            let due_ctx = EvalContext {
+                now_ms: t_now + 500,
+                ..early_ctx
+            };
+            let ready = fsm
+                .check_transitions(nid1, 10007, &due_ctx)
+                .unwrap()
+                .expect("10008->10012 fires after 500ms conduit grace");
+            assert!(
+                matches!(
+                    ready.Message,
+                    Some(CombatReceiveDataMessageOneof::CombatNotifyData(ref n))
+                        if matches!(
+                            n.Message,
+                            Some(CombatNotifyDataMessageOneof::ChangeStateNotify(ref ch)) if ch.ToState == 10012
+                        )
+                ),
+                "expected transition to 10012 after conduit grace: {ready:?}"
+            );
+            sc.entity_mut(nid1).unwrap().fsm.as_mut().unwrap().set_in_hate_at(false, t_now + 500);
+        }
+
+        // Put sibling nid2 into sleep loop 8 (10103) under 10031 -> 10056 without unseal tag.
+        let _ = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                push_pass(nid2, 10017, 10031, 0),
+                req_change(10, nid2, 10017, 10031),
+                push_pass(nid2, 10032, 10039, 1),
+                req_change(12, nid2, 10032, 10039),
+                push_pass(nid2, 10291, 10056, 1),
+                push_pass(nid2, 10291, 10056, 3),
+                req_change(13, nid2, 10291, 10056),
+                push_pass(nid2, 10292, 8, 0),
+                req_change(14, nid2, 10292, 8),
+            ],
+        );
+        // Trigger AiHate on nid1 -> sibling nid2 receives ECOLOGY_WAKE_FIGHT_TAG_ID and transitions 8 -> 10293.
+        let wake_sib_nots = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![CombatSendData {
+                Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                    RequestId: 20,
+                    CombatCommon: Some(CombatCommon {
+                        EntityId: nid1,
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatRequestDataMessageOneof::AiHateRequest(
+                        AiHateRequest {
+                            HateList: vec![AiHateEntity {
+                                EntityId: 1,
+                                HatredValue: 100,
+                            }],
+                        },
+                    )),
+                })),
+            }],
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entity(nid2)
+                .and_then(|e| e.tag.as_ref())
+                .is_some_and(|tc| tc.tag_count(ECOLOGY_WAKE_FIGHT_TAG_ID) > 0),
+            "sibling knight 109008677 must receive ECOLOGY_WAKE_FIGHT_TAG_ID on teammate AiHate"
+        );
+        assert!(
+            wake_sib_nots
+                .iter()
+                .any(|n| n.FsmId == 10007 && n.FromState == 8 && n.ToState == 10293),
+            "sleeping sibling knight must transition 8 -> 10293 on teammate AiHate: {wake_sib_nots:?}"
+        );
+    }
+
+    // 4. Bug 3: LP 109000060 Node 68 Wait slicing, Node 71 FinishActions Wait deferral,
+    //    Node 296 non-bg-poll Repeater persistence, and new inline conditions.
+    {
+        // 4a. Node 68 Wait(4) + Wait(2) slicing
+        let mut h = TestHarness::new("audit184_lp_node68", Some(903));
+        let mut ev = EventQueue::new();
+        h.state.player_components.progress.info.set_key_int("lp_state:109000060", 2);
+        h.state.player_components.progress.info.mark_claim("lp_bt:109000060");
+        h.state.player_components.quest.info.progress.entered_level_plays.push(109_000_060);
+        if let Some(sc) = h.state.scene.as_mut() {
+            sc.sent_lp_bt_trees.insert(109_000_060);
+        }
+        for done_id in [142, 14, 92, 151, 113, 302, 45] {
+            let key = format!("lp_node:109000060:{done_id}");
+            h.state.player_components.progress.info.mark_claim(&key);
+            h.state.player_components.progress.info.set_key_int(&key, 1);
+        }
+        for act_id in [1, 42, 43, 314, 48] {
+            h.state
+                .player_components
+                .progress
+                .info
+                .set_key_int(&format!("lp_act:109000060:{act_id}"), 1);
+        }
+        let _ = h.drain_count();
+        let t_enter = now_millis();
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_060).expect("step node 68");
+        }
+        assert_eq!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .get_action_node_next_idx(BtType::BtTypeLevelPlay, 109_000_060, 68),
+            Some(1),
+            "Node 68 must pause after Wait(4) at cursor=1"
+        );
+        let s0_evts: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+        assert!(
+            !s0_evts.iter().any(|e| e.IncId == 109_000_060 && e.StartIndex >= 1),
+            "Node 68 must NOT push actions 1..=15 before Wait(4): {s0_evts:?}"
+        );
+        assert_eq!(
+            h.state.player_components.quest.info.get_entity_state(109_008_689),
+            Some("关卡.Common.状态.常态"),
+            "109008689 must remain 常态 until after Wait(4)"
+        );
+
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_engine::tree::on_timers_due(&mut qctx, t_enter + 4100).expect("flush Wait(4)");
+        }
+        let s2_evts: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+        assert!(
+            s2_evts
+                .iter()
+                .any(|e| e.IncId == 109_000_060 && e.TotalCount == 16 && e.StartIndex >= 1 && e.EndIndex <= 10)
+                && !s2_evts.iter().any(|e| e.IncId == 109_000_060 && e.EndIndex >= 11),
+            "Node 68 after Wait(4) must emit ONLY slice 1..=10 (TotalCount=16): {s2_evts:?}"
+        );
+        assert_eq!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .get_action_node_next_idx(BtType::BtTypeLevelPlay, 109_000_060, 68),
+            Some(11),
+            "Node 68 must pause after Wait(2) at cursor=11"
+        );
+        assert_eq!(
+            h.state.player_components.quest.info.get_entity_state(109_008_689),
+            Some("关卡.Common.状态.激活"),
+            "109008689 must activate in slice 1..=10"
+        );
+        assert_eq!(
+            h.state.player_components.progress.info.get_key_int("lp_node:109000060:68"),
+            0,
+            "Node 68 must NOT finish before Wait(2) expires"
+        );
+
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_engine::tree::on_timers_due(&mut qctx, t_enter + 6200).expect("flush Wait(2)");
+        }
+        let s3_evts: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+        assert!(
+            s3_evts
+                .iter()
+                .any(|e| e.IncId == 109_000_060 && e.TotalCount == 16 && e.StartIndex >= 11 && e.EndIndex <= 15),
+            "Node 68 after Wait(2) must emit final slice 11..=15: {s3_evts:?}"
+        );
+        assert_eq!(
+            h.state.player_components.progress.info.get_key_int("lp_node:109000060:68"),
+            1
+        );
+
+        // 4b. Node 71 FinishActions: [ModifySceneItemAttributeTag, Wait(3.5), LockEntity(109008679)]
+        let mut h71 = TestHarness::new("audit184_lp_node71", Some(903));
+        let mut ev71 = EventQueue::new();
+        let _range_nid = spawn_cfg(&mut h71, &mut ev71, 161_750_461);
+        let _cal_nid = spawn_cfg(&mut h71, &mut ev71, 109_008_679);
+        let _orb_nid = spawn_cfg(&mut h71, &mut ev71, 109_008_698);
+        h71.state.player_components.progress.info.set_key_int("lp_state:109000060", 2);
+        h71.state.player_components.progress.info.mark_claim("lp_bt:109000060");
+        h71.state.player_components.quest.info.progress.entered_level_plays.push(109_000_060);
+        if let Some(sc) = h71.state.scene.as_mut() {
+            sc.sent_lp_bt_trees.insert(109_000_060);
+            sc.player_reported_range_state.insert(161_750_461, false);
+        }
+        for done_id in [142, 14, 92, 151, 113, 314] {
+            let key = format!("lp_node:109000060:{done_id}");
+            h71.state.player_components.progress.info.mark_claim(&key);
+            h71.state.player_components.progress.info.set_key_int(&key, 1);
+        }
+        {
+            let mut qctx = h71.state.quest_context(&mut ev71);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_060).expect("enter node 71");
+        }
+        assert_eq!(
+            h71.state.player_components.progress.info.get_key_int("lp_act:109000060:71"),
+            1,
+            "expected node 71 active"
+        );
+        if let Some(sc) = h71.state.scene.as_mut() {
+            sc.player_reported_range_state.insert(161_750_461, true);
+        }
+        let t_fin71 = now_millis();
+        {
+            let mut qctx = h71.state.quest_context(&mut ev71);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_060)
+                .expect("complete node 71 CheckInRange(161750461)");
+        }
+        assert_eq!(
+            h71.state.player_components.progress.info.get_key_int("lp_node:109000060:71"),
+            1
+        );
+        assert!(
+            !h71
+                .state
+                .player_components
+                .quest
+                .info
+                .is_entity_locked_in_map(903, 109_008_679, false),
+            "Node 71 FinishActions Wait(3.5) must defer LockEntity(109008679) immediately on finish"
+        );
+        {
+            let mut qctx = h71.state.quest_context(&mut ev71);
+            quest_engine::tree::on_timers_due(&mut qctx, t_fin71 + 3600).expect("flush Node 71 Wait(3.5)");
+        }
+        assert!(
+            h71
+                .state
+                .player_components
+                .quest
+                .info
+                .is_entity_locked_in_map(903, 109_008_679, false),
+            "LockEntity(109008679) must execute after Node 71 Wait(3.5)"
+        );
+
+        // 4c. Node 296 inside non-bg-poll Repeater 294 must persist lp_act:109000060:296 = 1 to disk.
+        {
+            h71.state
+                .player_components
+                .progress
+                .info
+                .mark_claim("lp_node:109000060:133");
+            h71.state
+                .player_components
+                .progress
+                .info
+                .set_key_int("lp_node:109000060:133", 1);
+            let mut qctx = h71.state.quest_context(&mut ev71);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_060).expect("enter node 294->296");
+        }
+        assert_eq!(
+            h71.state.player_components.progress.info.get_key_int("lp_act:109000060:296"),
+            1
+        );
+        let reloaded_pc = sonoro_gamesv_logic::component::player::PlayerProgressComponent::init(
+            &h71.state.fs,
+            h71.state.player_components.basic.player_id,
+        )
+        .expect("reload progress from disk");
+        assert_eq!(
+            reloaded_pc.info.get_key_int("lp_act:109000060:296"),
+            1,
+            "non-bg-poll Repeater 294 child lp_act:109000060:296 must persist to disk"
+        );
+
+        // 4d. Newly implemented inline conditions: EntityAwake, CheckMusicBeatsEvent, CheckDiceGameChallengeState.
+        let awake_cond: Value = serde_json::from_str(r#"{"Type":"EntityAwake","EntityId":109008698}"#).unwrap();
+        let asleep_cond: Value = serde_json::from_str(r#"{"Type":"EntityAwake","EntityId":161750635}"#).unwrap();
+        assert!(eval_single_inline_condition(&h71.state.eval_context(), &awake_cond));
+        assert!(!eval_single_inline_condition(&h71.state.eval_context(), &asleep_cond));
+
+        let beat_cond: Value = serde_json::from_str(
+            r#"{"Type":"CheckMusicBeatsEvent","MusicEvent":{"Type":"浮光林音乐","BeatType":"testBeat"}}"#,
+        )
+        .unwrap();
+        assert!(!eval_single_inline_condition(&h71.state.eval_context(), &beat_cond));
+        h71.state
+            .player_components
+            .progress
+            .info
+            .mark_claim("music_beat:浮光林音乐:testBeat");
+        assert!(eval_single_inline_condition(&h71.state.eval_context(), &beat_cond));
+
+        let dice_cond: Value = serde_json::from_str(
+            r#"{"Type":"CheckDiceGameChallengeState","ChallengeId":1106,"ChallengeState":2}"#,
+        )
+        .unwrap();
+        assert!(!eval_single_inline_condition(&h71.state.eval_context(), &dice_cond));
+        h71.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("dice_game:challenge:1106", 2);
+        assert!(eval_single_inline_condition(&h71.state.eval_context(), &dice_cond));
+    }
+}
+
 
 

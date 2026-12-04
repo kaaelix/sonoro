@@ -1768,7 +1768,7 @@ pub fn build_tree_info<S: PushSink + ?Sized>(
             timer_infos.push(TimerInfoPb {
                 TimerType: timer_type.as_bytes().to_vec(),
                 NodeId: nid,
-                EndTime: due_ms,
+                EndTime: scene.wall_to_flow_timestamp(due_ms, now_millis()),
                 PauseTime: 0,
             });
         }
@@ -1806,7 +1806,7 @@ pub fn build_tree_info<S: PushSink + ?Sized>(
             timer_infos.push(TimerInfoPb {
                 TimerType: quest_failed_timer_type(&fnode.data).as_bytes().to_vec(),
                 NodeId: entry.node_id,
-                EndTime: entry.due_ms,
+                EndTime: scene.wall_to_flow_timestamp(entry.due_ms, now_millis()),
                 PauseTime: 0,
             });
         }
@@ -2444,17 +2444,12 @@ pub fn get_child_condition_pub(data: &Value) -> Option<&Map<String, Value>> {
     get_child_condition(data)
 }
 
-pub fn push_bt_level_events_for_type<S: PushSink + ?Sized>(
-    ctx: &mut QuestContext<'_, S>,
+fn build_bt_game_ctx(
     bt_type: BtType,
     owner_id: i32,
     node_id: i32,
     ctx_type: GameCtxType,
-    actions: &[Value],
-) -> io::Result<()> {
-    if actions.is_empty() {
-        return Ok(());
-    }
+) -> Option<GameCtxPb> {
     let tree_inc_id = crate::helpers::quest_types::bt_tree_inc_id(bt_type, owner_id);
     let bt_ctx = BehaviorTreeCtxPb {
         IncId: tree_inc_id,
@@ -2488,13 +2483,59 @@ pub fn push_bt_level_events_for_type<S: PushSink + ?Sized>(
                 BehaviorTreeCtx: Some(bt_ctx),
             })
         }
-        _ => return Ok(()),
+        _ => return None,
     };
-    let game_ctx = GameCtxPb {
+    Some(GameCtxPb {
         CtxType: Some(ctx_type),
         CtxInfo: Some(ctx_info),
+    })
+}
+
+pub fn push_bt_level_events_for_type<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    bt_type: BtType,
+    owner_id: i32,
+    node_id: i32,
+    ctx_type: GameCtxType,
+    actions: &[Value],
+) -> io::Result<()> {
+    if actions.is_empty() {
+        return Ok(());
+    }
+    let Some(game_ctx) = build_bt_game_ctx(bt_type, owner_id, node_id, ctx_type) else {
+        return Ok(());
     };
     push_level_event_ranges_with(ctx, owner_id, &game_ctx, actions, is_client_executable_bt_action);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn push_bt_level_events_for_slice<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    bt_type: BtType,
+    owner_id: i32,
+    node_id: i32,
+    ctx_type: GameCtxType,
+    full_actions: &[Value],
+    slice_start: usize,
+    slice_end: usize,
+) -> io::Result<()> {
+    if full_actions.is_empty() || slice_start > slice_end || slice_end >= full_actions.len() {
+        return Ok(());
+    }
+    let Some(game_ctx) = build_bt_game_ctx(bt_type, owner_id, node_id, ctx_type) else {
+        return Ok(());
+    };
+    let spans = collect_client_action_spans(
+        ctx,
+        &full_actions[slice_start..=slice_end],
+        is_client_executable_bt_action,
+    );
+    let shifted: Vec<(usize, usize)> = spans
+        .into_iter()
+        .map(|(s, e)| (s + slice_start, e + slice_start))
+        .collect();
+    emit_level_event_spans(ctx, owner_id, &game_ctx, full_actions.len() as i32, &shifted);
     Ok(())
 }
 

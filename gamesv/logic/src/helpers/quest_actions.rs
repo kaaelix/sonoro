@@ -133,7 +133,16 @@ fn is_deferred_weather_action(act: &Value) -> bool {
 fn is_deferred_wait_var_action(act: &Value) -> bool {
     act.as_object()
         .and_then(|obj| json_str(obj.get("Name")))
-        .is_some_and(|n| matches!(n, "SetVar" | "CalculateVar"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "SetVar"
+                    | "CalculateVar"
+                    | "LockEntity"
+                    | "UnlockEntity"
+                    | "ModifySceneItemAttributeTag"
+            )
+        })
 }
 
 fn screen_fade_delay_ms(act: &Value) -> i64 {
@@ -4168,6 +4177,7 @@ fn is_tracked_or_client_action(name: &str) -> bool {
             | "BvbSendSystemEvent"
             | "ChangeNpcAbpState"
             | "ClearFishingCabinInSaleItems"
+            | "ClientChangeTeamPosition"
             | "ClientPreEnableSubLevels"
             | "ClientSetPlayerOperationRestriction"
             | "ClientSetPlayerPos"
@@ -4175,6 +4185,7 @@ fn is_tracked_or_client_action(name: &str) -> bool {
             | "ClientVehicleTeleport"
             | "CloseWalkingOverlayMontage"
             | "DisableEntityLookAt"
+            | "EnableActor"
             | "EnableAoiNotify"
             | "EnableKey4Func"
             | "EnableTakePhotoClip"
@@ -5838,6 +5849,14 @@ fn apply_awake_entity<S: PushSink + ?Sized>(
             ids.push(eid);
         }
     }
+    if !ids.is_empty()
+        && let Some(scene) = ctx.scene.as_deref_mut()
+    {
+        for &eid in &ids {
+            scene.instance.clear_respawn_cooldown(eid);
+        }
+        let _ = scene.save_instance(ctx.fs);
+    }
     for &eid in &ids {
         ensure_quest_entity_awakened(ctx, eid);
     }
@@ -6713,12 +6732,21 @@ fn apply_reset_level_play_action<S: PushSink + ?Sized>(
                 crate::helpers::quest_types::bt_tree_inc_id(BtType::BtTypeLevelPlay, lpid),
             );
         }
-        if let Some(lp) = ctx.assets.tables.level_play_data.get_data_by_id(&lpid)
-            && let Some(rc) = &lp.Data.LevelPlayRewardConfig
-            && rc.RewardEntityId > 0
-        {
-            remove_int_value(&mut ctx.quest_comp.info.opened_chests, rc.RewardEntityId);
-            dirty_q = true;
+        if let Some(lp) = ctx.assets.tables.level_play_data.get_data_by_id(&lpid) {
+            if let Some(scene) = ctx.scene.as_deref_mut() {
+                for r in &lp.Data.Reference {
+                    if let Some(rcfg) = sonoro_gamesv_data::asset_indexes::parse_ref_suffix_id(r) {
+                        scene.instance.clear_respawn_cooldown(rcfg);
+                    }
+                }
+                let _ = scene.save_instance(ctx.fs);
+            }
+            if let Some(rc) = &lp.Data.LevelPlayRewardConfig
+                && rc.RewardEntityId > 0
+            {
+                remove_int_value(&mut ctx.quest_comp.info.opened_chests, rc.RewardEntityId);
+                dirty_q = true;
+            }
         }
         ctx.sink.push(
             sonoro_proto::pb::LevelPlayInfoNotify::MSG_ID,
@@ -7945,6 +7973,17 @@ fn apply_timer_action<S: PushSink + ?Sized>(
             ));
         }
         if let Some(bt) = updated_bt {
+            let flow_end = ctx
+                .scene
+                .as_deref()
+                .map_or(bt.end_time_ms, |s| s.wall_to_flow_timestamp(bt.end_time_ms, now_ms));
+            let flow_pause = if bt.pause_time_ms > 0 {
+                ctx.scene
+                    .as_deref()
+                    .map_or(bt.pause_time_ms, |s| s.wall_to_flow_timestamp(bt.pause_time_ms, now_ms))
+            } else {
+                0
+            };
             ctx.sink.push(
                 UpdateTimerInfoNotify::MSG_ID,
                 &UpdateTimerInfoNotify {
@@ -7953,8 +7992,8 @@ fn apply_timer_action<S: PushSink + ?Sized>(
                     TimerInfo: Some(TimerInfoPb {
                         TimerType: bt.timer_type.into_bytes(),
                         NodeId: bt.node_id,
-                        EndTime: bt.end_time_ms,
-                        PauseTime: bt.pause_time_ms,
+                        EndTime: flow_end,
+                        PauseTime: flow_pause,
                     }),
                 },
             );
@@ -7985,6 +8024,17 @@ fn apply_timer_action<S: PushSink + ?Sized>(
             updated_bt = Some(t.clone());
         }
         if let Some(bt) = updated_bt {
+            let flow_end = ctx
+                .scene
+                .as_deref()
+                .map_or(bt.end_time_ms, |s| s.wall_to_flow_timestamp(bt.end_time_ms, now_ms));
+            let flow_pause = if bt.pause_time_ms > 0 {
+                ctx.scene
+                    .as_deref()
+                    .map_or(bt.pause_time_ms, |s| s.wall_to_flow_timestamp(bt.pause_time_ms, now_ms))
+            } else {
+                0
+            };
             ctx.sink.push(
                 UpdateTimerInfoNotify::MSG_ID,
                 &UpdateTimerInfoNotify {
@@ -7993,8 +8043,8 @@ fn apply_timer_action<S: PushSink + ?Sized>(
                     TimerInfo: Some(TimerInfoPb {
                         TimerType: bt.timer_type.into_bytes(),
                         NodeId: bt.node_id,
-                        EndTime: bt.end_time_ms,
-                        PauseTime: bt.pause_time_ms,
+                        EndTime: flow_end,
+                        PauseTime: flow_pause,
                     }),
                 },
             );
@@ -8128,6 +8178,7 @@ fn apply_reset_entity_action<S: PushSink + ?Sized>(
         .and_then(|rc| rc.as_object())
         .unwrap_or(params);
     for cfg_id in parse_int_list(cfg_obj.get("EntityIds")) {
+        scene.instance.clear_respawn_cooldown(cfg_id);
         if let Some(net_id) = scene.find_entity_net_id_by_config_id(cfg_id) {
             scene.remove_combine_relations_for_entity(net_id);
             if let Some(ecfg) = ctx
@@ -8387,6 +8438,28 @@ fn apply_set_battle_state_action<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn wake_ecology_if_unsealed(scene: &mut Scene, cfg_id: i32) {
+    let Some(net_id) = scene.find_entity_net_id_by_config_id(cfg_id) else {
+        return;
+    };
+    let in_ecology = scene.entity(net_id).and_then(|st| st.fsm.as_ref()).is_some_and(|fsm| {
+        fsm.runtime_nodes.iter().any(|r| {
+            crate::fsm::state_hierarchy::path_contains(
+                fsm,
+                r.active(),
+                crate::fsm::types::FSM_STATE_ECOLOGY,
+            )
+        })
+    });
+    if in_ecology && let Some(st) = scene.entity_mut(net_id) {
+        let tags = st.tag.get_or_insert_with(TagComponent::default);
+        if tags.tag_count(crate::fsm::types::ECOLOGY_WAKE_FIGHT_TAG_ID) <= 0 {
+            tags.add_tag(crate::fsm::types::ECOLOGY_WAKE_FIGHT_TAG_ID, 1);
+        }
+        scene.mark_fsm_dirty(net_id, wake_reason::TAG);
+    }
+}
+
 fn apply_battle_tag_configs<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     callbacks: &ActionCallbacks<'_, S>,
@@ -8441,6 +8514,11 @@ fn apply_battle_tag_configs<S: PushSink + ?Sized>(
                 .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
             {
                 apply_entity_gameplay_tag_change(ctx, net_id, &[real_tid], true);
+            }
+            if real_tid == crate::fsm::types::BARRIER_UNLOCK_TAG_ID
+                && let Some(scene) = ctx.scene.as_deref_mut()
+            {
+                wake_ecology_if_unsealed(scene, cfg_id);
             }
         }
         if wake_on_untagged && let Some(scene) = ctx.scene.as_deref_mut() {
@@ -8646,6 +8724,11 @@ fn apply_battle_tag_replay_entry<S: PushSink + ?Sized>(
                 .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
         {
             apply_entity_gameplay_tag_change(ctx, net_id, &[tid], true);
+            if tid == crate::fsm::types::BARRIER_UNLOCK_TAG_ID
+                && let Some(scene) = ctx.scene.as_deref_mut()
+            {
+                wake_ecology_if_unsealed(scene, cfg_id);
+            }
             return (progress_dirty, true);
         }
         if progress_dirty && let Some(scene) = ctx.scene.as_deref_mut() {

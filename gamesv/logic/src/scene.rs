@@ -935,6 +935,24 @@ impl Scene {
         });
     }
 
+    pub fn enqueue_bt_node_wait(
+        &mut self,
+        due_ms: i64,
+        bt_type: BtType,
+        quest_id: i32,
+        node_id: i32,
+    ) {
+        self.pending_deferred_actions.push(PendingDeferredAction {
+            flow_inc_id: None,
+            wait_due_ms: Some(due_ms),
+            bt_type,
+            quest_id,
+            node_id,
+            self_entity_config_id: 0,
+            actions: Vec::new(),
+        });
+    }
+
     pub fn rebind_post_flow_actions(&mut self, old_inc_id: i64, new_inc_id: i64) {
         if old_inc_id == 0 || new_inc_id == 0 {
             return;
@@ -1157,7 +1175,7 @@ impl Scene {
         let Some(fsm) = self.entities[index].fsm.as_mut() else {
             return false;
         };
-        if !fsm.set_in_hate(in_hate) {
+        if !fsm.set_in_hate_at(in_hate, now_millis()) {
             return false;
         }
         let should_wake = fsm.mark_dirty(wake_reason::HATE);
@@ -1809,6 +1827,11 @@ impl Scene {
         self.trial_role_ids.extend_from_slice(role_ids);
     }
 
+    pub fn wall_to_flow_timestamp(&self, wall_ms: i64, now_ms: i64) -> i64 {
+        let flow_now = self.scene_time.current_flow_timestamp(now_ms);
+        flow_now.saturating_add(wall_ms.saturating_sub(now_ms))
+    }
+
     pub fn upsert_bt_timer(
         &mut self,
         owner_id: i32,
@@ -2144,6 +2167,16 @@ impl Scene {
         lp_id > 0
             && entity_cfg_id > 0
             && self.lp_killed_entities.contains(&save_node_key(lp_id, entity_cfg_id))
+    }
+
+    pub fn is_any_lp_entity_killed(&self, entity_cfg_id: i32) -> bool {
+        if entity_cfg_id <= 0 {
+            return false;
+        }
+        let target_lo = u64::from(entity_cfg_id as u32);
+        self.lp_killed_entities
+            .iter()
+            .any(|&k| (k & 0xFFFF_FFFF) == target_lo)
     }
 
     pub fn clear_lp_killed_entities(&mut self, lp_id: i32) {

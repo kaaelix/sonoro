@@ -28,6 +28,7 @@ pub struct FsmComponent {
     pub event: Option<String>,
     pub dissolve_combine_signal: bool,
     pub in_hate: bool,
+    pub hate_changed_at_ms: i64,
     pub paralysis_active: bool,
     pub paralysis_last_ms: i64,
     pub paralysis_next_ms: Option<i64>,
@@ -52,6 +53,7 @@ impl FsmComponent {
             event: None,
             dissolve_combine_signal: false,
             in_hate: false,
+            hate_changed_at_ms: 0,
             paralysis_active: false,
             paralysis_last_ms: 0,
             paralysis_next_ms: None,
@@ -297,9 +299,17 @@ impl FsmComponent {
     }
 
     pub fn set_in_hate(&mut self, in_hate: bool) -> bool {
+        self.set_in_hate_at(in_hate, crate::scene::now_millis())
+    }
+
+    pub fn set_in_hate_at(&mut self, in_hate: bool, now_ms: i64) -> bool {
         let old = self.in_hate;
+        if old == in_hate {
+            return false;
+        }
         self.in_hate = in_hate;
-        old != self.in_hate
+        self.hate_changed_at_ms = now_ms;
+        true
     }
 
     pub fn signal_dissolve_combine(&mut self) {
@@ -460,12 +470,22 @@ impl FsmComponent {
                 continue;
             }
             let fsm_id = self.runtime_nodes[idx].fsm_id;
-            if let Some(transition) = self.find_ready_transition(fsm_id, ctx)? {
+            let transitioned = if let Some(transition) = self.find_ready_transition(fsm_id, ctx)? {
                 self.append_blackboard_notify(entity_id, output);
                 output.push(Self::transition_notify(entity_id, transition));
-            }
+                true
+            } else {
+                false
+            };
             self.runtime_nodes[idx].dirty_reasons = 0;
-            if (dirty_reasons & wake_reason::TIMER) != 0 {
+            if !transitioned
+                || (dirty_reasons
+                    & (wake_reason::TIMER
+                        | wake_reason::HATE
+                        | wake_reason::INITIAL
+                        | wake_reason::STATE))
+                    != 0
+            {
                 transition_engine::refresh_root_timer(self, fsm_id, ctx.now_ms);
             }
         }
@@ -504,6 +524,9 @@ impl FsmComponent {
         let found = self.find_ready_transition(fsm_id, ctx)?;
         if let Some(node) = state_hierarchy::runtime_node_mut(self, fsm_id) {
             node.dirty_reasons = 0;
+        }
+        if found.is_none() {
+            transition_engine::refresh_root_timer(self, fsm_id, ctx.now_ms);
         }
         Ok(found.map(|t| Self::transition_notify(entity_id, t)))
     }

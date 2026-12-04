@@ -5,6 +5,15 @@ pub use crate::events::FsmBindBuffSource;
 pub const EVAL_FLAG_WAIT_CLIENT: u32 = 1 << 0;
 pub const MAX_PART_STATE_LEN: usize = 128;
 
+pub const BARRIER_UNLOCK_TAG_ID: i32 = 1_057_052_684;
+pub const ECOLOGY_WAKE_FIGHT_TAG_ID: i32 = 1_472_736_331;
+pub const FSM_MAIN_ROOT_ID: i32 = 10007;
+pub const FSM_STATE_STANDBY: i32 = 10008;
+pub const FSM_STATE_LEAVE_FIGHT: i32 = 10016;
+pub const FSM_STATE_ECOLOGY: i32 = 10031;
+pub const FSM_STATE_BARRIER_LOCKED: i32 = 10157;
+pub const FSM_STATE_BARRIER_UNLOCK: i32 = 10158;
+
 pub type WakeMask = u16;
 
 pub mod wake_reason {

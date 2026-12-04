@@ -1643,6 +1643,9 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
             {
                 should_remove = true;
             }
+            if !should_remove && config_id > 0 && scene.is_any_lp_entity_killed(config_id) {
+                should_remove = true;
+            }
             if !should_remove && config_id > 0 && !is_quest_target {
                 if quest_comp.info.has_opened_chest(config_id)
                     || scene.instance.is_on_respawn_cooldown(config_id, now_ms)
@@ -3087,6 +3090,7 @@ fn consider_spawn_candidates(
             }
             if cfg_id32 > 0
                 && (scene.find_entity_net_id_by_config_id(cfg_id32).is_some()
+                    || scene.is_any_lp_entity_killed(cfg_id32)
                     || (!is_quest_target
                         && (quest_info.has_opened_chest(cfg_id32)
                             || scene.instance.is_on_respawn_cooldown(cfg_id32, now_ms))))
@@ -3168,6 +3172,7 @@ fn consider_spawn_candidates(
         }
         if cfg_id32 > 0
             && (scene.find_entity_net_id_by_config_id(cfg_id32).is_some()
+                || scene.is_any_lp_entity_killed(cfg_id32)
                 || (!is_quest_target
                     && (quest_info.has_opened_chest(cfg_id32)
                         || scene.instance.is_on_respawn_cooldown(cfg_id32, now_ms))))
@@ -3479,7 +3484,14 @@ fn collect_active_target_entity_ids(
         };
         for &nid in &aq.active_nodes {
             if let Some(node) = nodes.iter().find(|n| n.id == nid) {
+                let is_kill_node = quest_engine::get_child_condition_pub(&node.data)
+                    .and_then(|c| c.get("Type"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| matches!(t, "Kill" | "KillMonster" | "MonsterCreator"));
                 for eid in quest_engine::extract_node_target_entity_ids(node) {
+                    if is_kill_node && aq.has_killed_entity(eid) {
+                        continue;
+                    }
                     out.insert(eid);
                 }
             }

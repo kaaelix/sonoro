@@ -86,6 +86,12 @@ impl SceneInstance {
                 .any(|e| e.config_id == config_id && now_ms < e.ready_at_ms)
     }
 
+    pub fn clear_respawn_cooldown(&mut self, config_id: i32) {
+        if config_id > 0 {
+            self.respawn_cooldowns.retain(|e| e.config_id != config_id);
+        }
+    }
+
     pub fn set_respawn_cooldown(&mut self, config_id: i32, now_ms: i64, ready_at_ms: i64) {
         if config_id <= 0 || ready_at_ms <= now_ms {
             return;

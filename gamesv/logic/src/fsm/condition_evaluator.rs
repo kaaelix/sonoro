@@ -17,6 +17,39 @@ pub fn transition_uses_dissolve_combine(conditions: &[StateMachineCondition]) ->
     condition_uses_dissolve_combine(conditions, root, 0)
 }
 
+pub fn transition_uses_hate(conditions: &[StateMachineCondition]) -> bool {
+    let Some(root) = find_condition(conditions, 0) else {
+        return false;
+    };
+    condition_uses_hate(conditions, root, 0)
+}
+
+fn condition_uses_hate(
+    conditions: &[StateMachineCondition],
+    condition: &StateMachineCondition,
+    depth: usize,
+) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    if condition.CondHate.is_some() || condition.Type == Some(20) {
+        return true;
+    }
+    if let Some(and) = &condition.CondAnd {
+        return and.Conditions.iter().any(|&idx| {
+            find_condition(conditions, idx)
+                .is_some_and(|c| condition_uses_hate(conditions, c, depth + 1))
+        });
+    }
+    if let Some(or) = &condition.CondOr {
+        return or.Conditions.iter().any(|&idx| {
+            find_condition(conditions, idx)
+                .is_some_and(|c| condition_uses_hate(conditions, c, depth + 1))
+        });
+    }
+    false
+}
+
 fn condition_uses_dissolve_combine(
     conditions: &[StateMachineCondition],
     condition: &StateMachineCondition,
@@ -630,7 +663,7 @@ fn timer_delay_ms(
     i64::try_from(i128::from(min_ms) + offset).unwrap_or(i64::MAX)
 }
 
-fn has_tag(comp: &FsmComponent, ctx: &EvalContext<'_>, tag_id: i32) -> bool {
+pub fn has_tag(comp: &FsmComponent, ctx: &EvalContext<'_>, tag_id: i32) -> bool {
     if let Some(parents) = ctx.parent_tags {
         for tag in &comp.tags {
             if tag.count > 0

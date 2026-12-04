@@ -787,7 +787,13 @@ pub fn collect_active_quest_target_ids<S: PushSink + ?Sized>(
             let Some(node) = triggers::find_node_by_id(&nodes, nid) else {
                 continue;
             };
+            let is_kill_node = triggers::get_child_condition(&node.data)
+                .and_then(|c| json_str(c.get("Type")))
+                .is_some_and(|t| matches!(t, "Kill" | "KillMonster" | "MonsterCreator"));
             for eid in extract_node_target_entity_ids(node) {
+                if is_kill_node && aq.has_killed_entity(eid) {
+                    continue;
+                }
                 targets.insert(eid);
             }
         }

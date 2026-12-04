@@ -4295,6 +4295,39 @@ fn eval_extra_inline_condition(
                             == format!("{start}->{end}")
                 })
         }
+        "EntityAwake" => {
+            let raw_eid = json_int(obj.get("EntityId")).unwrap_or(0);
+            let eid = if raw_eid > 0 {
+                raw_eid
+            } else {
+                ctx.self_entity_config_id
+            };
+            eid > 0
+                && !is_entity_target_invisible(ctx, eid)
+                && ctx
+                    .scene
+                    .is_none_or(|scene| scene.find_entity_net_id_by_config_id(eid).is_some())
+        }
+        "CheckMusicBeatsEvent" => {
+            let me = obj.get("MusicEvent").and_then(Value::as_object);
+            let mtype = me.and_then(|m| get_param_str(m, "Type")).unwrap_or("");
+            let btype = me.and_then(|m| get_param_str(m, "BeatType")).unwrap_or("");
+            pc.is_some_and(|p| {
+                let full = format!("music_beat:{mtype}:{btype}");
+                p.info.has_claim(&full)
+                    || p.info.get_key_int(&full) > 0
+                    || (!btype.is_empty() && p.info.has_claim(&format!("music_beat:{btype}")))
+            })
+        }
+        "CheckDiceGameChallengeState" => {
+            let cid = json_int(obj.get("ChallengeId")).unwrap_or(0);
+            let target = json_int(obj.get("ChallengeState")).unwrap_or(0);
+            let cmp = get_param_str(obj, "Compare").unwrap_or("Eq");
+            let cur = pc.map_or(0, |p| {
+                p.info.get_key_int(&format!("dice_game:challenge:{cid}")) as i32
+            });
+            compare_ints(cur, target, cmp)
+        }
         _ => return None,
     };
     Some(res)

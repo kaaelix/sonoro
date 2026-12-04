@@ -1,15 +1,17 @@
 use sonoro_gamesv_logic::component::entity::TagComponent;
 use sonoro_gamesv_logic::component::entity::fsm::FsmComponent;
-use sonoro_gamesv_logic::component::entity::small::EntityState as LogicEntityState;
+use sonoro_gamesv_logic::component::entity::small::{EntityState as LogicEntityState, EntityType};
 use sonoro_gamesv_logic::event_queue::EventQueue;
+use sonoro_gamesv_logic::fsm::state_hierarchy;
 use sonoro_gamesv_logic::fsm::types::{
-    BehaviorValidation, ClientPassResult, ConditionKey, ConfirmResult, EVAL_FLAG_WAIT_CLIENT,
-    EvalContext, PartState, wake_reason,
+    BehaviorValidation, ClientPassResult, ConditionKey, ConfirmResult, ECOLOGY_WAKE_FIGHT_TAG_ID,
+    EVAL_FLAG_WAIT_CLIENT, EvalContext, FSM_STATE_BARRIER_LOCKED, FSM_STATE_ECOLOGY, PartState,
+    wake_reason,
 };
 use sonoro_gamesv_logic::fsm_lifecycle;
-use sonoro_gamesv_logic::helpers::quest_engine;
+use sonoro_gamesv_logic::helpers::{attributes, level_play, quest_engine};
 use sonoro_gamesv_logic::scene::now_millis;
-use sonoro_proto::enums::{EntityState, ErrorCode};
+use sonoro_proto::enums::{EAttributeType, EntityState, ErrorCode};
 use sonoro_proto::pb::{
     ANStartPush, ActorVisibleNotify, ActorVisiblePush, ActorVisibleRequest, ActorVisibleResponse,
     AiHateEntity, AiHatePush, AiHateRequest, AiHateResponse, AiInformation, AiInformationPush,
@@ -1434,7 +1436,7 @@ fn apply_ai_hate(
     };
     let parent_tags = &state.assets.tables.gameplay_tag_parent;
 
-    let (hate_changed, has_target) = {
+    let (hate_changed, has_target, sibling_wake_ids) = {
         let Some(scene) = state.scene.as_mut() else {
             return;
         };
@@ -1500,8 +1502,137 @@ fn apply_ai_hate(
             }
             scene.sync_fsm_deadlines_for_entity(target_id);
         }
-        (hate_changed, has_target)
+
+        // Team wake-up: if an unsealed monster aggros in a camp, wake sleeping/ecology
+        // siblings within 25m or sharing an active Kill node so they don't kneel until struck.
+        let mut sibling_wake_ids = Vec::new();
+        if hate_changed && has_target {
+            let (origin_pos, target_cfg_id) = scene
+                .entity(target_id)
+                .map(|st| (st.position.map(|p| p.location), st.config.config_id))
+                .unwrap_or((None, 0));
+            let mut active_kill_mates = std::collections::HashSet::new();
+            if target_cfg_id > 0 {
+                let mut all_active = std::collections::HashSet::new();
+                for aq in &state.player_components.quest.info.active_quests {
+                    if let Ok(nodes) = state.assets.quest_nodes.get_owner_nodes(aq.quest_id) {
+                        for &nid in &aq.active_nodes {
+                            if let Some(node) = nodes.iter().find(|n| n.id == nid) {
+                                let ids = quest_engine::extract_node_target_entity_ids(node);
+                                if ids.contains(&target_cfg_id) {
+                                    all_active.extend(ids);
+                                }
+                            }
+                        }
+                    }
+                }
+                for &lp_id in &state.player_components.quest.info.progress.entered_level_plays {
+                    if state.player_components.quest.info.completed_level_plays.contains(&lp_id) {
+                        continue;
+                    }
+                    if let Ok(nodes) = state.assets.level_play_nodes.get_owner_nodes(lp_id) {
+                        for node in nodes.iter() {
+                            if !level_play::is_lp_node_active_pub(
+                                Some(&state.player_components.progress),
+                                lp_id,
+                                node.id,
+                            ) {
+                                continue;
+                            }
+                            let ids = quest_engine::extract_node_target_entity_ids(node);
+                            if ids.contains(&target_cfg_id) {
+                                all_active.extend(ids);
+                            }
+                        }
+                    }
+                }
+                active_kill_mates = all_active;
+            }
+            for ent in &scene.entities {
+                if ent.net_id == target_id || ent.config.entity_type != EntityType::Monster {
+                    continue;
+                }
+                if ent
+                    .attribute
+                    .as_ref()
+                    .is_some_and(|a| attributes::get_attr_value(a, EAttributeType::Life) <= 0)
+                {
+                    continue;
+                }
+                let in_ecology_not_locked = ent.fsm.as_ref().is_some_and(|f| {
+                    !f.in_hate
+                        && f.runtime_nodes.iter().any(|r| {
+                            state_hierarchy::path_contains(f, r.active(), FSM_STATE_ECOLOGY)
+                                && !state_hierarchy::path_contains(
+                                    f,
+                                    r.active(),
+                                    FSM_STATE_BARRIER_LOCKED,
+                                )
+                        })
+                });
+                if !in_ecology_not_locked {
+                    continue;
+                }
+                let is_mate =
+                    ent.config.config_id > 0 && active_kill_mates.contains(&ent.config.config_id);
+                let in_range = match (origin_pos, ent.position) {
+                    (Some(a), Some(b)) => {
+                        let dx = a[0] - b.location[0];
+                        let dy = a[1] - b.location[1];
+                        let dz = a[2] - b.location[2];
+                        dx * dx + dy * dy + dz * dz <= 2500.0 * 2500.0
+                    }
+                    _ => false,
+                };
+                if is_mate || in_range {
+                    sibling_wake_ids.push(ent.net_id);
+                }
+            }
+            for &sib_nid in &sibling_wake_ids {
+                if let Some(sib_handle) = scene.entity_handle(sib_nid) {
+                    let sib_storage = &mut scene.entities[sib_handle.index];
+                    let tags = sib_storage.tag.get_or_insert_with(TagComponent::default);
+                    if tags.tag_count(ECOLOGY_WAKE_FIGHT_TAG_ID) <= 0 {
+                        tags.add_tag(ECOLOGY_WAKE_FIGHT_TAG_ID, 1);
+                    }
+                    scene.mark_fsm_dirty(sib_nid, wake_reason::TAG);
+                    scene.queue_fsm_sync(sib_nid);
+                }
+            }
+        }
+        (hate_changed, has_target, sibling_wake_ids)
     };
+
+    if !defer_transition_check && !sibling_wake_ids.is_empty() {
+        for sib_nid in sibling_wake_ids {
+            let Some(sib_bufs) = collect_eval_buffers(state, sib_nid) else {
+                continue;
+            };
+            if let Some(scene) = state.scene.as_mut()
+                && let Some(sib_handle) = scene.entity_handle(sib_nid)
+            {
+                if let Some(fsm) = scene.entities[sib_handle.index].fsm.as_mut() {
+                    let _ = fsm.init_runtime(now_ms);
+                    if !fsm_lifecycle::enqueue_effects(sib_handle, fsm, events, now_ms) {
+                        let ctx = EvalContext {
+                            now_ms,
+                            flags: 0,
+                            position_state: sib_bufs.position_state,
+                            attributes: &sib_bufs.attributes,
+                            tags: &sib_bufs.tags,
+                            parent_tags: Some(parent_tags),
+                            buff_stacks: &sib_bufs.buff_stacks,
+                            parts: &sib_bufs.parts,
+                            instance_state: sib_bufs.instance_state,
+                        };
+                        let _ = fsm.append_dirty_state_transitions(sib_nid, pack, &ctx);
+                    }
+                    fsm.finish_tick(now_ms);
+                }
+                scene.sync_fsm_deadlines_for_entity(sib_nid);
+            }
+        }
+    }
 
     if hate_changed && has_target {
         let mut qctx = state.quest_context(events);

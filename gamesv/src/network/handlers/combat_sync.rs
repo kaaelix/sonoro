@@ -1015,11 +1015,11 @@ pub fn handle_slow_time_push(
         let dilation = if !msg.Flag {
             1.0
         } else if msg.Dilation > 0.0 && msg.Dilation.is_finite() {
-            f64::from(msg.Dilation)
+            f64::from(msg.Dilation).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        scene.scene_time.set_dilation(now_millis(), dilation);
+        scene.scene_time.set_time_stop_dilation(now_millis(), dilation, 0);
     }
     Ok(())
 }

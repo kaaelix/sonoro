@@ -10,9 +10,11 @@ use super::State;
 
 pub fn handle_time_stop_push(state: &mut State, req: TimeStopPush) -> Result<(), String> {
     if let Some(scene) = state.scene.as_mut() {
-        scene
-            .scene_time
-            .set_dilation(now_millis(), f64::from(req.TimeDilation));
+        scene.scene_time.set_time_stop_dilation(
+            now_millis(),
+            f64::from(req.TimeDilation).clamp(0.0, 1.0),
+            0,
+        );
     }
     Ok(())
 }

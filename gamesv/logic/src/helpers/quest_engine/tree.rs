@@ -1756,6 +1756,7 @@ pub fn ensure_active_quest_timers_scheduled<S: PushSink + ?Sized>(
                     && delay_ms > 0
                 {
                     let due_ms = now_ms + delay_ms;
+                    let flow_due_ms = scene.wall_to_flow_timestamp(due_ms, now_ms);
                     scene.quest_timers.upsert(QuestTimerEntry {
                         quest_id: aq.quest_id,
                         node_id: nid,
@@ -1765,7 +1766,7 @@ pub fn ensure_active_quest_timers_scheduled<S: PushSink + ?Sized>(
                         aq.quest_id,
                         nid,
                         child_quest_timer_type(cond).to_string(),
-                        due_ms,
+                        flow_due_ms,
                     ));
                 }
             }
@@ -2077,13 +2078,14 @@ fn on_enter_child_quest_special<S: PushSink + ?Sized>(
             && let Some(scene) = ctx.scene.as_deref_mut()
             && !scene.quest_timers.contains(quest_id, node.id)
         {
-            let due_ms = now_millis() + delay_ms;
+            let now_ms = now_millis();
+            let due_ms = now_ms + delay_ms;
             scene.quest_timers.upsert(QuestTimerEntry {
                 quest_id,
                 node_id: node.id,
                 due_ms,
             });
-            new_due_ms = Some(due_ms);
+            new_due_ms = Some(scene.wall_to_flow_timestamp(due_ms, now_ms));
         }
         if push_updates && let Some(due_ms) = new_due_ms {
             push_bt_timer_info(
@@ -2883,13 +2885,18 @@ pub fn extend_fail_timers_on_kill<S: PushSink + ?Sized>(
         let Some(scene) = ctx.scene.as_deref_mut() else {
             return false;
         };
-        (
+        let now_ms = now_millis();
+        let (mut ext_q, mut ext_lp) = (
             extend_fail_timers_on_kill_in_queue(&mut scene.fail_timers, &ctx.assets.quest_nodes),
             extend_fail_timers_on_kill_in_queue(
                 &mut scene.lp_fail_timers,
                 &ctx.assets.level_play_nodes,
             ),
-        )
+        );
+        for (_, _, _, due_ms) in ext_q.iter_mut().chain(ext_lp.iter_mut()) {
+            *due_ms = scene.wall_to_flow_timestamp(*due_ms, now_ms);
+        }
+        (ext_q, ext_lp)
     };
     push_extended_fail_timers(ctx.sink, BtType::BtTypeQuest, &ext_q);
     push_extended_fail_timers(ctx.sink, BtType::BtTypeLevelPlay, &ext_lp);
@@ -2971,7 +2978,8 @@ pub fn extend_fail_timers_on_entity_state<S: PushSink + ?Sized>(
         let Some(scene) = ctx.scene.as_deref_mut() else {
             return false;
         };
-        (
+        let now_ms = now_millis();
+        let (mut ext_q, mut ext_lp) = (
             extend_fail_timers_on_entity_state_in_queue(
                 &mut scene.fail_timers,
                 &ctx.assets.quest_nodes,
@@ -2984,7 +2992,11 @@ pub fn extend_fail_timers_on_entity_state<S: PushSink + ?Sized>(
                 entity_config_id,
                 state_name,
             ),
-        )
+        );
+        for (_, _, _, due_ms) in ext_q.iter_mut().chain(ext_lp.iter_mut()) {
+            *due_ms = scene.wall_to_flow_timestamp(*due_ms, now_ms);
+        }
+        (ext_q, ext_lp)
     };
     push_extended_fail_timers(ctx.sink, BtType::BtTypeQuest, &ext_q);
     push_extended_fail_timers(ctx.sink, BtType::BtTypeLevelPlay, &ext_lp);
@@ -3021,10 +3033,11 @@ fn evaluate_quest_failed_node<S: PushSink + ?Sized>(
     if fail_reason.is_none()
         && !had_fail_timer
         && push_updates
-        && let Some(due_ms) = ctx
-            .scene
-            .as_deref()
-            .and_then(|s| s.fail_timers.get_due_ms(quest_id, node.id))
+        && let Some(flow_due_ms) = ctx.scene.as_deref().and_then(|s| {
+            s.fail_timers
+                .get_due_ms(quest_id, node.id)
+                .map(|due| s.wall_to_flow_timestamp(due, now_millis()))
+        })
     {
         push_bt_node_activate(ctx.sink, BtType::BtTypeQuest, quest_id, node.id);
         push_bt_timer_info(
@@ -3033,7 +3046,7 @@ fn evaluate_quest_failed_node<S: PushSink + ?Sized>(
             quest_id,
             node.id,
             quest_failed_timer_type(&node.data),
-            due_ms,
+            flow_due_ms,
         );
     }
     Ok(fail_reason)

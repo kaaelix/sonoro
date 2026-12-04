@@ -4717,6 +4717,12 @@ pub fn on_bt_set_timer_info<S: PushSink + ?Sized>(
     };
     let now_ms = now_millis();
     let bt = scene.adjust_bt_timer(owner_id, inc_id, node_id, timer_type, now_ms, second, set_type);
+    let flow_end = scene.wall_to_flow_timestamp(bt.end_time_ms, now_ms);
+    let flow_pause = if bt.pause_time_ms > 0 {
+        scene.wall_to_flow_timestamp(bt.pause_time_ms, now_ms)
+    } else {
+        0
+    };
     ctx.sink.push(
         UpdateTimerInfoNotify::MSG_ID,
         &UpdateTimerInfoNotify {
@@ -4725,8 +4731,8 @@ pub fn on_bt_set_timer_info<S: PushSink + ?Sized>(
             TimerInfo: Some(TimerInfoPb {
                 TimerType: bt.timer_type.into_bytes(),
                 NodeId: bt.node_id,
-                EndTime: bt.end_time_ms,
-                PauseTime: bt.pause_time_ms,
+                EndTime: flow_end,
+                PauseTime: flow_pause,
             }),
         },
     );

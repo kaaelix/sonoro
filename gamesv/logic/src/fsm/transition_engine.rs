@@ -6,13 +6,36 @@ use sonoro_gamesv_data::tables::ai_state_machine_config::{
 
 use crate::component::entity::fsm::FsmComponent;
 use crate::fsm::types::{
-    BindBuffAddition, ClientConditionLookup, ClientConditionRequirement, ClientPassResult,
-    ConditionKey, ConfirmResult, EvalContext, FsmBindBuffSource, FsmNode, LifecycleEffect,
-    PartActivation, PartReset, TagCount, TagMirror, Transition, WakeMask, wake_reason,
+    BARRIER_UNLOCK_TAG_ID, BindBuffAddition, ClientConditionLookup, ClientConditionRequirement,
+    ClientPassResult, ConditionKey, ConfirmResult, ECOLOGY_WAKE_FIGHT_TAG_ID, EvalContext,
+    FSM_STATE_ECOLOGY, FSM_STATE_LEAVE_FIGHT, FSM_STATE_BARRIER_UNLOCK, FSM_STATE_STANDBY,
+    FsmBindBuffSource, FsmNode, LifecycleEffect, PartActivation, PartReset, TagCount, TagMirror,
+    Transition, WakeMask, wake_reason,
 };
 use crate::fsm::{blackboard, condition_evaluator, state_hierarchy};
 
 const PENDING_TRANSITION_TIMEOUT_MS: i64 = 3000;
+const CONDUIT_PARENT_GRACE_MS: i64 = 500;
+const BIDIR_HATE_PREDICT_GRACE_MS: i64 = 250;
+
+fn is_transient_conduit_for_grace(comp: &FsmComponent, state: i32) -> bool {
+    state_hierarchy::is_conduit_state(comp, state)
+        && !matches!(state_hierarchy::canonical_state(comp, state), 10355 | 10381)
+}
+
+fn state_has_bidir_hate_transition(comp: &FsmComponent, parent_state: i32, active_state: i32) -> bool {
+    let Some(parent_node) = comp.graph.find_node(parent_state) else {
+        return false;
+    };
+    let canonical_src = state_hierarchy::canonical_state(comp, active_state);
+    parent_node.Transitions.iter().any(|t| {
+        if t.TransitionPredictionType != Some(2) {
+            return false;
+        }
+        let resolved = state_hierarchy::resolve_override_states(comp, t.From, t.To, false);
+        resolved.from == canonical_src && condition_evaluator::transition_uses_hate(&t.Conditions)
+    })
+}
 
 pub fn refresh_wake_requirements(comp: &mut FsmComponent, now_ms: i64) {
     for idx in 0..comp.runtime_nodes.len() {
@@ -156,6 +179,40 @@ fn refresh_root_wake_requirements(
             now_ms,
             refresh_dependencies,
         );
+    }
+
+    if comp.runtime_nodes[runtime_idx].pending_to.is_none() {
+        let mut grace_due: Option<i64> = None;
+        let leaf_state = active_path[active_len - 1];
+        if is_transient_conduit_for_grace(comp, leaf_state) {
+            let leaf_since = comp.runtime_nodes[runtime_idx].active_since_ms[active_len - 1];
+            if leaf_since > 0 && now_ms >= leaf_since {
+                let candidate = leaf_since.saturating_add(CONDUIT_PARENT_GRACE_MS);
+                if candidate > now_ms {
+                    grace_due = Some(grace_due.map_or(candidate, |d| d.min(candidate)));
+                }
+            }
+        }
+        if comp.in_hate && comp.hate_changed_at_ms > 0 && now_ms >= comp.hate_changed_at_ms {
+            let candidate = comp
+                .hate_changed_at_ms
+                .saturating_add(BIDIR_HATE_PREDICT_GRACE_MS);
+            if candidate > now_ms
+                && (1..active_len)
+                    .any(|idx| state_has_bidir_hate_transition(comp, active_path[idx - 1], active_path[idx]))
+            {
+                grace_due = Some(grace_due.map_or(candidate, |d| d.min(candidate)));
+            }
+        }
+        if let Some(candidate) = grace_due {
+            let runtime = &mut comp.runtime_nodes[runtime_idx];
+            runtime.wake_dependencies |= wake_reason::TIMER;
+            runtime.next_timer_due_ms = Some(
+                runtime
+                    .next_timer_due_ms
+                    .map_or(candidate, |c| c.min(candidate)),
+            );
+        }
     }
 }
 
@@ -456,8 +513,21 @@ pub fn find_ready_transition(
         return Ok(None);
     }
     let active_path = comp.runtime_nodes[runtime_idx].active_path;
+    let leaf_state = active_path[active_len - 1];
+    let leaf_since = comp.runtime_nodes[runtime_idx].active_since_ms[active_len - 1];
+    // Give client predicted transitions out of newly entered Conduit leaves (e.g. 10286, 10032, 10292)
+    // a brief window to arrive before firing a parent transition.
+    let start_index = if is_transient_conduit_for_grace(comp, leaf_state)
+        && leaf_since > 0
+        && ctx.now_ms >= leaf_since
+        && ctx.now_ms < leaf_since.saturating_add(CONDUIT_PARENT_GRACE_MS)
+    {
+        active_len - 1
+    } else {
+        1
+    };
 
-    for index in 1..active_len {
+    for index in start_index..active_len {
         let active_state = active_path[index];
         let parent_state = active_path[index - 1];
         if let Some(any_state) = any_state_child_of(comp, parent_state)
@@ -569,6 +639,15 @@ fn check_transitions_for_state(
         if !target_is_child(comp, children, target_state) {
             continue;
         }
+        if !client_request
+            && target_state == FSM_STATE_ECOLOGY
+            && (canonical_source == FSM_STATE_BARRIER_UNLOCK
+                || canonical_source == FSM_STATE_STANDBY)
+            && (condition_evaluator::has_tag(comp, ctx, BARRIER_UNLOCK_TAG_ID)
+                || condition_evaluator::has_tag(comp, ctx, ECOLOGY_WAKE_FIGHT_TAG_ID))
+        {
+            continue;
+        }
         if client_request
             && !client_may_take_transition(comp, runtime_fsm_id, canonical_source, transition)
         {
@@ -586,6 +665,17 @@ fn check_transitions_for_state(
                 top_condition,
                 0,
             )
+        {
+            continue;
+        }
+        if !client_request
+            && transition.TransitionPredictionType == Some(2)
+            && comp.in_hate
+            && !condition_evaluator::has_tag(comp, ctx, ECOLOGY_WAKE_FIGHT_TAG_ID)
+            && comp.hate_changed_at_ms > 0
+            && ctx.now_ms >= comp.hate_changed_at_ms
+            && ctx.now_ms < comp.hate_changed_at_ms.saturating_add(BIDIR_HATE_PREDICT_GRACE_MS)
+            && condition_evaluator::transition_uses_hate(&transition.Conditions)
         {
             continue;
         }
@@ -1374,6 +1464,9 @@ fn enter_node(
     update_activation_bind_states(comp, &node.BindStates, 1)?;
     run_actions(comp, &node.OnEnterActions, true)?;
     enter_bind_states(comp, fsm_id, state, activation_ms, &node.BindStates)?;
+    if state_hierarchy::canonical_state(comp, state) == FSM_STATE_LEAVE_FIGHT {
+        clear_tag(comp, i64::from(ECOLOGY_WAKE_FIGHT_TAG_ID));
+    }
     Ok(())
 }
 

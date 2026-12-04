@@ -538,6 +538,31 @@ impl QuestInfo {
         }
     }
 
+    pub fn unmark_entity_shown_in_map(
+        &mut self,
+        map_id: i32,
+        entity_id: i32,
+        multi_map: bool,
+    ) -> bool {
+        if entity_id <= 0 {
+            return false;
+        }
+        let mut changed = false;
+        if map_id > 0 {
+            let rec = ScopedEntityRecord { map_id, entity_id };
+            let before = self.world.scoped_shown_entities.len();
+            self.world.scoped_shown_entities.retain(|r| *r != rec);
+            if self.world.scoped_shown_entities.len() != before {
+                changed = true;
+            }
+        }
+        if (!multi_map || map_id <= 0) && remove_int_value(&mut self.world.shown_entities, entity_id)
+        {
+            changed = true;
+        }
+        changed
+    }
+
     pub fn clear_entity_visibility_in_map(
         &mut self,
         map_id: i32,
