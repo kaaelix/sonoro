@@ -278,17 +278,33 @@ pub fn client_task_requirement_satisfied(
     }
     match requirement {
         ClientConditionRequirement::None => true,
-        ClientConditionRequirement::Task => task_kind_is_usable(comp, path[path.len() - 1]),
-        ClientConditionRequirement::Montage => comp
-            .graph
-            .find_metadata(from)
-            .and_then(|m| m.task_kind)
-            .is_some_and(|k| {
-                matches!(
-                    k,
-                    TaskKind::Montage | TaskKind::RandomMontage | TaskKind::BeHitMontage
-                )
-            }),
+        ClientConditionRequirement::Task => {
+            let leaf = path[path.len() - 1];
+            let leaf_kind = comp.graph.find_metadata(leaf).and_then(|m| m.task_kind);
+            let from_kind = comp.graph.find_metadata(from).and_then(|m| m.task_kind);
+            let kind_ok = |k: TaskKind| !matches!(k, TaskKind::Unknown | TaskKind::Invalid);
+            leaf_kind.is_none_or(kind_ok)
+                && (leaf_kind.is_some_and(kind_ok) || from_kind.is_none_or(kind_ok))
+        }
+        ClientConditionRequirement::Montage => {
+            let leaf = path[path.len() - 1];
+            let is_montage_or_skill = |sid: i32| {
+                comp.graph
+                    .find_metadata(sid)
+                    .and_then(|m| m.task_kind)
+                    .is_some_and(|k| {
+                        matches!(
+                            k,
+                            TaskKind::Montage
+                                | TaskKind::RandomMontage
+                                | TaskKind::BeHitMontage
+                                | TaskKind::Skill
+                                | TaskKind::SkillByName
+                        )
+                    })
+            };
+            is_montage_or_skill(from) || is_montage_or_skill(leaf)
+        }
         ClientConditionRequirement::GroupPatrol => comp
             .graph
             .find_metadata(to)

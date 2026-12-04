@@ -58,7 +58,7 @@ pub(super) fn dispatch_combat_push(
     push: CombatPushDataMessageOneof,
     pack: &mut Vec<CombatReceiveData>,
 ) {
-    handle_combat_push(state, events, common, push, pack);
+    handle_combat_push(state, events, common, push, pack, false);
 }
 
 pub(super) fn dispatch_combat_request(
@@ -68,7 +68,7 @@ pub(super) fn dispatch_combat_request(
     req: CombatRequestDataMessageOneof,
     pack: &mut Vec<CombatReceiveData>,
 ) -> Option<CombatResponseDataMessageOneof> {
-    handle_combat_request_inner(state, events, common, req, pack)
+    handle_combat_request_inner(state, events, common, req, pack, false)
 }
 
 fn handle_combat_push(
@@ -77,6 +77,7 @@ fn handle_combat_push(
     common: Option<CombatCommon>,
     push: CombatPushDataMessageOneof,
     pack: &mut Vec<CombatReceiveData>,
+    defer_pass_transition: bool,
 ) {
     match push {
         CombatPushDataMessageOneof::EndSkillPush(p) => {
@@ -182,13 +183,34 @@ fn handle_combat_push(
             fsm::handle_fsm_play_montage_push(common.as_ref(), p);
         }
         CombatPushDataMessageOneof::FsmConditionPassPush(p) => {
-            fsm::handle_fsm_condition_pass_push(state, events, common.as_ref(), pack, p);
+            fsm::handle_fsm_condition_pass_push_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                p,
+                defer_pass_transition,
+            );
         }
         CombatPushDataMessageOneof::AiHatePush(p) => {
-            fsm::handle_ai_hate_push(state, events, common.as_ref(), pack, p);
+            fsm::handle_ai_hate_push_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                p,
+                defer_pass_transition,
+            );
         }
         CombatPushDataMessageOneof::AiInformationPush(p) => {
-            fsm::handle_ai_information_push(state, events, common.as_ref(), pack, p);
+            fsm::handle_ai_information_push_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                p,
+                defer_pass_transition,
+            );
         }
         CombatPushDataMessageOneof::BattleStateChangePush(p) => {
             fsm::handle_battle_state_change_push(state, events, common.as_ref(), pack, p);
@@ -300,8 +322,16 @@ fn handle_combat_request(
     common: Option<CombatCommon>,
     req: CombatRequestDataMessageOneof,
     pack: &mut Vec<CombatReceiveData>,
+    defer_pass_transition: bool,
 ) {
-    if let Some(resp) = handle_combat_request_inner(state, events, common.clone(), req, pack) {
+    if let Some(resp) = handle_combat_request_inner(
+        state,
+        events,
+        common.clone(),
+        req,
+        pack,
+        defer_pass_transition,
+    ) {
         push_combat_response(pack, request_id, common, resp);
     }
 }
@@ -312,6 +342,7 @@ fn handle_combat_request_inner(
     common: Option<CombatCommon>,
     req: CombatRequestDataMessageOneof,
     pack: &mut Vec<CombatReceiveData>,
+    defer_pass_transition: bool,
 ) -> Option<CombatResponseDataMessageOneof> {
     use CombatRequestDataMessageOneof as Req;
     use CombatResponseDataMessageOneof as Resp;
@@ -523,7 +554,14 @@ fn handle_combat_request_inner(
             fsm::handle_change_state_confirm_request(state, events, common.as_ref(), pack, r),
         ),
         Req::FsmConditionPassRequest(r) => Resp::FsmConditionPassResponse(
-            fsm::handle_fsm_condition_pass_request(state, events, common.as_ref(), pack, r),
+            fsm::handle_fsm_condition_pass_request_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                r,
+                defer_pass_transition,
+            ),
         ),
         Req::FsmStateBehaviorRequest(r) => {
             Resp::FsmStateBehaviorResponse(fsm::handle_fsm_state_behavior_request(
@@ -545,16 +583,24 @@ fn handle_combat_request_inner(
             }
             Resp::FsmPlayMontageResponse(fsm::handle_fsm_play_montage_request(common.as_ref(), r))
         }
-        Req::AiHateRequest(r) => Resp::AiHateResponse(fsm::handle_ai_hate_request(
+        Req::AiHateRequest(r) => Resp::AiHateResponse(fsm::handle_ai_hate_request_with_defer(
             state,
             events,
             common.as_ref(),
             pack,
             r,
+            defer_pass_transition,
         )),
-        Req::AiInformationRequest(r) => Resp::AiInformationResponse(
-            fsm::handle_ai_information_request(state, events, common.as_ref(), pack, r),
-        ),
+        Req::AiInformationRequest(r) => {
+            Resp::AiInformationResponse(fsm::handle_ai_information_request_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                r,
+                defer_pass_transition,
+            ))
+        }
         Req::LogicStateInitRequest(r) => Resp::LogicStateInitResponse(
             fsm::handle_logic_state_init_request(state, events, common.as_ref(), pack, r),
         ),
@@ -573,27 +619,132 @@ fn handle_combat_request_inner(
     Some(resp)
 }
 
+fn collect_followup_change_requests(
+    data: &[sonoro_proto::pb::CombatSendData],
+) -> Vec<(usize, i64, i32)> {
+    data.iter()
+        .enumerate()
+        .filter_map(|(idx, send_data)| {
+            let Some(CombatSendDataMessageOneof::Request(sub_req)) = &send_data.Message else {
+                return None;
+            };
+            let Some(CombatRequestDataMessageOneof::ChangeStateRequest(chg)) = &sub_req.Message else {
+                return None;
+            };
+            let eid = sub_req.CombatCommon.as_ref().map_or(0, |c| c.EntityId);
+            (eid != 0).then_some((idx, eid, chg.FsmId))
+        })
+        .collect()
+}
+
+fn has_followup_change_for(
+    state: &State,
+    followups: &[(usize, i64, i32)],
+    idx: usize,
+    common: Option<&CombatCommon>,
+    fsm_id: i32,
+) -> bool {
+    let Some(target_id) = common.map(|c| c.EntityId).filter(|&id| id != 0) else {
+        return false;
+    };
+    let canonical_req = state
+        .scene
+        .as_ref()
+        .and_then(|s| s.entity(target_id))
+        .and_then(|st| st.fsm.as_ref())
+        .map_or(fsm_id, |f| f.graph.canonical_state(fsm_id));
+    followups.iter().any(|&(chg_idx, chg_eid, chg_fsm)| {
+        if chg_idx <= idx || chg_eid != target_id {
+            return false;
+        }
+        if chg_fsm == fsm_id {
+            return true;
+        }
+        state
+            .scene
+            .as_ref()
+            .and_then(|s| s.entity(target_id))
+            .and_then(|st| st.fsm.as_ref())
+            .is_some_and(|f| f.graph.canonical_state(chg_fsm) == canonical_req)
+    })
+}
+
+fn has_any_followup_change_for_entity(
+    followups: &[(usize, i64, i32)],
+    idx: usize,
+    common: Option<&CombatCommon>,
+) -> bool {
+    let Some(target_id) = common.map(|c| c.EntityId).filter(|&id| id != 0) else {
+        return false;
+    };
+    followups
+        .iter()
+        .any(|&(chg_idx, chg_eid, _)| chg_idx > idx && chg_eid == target_id)
+}
+
 pub fn handle_combat_send_pack_request(
     state: &mut State,
     events: &mut EventQueue,
     req: CombatSendPackRequest,
 ) -> Result<CombatSendPackResponse, String> {
     let mut receive_data_pack = Vec::new();
-    for send_data in req.Data {
+    let followup_changes = collect_followup_change_requests(&req.Data);
+    for (idx, send_data) in req.Data.into_iter().enumerate() {
         match send_data.Message {
             Some(CombatSendDataMessageOneof::Push(push)) => {
                 if let Some(msg) = push.Message {
+                    let defer = match &msg {
+                        CombatPushDataMessageOneof::FsmConditionPassPush(p) => {
+                            has_followup_change_for(
+                                state,
+                                &followup_changes,
+                                idx,
+                                push.CombatCommon.as_ref(),
+                                p.FsmId,
+                            )
+                        }
+                        CombatPushDataMessageOneof::AiHatePush(_)
+                        | CombatPushDataMessageOneof::AiInformationPush(_) => {
+                            has_any_followup_change_for_entity(
+                                &followup_changes,
+                                idx,
+                                push.CombatCommon.as_ref(),
+                            )
+                        }
+                        _ => false,
+                    };
                     handle_combat_push(
                         state,
                         events,
                         push.CombatCommon,
                         msg,
                         &mut receive_data_pack,
+                        defer,
                     );
                 }
             }
             Some(CombatSendDataMessageOneof::Request(sub_req)) => {
                 if let Some(msg) = sub_req.Message {
+                    let defer = match &msg {
+                        CombatRequestDataMessageOneof::FsmConditionPassRequest(r) => {
+                            has_followup_change_for(
+                                state,
+                                &followup_changes,
+                                idx,
+                                sub_req.CombatCommon.as_ref(),
+                                r.FsmId,
+                            )
+                        }
+                        CombatRequestDataMessageOneof::AiHateRequest(_)
+                        | CombatRequestDataMessageOneof::AiInformationRequest(_) => {
+                            has_any_followup_change_for_entity(
+                                &followup_changes,
+                                idx,
+                                sub_req.CombatCommon.as_ref(),
+                            )
+                        }
+                        _ => false,
+                    };
                     handle_combat_request(
                         state,
                         events,
@@ -601,6 +752,7 @@ pub fn handle_combat_send_pack_request(
                         sub_req.CombatCommon,
                         msg,
                         &mut receive_data_pack,
+                        defer,
                     );
                 }
             }

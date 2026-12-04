@@ -23900,3 +23900,901 @@ fn audit_182_td_monster_battle_tags_and_barrier_unlock() {
     }
 }
 
+#[test]
+fn audit_183_td_fsm_accuracy_active_replay_and_safe_repair() {
+    use sonoro_gamesv_logic::fsm::{
+        condition_evaluator, state_hierarchy, transition_engine,
+        types::{
+            ClientConditionRequirement, ConditionKey, EVAL_FLAG_WAIT_CLIENT, EvalContext,
+        },
+    };
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_proto::pb::{
+        AiHateEntity, AiHateRequest, ChangeStateConfirmRequest, ChangeStateNotify,
+        ChangeStateRequest, CombatCommon, CombatNotifyDataMessageOneof, CombatPushData,
+        CombatPushDataMessageOneof, CombatReceiveDataMessageOneof, CombatReceivePackNotify,
+        CombatRequestData, CombatRequestDataMessageOneof, CombatResponseDataMessageOneof,
+        CombatSendData, CombatSendDataMessageOneof, CombatSendPackRequest, FsmConditionPassPush,
+        FuncOpenNotify, SceneChangeDataLayerNotify,
+    };
+
+    let spawn_cfg = |h: &mut TestHarness, events: &mut EventQueue, cfg_id: i64| -> i64 {
+        {
+            let mut sc = h.state.scene.take().unwrap();
+            entity_cmd::call(
+                events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut h.state.conn,
+                &h.state.player_components.basic,
+                cfg_id,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("spawn {cfg_id}: {e}"));
+            h.state.scene = Some(sc);
+        }
+        crate::network::connection::drain_event_queue_best_effort(events, &mut h.state);
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(i32::try_from(cfg_id).expect("cfg_id fits i32"))
+            .unwrap_or_else(|| panic!("find net id for {cfg_id}"))
+    };
+
+    let send_combat_pack = |h: &mut TestHarness,
+                            events: &mut EventQueue,
+                            data: Vec<CombatSendData>|
+     -> (Vec<ChangeStateNotify>, Vec<(i32, ErrorCode, i32)>) {
+        let resp = crate::network::handlers::combat::handle_combat_send_pack_request(
+            &mut h.state,
+            events,
+            CombatSendPackRequest {
+                Data: data,
+                HostPlayerId: 0,
+            },
+        )
+        .expect("CombatSendPackRequest must return Ok");
+        crate::network::connection::drain_event_queue_best_effort(events, &mut h.state);
+        let mut notifies = Vec::new();
+        let mut responses = Vec::new();
+        if let Some(pack) = resp.ReceivePackNotify {
+            for item in pack.Data {
+                match item.Message {
+                    Some(CombatReceiveDataMessageOneof::CombatNotifyData(n)) => {
+                        if let Some(CombatNotifyDataMessageOneof::ChangeStateNotify(ch)) = n.Message
+                        {
+                            notifies.push(ch);
+                        }
+                    }
+                    Some(CombatReceiveDataMessageOneof::CombatResponseData(r)) => {
+                        match r.Message {
+                            Some(CombatResponseDataMessageOneof::ChangeStateResponse(ch)) => {
+                                let err = ch
+                                    .Error
+                                    .as_ref()
+                                    .and_then(|e| e.ErrorCode)
+                                    .unwrap_or(ErrorCode::UnKnownError);
+                                responses.push((r.RequestId, err, ch.CurrentState));
+                            }
+                            Some(CombatResponseDataMessageOneof::ChangeStateConfirmResponse(cf)) => {
+                                let err = cf
+                                    .Error
+                                    .as_ref()
+                                    .and_then(|e| e.ErrorCode)
+                                    .unwrap_or(ErrorCode::UnKnownError);
+                                responses.push((r.RequestId, err, cf.State));
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (notifies, responses)
+    };
+
+    let push_pass = |nid: i64, fsm_id: i32, from: i32, to: i32, idx: i32| -> CombatSendData {
+        CombatSendData {
+            Message: Some(CombatSendDataMessageOneof::Push(CombatPushData {
+                CombatCommon: Some(CombatCommon {
+                    EntityId: nid,
+                    ..Default::default()
+                }),
+                Message: Some(CombatPushDataMessageOneof::FsmConditionPassPush(
+                    FsmConditionPassPush {
+                        FsmId: fsm_id,
+                        FromState: from,
+                        ToState: to,
+                        ConditionIndex: idx,
+                        Value: true,
+                    },
+                )),
+            })),
+        }
+    };
+
+    let req_change =
+        |req_id: i32, nid: i64, fsm_id: i32, from: i32, to: i32| -> CombatSendData {
+            CombatSendData {
+                Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                    RequestId: req_id,
+                    CombatCommon: Some(CombatCommon {
+                        EntityId: nid,
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatRequestDataMessageOneof::ChangeStateRequest(
+                        ChangeStateRequest {
+                            FsmId: fsm_id,
+                            FromState: from,
+                            ToState: to,
+                        },
+                    )),
+                })),
+            }
+        };
+
+    let req_confirm = |req_id: i32, nid: i64, fsm_id: i32, state: i32| -> CombatSendData {
+        CombatSendData {
+            Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                RequestId: req_id,
+                CombatCommon: Some(CombatCommon {
+                    EntityId: nid,
+                    ..Default::default()
+                }),
+                Message: Some(CombatRequestDataMessageOneof::ChangeStateConfirmRequest(
+                    ChangeStateConfirmRequest {
+                        FsmId: fsm_id,
+                        State: state,
+                    },
+                )),
+            })),
+        }
+    };
+
+    let drain_conn_change_states = |h: &mut TestHarness| -> Vec<ChangeStateNotify> {
+        let mut out = Vec::new();
+        for pack in h.drain_decoded::<CombatReceivePackNotify>(CombatReceivePackNotify::MSG_ID) {
+            for item in pack.Data {
+                if let Some(CombatReceiveDataMessageOneof::CombatNotifyData(n)) = item.Message
+                    && let Some(CombatNotifyDataMessageOneof::ChangeStateNotify(ch)) = n.Message
+                {
+                    out.push(ch);
+                }
+            }
+        }
+        out
+    };
+
+    // 1. Active LP 109000060 node 13 save (zero battle_tag_ent:* keys initially):
+    //    level_play::sync_on_login replays SetBattleTags(11) -> 1057052684 cleanly and is idempotent.
+    {
+        let mut h = TestHarness::new("audit183_lp_replay", Some(903));
+        let mut ev = EventQueue::new();
+        let knights = [109_008_676_i32, 109_008_677, 161_750_635, 161_750_636];
+        let mut nids = Vec::new();
+        for &cfg in &knights {
+            nids.push((cfg, spawn_cfg(&mut h, &mut ev, i64::from(cfg))));
+        }
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_state:109000060", 2);
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_act:109000060:13", 1);
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(109_000_060);
+        let _ = h.drain_count();
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            let mut lp_ctx =
+                sonoro_gamesv_logic::helpers::level_play::LevelPlayContext::from_quest_ctx(
+                    &mut qctx,
+                )
+                .expect("lp ctx");
+            level_play::sync_on_login(&mut lp_ctx).expect("lp sync_on_login");
+        }
+        crate::network::connection::drain_event_queue_best_effort(&mut ev, &mut h.state);
+        {
+            let now_ms = sonoro_gamesv_logic::scene::now_millis();
+            let st = &mut h.state;
+            let mut qctx = QuestContext {
+                assets: &st.assets,
+                fs: &st.fs,
+                sink: &mut st.conn,
+                scene: st.scene.as_mut(),
+                scene_comp: Some(&mut st.player_components.scene),
+                events: &mut ev,
+                basic_comp: &mut st.player_components.basic,
+                inventory_comp: &mut st.player_components.inventory,
+                weapon_comp: &mut st.player_components.weapon,
+                echo_comp: &mut st.player_components.echo,
+                map_comp: &mut st.player_components.map,
+                quest_comp: &mut st.player_components.quest,
+                role_comp: None,
+                guide_comp: Some(&mut st.player_components.guide),
+                mail_comp: Some(&mut st.player_components.mail),
+                progress_comp: Some(&mut st.player_components.progress),
+                activity_notify: None,
+            };
+            fsm_handler::handle_fsm_wake(
+                now_ms,
+                &mut qctx,
+                &st.assets,
+                &mut st.player_components.role,
+                &st.fs,
+                &mut st.buff_timers,
+            );
+        }
+
+        let premature_changes = drain_conn_change_states(&mut h);
+        assert!(
+            premature_changes.is_empty(),
+            "active LP replay must not push premature ChangeStateNotify before client ChangeStateRequest: {premature_changes:?}"
+        );
+        for &(cfg, nid) in &nids {
+            assert_eq!(
+                h.state
+                    .player_components
+                    .progress
+                    .info
+                    .get_key_int(&format!("battle_tag_ent:{cfg}:1057052684")),
+                1,
+                "battle_tag_ent:{cfg}:1057052684 must be persisted"
+            );
+            let st = h.state.scene.as_ref().unwrap().entity(nid).unwrap();
+            let tc = st.tag.as_ref().unwrap();
+            assert!(
+                tc.tag_count(1057052684) > 0,
+                "knight {cfg} must have replayed battle tag 1057052684 on scene entity"
+            );
+        }
+
+        let _ = h.drain_count();
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            let mut lp_ctx =
+                sonoro_gamesv_logic::helpers::level_play::LevelPlayContext::from_quest_ctx(
+                    &mut qctx,
+                )
+                .expect("lp ctx");
+            level_play::sync_active_lp_battle_tag_actions(&mut lp_ctx)
+                .expect("idempotent lp battle-tag sync");
+        }
+        let dup_count = h.drain_count();
+        assert_eq!(
+            dup_count, 0,
+            "second sync_active_lp_battle_tag_actions call must be a no-op (idempotent)"
+        );
+    }
+
+    // 2. Full knight (109008676, SM_MO1JTQiShiMd00001) wake & combat sequence via CombatSendPackRequest.
+    {
+        let mut h = TestHarness::new("audit183_knight_fsm", Some(903));
+        let mut ev = EventQueue::new();
+        let nid = spawn_cfg(&mut h, &mut ev, 109_008_676);
+
+        // Step A: 10017 -> 2 (client prediction step in one CombatSendPackRequest: NO racing ChangeStateNotify).
+        let (notifies, resps) = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                push_pass(nid, 10007, 10017, 2, 0),
+                req_change(1, nid, 10007, 10017, 2),
+            ],
+        );
+        assert!(
+            notifies.is_empty(),
+            "batched FsmConditionPassPush + ChangeStateRequest 10017->2 must NOT emit racing ChangeStateNotify: {notifies:?}"
+        );
+        assert_eq!(resps, vec![(1, ErrorCode::Success, 2)]);
+
+        // Step B: Unseal via tag 1057052684 (server-driven pred=0 2 -> 1), then confirm & advance 1 -> 10031 (pred=0)
+        // followed by batched client-predicted transitions 10032 -> 10039 -> 10291 -> 10056 -> 10292 -> 8.
+        let _ = h.drain_count();
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_actions::apply_entity_gameplay_tag_change(&mut qctx, nid, &[1057052684], true);
+        }
+        crate::network::connection::drain_event_queue_best_effort(&mut ev, &mut h.state);
+        {
+            let now_ms = sonoro_gamesv_logic::scene::now_millis();
+            let st = &mut h.state;
+            let mut qctx = QuestContext {
+                assets: &st.assets,
+                fs: &st.fs,
+                sink: &mut st.conn,
+                scene: st.scene.as_mut(),
+                scene_comp: Some(&mut st.player_components.scene),
+                events: &mut ev,
+                basic_comp: &mut st.player_components.basic,
+                inventory_comp: &mut st.player_components.inventory,
+                weapon_comp: &mut st.player_components.weapon,
+                echo_comp: &mut st.player_components.echo,
+                map_comp: &mut st.player_components.map,
+                quest_comp: &mut st.player_components.quest,
+                role_comp: None,
+                guide_comp: Some(&mut st.player_components.guide),
+                mail_comp: Some(&mut st.player_components.mail),
+                progress_comp: Some(&mut st.player_components.progress),
+                activity_notify: None,
+            };
+            fsm_handler::handle_fsm_wake(
+                now_ms,
+                &mut qctx,
+                &st.assets,
+                &mut st.player_components.role,
+                &st.fs,
+                &mut st.buff_timers,
+            );
+        }
+        let unseal_nots = drain_conn_change_states(&mut h);
+        assert!(
+            unseal_nots.iter().any(|n| n.FsmId == 10007 && n.FromState == 2 && n.ToState == 1),
+            "adding 1057052684 must trigger server-driven ChangeStateNotify 2 -> 1: {unseal_nots:?}"
+        );
+
+        let (n1, r1) = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                req_confirm(10, nid, 10007, 1),
+                push_pass(nid, 10007, 1, 10031, 0),
+            ],
+        );
+        assert_eq!(r1, vec![(10, ErrorCode::Success, 1)]);
+        assert!(
+            n1.iter().any(|n| n.FsmId == 10007 && n.FromState == 1 && n.ToState == 10031),
+            "1 -> 10031 (pred=0) must emit server ChangeStateNotify: {n1:?}"
+        );
+
+        let (n2, r2) = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                req_confirm(11, nid, 10007, 10031),
+                push_pass(nid, 10007, 10032, 10039, 1),
+                req_change(12, nid, 10007, 10032, 10039),
+                push_pass(nid, 10007, 10291, 10056, 1),
+                push_pass(nid, 10007, 10291, 10056, 3),
+                req_change(13, nid, 10007, 10291, 10056),
+                push_pass(nid, 10007, 10292, 8, 0),
+                req_change(14, nid, 10007, 10292, 8),
+            ],
+        );
+        assert!(
+            n2.is_empty(),
+            "batched client-predicted 10032->10039->10291->10056->10292->8 must NOT emit racing ChangeStateNotify: {n2:?}"
+        );
+        assert_eq!(
+            r2,
+            vec![
+                (11, ErrorCode::Success, 10032),
+                (12, ErrorCode::Success, 10291),
+                (13, ErrorCode::Success, 10292),
+                (14, ErrorCode::Success, 8),
+            ]
+        );
+
+        // Step C: Apply player hate & wake 8 -> 10293 -> 10294 -> 10008 -> 10022 -> 10012 -> 3.
+        let (wake_nots, wake_rs) = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                        RequestId: 20,
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: nid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatRequestDataMessageOneof::AiHateRequest(
+                            AiHateRequest {
+                                HateList: vec![AiHateEntity {
+                                    EntityId: 1,
+                                    HatredValue: 100,
+                                }],
+                            },
+                        )),
+                    })),
+                },
+                req_change(21, nid, 10007, 8, 10293),
+            ],
+        );
+        assert!(wake_nots.is_empty(), "knight 8->10293 ChangeStateNotify: {wake_nots:?}");
+        assert_eq!(wake_rs, vec![(21, ErrorCode::Success, 10293)]);
+
+        let (n_10294, r_10294) =
+            send_combat_pack(&mut h, &mut ev, vec![push_pass(nid, 10007, 10293, 10294, 0)]);
+        assert!(r_10294.is_empty());
+        assert!(
+            n_10294.iter().any(|n| n.FromState == 10293 && n.ToState == 10294),
+            "10293->10294 (pred=0) must emit ChangeStateNotify: {n_10294:?}"
+        );
+
+        let (n_cf_294, r_10294_cf) =
+            send_combat_pack(&mut h, &mut ev, vec![req_confirm(22, nid, 10007, 10294)]);
+        assert!(n_cf_294.is_empty());
+        assert_eq!(r_10294_cf, vec![(22, ErrorCode::Success, 10294)]);
+
+        let (n_10008, r_10008) = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                push_pass(nid, 10007, 10031, 10008, 2),
+                push_pass(nid, 10007, 10031, 10008, 4),
+            ],
+        );
+        assert!(r_10008.is_empty());
+        assert!(
+            n_10008.iter().any(|n| n.FromState == 10031 && n.ToState == 10008),
+            "10031->10008 (pred=0) must emit ChangeStateNotify: {n_10008:?}"
+        );
+
+        let (n_c8, r_c8) = send_combat_pack(&mut h, &mut ev, vec![req_confirm(23, nid, 10007, 10008)]);
+        assert!(n_c8.is_empty());
+        assert_eq!(r_c8, vec![(23, ErrorCode::Success, 10286)]);
+
+        // Advance active timer past MaxTime (1500ms) for 10008 -> 10022 CondTimer deterministically.
+        {
+            let mut sc = h.state.scene.take().unwrap();
+            if let Some(st) = sc.entity_mut(nid)
+                && let Some(fsm) = st.fsm.as_mut()
+                && let Some(rn) = fsm.runtime_nodes.iter_mut().find(|r| r.fsm_id == 10007)
+            {
+                for ts in &mut rn.active_since_ms {
+                    *ts -= 2000;
+                }
+            }
+            h.state.scene = Some(sc);
+        }
+        let (n_22, _) = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                push_pass(nid, 10007, 10008, 10022, 2),
+                push_pass(nid, 10007, 10008, 10022, 4),
+                push_pass(nid, 10007, 10008, 10022, 5),
+            ],
+        );
+        assert!(
+            n_22.iter().any(|n| n.FromState == 10008 && n.ToState == 10022),
+            "10008->10022 (pred=0) must emit ChangeStateNotify: {n_22:?}"
+        );
+
+        let (n_cf_22, r_30) =
+            send_combat_pack(&mut h, &mut ev, vec![req_confirm(30, nid, 10007, 10022)]);
+        assert!(n_cf_22.is_empty());
+        assert_eq!(r_30, vec![(30, ErrorCode::Success, 10365)]);
+
+        let (n_12, _) =
+            send_combat_pack(&mut h, &mut ev, vec![push_pass(nid, 10007, 10022, 10012, 1)]);
+        assert!(
+            n_12.iter().any(|n| n.FromState == 10022 && n.ToState == 10012),
+            "10022->10012 (pred=0) must emit ChangeStateNotify: {n_12:?}"
+        );
+
+        let (n_cf_12, r_31) =
+            send_combat_pack(&mut h, &mut ev, vec![req_confirm(31, nid, 10007, 10012)]);
+        assert!(n_cf_12.is_empty());
+        assert_eq!(r_31, vec![(31, ErrorCode::Success, 10013)]);
+
+        let (combat_nots, combat_rs) = send_combat_pack(
+            &mut h,
+            &mut ev,
+            vec![
+                push_pass(nid, 10007, 10013, 3, 0),
+                req_change(32, nid, 10007, 10013, 3),
+            ],
+        );
+        assert!(combat_nots.is_empty(), "knight 10013->3 ChangeStateNotify: {combat_nots:?}");
+        assert_eq!(combat_rs, vec![(32, ErrorCode::Success, 4)]);
+    }
+
+    // 3. Normal TD monster (161750354) flow 10017 -> 10010 -> 10376 -> 10008 via CombatSendPackRequest.
+    {
+        let mut h = TestHarness::new("audit183_td_normal", Some(903));
+        let mut ev = EventQueue::new();
+        let nid = spawn_cfg(&mut h, &mut ev, 161_750_354);
+        let pack = vec![
+            push_pass(nid, 10007, 10017, 10010, 1),
+            push_pass(nid, 10007, 10017, 10010, 2),
+            push_pass(nid, 10007, 10017, 10010, 3),
+            req_change(40, nid, 10007, 10017, 10010),
+            push_pass(nid, 10007, 10375, 10376, 1),
+            push_pass(nid, 10007, 10375, 10376, 2),
+            req_change(41, nid, 10007, 10375, 10376),
+        ];
+        let (nots, rs) = send_combat_pack(&mut h, &mut ev, pack);
+        assert!(nots.is_empty(), "normal TD monster pred=1 must not have ChangeStateNotify race: {nots:?}");
+        assert_eq!(
+            rs,
+            vec![
+                (40, ErrorCode::Success, 10375),
+                (41, ErrorCode::Success, 10376),
+            ]
+        );
+        let (n_idle, _) =
+            send_combat_pack(&mut h, &mut ev, vec![push_pass(nid, 10007, 10010, 10008, 1)]);
+        assert!(
+            n_idle.iter().any(|n| n.FromState == 10010 && n.ToState == 10008),
+            "10010->10008 (pred=0) must emit ChangeStateNotify: {n_idle:?}"
+        );
+        let (n_cf, r_cf) =
+            send_combat_pack(&mut h, &mut ev, vec![req_confirm(42, nid, 10007, 10008)]);
+        assert!(n_cf.is_empty());
+        assert_eq!(r_cf, vec![(42, ErrorCode::Success, 10286)]);
+    }
+
+    // 4. FSM engine unit/integration checks: CondTrue Type==4, taskless CondTaskFinish,
+    //    TaskSkill + CondMontageTimeRemaining, and TransitionRule == 1 max-weight selection.
+    {
+        let assets = super::shared_assets();
+        let ev_ctx = EvalContext::default();
+
+        // 4a. CondTrue Type==4 on non-anim SM_MB1Wuguanzhe00601_Layer3 (13 -> 7, parent 5) passes without EVAL_FLAG_WAIT_CLIENT.
+        let g_wu = assets
+            .fsm_graphs
+            .get("SM_MB1Wuguanzhe00601_Layer3")
+            .expect("SM_MB1Wuguanzhe00601_Layer3");
+        let c_wu = FsmComponent::from_graph(Arc::clone(&g_wu), 1_000).expect("FsmComponent wu");
+        let p5 = g_wu.find_node(5).expect("node 5");
+        let t13_7 = p5
+            .Transitions
+            .iter()
+            .find(|t| t.From == 13 && t.To == 7)
+            .expect("13 -> 7");
+        let top4 = condition_evaluator::find_condition(&t13_7.Conditions, 0).expect("top cond");
+        assert_eq!(top4.Type, Some(4));
+        assert!(
+            condition_evaluator::evaluate(&c_wu, 0, t13_7, &t13_7.Conditions, top4, &ev_ctx, 1, 0),
+            "CondTrue Type==4 must pass without EVAL_FLAG_WAIT_CLIENT"
+        );
+        let ev_wait_only = EvalContext {
+            flags: EVAL_FLAG_WAIT_CLIENT,
+            ..Default::default()
+        };
+        assert!(
+            condition_evaluator::evaluate(&c_wu, 0, t13_7, &t13_7.Conditions, top4, &ev_wait_only, 1, 0),
+            "CondTrue Type==4 must also pass when EVAL_FLAG_WAIT_CLIENT is set"
+        );
+
+        // 4b. Taskless CondTaskFinish (SM_Common 10405 -> 10386, parent 10384) passes validation.
+        let g_common = assets.fsm_graphs.get("SM_Common").expect("SM_Common");
+        let c_common =
+            FsmComponent::from_graph(Arc::clone(&g_common), 1_000).expect("FsmComponent common");
+        let p10384 = g_common.find_node(10384).expect("10384");
+        let t10405 = p10384
+            .Transitions
+            .iter()
+            .find(|t| t.From == 10405 && t.To == 10386)
+            .expect("10405 -> 10386");
+        assert_eq!(t10405.Conditions[0].Type, Some(101));
+        let mut buf_c = [0_i32; sonoro_gamesv_data::fsm_graph_registry::MAX_STATE_DEPTH];
+        let len_c = state_hierarchy::build_active_path(&c_common, 10007, 10405, &mut buf_c)
+            .expect("active path 10405");
+        let path_common = &buf_c[..len_c];
+        assert!(
+            state_hierarchy::client_task_requirement_satisfied(
+                &c_common,
+                path_common,
+                10405,
+                10386,
+                ClientConditionRequirement::Task,
+            ),
+            "taskless CondTaskFinish must be accepted"
+        );
+
+        // 4c. TaskSkill + CondMontageTimeRemaining (SM_ML1GuLongMd00101 7 -> 8, parent 5) passes validation.
+        let g_gulong = assets
+            .fsm_graphs
+            .get("SM_ML1GuLongMd00101")
+            .expect("SM_ML1GuLongMd00101");
+        let c_gulong =
+            FsmComponent::from_graph(Arc::clone(&g_gulong), 1_000).expect("FsmComponent gulong");
+        let p5g = g_gulong.find_node(5).expect("5");
+        let t7_8 = p5g
+            .Transitions
+            .iter()
+            .find(|t| t.From == 7 && t.To == 8)
+            .expect("7 -> 8");
+        assert_eq!(t7_8.Conditions[0].Type, Some(103));
+        let mut buf_g = [0_i32; sonoro_gamesv_data::fsm_graph_registry::MAX_STATE_DEPTH];
+        let (_, len_g) = c_gulong
+            .runtime_nodes
+            .iter()
+            .find_map(|rn| {
+                state_hierarchy::build_active_path(&c_gulong, rn.fsm_id, 7, &mut buf_g)
+                    .map(|len| (rn.fsm_id, len))
+            })
+            .expect("active path 7");
+        let path_gulong = &buf_g[..len_g];
+        assert!(
+            state_hierarchy::client_task_requirement_satisfied(
+                &c_gulong,
+                path_gulong,
+                7,
+                8,
+                ClientConditionRequirement::Montage,
+            ),
+            "TaskSkill + CondMontageTimeRemaining must be accepted"
+        );
+
+        // 4d. TransitionRule == 1 (SM_ML1LinrenMd00201 node 5 -> 6/7/8/9 weight 3 vs 10 weight 2):
+        //     Never selects weight-2 target 10 when weight-3 targets are ready.
+        let g_linren = assets
+            .fsm_graphs
+            .get("SM_ML1LinrenMd00201")
+            .expect("SM_ML1LinrenMd00201");
+        let p4 = g_linren.find_node(4).expect("parent 4");
+        let c_base =
+            FsmComponent::from_graph(Arc::clone(&g_linren), 1_000).expect("FsmComponent linren");
+        let mut buf_l = [0_i32; sonoro_gamesv_data::fsm_graph_registry::MAX_STATE_DEPTH];
+        let (fsm_root_id, len_l) = c_base
+            .runtime_nodes
+            .iter()
+            .find_map(|rn| {
+                state_hierarchy::build_active_path(&c_base, rn.fsm_id, 5, &mut buf_l)
+                    .map(|len| (rn.fsm_id, len))
+            })
+            .expect("active path 5");
+        let p5_path = &buf_l[..len_l];
+        for now_ms in [100_i64, 500, 1234, 9876] {
+            let mut c_rule = c_base.clone();
+            let p5_times = vec![now_ms; p5_path.len()];
+            assert!(
+                transition_engine::enter_path(&mut c_rule, fsm_root_id, p5_path, &p5_times)
+                    .is_ok()
+            );
+            for tr in p4.Transitions.iter().filter(|t| t.From == 5) {
+                for cond in &tr.Conditions {
+                    if cond.IsClient == Some(true) {
+                        let _ = transition_engine::record_client_pass(
+                            &mut c_rule,
+                            ConditionKey {
+                                fsm_id: fsm_root_id,
+                                from: tr.From,
+                                to: tr.To,
+                                index: cond.Index,
+                            },
+                            true,
+                        );
+                    }
+                }
+            }
+            let r_ctx = EvalContext {
+                now_ms,
+                ..Default::default()
+            };
+            let picked = transition_engine::find_ready_transition(&mut c_rule, fsm_root_id, &r_ctx)
+                .expect("transition rule 1 eval")
+                .expect("should pick ready weighted transition");
+            assert_ne!(
+                picked.to, 10,
+                "TransitionRule == 1 must choose among max-weight (3) candidates rather than weight-2 node 10 at now_ms={now_ms}"
+            );
+        }
+    }
+
+    // 5. Safe Map-903 reconcile_account_state(ctx, true):
+    //    Zero Map-8 SceneChangeDataLayerNotify, preserves trial_roles, skips redundant FuncOpenNotify when unlocked_systems == 0,
+    //    and replays active LP 109000060 battle tags.
+    {
+        let mut h = TestHarness::new("audit183_safe_repair", Some(903));
+        let mut ev = EventQueue::new();
+        let knight_nid = spawn_cfg(&mut h, &mut ev, 109_008_676);
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_state:109000060", 2);
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_act:109000060:13", 1);
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(109_000_060);
+
+        {
+            let qi = &mut h.state.player_components.quest.info;
+            qi.finished_quests = vec![139_000_025, 139_000_026, 140_800_000, 102_000_000];
+            let aq = qi.get_or_add_active_quest(145_000_005);
+            aq.mark_node_active(136);
+            qi.tracked_quest_id = 145_000_005;
+            qi.env.trial_roles = vec![5_001_001];
+        }
+
+        // First deep repair unlocks any missing systems from finished Map-8 quests,
+        // updates world.loaded_datalayers, preserves Map-903 trial roles, and replays LP 109000060 tags.
+        let _ = h.drain_count();
+        let rep1 = {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_engine::reconcile_account_state(&mut qctx, true).expect("first deep repair")
+        };
+        crate::network::connection::drain_event_queue_best_effort(&mut ev, &mut h.state);
+        assert_eq!(
+            h.state.player_components.quest.info.env.trial_roles,
+            vec![5_001_001],
+            "active Map-903 quest 145000005 must preserve its trial role 5001001"
+        );
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .world
+                .loaded_datalayers
+                .contains(&800003)
+                && h.state
+                    .player_components
+                    .quest
+                    .info
+                    .world
+                    .loaded_datalayers
+                    .contains(&800007),
+            "Map-8 quest 102000000 DataLayers 800003/800007 must still be recorded in world.loaded_datalayers"
+        );
+        let dl_notifies1: Vec<SceneChangeDataLayerNotify> =
+            h.drain_decoded(SceneChangeDataLayerNotify::MSG_ID);
+        for n in &dl_notifies1 {
+            for &dl in n.LoadDataLayers.iter().chain(n.UnloadDataLayers.iter()) {
+                assert!(
+                    quest_actions::data_layer_belongs_to_scene(&h.state.assets, 903, dl),
+                    "off-map DataLayer {dl} must NEVER be pushed to Map 903 client"
+                );
+            }
+        }
+        assert!(
+            !dl_notifies1
+                .iter()
+                .any(|n| n.LoadDataLayers.contains(&800003) || n.LoadDataLayers.contains(&800007)),
+            "off-map DataLayers 800003/800007 must NOT trigger Map-903 SceneChangeDataLayerNotify: {dl_notifies1:?}"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entity(knight_nid)
+                .unwrap()
+                .tag
+                .as_ref()
+                .unwrap()
+                .tag_count(1057052684)
+                > 0,
+            "reconcile_account_state(true) must replay active LP 109000060 knight tag 1057052684"
+        );
+        let _ = rep1;
+
+        // Second deep repair on already-unlocked Map-903 state: unlocked_systems == 0 -> NO FuncOpenNotify, NO DataLayer notify.
+        let _ = h.drain_count();
+        let rep2 = {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_engine::reconcile_account_state(&mut qctx, true).expect("second deep repair")
+        };
+        assert_eq!(rep2.unlocked_systems, 0);
+        let pushes2 = h.drain_push_msg_ids();
+        assert!(
+            !pushes2.contains(&FuncOpenNotify::MSG_ID),
+            "second repair with unlocked_systems == 0 must NOT emit FuncOpenNotify: {pushes2:?}"
+        );
+        assert!(
+            !pushes2.contains(&SceneChangeDataLayerNotify::MSG_ID),
+            "second repair must NOT emit SceneChangeDataLayerNotify: {pushes2:?}"
+        );
+    }
+
+    // 6. Safe gm_pick_quest + heal_wiped_active_quest_progress on real player 597938510 Quest 145000005 state.
+    {
+        let mut h = TestHarness::new("audit183_quest_heal", Some(903));
+        let mut ev = EventQueue::new();
+        {
+            let qi = &mut h.state.player_components.quest.info;
+            let aq = qi.get_or_add_active_quest(145_000_005);
+            aq.mark_node_active(136);
+            append_unique_int(&mut aq.finished_nodes, 12);
+            append_unique_int(&mut aq.finished_nodes, 2);
+            qi.tracked_quest_id = 145_000_005;
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            let ok = quest_engine::gm_pick_quest(&mut qctx, 145_000_005, false)
+                .expect("gm_pick_quest non-forced");
+            assert!(ok);
+        }
+        let aq_kept = h
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(145_000_005)
+            .expect("145000005 still active");
+        assert_eq!(aq_kept.active_nodes, vec![136]);
+        assert!(aq_kept.finished_nodes.contains(&2));
+        assert!(aq_kept.finished_nodes.contains(&12));
+
+        // Simulate wiped 145000005 save from flag=true pick with player 597938510's 130 finished_child_quests IDs:
+        const PLAYER_597938510_145000005_FC: &[i32] = &[
+            12, 319, 614, 20, 22, 13, 23, 405, 191, 190, 36, 410, 585, 303, 413, 304, 414, 37,
+            505, 38, 517, 503, 504, 415, 508, 509, 528, 526, 516, 507, 512, 513, 416, 196, 501,
+            622, 420, 654, 656, 418, 655, 619, 417, 349, 422, 309, 306, 41, 210, 310, 42, 361, 24,
+            27, 299, 569, 441, 454, 455, 300, 298, 49, 423, 50, 143, 53, 51, 213, 424, 46, 523,
+            425, 144, 520, 44, 45, 524, 525, 535, 31, 32, 33, 645, 644, 467, 466, 465, 60, 61, 26,
+            2, 14, 450, 449, 294, 534, 533, 236, 446, 531, 326, 62, 611, 447, 247, 365, 388, 386,
+            364, 363, 372, 474, 64, 445, 63, 471, 472, 67, 327, 402, 426, 366, 579, 578, 139, 430,
+            475, 477, 391, 390,
+        ];
+        {
+            let qi = &mut h.state.player_components.quest.info;
+            qi.finished_child_quests.clear();
+            for &nid in PLAYER_597938510_145000005_FC {
+                qi.record_child_quest_finished(145_000_005, nid);
+            }
+            let aq = qi.find_active_quest_mut(145_000_005).unwrap();
+            aq.active_nodes = vec![12];
+            aq.finished_nodes.clear();
+        }
+        let healed = {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_engine::heal_wiped_active_quest_progress(&mut qctx)
+                .expect("heal_wiped_active_quest_progress")
+        };
+        assert_eq!(healed, 1);
+        let aq_healed = h
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(145_000_005)
+            .expect("healed 145000005 active");
+        assert_eq!(
+            aq_healed.active_nodes,
+            vec![136],
+            "wiped Quest 145000005 with player 597938510's 130 finished_child_quests must resume at node 136"
+        );
+
+        // Intentional force_replay == true clears finished_child_quests for 145000005 so restart is NOT undone.
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            let ok = quest_engine::gm_pick_quest(&mut qctx, 145_000_005, true)
+                .expect("gm_pick_quest force_replay=true");
+            assert!(ok);
+        }
+        assert!(
+            !h.state
+                .player_components
+                .quest
+                .info
+                .finished_child_quests
+                .iter()
+                .any(|r| r.quest_id == 145_000_005),
+            "gm_pick_quest(force_replay=true) must clear finished_child_quests for 145000005"
+        );
+        let healed_after_force = {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_engine::heal_wiped_active_quest_progress(&mut qctx)
+                .expect("heal after intentional force_replay")
+        };
+        assert_eq!(healed_after_force, 0);
+    }
+}
+
+

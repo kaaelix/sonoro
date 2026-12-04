@@ -1224,6 +1224,7 @@ fn apply_fsm_condition_pass(
     pack: &mut Vec<CombatReceiveData>,
     key: ConditionKey,
     value: bool,
+    defer_transition_check: bool,
 ) -> Option<DErrorResult> {
     let Some(target_id) = common_entity_id(common) else {
         return derror_code(ErrorCode::ErrEntityNotFound, &[]);
@@ -1251,7 +1252,7 @@ fn apply_fsm_condition_pass(
             fsm.mark_root_dirty(key.fsm_id, wake_reason::CLIENT_PASS);
         }
         let deferred = fsm_lifecycle::enqueue_effects(handle, fsm, events, now_ms);
-        if matches!(pass_res, ClientPassResult::Updated) && !deferred {
+        if matches!(pass_res, ClientPassResult::Updated) && !deferred && !defer_transition_check {
             let ctx = EvalContext {
                 now_ms,
                 flags: EVAL_FLAG_WAIT_CLIENT,
@@ -1282,6 +1283,17 @@ pub fn handle_fsm_condition_pass_push(
     pack: &mut Vec<CombatReceiveData>,
     push: FsmConditionPassPush,
 ) {
+    handle_fsm_condition_pass_push_with_defer(state, events, common, pack, push, false);
+}
+
+pub fn handle_fsm_condition_pass_push_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    pack: &mut Vec<CombatReceiveData>,
+    push: FsmConditionPassPush,
+    defer_transition_check: bool,
+) {
     let _ = apply_fsm_condition_pass(
         state,
         events,
@@ -1294,15 +1306,28 @@ pub fn handle_fsm_condition_pass_push(
             index: push.ConditionIndex,
         },
         push.Value,
+        defer_transition_check,
     );
 }
 
+#[allow(dead_code)]
 pub fn handle_fsm_condition_pass_request(
     state: &mut State,
     events: &mut EventQueue,
     common: Option<&CombatCommon>,
     pack: &mut Vec<CombatReceiveData>,
     req: FsmConditionPassRequest,
+) -> FsmConditionPassResponse {
+    handle_fsm_condition_pass_request_with_defer(state, events, common, pack, req, false)
+}
+
+pub fn handle_fsm_condition_pass_request_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    pack: &mut Vec<CombatReceiveData>,
+    req: FsmConditionPassRequest,
+    defer_transition_check: bool,
 ) -> FsmConditionPassResponse {
     let err = apply_fsm_condition_pass(
         state,
@@ -1316,6 +1341,7 @@ pub fn handle_fsm_condition_pass_request(
             index: req.ConditionIndex,
         },
         req.Value,
+        defer_transition_check,
     );
     FsmConditionPassResponse {
         FsmId: req.FsmId,
@@ -1397,6 +1423,7 @@ fn apply_ai_hate(
     pack: &mut Vec<CombatReceiveData>,
     hate_list: &[AiHateEntity],
     ai_blackboards: Option<&[sonoro_proto::pb::BlackboardParam]>,
+    defer_transition_check: bool,
 ) {
     let Some(target_id) = common_entity_id(common) else {
         return;
@@ -1452,7 +1479,9 @@ fn apply_ai_hate(
                 }
             }
             let _ = fsm.init_runtime(now_ms);
-            if !fsm_lifecycle::enqueue_effects(handle, fsm, events, now_ms) {
+            if !defer_transition_check
+                && !fsm_lifecycle::enqueue_effects(handle, fsm, events, now_ms)
+            {
                 let ctx = EvalContext {
                     now_ms,
                     flags: 0,
@@ -1466,7 +1495,9 @@ fn apply_ai_hate(
                 };
                 let _ = fsm.append_dirty_state_transitions(target_id, pack, &ctx);
             }
-            fsm.finish_tick(now_ms);
+            if !defer_transition_check {
+                fsm.finish_tick(now_ms);
+            }
             scene.sync_fsm_deadlines_for_entity(target_id);
         }
         (hate_changed, has_target)
@@ -1480,6 +1511,7 @@ fn apply_ai_hate(
     }
 }
 
+#[allow(dead_code)]
 pub fn handle_ai_hate_push(
     state: &mut State,
     events: &mut EventQueue,
@@ -1487,9 +1519,29 @@ pub fn handle_ai_hate_push(
     pack: &mut Vec<CombatReceiveData>,
     push: AiHatePush,
 ) {
-    apply_ai_hate(state, events, common, pack, &push.HateList, None);
+    handle_ai_hate_push_with_defer(state, events, common, pack, push, false);
 }
 
+pub fn handle_ai_hate_push_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    pack: &mut Vec<CombatReceiveData>,
+    push: AiHatePush,
+    defer_transition_check: bool,
+) {
+    apply_ai_hate(
+        state,
+        events,
+        common,
+        pack,
+        &push.HateList,
+        None,
+        defer_transition_check,
+    );
+}
+
+#[allow(dead_code)]
 pub fn handle_ai_hate_request(
     state: &mut State,
     events: &mut EventQueue,
@@ -1497,7 +1549,26 @@ pub fn handle_ai_hate_request(
     pack: &mut Vec<CombatReceiveData>,
     req: AiHateRequest,
 ) -> AiHateResponse {
-    apply_ai_hate(state, events, common, pack, &req.HateList, None);
+    handle_ai_hate_request_with_defer(state, events, common, pack, req, false)
+}
+
+pub fn handle_ai_hate_request_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    pack: &mut Vec<CombatReceiveData>,
+    req: AiHateRequest,
+    defer_transition_check: bool,
+) -> AiHateResponse {
+    apply_ai_hate(
+        state,
+        events,
+        common,
+        pack,
+        &req.HateList,
+        None,
+        defer_transition_check,
+    );
     AiHateResponse {
         ErrorCode: Some(ErrorCode::Success),
     }
@@ -1509,6 +1580,7 @@ fn apply_ai_information(
     common: Option<&CombatCommon>,
     pack: &mut Vec<CombatReceiveData>,
     ai_info: Option<&AiInformation>,
+    defer_transition_check: bool,
 ) {
     let Some(info) = ai_info else {
         return;
@@ -1520,9 +1592,11 @@ fn apply_ai_information(
         pack,
         &info.HateList,
         Some(&info.AiBlackboards),
+        defer_transition_check,
     );
 }
 
+#[allow(dead_code)]
 pub fn handle_ai_information_push(
     state: &mut State,
     events: &mut EventQueue,
@@ -1530,9 +1604,28 @@ pub fn handle_ai_information_push(
     pack: &mut Vec<CombatReceiveData>,
     push: AiInformationPush,
 ) {
-    apply_ai_information(state, events, common, pack, push.AiInfo.as_ref());
+    handle_ai_information_push_with_defer(state, events, common, pack, push, false);
 }
 
+pub fn handle_ai_information_push_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    pack: &mut Vec<CombatReceiveData>,
+    push: AiInformationPush,
+    defer_transition_check: bool,
+) {
+    apply_ai_information(
+        state,
+        events,
+        common,
+        pack,
+        push.AiInfo.as_ref(),
+        defer_transition_check,
+    );
+}
+
+#[allow(dead_code)]
 pub fn handle_ai_information_request(
     state: &mut State,
     events: &mut EventQueue,
@@ -1540,7 +1633,25 @@ pub fn handle_ai_information_request(
     pack: &mut Vec<CombatReceiveData>,
     req: AiInformationRequest,
 ) -> AiInformationResponse {
-    apply_ai_information(state, events, common, pack, req.AiInfo.as_ref());
+    handle_ai_information_request_with_defer(state, events, common, pack, req, false)
+}
+
+pub fn handle_ai_information_request_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    pack: &mut Vec<CombatReceiveData>,
+    req: AiInformationRequest,
+    defer_transition_check: bool,
+) -> AiInformationResponse {
+    apply_ai_information(
+        state,
+        events,
+        common,
+        pack,
+        req.AiInfo.as_ref(),
+        defer_transition_check,
+    );
     AiInformationResponse {
         ErrorCode: Some(ErrorCode::Success),
     }

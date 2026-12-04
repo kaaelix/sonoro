@@ -4529,6 +4529,7 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
                         node,
                         None,
                     );
+                    replay_active_lp_node_battle_tags(ctx, node)?;
                 }
             }
             step_level_play_tree(ctx, lp_id, &nodes, true, pos)?;
@@ -4540,6 +4541,48 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
         ctx.quest_comp.save(ctx.fs)?;
     }
     sync_dungeon_level_plays(ctx)?;
+    Ok(())
+}
+
+fn replay_active_lp_node_battle_tags<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    node: &NodeEntry,
+) -> io::Result<()> {
+    if let Some(ea) = node.data.get("EnterActions").and_then(Value::as_array) {
+        let mut qctx = ctx.as_quest_ctx();
+        let _ = quest_actions::replay_battle_tag_actions_idempotent(&mut qctx, ea)?;
+    }
+    if node.node_type == "Action"
+        && let Some(acts) = node.data.get("Actions").and_then(Value::as_array)
+    {
+        let mut qctx = ctx.as_quest_ctx();
+        let _ = quest_actions::replay_battle_tag_actions_idempotent(&mut qctx, acts)?;
+    }
+    Ok(())
+}
+
+pub fn sync_active_lp_battle_tag_actions<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+) -> io::Result<()> {
+    let entered_snap = ctx.quest_comp.info.progress.entered_level_plays.clone();
+    for lp_id in entered_snap {
+        if ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
+            continue;
+        }
+        let Some(lp) = ctx.assets.tables.level_play_data.get_data_by_id(&lp_id) else {
+            continue;
+        };
+        if !matches_scene_instance(ctx.assets, &lp, ctx.scene.instance_id) {
+            continue;
+        }
+        if let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id) {
+            for node in nodes.iter() {
+                if is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node.id) {
+                    replay_active_lp_node_battle_tags(ctx, node)?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 

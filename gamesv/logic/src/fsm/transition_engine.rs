@@ -540,6 +540,17 @@ fn check_transitions_for_state(
     let canonical_runtime_source = state_hierarchy::canonical_state(comp, runtime_source);
     let runtime_fsm_id = comp.runtime_nodes[runtime_idx].fsm_id;
 
+    let use_random_rule = !client_request
+        && (parent_node.TransitionRule == 1
+            || graph
+                .find_node(canonical_source)
+                .is_some_and(|n| n.TransitionRule == 1)
+            || graph
+                .find_node(configured_source)
+                .is_some_and(|n| n.TransitionRule == 1));
+    let mut best_weight: Option<i32> = None;
+    let mut random_candidates: Vec<&StateMachineTransition> = Vec::new();
+
     for transition in &parent_node.Transitions {
         let resolved_transition =
             state_hierarchy::resolve_override_states(comp, transition.From, transition.To, false);
@@ -568,6 +579,16 @@ fn check_transitions_for_state(
         else {
             continue;
         };
+        if !client_request
+            && transition.TransitionPredictionType == Some(1)
+            && condition_evaluator::is_client_only_condition_tree(
+                &transition.Conditions,
+                top_condition,
+                0,
+            )
+        {
+            continue;
+        }
         if !condition_evaluator::evaluate(
             comp,
             fsm_id,
@@ -581,26 +602,98 @@ fn check_transitions_for_state(
             continue;
         }
 
-        if comp.dissolve_combine_signal
-            && condition_evaluator::transition_uses_dissolve_combine(&transition.Conditions)
-        {
-            comp.dissolve_combine_signal = false;
+        if use_random_rule {
+            if best_weight.is_none_or(|w| transition.Weight > w) {
+                best_weight = Some(transition.Weight);
+                random_candidates.clear();
+                random_candidates.push(transition);
+            } else if best_weight == Some(transition.Weight) {
+                random_candidates.push(transition);
+            }
+            continue;
         }
-        set_pending_transition(
+
+        return apply_ready_transition(
             comp,
             runtime_idx,
+            runtime_fsm_id,
             canonical_runtime_source,
             target_state,
+            transition,
             ctx.now_ms,
-        )?;
-        return Ok(Some(Transition {
-            fsm_id: state_hierarchy::client_state(comp, runtime_fsm_id),
-            from: state_hierarchy::client_state(comp, canonical_runtime_source),
-            to: state_hierarchy::client_state(comp, target_state),
-        }));
+        )
+        .map(Some);
+    }
+
+    if let Some(&chosen) = if random_candidates.len() <= 1 {
+        random_candidates.first()
+    } else {
+        let idx = deterministic_transition_index(
+            ctx.now_ms,
+            runtime_fsm_id,
+            canonical_source,
+            random_candidates.len(),
+        );
+        random_candidates.get(idx)
+    } {
+        let resolved_transition =
+            state_hierarchy::resolve_override_states(comp, chosen.From, chosen.To, false);
+        return apply_ready_transition(
+            comp,
+            runtime_idx,
+            runtime_fsm_id,
+            canonical_runtime_source,
+            resolved_transition.to,
+            chosen,
+            ctx.now_ms,
+        )
+        .map(Some);
     }
 
     Ok(None)
+}
+
+fn apply_ready_transition(
+    comp: &mut FsmComponent,
+    runtime_idx: usize,
+    runtime_fsm_id: i32,
+    canonical_runtime_source: i32,
+    target_state: i32,
+    transition: &StateMachineTransition,
+    now_ms: i64,
+) -> Result<Transition, &'static str> {
+    if comp.dissolve_combine_signal
+        && condition_evaluator::transition_uses_dissolve_combine(&transition.Conditions)
+    {
+        comp.dissolve_combine_signal = false;
+    }
+    set_pending_transition(
+        comp,
+        runtime_idx,
+        canonical_runtime_source,
+        target_state,
+        now_ms,
+    )?;
+    Ok(Transition {
+        fsm_id: state_hierarchy::client_state(comp, runtime_fsm_id),
+        from: state_hierarchy::client_state(comp, canonical_runtime_source),
+        to: state_hierarchy::client_state(comp, target_state),
+    })
+}
+
+fn deterministic_transition_index(now_ms: i64, fsm_id: i32, from: i32, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let mut seed = now_ms as u64;
+    seed ^= u64::from(fsm_id as u32).wrapping_mul(0x9E37_79B1_85EB_CA87);
+    seed ^= u64::from(from as u32).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    seed ^= seed >> 30;
+    seed = seed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    seed ^= seed >> 27;
+    seed = seed.wrapping_mul(0x94D0_49BB_1331_11EB);
+    seed ^= seed >> 31;
+    (seed as usize) % len
 }
 
 fn accept_predicted_transition(

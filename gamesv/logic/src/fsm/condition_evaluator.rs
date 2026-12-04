@@ -86,8 +86,13 @@ pub fn dependency_mask(
     if condition.CondBBValueCompare.is_some() {
         mask |= wake_reason::BLACKBOARD;
     }
-    if condition.CondWaitClient.is_some() || condition.Type == Some(4) {
+    if condition.CondWaitClient.is_some() {
         mask |= wake_reason::CLIENT_PASS;
+    }
+    if condition.CondTrue.is_some()
+        || (condition.Type == Some(4) && condition.CondWaitClient.is_none())
+    {
+        mask |= wake_reason::STATE;
     }
     if condition.CondListenBeHit.is_some() {
         mask |= wake_reason::EVENT | wake_reason::BLACKBOARD | wake_reason::TAG;
@@ -210,6 +215,34 @@ pub fn find_condition(
     conditions.get(index as usize)
 }
 
+pub fn is_client_only_condition_tree(
+    conditions: &[StateMachineCondition],
+    condition: &StateMachineCondition,
+    depth: usize,
+) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    if condition.IsClient.unwrap_or(false) {
+        return true;
+    }
+    if let Some(and) = &condition.CondAnd {
+        return !and.Conditions.is_empty()
+            && and.Conditions.iter().all(|&child_idx| {
+                find_condition(conditions, child_idx)
+                    .is_some_and(|c| is_client_only_condition_tree(conditions, c, depth + 1))
+            });
+    }
+    if let Some(or) = &condition.CondOr {
+        return !or.Conditions.is_empty()
+            && or.Conditions.iter().all(|&child_idx| {
+                find_condition(conditions, child_idx)
+                    .is_some_and(|c| is_client_only_condition_tree(conditions, c, depth + 1))
+            });
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate(
     comp: &FsmComponent,
@@ -242,8 +275,10 @@ pub fn evaluate(
         // (AiStateMachineCondition.Result), so do not apply `condition.Reverse` a second time.
         return comp.pass_pool.contains(&key);
     }
-    let result = if condition.Type == Some(4) {
+    let result = if condition.CondWaitClient.is_some() {
         (ctx.flags & crate::fsm::types::EVAL_FLAG_WAIT_CLIENT) != 0
+    } else if condition.Type == Some(4) || condition.CondTrue.is_some() {
+        true
     } else if condition.Type == Some(20) {
         comp.in_hate
     } else if let Some(and) = &condition.CondAnd {
@@ -276,9 +311,10 @@ pub fn evaluate(
                 )
             })
         })
-    } else if condition.CondTrue.is_some() {
-        true
-    } else if let Some(hp) = &condition.CondHpLessThan {
+    } else if condition.CondHpLessThan.is_some() {
+        let Some(hp) = &condition.CondHpLessThan else {
+            return false;
+        };
         hp_less_than(ctx.attributes, hp.HpRatio)
     } else if condition.CondSkillEnd.is_some() {
         skill_ended(comp, fsm_id, transition.From)
@@ -304,9 +340,10 @@ pub fn evaluate(
             (Some(v1), Some(v2)) => compare_values(v1, v2, ac.Compare),
             _ => false,
         }
-    } else if condition.CondWaitClient.is_some() {
-        (ctx.flags & crate::fsm::types::EVAL_FLAG_WAIT_CLIENT) != 0
-    } else if let Some(be_hit) = &condition.CondListenBeHit {
+    } else if condition.CondListenBeHit.is_some() {
+        let Some(be_hit) = &condition.CondListenBeHit else {
+            return false;
+        };
         listen_be_hit_matches(comp, be_hit)
     } else if let Some(timer) = &condition.CondTimer {
         timer_passes(
@@ -740,6 +777,99 @@ mod tests {
             &cond,
             &ctx,
             10157,
+            0,
+        ));
+    }
+
+    #[test]
+    fn cond_true_type_4_and_client_only_tree_classification() {
+        let comp = FsmComponent::from_graph(Arc::new(Graph::default()), 0).unwrap();
+        let transition = StateMachineTransition {
+            From: 13,
+            To: 7,
+            ..Default::default()
+        };
+        let cond_true_t4 = StateMachineCondition {
+            Index: 0,
+            Type: Some(4),
+            CondTrue: Some(Default::default()),
+            ..Default::default()
+        };
+        let ctx_no_flag = EvalContext::default();
+        assert!(evaluate(
+            &comp,
+            5,
+            &transition,
+            &[cond_true_t4.clone()],
+            &cond_true_t4,
+            &ctx_no_flag,
+            13,
+            0,
+        ));
+        let wait_client = StateMachineCondition {
+            Index: 0,
+            Type: Some(4),
+            CondWaitClient: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(!evaluate(
+            &comp,
+            5,
+            &transition,
+            &[wait_client.clone()],
+            &wait_client,
+            &ctx_no_flag,
+            13,
+            0,
+        ));
+        let ctx_with_flag = EvalContext {
+            flags: crate::fsm::types::EVAL_FLAG_WAIT_CLIENT,
+            ..Default::default()
+        };
+        assert!(evaluate(
+            &comp,
+            5,
+            &transition,
+            &[wait_client.clone()],
+            &wait_client,
+            &ctx_with_flag,
+            13,
+            0,
+        ));
+
+        use sonoro_gamesv_data::tables::ai_state_machine_config::ConditionIndexList;
+        let client_leaf = StateMachineCondition {
+            Index: 1,
+            IsClient: Some(true),
+            ..Default::default()
+        };
+        let server_leaf = StateMachineCondition {
+            Index: 2,
+            IsClient: Some(false),
+            ..Default::default()
+        };
+        let client_and = StateMachineCondition {
+            Index: 0,
+            CondAnd: Some(ConditionIndexList {
+                Conditions: vec![1],
+            }),
+            ..Default::default()
+        };
+        assert!(is_client_only_condition_tree(
+            &[client_and.clone(), client_leaf.clone()],
+            &client_and,
+            0,
+        ));
+        let mixed_and = StateMachineCondition {
+            Index: 0,
+            CondAnd: Some(ConditionIndexList {
+                Conditions: vec![1, 2],
+            }),
+            ..Default::default()
+        };
+        assert!(!is_client_only_condition_tree(
+            &[mixed_and.clone(), client_leaf, server_leaf],
+            &mixed_and,
             0,
         ));
     }

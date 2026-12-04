@@ -487,7 +487,7 @@
               <span class="lbl" style="font-size:12px;opacity:.8">Quick Ch.1 milestones:</span>
               <button class="sm" onclick="exec('quest_skip',{int_a:139000025})">Skip Prologue (139000025)</button>
               <button class="sm" onclick="exec('quest_skip',{int_a:140800000})">Skip Ch.1 Finale (140800000)</button>
-              <button class="sm" onclick="exec('quest_pick',{int_a:880000013,flag:true})">Start Abby Appears (880000013)</button>
+              <button class="sm" onclick="exec('quest_pick',{int_a:880000013,flag:false})">Start Abby Appears (880000013)</button>
             </div>
             <div class="list" id="activeQuestList">
               <div class="empty">No active quests.</div>
@@ -498,7 +498,8 @@
             <h2>Pick or skip a quest</h2>
             <div class="stack">
               <input id="questDirectId" type="number" placeholder="Quest ID (e.g. 880000013)" class="grow">
-              <button class="primary" onclick="exec('quest_pick',{int_a:+$('questDirectId').value,flag:true})">Pick &amp; start</button>
+              <button class="primary" onclick="exec('quest_pick',{int_a:+$('questDirectId').value,flag:false})">Pick &amp; start</button>
+              <button class="danger" onclick="if(confirm('Restart quest '+(+$('questDirectId').value)+' from the beginning and wipe saved progress?'))exec('quest_pick',{int_a:+$('questDirectId').value,flag:true})">Restart</button>
               <button onclick="exec('quest_skip',{int_a:+$('questDirectId').value})">Complete cleanly</button>
             </div>
             <div class="stack" style="margin-bottom:0">
@@ -1178,7 +1179,8 @@ function renderQuestCat(items){
         ${sub ? `<div class="item-meta">${esc(sub)}</div>` : ''}
       </div>
       <div class="btns">
-        <button class="sm" onclick="exec('quest_pick',{int_a:${q.id},flag:true})">Pick</button>
+        <button class="sm" onclick="exec('quest_pick',{int_a:${q.id},flag:false})">Pick</button>
+        <button class="sm danger" onclick="if(confirm('Restart quest ${q.id} from the beginning and wipe saved progress?'))exec('quest_pick',{int_a:${q.id},flag:true})">Restart</button>
         <button class="sm" onclick="exec('quest_skip',{int_a:${q.id}})">Skip</button>
       </div>`;
     list.appendChild(d);

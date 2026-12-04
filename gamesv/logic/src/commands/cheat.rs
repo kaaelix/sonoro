@@ -726,7 +726,7 @@ pub mod quest_pick {
         force_opt: Option<bool>,
     ) -> io::Result<()> {
         let player_id = qctx.basic_comp.player_id;
-        let ok = quest_engine::gm_pick_quest(qctx, quest_id, force_opt.unwrap_or(true))?;
+        let ok = quest_engine::gm_pick_quest(qctx, quest_id, force_opt.unwrap_or(false))?;
         if !ok {
             respond(qctx.events, player_id, format!("unknown quest id {quest_id}"));
             return Ok(());

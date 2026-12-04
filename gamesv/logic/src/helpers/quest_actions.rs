@@ -1608,6 +1608,21 @@ pub fn apply_data_layer_change<S: PushSink + ?Sized>(
     apply_data_layer_change_with_notify(ctx, load_layers, unload_layers, true)
 }
 
+pub fn data_layer_belongs_to_scene(assets: &Assets, instance_id: i32, dl: i32) -> bool {
+    if dl <= 0 {
+        return false;
+    }
+    let Some(layer_cfg) = assets.tables.data_layer_config.get_data_by_id(&dl) else {
+        // Preserve synthetic DataLayer IDs used by unit/audit tests outside the config table.
+        return true;
+    };
+    if layer_cfg.DataLayer.is_empty() {
+        return false;
+    }
+    let map_id = assets.resolve_map_config_id(instance_id);
+    layer_cfg.LevelId == 0 || layer_cfg.LevelId == instance_id || layer_cfg.LevelId == map_id
+}
+
 pub fn apply_data_layer_change_with_notify<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     load_layers: &[i32],
@@ -1621,6 +1636,7 @@ pub fn apply_data_layer_change_with_notify<S: PushSink + ?Sized>(
     let mut notify = SceneChangeDataLayerNotify::default();
     let mut state_changed = false;
     let pre_4_0 = client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
+    let current_scene_id = ctx.scene.as_deref().map(|s| s.instance_id);
     for &dl in load_layers {
         if dl <= 0 {
             continue;
@@ -1630,7 +1646,9 @@ pub fn apply_data_layer_change_with_notify<S: PushSink + ?Sized>(
         if !already_loaded {
             append_unique_int(&mut ctx.quest_comp.info.world.loaded_datalayers, dl);
             remove_int_value(&mut ctx.quest_comp.info.world.unloaded_datalayers, dl);
-            if !pre_4_0 || !client_compat::is_v4_only_data_layer(dl) {
+            let same_scene = current_scene_id
+                .is_none_or(|sid| data_layer_belongs_to_scene(ctx.assets, sid, dl));
+            if same_scene && (!pre_4_0 || !client_compat::is_v4_only_data_layer(dl)) {
                 notify.LoadDataLayers.push(dl);
             }
             state_changed = true;
@@ -1645,7 +1663,9 @@ pub fn apply_data_layer_change_with_notify<S: PushSink + ?Sized>(
         if !already_unloaded {
             remove_int_value(&mut ctx.quest_comp.info.world.loaded_datalayers, dl);
             append_unique_int(&mut ctx.quest_comp.info.world.unloaded_datalayers, dl);
-            if !pre_4_0 || !client_compat::is_v4_only_data_layer(dl) {
+            let same_scene = current_scene_id
+                .is_none_or(|sid| data_layer_belongs_to_scene(ctx.assets, sid, dl));
+            if same_scene && (!pre_4_0 || !client_compat::is_v4_only_data_layer(dl)) {
                 notify.UnloadDataLayers.push(dl);
             }
             state_changed = true;
@@ -8568,6 +8588,314 @@ fn apply_exec_battle_action<S: PushSink + ?Sized>(
         _ => {}
     }
     Ok(())
+}
+
+fn apply_battle_tag_replay_entry<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    cfg_id: i32,
+    tid: i32,
+    is_add: bool,
+    spawn_if_add: bool,
+) -> (bool, bool) {
+    if cfg_id <= 0 || tid == 0 {
+        return (false, false);
+    }
+    let key = format!("battle_tag_ent:{cfg_id}:{tid}");
+    let persisted = ctx
+        .progress_comp
+        .as_deref()
+        .map_or(0, |pc| pc.info.get_key_int(&key));
+    let mut progress_dirty = false;
+    if is_add {
+        let mut live_ok = ctx
+            .scene
+            .as_deref()
+            .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
+            .and_then(|nid| ctx.scene.as_deref().and_then(|s| s.entity(nid)))
+            .is_none_or(|st| {
+                st.tag
+                    .as_ref()
+                    .is_some_and(|t| t.tag_count(tid) > 0 && t.entity_common_tags.contains(&tid))
+            });
+        if persisted == 1 && live_ok {
+            return (false, false);
+        }
+        if persisted != 1
+            && let Some(pc) = ctx.progress_comp.as_deref_mut()
+        {
+            pc.info.set_key_int(&key, 1);
+            progress_dirty = true;
+        }
+        if spawn_if_add && let Some(scene) = ctx.scene.as_deref() && scene.find_entity_net_id_by_config_id(cfg_id).is_none() {
+            ensure_quest_entity_spawned(ctx, cfg_id);
+            live_ok = ctx
+                .scene
+                .as_deref()
+                .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
+                .and_then(|nid| ctx.scene.as_deref().and_then(|s| s.entity(nid)))
+                .is_none_or(|st| {
+                    st.tag
+                        .as_ref()
+                        .is_some_and(|t| t.tag_count(tid) > 0 && t.entity_common_tags.contains(&tid))
+                });
+        }
+        if !live_ok
+            && let Some(net_id) = ctx
+                .scene
+                .as_deref()
+                .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
+        {
+            apply_entity_gameplay_tag_change(ctx, net_id, &[tid], true);
+            return (progress_dirty, true);
+        }
+        if progress_dirty && let Some(scene) = ctx.scene.as_deref_mut() {
+            wake_entity_fsm(scene, cfg_id, wake_reason::TAG | wake_reason::EVENT);
+        }
+        (progress_dirty, progress_dirty)
+    } else {
+        let has_live = ctx
+            .scene
+            .as_deref()
+            .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
+            .and_then(|nid| ctx.scene.as_deref().and_then(|s| s.entity(nid)))
+            .is_some_and(|st| {
+                st.tag
+                    .as_ref()
+                    .is_some_and(|t| t.tag_count(tid) > 0 || t.entity_common_tags.contains(&tid))
+            });
+        if persisted == 0 && !has_live {
+            return (false, false);
+        }
+        if persisted != 0
+            && let Some(pc) = ctx.progress_comp.as_deref_mut()
+        {
+            pc.info.set_key_int(&key, 0);
+            progress_dirty = true;
+        }
+        if has_live
+            && let Some(net_id) = ctx
+                .scene
+                .as_deref()
+                .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
+        {
+            apply_entity_gameplay_tag_change(ctx, net_id, &[tid], false);
+            return (progress_dirty, true);
+        }
+        (progress_dirty, progress_dirty)
+    }
+}
+
+fn replay_battle_tag_actions_recursive<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    actions: &[Value],
+    walk_tid: i32,
+    run_tid: i32,
+    depth: usize,
+    progress_dirty: &mut bool,
+    any_applied: &mut bool,
+) {
+    if depth > 8 {
+        return;
+    }
+    for act in actions {
+        let Some(obj) = act.as_object() else {
+            continue;
+        };
+        let Some(name) = json_str(obj.get("Name")) else {
+            continue;
+        };
+        let Some(params) = obj.get("Params").and_then(Value::as_object) else {
+            continue;
+        };
+        match name {
+            "RunActions" => {
+                if let Some(Value::Array(list)) = params.get("ActionList") {
+                    replay_battle_tag_actions_recursive(
+                        ctx,
+                        list,
+                        walk_tid,
+                        run_tid,
+                        depth + 1,
+                        progress_dirty,
+                        any_applied,
+                    );
+                }
+            }
+            "ExecBattleAction" => {
+                let Some(bo) = params.get("BattleOption").and_then(Value::as_object) else {
+                    continue;
+                };
+                let Some(btype) = json_str(bo.get("Type")) else {
+                    continue;
+                };
+                match btype {
+                    "SetBattleTags" | "SendBattleEvents" => {
+                        let wake_untagged = btype == "SendBattleEvents";
+                        if let Some(Value::Array(cfgs)) = bo.get("Configs") {
+                            for entry in cfgs {
+                                let Some(eobj) = entry.as_object() else {
+                                    continue;
+                                };
+                                let cfg_id = json_int(eobj.get("EntityId")).unwrap_or(0);
+                                let tag_cfg_id = json_int(eobj.get("TagConfigId")).unwrap_or(0);
+                                if cfg_id <= 0 {
+                                    continue;
+                                }
+                                if tag_cfg_id != 0
+                                    && let Some(real_tid) =
+                                        resolve_battle_tag_id(ctx.assets, tag_cfg_id)
+                                {
+                                    let (dirty, applied) = apply_battle_tag_replay_entry(
+                                        ctx, cfg_id, real_tid, true, true,
+                                    );
+                                    *progress_dirty |= dirty;
+                                    *any_applied |= applied;
+                                } else if wake_untagged
+                                    && let Some(scene) = ctx.scene.as_deref_mut()
+                                {
+                                    wake_entity_fsm(
+                                        scene,
+                                        cfg_id,
+                                        wake_reason::EVENT | wake_reason::TAG,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    "SetMonsterMoveTarget" => {
+                        let move_event_name =
+                            json_str(bo.get("MoveEvent")).unwrap_or(MONSTER_MOVE_RUN_TAG);
+                        let move_tid = gameplay_tags::id_from_name(
+                            &ctx.assets.tables.gameplay_tag_remap,
+                            move_event_name,
+                        )
+                        .unwrap_or(0);
+                        for mid in parse_int_list(bo.get("MonsterEntityIds")) {
+                            if mid <= 0 || move_tid == 0 {
+                                continue;
+                            }
+                            for &other_tid in &[walk_tid, run_tid] {
+                                if other_tid != 0 && other_tid != move_tid {
+                                    let (dirty, applied) = apply_battle_tag_replay_entry(
+                                        ctx, mid, other_tid, false, false,
+                                    );
+                                    *progress_dirty |= dirty;
+                                    *any_applied |= applied;
+                                }
+                            }
+                            let (dirty, applied) =
+                                apply_battle_tag_replay_entry(ctx, mid, move_tid, true, true);
+                            *progress_dirty |= dirty;
+                            *any_applied |= applied;
+                        }
+                    }
+                    "ExitMonsterMoveTarget" => {
+                        let mut targets = parse_int_list(bo.get("TargetEntities"));
+                        if targets.is_empty() {
+                            targets = parse_int_list(bo.get("MonsterEntityIds"));
+                        }
+                        for cfg_id in targets {
+                            if cfg_id <= 0 {
+                                continue;
+                            }
+                            for &tid in &[walk_tid, run_tid] {
+                                if tid != 0 {
+                                    let (dirty, applied) = apply_battle_tag_replay_entry(
+                                        ctx, cfg_id, tid, false, false,
+                                    );
+                                    *progress_dirty |= dirty;
+                                    *any_applied |= applied;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "SetBattleState" => {
+                if let Some(so) = params.get("StateOption").and_then(Value::as_object)
+                    && json_str(so.get("Type")) == Some("SetBattleTag")
+                    && let Some(Value::Array(arr)) = so.get("SetTags")
+                {
+                    for item in arr {
+                        let Some(eobj) = item.as_object() else {
+                            continue;
+                        };
+                        let cfg_id = json_int(eobj.get("EntityId")).unwrap_or(0);
+                        let is_add = json_str(eobj.get("SetType")).unwrap_or("Add") != "Remove";
+                        let Some(tag_name) = json_str(eobj.get("GameplayTag")) else {
+                            continue;
+                        };
+                        let Some(tid) =
+                            gameplay_tags::id_from_name(&ctx.assets.tables.gameplay_tag_remap, tag_name)
+                        else {
+                            continue;
+                        };
+                        let (dirty, applied) =
+                            apply_battle_tag_replay_entry(ctx, cfg_id, tid, is_add, is_add);
+                        *progress_dirty |= dirty;
+                        *any_applied |= applied;
+                    }
+                }
+            }
+            "ClientModifyTargetTag" => {
+                let is_add = json_bool(params.get("IsAddTag")).unwrap_or(true);
+                let Some(cfg_id) = params
+                    .get("Target")
+                    .and_then(Value::as_object)
+                    .and_then(|t| json_int(t.get("EntityId")))
+                    .filter(|&eid| eid > 0)
+                else {
+                    continue;
+                };
+                for tname in parse_str_list(params.get("PerformanceTag")) {
+                    if let Some(tid) =
+                        gameplay_tags::id_from_name(&ctx.assets.tables.gameplay_tag_remap, &tname)
+                    {
+                        let (dirty, applied) =
+                            apply_battle_tag_replay_entry(ctx, cfg_id, tid, is_add, is_add);
+                        *progress_dirty |= dirty;
+                        *any_applied |= applied;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn replay_battle_tag_actions_idempotent<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    actions: &[Value],
+) -> io::Result<bool> {
+    if ctx.scene.is_none() || actions.is_empty() {
+        return Ok(false);
+    }
+    let walk_tid = gameplay_tags::id_from_name(
+        &ctx.assets.tables.gameplay_tag_remap,
+        MONSTER_MOVE_WALK_TAG,
+    )
+    .unwrap_or(0);
+    let run_tid = gameplay_tags::id_from_name(
+        &ctx.assets.tables.gameplay_tag_remap,
+        MONSTER_MOVE_RUN_TAG,
+    )
+    .unwrap_or(0);
+    let mut progress_dirty = false;
+    let mut any_applied = false;
+    replay_battle_tag_actions_recursive(
+        ctx,
+        actions,
+        walk_tid,
+        run_tid,
+        0,
+        &mut progress_dirty,
+        &mut any_applied,
+    );
+    if progress_dirty && let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        pc.save(ctx.fs)?;
+    }
+    Ok(any_applied)
 }
 
 pub fn execute_state_actions_with_wait<S: PushSink + ?Sized>(

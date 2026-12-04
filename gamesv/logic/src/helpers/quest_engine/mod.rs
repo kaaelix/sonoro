@@ -13,12 +13,12 @@ use sonoro_proto::enums::{BtType, ErrorCode, QuestFocusReason, QuestLockType, Qu
 use sonoro_proto::pb::{
     BehaviorTreeCtxPb, ConditionGroupFinishInfo, DailyQuestReward, DestroyQuestsNotify,
     FlowEndNotify, FlowServerSkipNotify, FlowStartNotify, FocusQuestSetNotify, GameCtxPb,
-    GameCtxPbCtxInfoOneof,
-    OneQuestBranchPageInfo, QuestBranchInfo, QuestBranchUpdateNotify, QuestListNotify,
-    QuestLockInfo, QuestLockInfoNotify, RemoveGuestNotify, TraceQuestNotify,
-    WaitQuestConfirmResourceNotify,
+    GameCtxPbCtxInfoOneof, OneQuestBranchPageInfo, QuestBranchInfo, QuestBranchUpdateNotify,
+    QuestListNotify, QuestLockInfo, QuestLockInfoNotify, RemoveGuestNotify,
+    SceneChangeDataLayerNotify, TraceQuestNotify, WaitQuestConfirmResourceNotify,
 };
 
+use crate::helpers::client_compat;
 use crate::helpers::condition;
 use crate::helpers::level_play::LevelPlayContext;
 use crate::helpers::prologue_quest;
@@ -27,6 +27,7 @@ use crate::helpers::quest_types::{ActionCallbacks, QuestContext, json_bool, json
 use crate::helpers::reward;
 use crate::helpers::role::{self, RoleRepairSummary};
 use crate::helpers::save_block;
+use crate::scene::Scene;
 use crate::sink::PushSink;
 
 pub use events::*;
@@ -342,6 +343,7 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io:
         let mut noop = crate::sink::NoopSink;
         let mut pre_ctx = ctx.with_sink(&mut noop);
         discard_save_block_progress_on_login(&mut pre_ctx)?;
+        let _ = heal_wiped_active_quest_progress(&mut pre_ctx)?;
         pre_ctx.quest_comp.info.unlock_system(10035);
         if !pre_ctx.quest_comp.info.has_finished_quest(PROLOGUE_QUEST_ID)
             && !pre_ctx.quest_comp.info.has_active_quest(PROLOGUE_QUEST_ID)
@@ -370,6 +372,7 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io:
     tree::ensure_active_quest_timers_scheduled(ctx)?;
     let _ = quest_actions::sync_world_state_on_join(ctx);
     ensure_active_quest_targets_spawned(ctx);
+    sync_active_quest_battle_tag_actions(ctx)?;
     tree::reconcile_do_interact_doorway_visibility(ctx)?;
     if let Some(scene) = ctx.scene.as_deref_mut() {
         scene.login_world_synced = true;
@@ -570,6 +573,7 @@ pub fn on_scene_loading_finish<S: PushSink + ?Sized>(
         tree::advance_quest_tree(ctx, qid, true)?;
     }
     ensure_active_quest_targets_spawned(ctx);
+    sync_active_quest_battle_tag_actions(ctx)?;
     triggers::sync_active_dynamic_interact_options(ctx)?;
     tree::ensure_active_quest_timers_scheduled(ctx)?;
     triggers::ensure_tracked_focus_valid(ctx);
@@ -838,6 +842,51 @@ pub fn should_hide_world_entity_in_map(
         .hidden_groups
         .iter()
         .any(|grp| grp.entity_ids.contains(&config_id))
+}
+
+pub fn sync_active_quest_battle_tag_actions<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) -> io::Result<()> {
+    if ctx.scene.is_none() {
+        return Ok(());
+    }
+    let aq_snap: Vec<(i32, Vec<i32>)> = ctx
+        .quest_comp
+        .info
+        .active_quests
+        .iter()
+        .map(|aq| (aq.quest_id, aq.active_nodes.clone()))
+        .collect();
+    for (quest_id, active_nodes) in aq_snap {
+        if active_nodes.is_empty() {
+            continue;
+        }
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(quest_id) else {
+            continue;
+        };
+        let paused_nodes = ctx
+            .scene
+            .as_deref()
+            .map(|s| s.paused_action_node_ids_for_bt(BtType::BtTypeQuest, quest_id))
+            .unwrap_or_default();
+        if is_off_map_background_quest(ctx, quest_id, &nodes, &active_nodes, &paused_nodes) {
+            continue;
+        }
+        for nid in active_nodes {
+            let Some(node) = triggers::find_node_by_id(&nodes, nid) else {
+                continue;
+            };
+            if let Some(ea) = node.data.get("EnterActions").and_then(Value::as_array) {
+                let _ = quest_actions::replay_battle_tag_actions_idempotent(ctx, ea)?;
+            }
+            if node.node_type == "Action"
+                && let Some(acts) = node.data.get("Actions").and_then(Value::as_array)
+            {
+                let _ = quest_actions::replay_battle_tag_actions_idempotent(ctx, acts)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn ensure_active_quest_targets_spawned<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) {
@@ -1328,6 +1377,10 @@ pub fn gm_pick_quest<S: PushSink + ?Sized>(
 
     if force_replay {
         remove_int_value(&mut ctx.quest_comp.info.finished_quests, quest_id);
+        ctx.quest_comp
+            .info
+            .finished_child_quests
+            .retain(|r| r.quest_id != quest_id);
         if ctx.quest_comp.info.has_active_quest(quest_id) {
             destroy_quest(ctx, quest_id)?;
         }
@@ -1347,6 +1400,7 @@ pub fn gm_pick_quest<S: PushSink + ?Sized>(
 
     triggers::push_quest_state_notifies(ctx)?;
     ensure_active_quest_targets_spawned(ctx);
+    sync_active_quest_battle_tag_actions(ctx)?;
     tree::finalize_progression(ctx)?;
     Ok(true)
 }
@@ -1400,6 +1454,7 @@ pub fn gm_skip_quest_node<S: PushSink + ?Sized>(
 #[derive(Debug, Clone, Default)]
 pub struct AccountRepairReport {
     pub repaired_quests: usize,
+    pub healed_quests: usize,
     pub unlocked_systems: usize,
     pub removed_trial_roles: usize,
     pub unlocked_locks: usize,
@@ -1806,6 +1861,83 @@ fn active_quests_reference_action<S: PushSink + ?Sized>(
     false
 }
 
+pub fn heal_wiped_active_quest_progress<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) -> io::Result<usize> {
+    let aq_ids: Vec<i32> = ctx
+        .quest_comp
+        .info
+        .active_quests
+        .iter()
+        .map(|aq| aq.quest_id)
+        .collect();
+    let mut healed = 0usize;
+    for qid in aq_ids {
+        let mut fc_nodes = Vec::new();
+        for rec in &ctx.quest_comp.info.finished_child_quests {
+            if rec.quest_id == qid && rec.node_id > 0 && !fc_nodes.contains(&rec.node_id) {
+                fc_nodes.push(rec.node_id);
+            }
+        }
+        if fc_nodes.is_empty() {
+            continue;
+        }
+        let Some(aq) = ctx.quest_comp.info.find_active_quest(qid) else {
+            continue;
+        };
+        let needs_heal = aq.finished_nodes.len() < fc_nodes.len()
+            && ((!aq.active_nodes.is_empty()
+                && aq.active_nodes.iter().all(|aid| fc_nodes.contains(aid)))
+                || (aq.active_nodes.is_empty() && aq.finished_nodes.is_empty()));
+        if !needs_heal {
+            continue;
+        }
+        if !ctx
+            .assets
+            .quest_nodes
+            .get_owner_nodes(qid)
+            .is_ok_and(|nodes| !nodes.is_empty())
+        {
+            continue;
+        }
+        let orig_active = aq.active_nodes.clone();
+        let orig_finished = aq.finished_nodes.clone();
+        if let Some(aq_mut) = ctx.quest_comp.info.find_active_quest_mut(qid) {
+            for &nid in &fc_nodes {
+                append_unique_int(&mut aq_mut.finished_nodes, nid);
+            }
+            aq_mut.active_nodes.clear();
+        }
+        {
+            let mut noop = crate::sink::NoopSink;
+            let mut noop_ctx = ctx.with_sink(&mut noop);
+            let _ = tree::advance_quest_tree(&mut noop_ctx, qid, false)?;
+        }
+        if let Some(aq_after) = ctx.quest_comp.info.find_active_quest_mut(qid)
+            && aq_after.active_nodes.is_empty()
+        {
+            aq_after.active_nodes = orig_active;
+            aq_after.finished_nodes = orig_finished;
+            continue;
+        }
+        healed += 1;
+        tracing::info!(
+            target: "quest_engine",
+            "healed wiped active quest {qid}: restored {} finished nodes -> active_nodes={:?}",
+            fc_nodes.len(),
+            ctx.quest_comp
+                .info
+                .find_active_quest(qid)
+                .map(|aq| aq.active_nodes.clone())
+                .unwrap_or_default()
+        );
+    }
+    if healed > 0 {
+        ctx.quest_comp.save(ctx.fs)?;
+    }
+    Ok(healed)
+}
+
 pub fn cleanup_orphaned_quest_environment<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     force_trials: bool,
@@ -1818,12 +1950,11 @@ pub fn cleanup_orphaned_quest_environment<S: PushSink + ?Sized>(
             .scene
             .as_deref()
             .is_some_and(|sc| sc.instance_id != 8);
-        let needed_by_active = !in_non_overworld
-            && active_quests_reference_action(
-                ctx,
-                &["AddTrialCharacter", "UpdateTrialCharacter"],
-            );
-        if force_trials || (!needed_by_active && !in_non_overworld) {
+        let needed_by_active = active_quests_reference_action(
+            ctx,
+            &["AddTrialCharacter", "UpdateTrialCharacter"],
+        );
+        if !needed_by_active && (force_trials || !in_non_overworld) {
             report.removed_trial_roles = ctx.quest_comp.info.env.trial_roles.len();
             quest_actions::remove_trial_roles(ctx, &[])?;
             quest_dirty = true;
@@ -1834,14 +1965,13 @@ pub fn cleanup_orphaned_quest_environment<S: PushSink + ?Sized>(
         .scene
         .as_deref()
         .is_some_and(|s| s.plot_added_rover_slot.is_some())
-        && (force_trials || !active_quests_reference_action(ctx, &["PlayFlow"]))
+        && !active_quests_reference_action(ctx, &["PlayFlow"])
     {
         triggers::restore_plot_main_role(ctx);
     }
 
     if ctx.quest_comp.info.env.time_locked
-        && (force_trials
-            || !active_quests_reference_action(ctx, &["SetTimeLockState", "SetAreaTimeState"]))
+        && !active_quests_reference_action(ctx, &["SetTimeLockState", "SetAreaTimeState"])
     {
         let h = ctx.quest_comp.info.env.time_lock_hour;
         let m = ctx.quest_comp.info.env.time_lock_minute;
@@ -1851,7 +1981,7 @@ pub fn cleanup_orphaned_quest_environment<S: PushSink + ?Sized>(
     }
 
     if ctx.quest_comp.info.env.weather_locked
-        && (force_trials || !active_quests_reference_action(ctx, &["SetWeatherLockState"]))
+        && !active_quests_reference_action(ctx, &["SetWeatherLockState"])
     {
         ctx.quest_comp.info.env.weather_locked = false;
         report.unlocked_locks += 1;
@@ -1859,11 +1989,7 @@ pub fn cleanup_orphaned_quest_environment<S: PushSink + ?Sized>(
     }
 
     if !ctx.quest_comp.info.world.active_guests.is_empty() {
-        let reached = if force_trials {
-            HashSet::new()
-        } else {
-            collect_reached_active_guest_ids(ctx)
-        };
+        let reached = collect_reached_active_guest_ids(ctx);
         let removed: Vec<i32> = ctx
             .quest_comp
             .info
@@ -2000,7 +2126,17 @@ pub fn reconcile_account_state<S: PushSink + ?Sized>(
     deep_repair: bool,
 ) -> io::Result<AccountRepairReport> {
     let mut report = AccountRepairReport::default();
+    let prev_loaded_dl = ctx.quest_comp.info.world.loaded_datalayers.clone();
+    let prev_unloaded_dl = ctx.quest_comp.info.world.unloaded_datalayers.clone();
     let prev_sys_len = ctx.quest_comp.info.unlocked_systems.len();
+    let prev_tracked = ctx.quest_comp.info.tracked_quest_id;
+    let prev_active_sig: Vec<(i32, Vec<i32>, Vec<i32>)> = ctx
+        .quest_comp
+        .info
+        .active_quests
+        .iter()
+        .map(|aq| (aq.quest_id, aq.active_nodes.clone(), aq.finished_nodes.clone()))
+        .collect();
 
     if let Some(role_comp) = ctx.role_comp.as_deref_mut() {
         report.role_summary = role::repair_account_roles_and_weapons(
@@ -2018,6 +2154,12 @@ pub fn reconcile_account_state<S: PushSink + ?Sized>(
     let env_rep = cleanup_orphaned_quest_environment(ctx, deep_repair)?;
     report.removed_trial_roles += env_rep.removed_trial_roles;
     report.unlocked_locks += env_rep.unlocked_locks;
+
+    report.healed_quests = {
+        let mut noop = crate::sink::NoopSink;
+        let mut noop_ctx = ctx.with_sink(&mut noop);
+        heal_wiped_active_quest_progress(&mut noop_ctx)?
+    };
 
     if deep_repair
         && let Some(scene) = ctx.scene.as_deref()
@@ -2041,23 +2183,27 @@ pub fn reconcile_account_state<S: PushSink + ?Sized>(
 
     let finished_snap = ctx.quest_comp.info.finished_quests.clone();
     let mut progress_dirty = false;
-    for qid in finished_snap {
-        if qid <= 0 {
-            continue;
-        }
-        let rkey = format!("reconcile:q:{qid}");
-        let already = ctx
-            .progress_comp
-            .as_deref()
-            .is_some_and(|pc| pc.info.get_key_int(&rkey) != 0);
-        if !deep_repair && already {
-            continue;
-        }
-        replay_quest_progression_effects(ctx, qid, true, false)?;
-        report.repaired_quests += 1;
-        if let Some(pc) = ctx.progress_comp.as_deref_mut() {
-            pc.info.set_key_int(&rkey, 1);
-            progress_dirty = true;
+    {
+        let mut noop = crate::sink::NoopSink;
+        let mut noop_ctx = ctx.with_sink(&mut noop);
+        for qid in finished_snap {
+            if qid <= 0 {
+                continue;
+            }
+            let rkey = format!("reconcile:q:{qid}");
+            let already = noop_ctx
+                .progress_comp
+                .as_deref()
+                .is_some_and(|pc| pc.info.get_key_int(&rkey) != 0);
+            if !deep_repair && already {
+                continue;
+            }
+            replay_quest_progression_effects(&mut noop_ctx, qid, true, false)?;
+            report.repaired_quests += 1;
+            if let Some(pc) = noop_ctx.progress_comp.as_deref_mut() {
+                pc.info.set_key_int(&rkey, 1);
+                progress_dirty = true;
+            }
         }
     }
 
@@ -2066,22 +2212,82 @@ pub fn reconcile_account_state<S: PushSink + ?Sized>(
     }
 
     if deep_repair {
-        let _ = tree::refresh_available_quests(ctx, false)?;
-        let empty_active_qids: Vec<i32> = ctx
+        let pre_4_0 = client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
+        let current_scene_id = ctx.scene.as_deref().map(|s| s.instance_id);
+        let mut dl_notify = SceneChangeDataLayerNotify::default();
+        for &dl in &ctx.quest_comp.info.world.loaded_datalayers {
+            if dl > 0
+                && !prev_loaded_dl.contains(&dl)
+                && !ctx.quest_comp.info.world.unloaded_datalayers.contains(&dl)
+                && current_scene_id
+                    .is_none_or(|sid| quest_actions::data_layer_belongs_to_scene(ctx.assets, sid, dl))
+                && (!pre_4_0 || !client_compat::is_v4_only_data_layer(dl))
+            {
+                append_unique_int(&mut dl_notify.LoadDataLayers, dl);
+            }
+        }
+        for &dl in &ctx.quest_comp.info.world.unloaded_datalayers {
+            if dl > 0
+                && !prev_unloaded_dl.contains(&dl)
+                && !ctx.quest_comp.info.world.loaded_datalayers.contains(&dl)
+                && current_scene_id
+                    .is_none_or(|sid| quest_actions::data_layer_belongs_to_scene(ctx.assets, sid, dl))
+                && (!pre_4_0 || !client_compat::is_v4_only_data_layer(dl))
+            {
+                append_unique_int(&mut dl_notify.UnloadDataLayers, dl);
+            }
+        }
+        if (!dl_notify.LoadDataLayers.is_empty() || !dl_notify.UnloadDataLayers.is_empty())
+            && !ctx
+                .scene
+                .as_deref()
+                .is_some_and(Scene::is_scene_loading_or_transitioning)
+        {
+            ctx.sink.push(SceneChangeDataLayerNotify::MSG_ID, &dl_notify);
+        }
+
+        {
+            let mut noop = crate::sink::NoopSink;
+            let mut noop_ctx = ctx.with_sink(&mut noop);
+            let _ = tree::refresh_available_quests(&mut noop_ctx, false)?;
+            let empty_active_qids: Vec<i32> = noop_ctx
+                .quest_comp
+                .info
+                .active_quests
+                .iter()
+                .filter(|aq| aq.active_nodes.is_empty())
+                .map(|aq| aq.quest_id)
+                .collect();
+            for qid in empty_active_qids {
+                let _ = tree::advance_quest_tree(&mut noop_ctx, qid, false)?;
+            }
+        }
+        triggers::ensure_tracked_focus_valid(ctx);
+        if report.unlocked_systems > 0 {
+            quest_actions::push_func_open(ctx);
+        }
+        let active_sig_changed = ctx
             .quest_comp
             .info
             .active_quests
             .iter()
-            .filter(|aq| aq.active_nodes.is_empty())
-            .map(|aq| aq.quest_id)
-            .collect();
-        for qid in empty_active_qids {
-            let _ = tree::advance_quest_tree(ctx, qid, false)?;
+            .map(|aq| {
+                (
+                    aq.quest_id,
+                    aq.active_nodes.as_slice(),
+                    aq.finished_nodes.as_slice(),
+                )
+            })
+            .ne(prev_active_sig.iter().map(|(q, a, f)| (*q, a.as_slice(), f.as_slice())));
+        let tracked_changed = ctx.quest_comp.info.tracked_quest_id != prev_tracked;
+        if report.healed_quests > 0 || report.left_dungeon || active_sig_changed || tracked_changed {
+            triggers::push_quest_state_notifies(ctx)?;
         }
-        triggers::ensure_tracked_focus_valid(ctx);
-        quest_actions::push_func_open(ctx);
-        triggers::push_quest_state_notifies(ctx)?;
         ensure_active_quest_targets_spawned(ctx);
+        sync_active_quest_battle_tag_actions(ctx)?;
+        if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
+            crate::helpers::level_play::sync_active_lp_battle_tag_actions(&mut lp_ctx)?;
+        }
     }
 
     if progress_dirty && let Some(pc) = ctx.progress_comp.as_deref_mut() {
