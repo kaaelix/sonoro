@@ -1,7 +1,5 @@
 # SonoroServer
 
-Wuthering Waves 3.8 server emulator in Rust.
-
 ## Client (Windows)
 
 Run `launch.bat`, choose `1. Connect Server`, and enter the server IP.
