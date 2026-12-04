@@ -1,6 +1,4 @@
-# SonoroServer
-
-Wuthering Waves 3.8 server emulator in Rust.
+# Sonoro
 
 ## Client (Windows)
 
