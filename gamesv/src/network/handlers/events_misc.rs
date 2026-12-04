@@ -10,7 +10,9 @@ use sonoro_gamesv_logic::helpers::quest_actions;
 use sonoro_gamesv_logic::helpers::quest_engine;
 use sonoro_gamesv_logic::helpers::reward::RewardItem;
 use sonoro_gamesv_logic::helpers::{condition, consume, energy, level_play, pb_kv, reward};
-use sonoro_proto::enums::{BathCameraType, ConsumptiveTaskType, ErrorCode, GiantEcoNetStatus};
+use sonoro_proto::enums::{
+    BathCameraType, ConsumptiveTaskType, ErrorCode, GiantEcoNetStatus, GiantEcoNetType,
+};
 use sonoro_proto::pb::{
     ActiveDragonPoolRequest, ActiveDragonPoolResponse, ActivityFirstReadRequest,
     ActivityFirstReadResponse,
@@ -1274,12 +1276,7 @@ pub fn handle_giant_delivery_item_request(
     state: &mut State,
     req: GiantDeliveryItemRequest,
 ) -> Result<GiantDeliveryItemResponse, String> {
-    let Some(eco_type) = req.GiantEcoType else {
-        return Ok(GiantDeliveryItemResponse {
-            ErrorCode: Some(ErrorCode::ErrGiantItemInvaild),
-            ..Default::default()
-        });
-    };
+    let eco_type = req.GiantEcoType.unwrap_or(GiantEcoNetType::Fire);
     let result = deliver_giant_items(state, eco_type as i32, &req.ItemInfos, false)?;
     if let Some(err) = result.err {
         return Ok(GiantDeliveryItemResponse {
@@ -1310,12 +1307,7 @@ pub fn handle_giant_max_level_delivery_item_request(
     state: &mut State,
     req: GiantMaxLevelDeliveryItemRequest,
 ) -> Result<GiantMaxLevelDeliveryItemResponse, String> {
-    let Some(eco_type) = req.GiantEcoType else {
-        return Ok(GiantMaxLevelDeliveryItemResponse {
-            ErrorCode: Some(ErrorCode::ErrGiantItemInvaild),
-            ..Default::default()
-        });
-    };
+    let eco_type = req.GiantEcoType.unwrap_or(GiantEcoNetType::Fire);
     let result = deliver_giant_items(state, eco_type as i32, &req.ItemInfos, true)?;
     if let Some(err) = result.err {
         return Ok(GiantMaxLevelDeliveryItemResponse {

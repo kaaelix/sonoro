@@ -147,6 +147,46 @@ pub fn gravity_from_rotation(rot_deg: [f32; 3]) -> Option<[f32; 3]> {
     Some(self_rotation_dir(rot_deg))
 }
 
+/// Maps 0-based proto `GravityFlipType` (`0=Up, 1=Down, 2=Left, 3=Right`)
+/// to its local roll delta in degrees relative to `Down`.
+#[inline]
+pub fn gravity_flip_roll_delta(flip_val: i32) -> f32 {
+    match flip_val {
+        0 => 180.0,
+        1 => 0.0,
+        2 => 90.0,
+        3 => -90.0,
+        _ => 0.0,
+    }
+}
+
+/// Applies the calibrator's roll offset for `flip_val` to `base_rot` and
+/// normalizes roll into `(-180.0, 180.0]`.
+#[inline]
+pub fn gravity_flip_world_rot(base_rot: [f32; 3], flip_val: i32) -> [f32; 3] {
+    let mut r = (base_rot[0] + gravity_flip_roll_delta(flip_val)).rem_euclid(360.0);
+    if r > 180.0 {
+        r -= 360.0;
+    }
+    if r.abs() < 1e-5 {
+        r = 0.0;
+    }
+    [r, base_rot[1], base_rot[2]]
+}
+
+/// Computes the clean world-space gravity direction vector for a calibrator at
+/// `base_rot` flipped to `flip_val`.
+#[inline]
+pub fn gravity_flip_world_dir(base_rot: [f32; 3], flip_val: i32) -> [f32; 3] {
+    let mut d = self_rotation_dir(gravity_flip_world_rot(base_rot, flip_val));
+    for c in &mut d {
+        if c.abs() < 1e-5 {
+            *c = 0.0;
+        }
+    }
+    d
+}
+
 pub fn resolve_entity_gravity(entity_cfg: &LevelEntityConfig, base_rot: [f32; 3]) -> GravityResult {
     resolve_components_gravity(&entity_cfg.ComponentsData, base_rot)
 }

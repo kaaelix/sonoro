@@ -205,12 +205,12 @@ pub fn handle_illustrated_read_request(
     state: &mut State,
     req: IllustratedReadRequest,
 ) -> Result<IllustratedReadResponse, String> {
-    if let Some(entry_type) = req.Type
-        && state
-            .player_components
-            .cosmetic
-            .info
-            .mark_illustrated_read(entry_type as i32, req.Id)
+    let entry_type = req.Type.unwrap_or(IllustratedType::Monster);
+    if state
+        .player_components
+        .cosmetic
+        .info
+        .mark_illustrated_read(entry_type as i32, req.Id)
     {
         PlayerCosmeticComponent::save(
             &state.fs,

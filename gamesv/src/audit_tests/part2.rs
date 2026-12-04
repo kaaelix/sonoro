@@ -1026,7 +1026,7 @@ fn audit_103_full_solo_regression_suite() {
         .unwrap()
         .net_id;
     h.drain_count();
-    let _ = world_puzzle::handle_gravity_flip_interact_request(
+    let flip_resp = world_puzzle::handle_gravity_flip_interact_request(
         &mut h.state,
         GravityFlipInteractRequest {
             GravityFlipEntityId: grav_net,
@@ -1034,6 +1034,8 @@ fn audit_103_full_solo_regression_suite() {
         },
     )
     .expect("gravity flip");
+    assert_eq!(flip_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(flip_resp.CurGravityFlipType, Some(GravityFlipType::GravityLeft));
     assert_eq!(
         h.state
             .scene
@@ -1046,7 +1048,10 @@ fn audit_103_full_solo_regression_suite() {
         Some(2)
     );
     let gfn = h.drain_decoded::<GravityFlipUpdateTypeNotify>(GravityFlipUpdateTypeNotify::MSG_ID);
-    assert!(gfn.iter().any(|n| n.EntityId == grav_net && n.NewGravityFlipType == Some(GravityFlipType::GravityLeft)));
+    assert!(
+        gfn.is_empty(),
+        "requesting player must not receive self-echo GravityFlipUpdateTypeNotify: {gfn:?}"
+    );
 
     let flow_act: Value = serde_json::from_str(
         r#"{"Name":"PlayFlow","Async":true,"Params":{"FlowListName":"TestFlow","FlowId":1,"StateId":1}}"#,
@@ -22702,4 +22707,505 @@ fn audit_180_calibrator_109008679_and_world_interact_buttons() {
             "interactive blueprint {bp} must be treated as priority world entity"
         );
     }
+}
+
+#[test]
+fn audit_181_gravity_flip_proto3_wire_and_defaults() {
+    use crate::network::message::Message;
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::{EControlState, GiantEcoNetType, IllustratedType, TeleportReason};
+    use sonoro_proto::pb::{
+        BeControlledRequest, BeControlledThrowRequest, CombatCommon, FsmStateBehaviorRequest,
+        GiantDeliveryItemRequest, IllustratedReadRequest, TeleportNotify,
+    };
+
+    let drain_all_msgs = |h: &mut TestHarness| -> Vec<Message> {
+        let mut out = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() >= 3
+                && let Ok(msg) = Message::decode(&frame[3..])
+            {
+                out.push(msg);
+            }
+        }
+        out
+    };
+
+    // 1. Calibrator 109008679 in Map 903 with C# proto3 wire payload (omitting GravityUp = 0).
+    let mut h = TestHarness::new("audit181", Some(903));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+    role_helper::repair_account_roles_and_weapons(
+        &h.state.fs,
+        &h.state.assets,
+        h.state.scene.as_mut(),
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+    )
+    .expect("repair default role");
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.instance.players.push(ScenePlayer {
+            id: pid,
+            group_type: 0,
+            location: [-51_891.39, 55_414.875, 64_645.8125],
+            rotation: [0.0; 3],
+        });
+    }
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("notify_join_scene near 109008679");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+
+    let joins: Vec<JoinSceneNotify> = h.drain_decoded(JoinSceneNotify::MSG_ID);
+    let cal_pb = joins
+        .iter()
+        .filter_map(|j| j.SceneInfo.as_ref())
+        .filter_map(|si| si.AoiData.as_ref())
+        .flat_map(|aoi| aoi.Entities.iter())
+        .find(|e| e.ConfigId == 109_008_679)
+        .expect("109008679 must spawn near player");
+    let cal_nid = cal_pb.Id;
+
+    // Setup LP 109000060 pre-state so node 12 finishes on flip to Up.
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+        sc.sent_lp_bt_trees.insert(109_000_060);
+    }
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_state:109000060", 2);
+    h.state
+        .player_components
+        .progress
+        .info
+        .mark_claim("lp_bt:109000060");
+    for done_id in [142, 14, 116, 117, 118, 93, 92] {
+        let key = format!("lp_node:109000060:{done_id}");
+        h.state.player_components.progress.info.mark_claim(&key);
+        h.state.player_components.progress.info.set_key_int(&key, 1);
+    }
+    for act_id in [1, 42, 43, 151, 163, 12, 165] {
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int(&format!("lp_act:109000060:{act_id}"), 1);
+    }
+
+    // Encode proto3 wire payload containing ONLY field 15 (GravityFlipEntityId), omitting default TargetGravityFlipType = 0.
+    let csharp_wire_req = GravityFlipInteractRequest {
+        GravityFlipEntityId: cal_nid,
+        TargetGravityFlipType: None,
+    };
+    let wire_bytes = csharp_wire_req.encode_to_vec();
+    let decoded_req = GravityFlipInteractRequest::decode(&wire_bytes)
+        .expect("decode wire GravityFlipInteractRequest");
+    assert_eq!(decoded_req.TargetGravityFlipType, None);
+
+    let _ = h.drain_count();
+    let flip_resp = world_puzzle::handle_gravity_flip_interact_request(&mut h.state, decoded_req)
+        .expect("handle_gravity_flip_interact_request with omitted GravityUp");
+    assert_eq!(flip_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(flip_resp.CurGravityFlipType, Some(GravityFlipType::GravityUp));
+
+    let flip_msgs = drain_all_msgs(&mut h);
+    assert!(
+        !flip_msgs
+            .iter()
+            .any(|m| m.header.message_id() == GravityFlipUpdateTypeNotify::MSG_ID),
+        "requesting player must not receive self-echo GravityFlipUpdateTypeNotify"
+    );
+
+    let teleports: Vec<TeleportNotify> = flip_msgs
+        .iter()
+        .filter(|m| m.header.message_id() == TeleportNotify::MSG_ID)
+        .map(|m| TeleportNotify::decode(&m.payload).expect("decode TeleportNotify"))
+        .collect();
+    assert_eq!(teleports.len(), 1);
+    let tp = &teleports[0];
+    assert_eq!(tp.Reason, Some(TeleportReason::GravityFlip));
+    let tpos = tp.Pos.as_ref().expect("TeleportNotify Pos");
+    assert!((tpos.X - (-51_798.0)).abs() < 1.0);
+    assert!((tpos.Y - 55_526.0).abs() < 1.0);
+    assert!((tpos.Z - 65_626.0).abs() < 1.0);
+    let tgrav = tp.Gravity.as_ref().expect("TeleportNotify Gravity");
+    assert!((tgrav.X - 0.0).abs() < 1e-4 && (tgrav.Y - 0.0).abs() < 1e-4 && (tgrav.Z - 1.0).abs() < 1e-4);
+
+    let cal_rot = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(cal_nid)
+        .unwrap()
+        .position
+        .unwrap()
+        .rotation;
+    assert!((cal_rot[0] - 180.0).abs() < 1e-4, "calibrator roll must update to 180° for Up: {cal_rot:?}");
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_node:109000060:12"),
+        1,
+        "LP 109000060 node 12 must complete after teleport"
+    );
+
+    // 2. PlayerAccessRangeRequest(RangeLeave) on 109008679 must NOT wipe player's [0, 0, 1] gravity.
+    map::handle_player_access_range_request(
+        &mut h.state,
+        &mut events,
+        PlayerAccessRangeRequest {
+            RangeEntityId: cal_nid,
+            AccessRangeType: Some(AccessRangeType::RangeLeave),
+        },
+    )
+    .expect("RangeLeave on calibrator");
+    let role_nid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+    let role_grav = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(role_nid)
+        .unwrap()
+        .world_item
+        .gravity
+        .map(|g| g.location);
+    assert_eq!(
+        role_grav,
+        Some([0.0, 0.0, 1.0]),
+        "leaving calibrator halo must preserve player upward gravity"
+    );
+
+    // 3. Invalid direction rejection returns actual current CurGravityFlipType (Up) instead of None.
+    let bad_resp = world_puzzle::handle_gravity_flip_interact_request(
+        &mut h.state,
+        GravityFlipInteractRequest {
+            GravityFlipEntityId: cal_nid,
+            TargetGravityFlipType: Some(GravityFlipType::GravityLeft),
+        },
+    )
+    .expect("invalid direction check");
+    assert_eq!(bad_resp.ErrorCode, Some(ErrorCode::GravityFlipTypeNotExist));
+    assert_eq!(
+        bad_resp.CurGravityFlipType,
+        Some(GravityFlipType::GravityUp),
+        "error response must carry current GravityUp so client rolls back accurately"
+    );
+
+    // 4. Relog/rejoin of 109008679 (saved Up) + DefaultGravity != Down spawns (109008481 Left@yaw0, 109750267 Right@yaw-90).
+    let _ = h.drain_count();
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("rejoin after flip to Up");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let rejoin_msgs = drain_all_msgs(&mut h);
+    assert!(
+        !rejoin_msgs
+            .iter()
+            .any(|m| m.header.message_id() == GravityFlipUpdateTypeNotify::MSG_ID),
+        "rejoin must not push redundant GravityFlipUpdateTypeNotify"
+    );
+    let rejoins: Vec<JoinSceneNotify> = rejoin_msgs
+        .iter()
+        .filter(|m| m.header.message_id() == JoinSceneNotify::MSG_ID)
+        .map(|m| JoinSceneNotify::decode(&m.payload).expect("decode JoinSceneNotify"))
+        .collect();
+    let cal_rejoin_pb = rejoins
+        .iter()
+        .filter_map(|j| j.SceneInfo.as_ref())
+        .filter_map(|si| si.AoiData.as_ref())
+        .flat_map(|aoi| aoi.Entities.iter())
+        .find(|e| e.ConfigId == 109_008_679)
+        .expect("109008679 in rejoin AoiData");
+    assert!(
+        (cal_rejoin_pb.Rot.as_ref().expect("Rot").Roll - 180.0).abs() < 1e-4,
+        "rejoined 109008679 must carry Roll=180 in AoiData"
+    );
+
+    for (cid, expected_roll, expected_dir) in [
+        (109_008_481i64, 90.0f32, [0.0f32, -1.0, 0.0]),
+        (109_750_267i64, -90.0f32, [1.0f32, 0.0, 0.0]),
+    ] {
+        let cfg = h.state.assets.find_level_entity(903, cid).expect("calibrator cfg");
+        let base_rot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
+        let default_gv = cfg
+            .ComponentsData
+            .GravityFlipComponent
+            .as_ref()
+            .and_then(|g| g.DefaultGravity)
+            .and_then(gravity_flip_from_default)
+            .expect("DefaultGravity");
+        let dir = gravity::gravity_flip_world_dir(base_rot, default_gv);
+        assert!(
+            (dir[0] - expected_dir[0]).abs() < 1e-4
+                && (dir[1] - expected_dir[1]).abs() < 1e-4
+                && (dir[2] - expected_dir[2]).abs() < 1e-4,
+            "calibrator {cid} world dir mismatch: got {dir:?}, expected {expected_dir:?}"
+        );
+        let spawn_pos = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg);
+        let _ = h.drain_count();
+        let nid = {
+            let mut sc = h.state.scene.take().unwrap();
+            let handle = entity_cmd::spawn_with_location_and_progress(
+                &mut events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut h.state.conn,
+                &h.state.player_components.basic,
+                cid,
+                None,
+                None,
+                None,
+                spawn_pos,
+                false,
+                &h.state.player_components.progress.info,
+                false,
+                false,
+            )
+            .expect("spawn calibrator")
+            .expect("calibrator handle");
+            h.state.scene = Some(sc);
+            handle.net_id
+        };
+        let spawned_rot = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(nid)
+            .unwrap()
+            .position
+            .unwrap()
+            .rotation;
+        assert!(
+            (spawned_rot[0] - expected_roll).abs() < 1e-4,
+            "calibrator {cid} must spawn with Roll={expected_roll}, got {spawned_rot:?}"
+        );
+        let pb = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(nid)
+            .unwrap()
+            .to_proto(&h.state.assets, 0);
+        assert!((pb.Rot.as_ref().expect("Rot").Roll - expected_roll).abs() < 1e-4);
+    }
+
+    // 5. Proto3 default-0 enum handlers when wire omits optional field (decodes as None).
+    // 5a. BeControlledThrowRequest with ControlState: None == EControlState::LetGo.
+    let mut h_throw = TestHarness::new("audit181_throw", Some(8));
+    let mut ev_throw = EventQueue::new();
+    {
+        let mut sc = h_throw.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut ev_throw,
+            &mut sc,
+            &h_throw.state.fs,
+            &h_throw.state.assets,
+            &mut h_throw.state.conn,
+            &h_throw.state.player_components.basic,
+            122_006_287,
+            None,
+            None,
+        )
+        .expect("spawn 122006287");
+        h_throw.state.scene = Some(sc);
+    }
+    let throw_nid = h_throw
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(122_006_287)
+        .expect("122006287 net id");
+    let _ = world_puzzle::handle_be_controlled_request(
+        &mut h_throw.state,
+        BeControlledRequest {
+            EntityId: throw_nid,
+            IsControl: true,
+        },
+    )
+    .expect("be controlled hold");
+    let throw_bytes = BeControlledThrowRequest {
+        EntityId: throw_nid,
+        ControlState: None,
+        ThrowType: 0,
+    }
+    .encode_to_vec();
+    let throw_req = BeControlledThrowRequest::decode(&throw_bytes).unwrap();
+    assert_eq!(throw_req.ControlState, None);
+    let throw_resp = world_puzzle::handle_be_controlled_throw_request(&mut h_throw.state, throw_req)
+        .expect("throw LetGo omitted");
+    assert_eq!(throw_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h_throw
+            .state
+            .player_components
+            .progress
+            .info
+            .get_key_int("item_bb:122006287:0"),
+        11
+    );
+    let _ = EControlState::LetGo;
+
+    // 5b. FsmStateBehaviorRequest with Type: None == FsmStateBehaviorType::Enter.
+    let boss_nid = h_throw
+        .state
+        .scene
+        .as_mut()
+        .unwrap()
+        .spawn(EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 2,
+                config_id: 900_001,
+                config_type: ConfigType::Level,
+                entity_type: EntityType::Monster,
+                state: EntityState::Default,
+            },
+        ))
+        .net_id;
+    let fsm_graph = h_throw
+        .state
+        .assets
+        .fsm_graphs
+        .get("SM_MB1DaniyaMd00101")
+        .expect("SM_MB1DaniyaMd00101 graph");
+    h_throw
+        .state
+        .scene
+        .as_mut()
+        .unwrap()
+        .entity_mut(boss_nid)
+        .unwrap()
+        .fsm = Some(FsmComponent::from_graph(fsm_graph, 0).expect("fsm graph"));
+    let fsm_resp = crate::network::handlers::fsm::handle_fsm_state_behavior_request(
+        &mut h_throw.state,
+        Some(&CombatCommon {
+            EntityId: boss_nid,
+            ..Default::default()
+        }),
+        FsmStateBehaviorRequest {
+            FsmId: 999_999,
+            State: 1,
+            Index: 0,
+            Type: None,
+        },
+    );
+    assert_ne!(
+        fsm_resp.ErrorCode,
+        Some(ErrorCode::ErrNotStateMachineBehavior),
+        "omitted FsmStateBehaviorType (Enter=0) must proceed past guard to validate_behavior"
+    );
+
+    // 5c. GiantDeliveryItemRequest with GiantEcoType: None == GiantEcoNetType::Fire (0).
+    let giant_bytes = GiantDeliveryItemRequest {
+        GiantEcoType: None,
+        ItemInfos: BTreeMap::from([(40_050_001, 1)]),
+    }
+    .encode_to_vec();
+    let giant_req = GiantDeliveryItemRequest::decode(&giant_bytes).unwrap();
+    assert_eq!(giant_req.GiantEcoType, None);
+    h_throw
+        .state
+        .player_components
+        .inventory
+        .info
+        .add_normal_item(40_050_001, 1);
+    let giant_resp = events_misc::handle_giant_delivery_item_request(&mut h_throw.state, giant_req)
+        .expect("giant delivery Fire=0");
+    assert_eq!(giant_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        giant_resp
+            .GiantEcoInfo
+            .as_ref()
+            .and_then(|g| g.GiantEcoType),
+        Some(GiantEcoNetType::Fire)
+    );
+
+    // 5d. IllustratedReadRequest with Type: None == IllustratedType::Monster (0).
+    h_throw
+        .state
+        .player_components
+        .cosmetic
+        .info
+        .unlock_illustrated(0, 77_001, 0);
+    assert!(
+        !h_throw
+            .state
+            .player_components
+            .cosmetic
+            .info
+            .find_illustrated(0, 77_001)
+            .unwrap()
+            .is_read
+    );
+    let ill_bytes = IllustratedReadRequest {
+        Type: None,
+        Id: 77_001,
+    }
+    .encode_to_vec();
+    let ill_req = IllustratedReadRequest::decode(&ill_bytes).unwrap();
+    assert_eq!(ill_req.Type, None);
+    let ill_resp = crate::network::handlers::guide::handle_illustrated_read_request(&mut h_throw.state, ill_req)
+        .expect("illustrated read Monster=0");
+    assert_eq!(ill_resp.ErrorCode, Some(ErrorCode::Success));
+    let _ = IllustratedType::Monster;
+    assert!(
+        h_throw
+            .state
+            .player_components
+            .cosmetic
+            .info
+            .find_illustrated(0, 77_001)
+            .unwrap()
+            .is_read,
+        "omitted IllustratedType (Monster=0) must mark Monster entry read"
+    );
 }

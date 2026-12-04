@@ -4,7 +4,6 @@ use std::sync::OnceLock;
 use serde_json::Value;
 use sonoro_gamesv_data::asset_indexes::entity_world_rot;
 use sonoro_gamesv_data::tables::buff::FormationPolicy;
-use sonoro_gamesv_data::tables::entity_components::components::gravity_flip_from_default;
 use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
 use sonoro_gamesv_fs::map_info::MapInfo;
 use sonoro_gamesv_logic::component::comp_util;
@@ -565,25 +564,8 @@ fn track_range_area(
                 || components.NoRenderPortalComponent.is_some();
             if let Some(gf) = components.GravityFlipComponent.as_ref() {
                 has_gravity_flip = !gf.Disabled.unwrap_or(false);
-                if has_gravity_flip {
-                    let default_flip = gf
-                        .DefaultGravity
-                        .and_then(gravity_flip_from_default)
-                        .unwrap_or(0);
-                    let flip_val = scene
-                        .entity(range_entity_id)
-                        .and_then(|s| s.world_item.gravity_flip)
-                        .unwrap_or(default_flip);
-                    resolved_gravity_dir = match flip_val {
-                        0 => Some([0.0, 0.0, 1.0]),
-                        1 => Some([0.0, 0.0, -1.0]),
-                        2 => Some([-1.0, 0.0, 0.0]),
-                        3 => Some([1.0, 0.0, 0.0]),
-                        _ => None,
-                    };
-                }
             }
-            if resolved_gravity_dir.is_none() && components.BaseInfoComponent.is_some() {
+            if components.BaseInfoComponent.is_some() {
                 let gres = gravity_helper::resolve_components_gravity(
                     &components,
                     entity_world_rot(&lcfg),
@@ -592,8 +574,6 @@ fn track_range_area(
                     has_gravity_volume = true;
                     resolved_gravity_dir = Some(gres.dir);
                 }
-            } else if has_gravity_flip {
-                has_gravity_volume = true;
             }
             trigger_comp = components.TriggerComponent.clone();
             has_air_passage = lcfg.BlueprintType.contains("AirPassage");

@@ -3018,12 +3018,9 @@ pub fn handle_gravity_flip_interact_request(
     state: &mut State,
     req: GravityFlipInteractRequest,
 ) -> Result<GravityFlipInteractResponse, String> {
-    let Some(target) = req.TargetGravityFlipType else {
-        return Ok(GravityFlipInteractResponse {
-            ErrorCode: Some(ErrorCode::GravityFlipTypeNotExist),
-            ..Default::default()
-        });
-    };
+    let target = req
+        .TargetGravityFlipType
+        .unwrap_or(GravityFlipType::GravityUp);
     let raw_eid = req.GravityFlipEntityId;
     if raw_eid <= 0 {
         return Ok(GravityFlipInteractResponse {
@@ -3031,41 +3028,68 @@ pub fn handle_gravity_flip_interact_request(
             ..Default::default()
         });
     }
-    let (instance_id, net_id, config_id) = {
+    let (instance_id, net_id, config_id, current_flip_type) = {
         let Some(scene) = state.scene.as_ref() else {
             return Ok(GravityFlipInteractResponse {
                 ErrorCode: Some(ErrorCode::ErrSceneEntityNotExist),
                 ..Default::default()
             });
         };
-        if let Some(&idx) = scene.net_id_map.get(&raw_eid) {
-            (
-                scene.instance_id,
-                raw_eid,
-                scene.entities[idx].config.config_id,
-            )
+        let (nid, idx) = if let Some(&idx) = scene.net_id_map.get(&raw_eid) {
+            (raw_eid, idx)
         } else if let Some(cid32) = i32::try_from(raw_eid).ok()
             && let Some(nid) = scene.find_entity_net_id_by_config_id(cid32)
+            && let Some(&idx) = scene.net_id_map.get(&nid)
         {
-            (scene.instance_id, nid, cid32)
+            (nid, idx)
         } else {
             return Ok(GravityFlipInteractResponse {
                 ErrorCode: Some(ErrorCode::ErrSceneEntityNotExist),
                 ..Default::default()
             });
-        }
+        };
+        let cur = scene.entities[idx]
+            .world_item
+            .gravity_flip
+            .map(GravityFlipType::from_i32_or_default)
+            .unwrap_or(GravityFlipType::GravityDown);
+        (scene.instance_id, nid, scene.entities[idx].config.config_id, cur)
     };
 
+    let lcfg = state
+        .assets
+        .find_level_entity(instance_id, i64::from(config_id));
+    let base_rot = lcfg
+        .as_deref()
+        .map(entity_world_rot)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let gfc = lcfg.as_deref().and_then(|cfg| {
+        let mut components = cfg.ComponentsData.clone();
+        if let Some(tpl) = state.assets.find_template_config(&cfg.BlueprintType) {
+            tpl.ComponentsData.merge_into(&mut components);
+        }
+        components.GravityFlipComponent
+    });
+    let target_1based = target.to_i32() + 1;
+    if let Some(ref gfc) = gfc
+        && !gfc.Config.is_empty()
+        && !gfc.Config.iter().any(|e| e.Type == target_1based)
+    {
+        return Ok(GravityFlipInteractResponse {
+            CurGravityFlipType: Some(current_flip_type),
+            ErrorCode: Some(ErrorCode::GravityFlipTypeNotExist),
+        });
+    }
+
     let cur_val = i64::from(target.to_i32());
-    let grav_vec: [f32; 3] = match target {
-        GravityFlipType::GravityUp => [0.0, 0.0, 1.0],
-        GravityFlipType::GravityDown => [0.0, 0.0, -1.0],
-        GravityFlipType::GravityLeft => [-1.0, 0.0, 0.0],
-        GravityFlipType::GravityRight => [1.0, 0.0, 0.0],
-    };
+    let grav_vec = gravity::gravity_flip_world_dir(base_rot, target.to_i32());
+    let flipped_rot = gravity::gravity_flip_world_rot(base_rot, target.to_i32());
     if let Some(scene) = state.scene.as_mut() {
         if let Some(&idx) = scene.net_id_map.get(&net_id) {
             scene.entities[idx].world_item.gravity_flip = Some(cur_val as i32);
+            if let Some(pos) = scene.entities[idx].position.as_mut() {
+                pos.rotation = flipped_rot;
+            }
         }
         scene.set_current_role_gravity(grav_vec);
     }
@@ -3084,66 +3108,63 @@ pub fn handle_gravity_flip_interact_request(
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
     flush_quest_condition_changed(state);
-    let _ = state.conn.push_msg(
-        GravityFlipUpdateTypeNotify::MSG_ID,
-        &GravityFlipUpdateTypeNotify {
-            NewGravityFlipType: Some(target),
-            EntityId: net_id,
-        },
-    );
-
-    if let Some(lcfg) = state
-        .assets
-        .find_level_entity(instance_id, i64::from(config_id))
-    {
-        let mut components = lcfg.ComponentsData.clone();
-        if let Some(tpl) = state.assets.find_template_config(&lcfg.BlueprintType) {
-            tpl.ComponentsData.merge_into(&mut components);
+    if let Some(coop) = state.coop_service.as_ref() {
+        let room_host = coop
+            .with_online_player(state.player_id, |p| p.room_host_id)
+            .unwrap_or(0);
+        if room_host > 0 {
+            coop.broadcast_room(
+                room_host,
+                state.player_id,
+                GravityFlipUpdateTypeNotify::MSG_ID,
+                &GravityFlipUpdateTypeNotify {
+                    NewGravityFlipType: Some(target),
+                    EntityId: net_id,
+                },
+            );
         }
-        if let Some(gfc) = components.GravityFlipComponent {
-            let target_1based = target.to_i32() + 1;
-            for entry in gfc.Config {
-                if entry.Type == target_1based
-                    && entry.LocationEntityId > 0
+    }
+
+    if let Some(gfc) = gfc {
+        for entry in gfc.Config {
+            if entry.Type == target_1based && entry.LocationEntityId > 0 {
+                let loc_id = entry.LocationEntityId;
+                if let Some(loc_cfg) = state.assets.find_level_entity(instance_id, loc_id)
+                    && let Some(pos) = entity_world_pos(loc_cfg.as_ref())
                 {
-                    let loc_id = entry.LocationEntityId;
-                    if let Some(loc_cfg) = state.assets.find_level_entity(instance_id, loc_id)
-                        && let Some(pos) = entity_world_pos(loc_cfg.as_ref())
+                    let rot = entity_world_rot(loc_cfg.as_ref());
+                    let map_id = state.assets.resolve_map_config_id(instance_id);
+                    let mut events = EventQueue::new();
                     {
-                        let rot = entity_world_rot(loc_cfg.as_ref());
-                        let map_id = state.assets.resolve_map_config_id(instance_id);
-                        let mut events = EventQueue::new();
-                        {
-                            let mut qctx = state.quest_context(&mut events);
-                            let _ = quest_actions::update_player_scene_state(&mut qctx, pos, Some(rot));
-                        }
-                        drain_event_queue_best_effort(&mut events, state);
-                        let _ = state.conn.push_msg(
-                            TeleportNotify::MSG_ID,
-                            &TeleportNotify {
-                                MapId: map_id,
-                                Pos: Some(Vector {
-                                    X: pos[0],
-                                    Y: pos[1],
-                                    Z: pos[2],
-                                }),
-                                Rot: Some(Vector {
-                                    X: rot[0],
-                                    Y: rot[1],
-                                    Z: rot[2],
-                                }),
-                                Gravity: Some(Vector {
-                                    X: grav_vec[0],
-                                    Y: grav_vec[1],
-                                    Z: grav_vec[2],
-                                }),
-                                Reason: Some(TeleportReason::Action),
-                                ..Default::default()
-                            },
-                        );
+                        let mut qctx = state.quest_context(&mut events);
+                        let _ = quest_actions::update_player_scene_state(&mut qctx, pos, Some(rot));
                     }
-                    break;
+                    drain_event_queue_best_effort(&mut events, state);
+                    let _ = state.conn.push_msg(
+                        TeleportNotify::MSG_ID,
+                        &TeleportNotify {
+                            MapId: map_id,
+                            Pos: Some(Vector {
+                                X: pos[0],
+                                Y: pos[1],
+                                Z: pos[2],
+                            }),
+                            Rot: Some(Vector {
+                                X: rot[0],
+                                Y: rot[1],
+                                Z: rot[2],
+                            }),
+                            Gravity: Some(Vector {
+                                X: grav_vec[0],
+                                Y: grav_vec[1],
+                                Z: grav_vec[2],
+                            }),
+                            Reason: Some(TeleportReason::GravityFlip),
+                            ..Default::default()
+                        },
+                    );
                 }
+                break;
             }
         }
     }
@@ -4057,12 +4078,13 @@ pub fn handle_be_controlled_throw_request(
     state: &mut State,
     req: BeControlledThrowRequest,
 ) -> Result<BeControlledThrowResponse, String> {
-    let is_let_go = req.ControlState == Some(EControlState::LetGo);
-    let bb_state = match req.ControlState {
-        Some(EControlState::LetGo) => 11,
-        Some(EControlState::LockBaseThrowing) => 7,
-        Some(EControlState::LockEntityThrowing) => 8,
-        Some(EControlState::FreeThrowing) | None => 6,
+    let control_state = req.ControlState.unwrap_or(EControlState::LetGo);
+    let is_let_go = control_state == EControlState::LetGo;
+    let bb_state = match control_state {
+        EControlState::LetGo => 11,
+        EControlState::LockBaseThrowing => 7,
+        EControlState::LockEntityThrowing => 8,
+        EControlState::FreeThrowing => 6,
     };
     let mut item_cfg_id = i32::try_from(req.EntityId).unwrap_or(0);
     let mut inst_id = 8i32;

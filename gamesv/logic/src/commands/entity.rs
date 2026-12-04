@@ -1417,6 +1417,12 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     {
         storage.world_item.gravity_flip = gravity_flip_from_default(dg);
     }
+    if let Some(gv) = storage.world_item.gravity_flip
+        && location_override.is_some()
+        && let Some(pos) = storage.position.as_mut()
+    {
+        pos.rotation = crate::helpers::gravity::gravity_flip_world_rot(world_rot, gv);
+    }
     if components_data.TeleControl2.is_some() {
         storage.world_item.be_controlled_present = true;
         storage.world_item.be_controlled_constate_id = entity_id;

@@ -16,14 +16,14 @@ use sonoro_gamesv_fs::progress_info::ProgressInfo;
 use sonoro_gamesv_fs::quest_info::QuestInfo;
 use sonoro_gamesv_fs::scene_instance::ScenePlayer;
 use sonoro_proto::enums::{
-    EAttributeType, ERemoveEntityType, GravityFlipType, InfrStatusPb, MoveStatus, SceneMode,
+    EAttributeType, ERemoveEntityType, InfrStatusPb, MoveStatus, SceneMode,
 };
 use sonoro_proto::pb::{
     AfterJoinSceneNotify, ElevatorMoveNotify, EntityRemoveInfo,
     EntityRemoveNotify, ExploreSkillRoulette, ExploreSkillRouletteUpdateNotify,
     ExploreToolAllNotify, ExploreToolAuthorizationNotify,
     FightFormationNotifyInfo, FightRoleInfo, FightRoleInfos, FlowStartNotify, FormationAttr,
-    FormationAttrNotify, FormationRoleInfo, GravityFlipUpdateTypeNotify, InfrOneRoad, InfrRoadPb,
+    FormationAttrNotify, FormationRoleInfo, InfrOneRoad, InfrRoadPb,
     InfrRoadUpdateNotify, JoinSceneNotify, MovePackageNotify,
     MoveSplineStatusNotify, PlayerFightFormations, PlayerSceneAoiData, SceneAreaState, SceneInformation,
     SceneItemMoveTargetInfo, SceneItemMoveTargetNotify, SceneItemSplineRuntimeData,
@@ -343,13 +343,14 @@ fn apply_stored_world_entity_overrides(
     progress_comp: &PlayerProgressComponent,
     config_id: i32,
     net_id: i64,
-) -> io::Result<Option<GravityFlipType>> {
+) -> io::Result<()> {
     if config_id <= 0 || scene.entity(net_id).is_none() {
-        return Ok(None);
+        return Ok(());
     }
     let info = &progress_comp.info;
     let map_id = assets.resolve_map_config_id(scene.instance_id);
     let mut changed = false;
+    let has_explicit_roll = stored_world_float(info, assets, map_id, config_id, "roll").is_some();
 
     if let (Some(x), Some(y), Some(z)) = (
         stored_world_float(info, assets, map_id, config_id, "x"),
@@ -400,7 +401,7 @@ fn apply_stored_world_entity_overrides(
         changed = true;
     }
 
-    let mut gravity_type = None;
+    let mut resolved_grav_flip = None;
     if let Some(raw) = crate::helpers::entity_motion::get_scoped_progress_int(
         info,
         Some(assets),
@@ -410,9 +411,10 @@ fn apply_stored_world_entity_overrides(
         "",
     ) {
         if (0..=3).contains(&raw) {
-            gravity_type = Some(GravityFlipType::from_i32_or_default(raw as i32));
+            let gv = raw as i32;
+            resolved_grav_flip = Some(gv);
             if let Some(storage) = scene.entity_mut(net_id) {
-                storage.world_item.gravity_flip = Some(raw as i32);
+                storage.world_item.gravity_flip = Some(gv);
             }
             changed = true;
         }
@@ -425,10 +427,23 @@ fn apply_stored_world_entity_overrides(
             .GravityFlipComponent
             .as_ref()
             .and_then(|gfc| gfc.DefaultGravity)
+            && let Some(gv) = gravity_flip_from_default(dg)
             && let Some(storage) = scene.entity_mut(net_id)
         {
-            storage.world_item.gravity_flip = gravity_flip_from_default(dg);
+            resolved_grav_flip = Some(gv);
+            storage.world_item.gravity_flip = Some(gv);
         }
+    }
+    if !has_explicit_roll
+        && let Some(gv) = resolved_grav_flip
+        && let Some(lcfg) = assets.find_level_entity(scene.instance_id, i64::from(config_id))
+        && let Some(storage) = scene.entity_mut(net_id)
+        && let Some(pos) = storage.position.as_mut()
+    {
+        pos.rotation = crate::helpers::gravity::gravity_flip_world_rot(
+            entity_world_rot(&lcfg),
+            gv,
+        );
     }
 
     if let Some(lcfg) = assets.find_level_entity(scene.instance_id, i64::from(config_id)) {
@@ -830,7 +845,7 @@ fn apply_stored_world_entity_overrides(
     if changed {
         scene.save_entity_by_net_id(fs, net_id)?;
     }
-    Ok(gravity_type)
+    Ok(())
 }
 
 fn append_unique_i32(items: &mut Vec<i32>, value: i32) {
@@ -3484,7 +3499,6 @@ struct PendingWorldSpawn {
     source_map_id: i32,
     cfg_id: Option<i32>,
     net_id: Option<i64>,
-    gravity_type: Option<GravityFlipType>,
     lift_target_floor: Option<i32>,
     is_lift: bool,
     is_passerby_spawner: bool,
@@ -3926,7 +3940,7 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
             if let Ok(cfg_id) = i32::try_from(cfg.EntityId)
                 && let Some(net_id) = scene.find_entity_net_id_by_config_id(cfg_id)
             {
-                let gravity_type = apply_stored_world_entity_overrides(
+                apply_stored_world_entity_overrides(
                     scene,
                     assets,
                     fs,
@@ -3974,7 +3988,6 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     source_map_id: cfg.MapId,
                     cfg_id: Some(cfg_id),
                     net_id: Some(net_id),
-                    gravity_type,
                     lift_target_floor,
                     is_lift,
                     is_passerby_spawner,
@@ -3986,7 +3999,6 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     source_map_id: cfg.MapId,
                     cfg_id: None,
                     net_id: None,
-                    gravity_type: None,
                     lift_target_floor,
                     is_lift,
                     is_passerby_spawner: merged_comps
@@ -4114,15 +4126,6 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     && let Some(storage) = scene.entity_mut(net_id)
                 {
                     push_stored_elevator_state(sink, assets, map_id, &progress_comp.info, storage);
-                }
-                if let Some(flip_type) = item.gravity_type {
-                    sink.push(
-                        GravityFlipUpdateTypeNotify::MSG_ID,
-                        &GravityFlipUpdateTypeNotify {
-                            NewGravityFlipType: Some(flip_type),
-                            EntityId: net_id,
-                        },
-                    );
                 }
                 if let Some(storage) = scene.entity(net_id) {
                     if let Some(move_spline) = &storage.world_item.move_spline {

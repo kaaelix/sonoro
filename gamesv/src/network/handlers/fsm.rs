@@ -1360,13 +1360,9 @@ pub fn handle_fsm_state_behavior_request(
 
     let _ = fsm.init_runtime(now_ms);
     let current_state = fsm.current_state(req.FsmId).unwrap_or(0);
-    let Some(behavior_type) = req.Type else {
-        return FsmStateBehaviorResponse {
-            FsmId: req.FsmId,
-            State: current_state,
-            ErrorCode: Some(ErrorCode::ErrNotStateMachineBehavior),
-        };
-    };
+    let behavior_type = req
+        .Type
+        .unwrap_or(sonoro_proto::enums::FsmStateBehaviorType::Enter);
     let validation = fsm.validate_behavior(
         req.FsmId,
         req.State,

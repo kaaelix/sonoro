@@ -3270,12 +3270,27 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
                     )
                         && (0..=3).contains(&entry.val)
                         && let Some(nid) = scene.find_entity_net_id_by_config_id(config_id)
+                        && let Some(storage) = scene.entity_mut(nid)
                     {
+                        let flip_val = entry.val as i32;
+                        if storage.world_item.gravity_flip == Some(flip_val) {
+                            continue;
+                        }
+                        storage.world_item.gravity_flip = Some(flip_val);
+                        if let Some(lcfg) =
+                            ctx.assets.find_level_entity(cur_map_id, i64::from(config_id))
+                            && let Some(pos) = storage.position.as_mut()
+                        {
+                            pos.rotation = crate::helpers::gravity::gravity_flip_world_rot(
+                                asset_indexes::entity_world_rot(&lcfg),
+                                flip_val,
+                            );
+                        }
                         ctx.sink.push(
                             GravityFlipUpdateTypeNotify::MSG_ID,
                             &GravityFlipUpdateTypeNotify {
                                 NewGravityFlipType: Some(GravityFlipType::from_i32_or_default(
-                                    entry.val as i32,
+                                    flip_val,
                                 )),
                                 EntityId: nid,
                             },
