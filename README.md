@@ -1,4 +1,4 @@
-# SonoroServer
+# Sonoro
 
 ## Client (Windows)
 
