@@ -26,6 +26,7 @@ pub fn build_optional(
         timers.sync_entity_left_durations(scene, entity_id, now_ms);
     }
 
+    let player_id = scene.player_id;
     let storage = scene.entity(entity_id).ok_or("EntityNotFound")?;
-    Ok(storage.to_proto(assets, now_ms))
+    Ok(storage.to_proto_for_player(assets, now_ms, player_id))
 }

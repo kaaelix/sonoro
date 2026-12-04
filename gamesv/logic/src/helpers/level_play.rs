@@ -3903,8 +3903,9 @@ pub fn spawn_vision_capture_phantom<S: PushSink + ?Sized>(
     let entity = ctx.scene.spawn(storage);
     let _ = ctx.scene.save_entity(ctx.fs, entity);
 
+    let player_id = ctx.scene.player_id;
     if let Some(s) = ctx.scene.entity(entity.net_id) {
-        let proto_pb = s.to_proto(ctx.assets, now_millis());
+        let proto_pb = s.to_proto_for_player(ctx.assets, now_millis(), player_id);
         ctx.sink.push(
             EntityAddNotify::MSG_ID,
             &EntityAddNotify {

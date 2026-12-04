@@ -190,6 +190,13 @@ fn handle_login(
         .map_err(|e| e.to_string())?
         .is_some();
 
+    let response_platform = req
+        .ClientBasicInfo
+        .as_ref()
+        .map(|info| info.Platform.clone())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| b"OS".to_vec());
+
     let reconnect_token = issue_reconnect_token(fs, acc.player_id).map_err(|e| e.to_string())?;
     if !has_character {
         tracing::info!(
@@ -203,6 +210,7 @@ fn handle_login(
                 ErrorCode: Some(ErrorCode::HaveNoCharacter),
                 ReconnectToken: reconnect_token.into_bytes(),
                 Timestamp: now_millis(),
+                Platform: response_platform,
                 ..Default::default()
             },
         )
@@ -217,6 +225,7 @@ fn handle_login(
             ErrorCode: Some(ErrorCode::Success),
             ReconnectToken: reconnect_token.into_bytes(),
             Timestamp: now_millis(),
+            Platform: response_platform,
             ..Default::default()
         },
     )

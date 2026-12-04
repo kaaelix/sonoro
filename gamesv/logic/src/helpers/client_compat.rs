@@ -234,6 +234,49 @@ pub fn is_v4_only_weapon(id: i32) -> bool {
     matches!(id, 21010114 | 21030086 | 21050126)
 }
 
+pub fn is_v4_only_guide_group(id: i32) -> bool {
+    matches!(
+        id,
+        20613..=20666
+            | 34380..=34381
+            | 36128..=36144
+            | 38013..=38025
+            | 2429335..=2429337
+            | 7000019..=7000024
+    )
+}
+
+pub const PRE_4_0_COMMON_FSM_VERSION: i32 = 463_786_409;
+
+pub fn pre_4_0_fsm_version(v4_hash: i32) -> Option<i32> {
+    match v4_hash {
+        787_684_554 => Some(2_105_659_126),   // SM_MB1DaniyaMd00101
+        2_041_346_440 => Some(778_899_767),   // SM_MB1FuludelisiMd00401_DT
+        1_922_222_697 => Some(91_500_107),    // SM_MB1ShaduolisiMd00101
+        457_050_025 => Some(1_425_465_356),   // SM_ME1{Feng,Guang,Huo}JueDouShi*_2
+        175_738_293 => Some(1_189_950_184),   // SM_ME1JieXingShaMd00102
+        328_202_689 => Some(1_798_539_456),   // SM_ML1AiShengGuYuanMd00501
+        1_532_065_581 => Some(1_148_415_098), // SM_ML1GuLongMd00101_DT
+        1_358_670_467 => Some(1_026_909_314), // SM_ML1HypatiaMd00501
+        829_968_385 => Some(387_995_764),     // SM_ML1HypatiaMd00501_DG
+        386_899_707 => Some(1_026_909_314),   // SM_ML1HypatiaMd00501_DT
+        948_234_268 => Some(609_619_905),     // SM_ML1MuyuMd00401
+        1_054_693_466 => Some(829_495_393),   // SM_MO1CiTingHouMd00401
+        1_746_601_075 => Some(1_109_352_658), // SM_MO1JinTingHouMd00401
+        1_612_031_289 => Some(272_157_570),   // SM_MO1ShiTingHouMd00401
+        _ => None,
+    }
+}
+
+pub fn apply_pre_4_0_fsm_versions(pb: &mut sonoro_proto::pb::EntityFsmComponentPb) {
+    if pb.CommonHashCode == 352_270_720 || pb.CommonHashCode != 0 {
+        pb.CommonHashCode = PRE_4_0_COMMON_FSM_VERSION;
+    }
+    if let Some(v38) = pre_4_0_fsm_version(pb.HashCode) {
+        pb.HashCode = v38;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +341,17 @@ mod tests {
         assert!(is_v4_only_weapon(21010114));
         assert!(is_v4_only_weapon(21050126));
         assert!(!is_v4_only_weapon(21020107));
+        assert!(is_v4_only_guide_group(20613));
+        assert!(is_v4_only_guide_group(7000024));
+        assert!(!is_v4_only_guide_group(10128));
+
+        let mut fsm_pb = sonoro_proto::pb::EntityFsmComponentPb {
+            HashCode: 328_202_689,
+            CommonHashCode: 352_270_720,
+            ..Default::default()
+        };
+        apply_pre_4_0_fsm_versions(&mut fsm_pb);
+        assert_eq!(fsm_pb.CommonHashCode, PRE_4_0_COMMON_FSM_VERSION);
+        assert_eq!(fsm_pb.HashCode, 1_798_539_456);
     }
 }

@@ -431,13 +431,20 @@ pub fn handle_get_detection_label_info_request(
     state: &mut State,
     _req: GetDetectionLabelInfoRequest,
 ) -> Result<GetDetectionLabelInfoResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let mut guide_ids = Vec::new();
     for dd in &state.assets.tables.dungeon_detection.items {
+        if pre_4_0 && client_compat::is_v4_only_dungeon_detection(dd.Id) {
+            continue;
+        }
         if dd.GuideId > 0 && !guide_ids.contains(&dd.GuideId) {
             guide_ids.push(dd.GuideId);
         }
     }
     for sd in &state.assets.tables.silent_area_detection.items {
+        if pre_4_0 && client_compat::is_v4_only_silent_area_detection(sd.Id) {
+            continue;
+        }
         if sd.GuideId > 0 && !guide_ids.contains(&sd.GuideId) {
             guide_ids.push(sd.GuideId);
         }

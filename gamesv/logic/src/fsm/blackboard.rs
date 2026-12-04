@@ -8,6 +8,7 @@ use sonoro_proto::pb::{
 
 use crate::component::entity::fsm::FsmComponent;
 use crate::fsm::state_hierarchy;
+use crate::helpers::client_compat;
 
 pub const BLACKBOARD_MONTAGE_KEY: usize = 1;
 pub const BLACKBOARD_TARGET_KEY: usize = 2;
@@ -120,7 +121,11 @@ pub fn append_blackboard_notify(
     });
 }
 
-pub fn to_proto(comp: &FsmComponent, now_ms: i64) -> EntityFsmComponentPb {
+pub fn to_proto_for_player(
+    comp: &FsmComponent,
+    now_ms: i64,
+    player_id: Option<i32>,
+) -> EntityFsmComponentPb {
     let fsms = get_initial_fsm(comp, now_ms);
     let custom = if comp.custom_blackboards.is_empty() {
         None
@@ -137,13 +142,21 @@ pub fn to_proto(comp: &FsmComponent, now_ms: i64) -> EntityFsmComponentPb {
         })
     };
 
-    EntityFsmComponentPb {
+    let mut pb = EntityFsmComponentPb {
         Fsms: fsms,
         HashCode: comp.graph.hash_code,
         CommonHashCode: comp.graph.common_hash_code,
         BlackBoard: collect_blackboard_entries(comp),
         FsmCustomBlackboardDatas: custom,
+    };
+    if player_id.is_some_and(client_compat::is_player_pre_4_0) {
+        client_compat::apply_pre_4_0_fsm_versions(&mut pb);
     }
+    pb
+}
+
+pub fn to_proto(comp: &FsmComponent, now_ms: i64) -> EntityFsmComponentPb {
+    to_proto_for_player(comp, now_ms, None)
 }
 
 pub fn collect_blackboard_snapshot_entries(comp: &FsmComponent) -> Vec<DFsmBlackBoard> {
@@ -158,13 +171,14 @@ pub fn collect_blackboard_snapshot_entries(comp: &FsmComponent) -> Vec<DFsmBlack
         .collect()
 }
 
-pub fn append_reset_notify(
+pub fn append_reset_notify_for_player(
     comp: &mut FsmComponent,
     entity_id: i64,
     now_ms: i64,
+    player_id: Option<i32>,
     output: &mut Vec<CombatReceiveData>,
 ) {
-    let mut proto = to_proto(comp, now_ms);
+    let mut proto = to_proto_for_player(comp, now_ms, player_id);
     let snapshot = collect_blackboard_entries(comp);
     proto.BlackBoard = snapshot.clone();
     // Push FsmResetNotify before any FsmBlackboardNotify so the client's
@@ -202,6 +216,15 @@ pub fn append_reset_notify(
         });
     }
     comp.dirty_blackboard_mask = 0;
+}
+
+pub fn append_reset_notify(
+    comp: &mut FsmComponent,
+    entity_id: i64,
+    now_ms: i64,
+    output: &mut Vec<CombatReceiveData>,
+) {
+    append_reset_notify_for_player(comp, entity_id, now_ms, None, output);
 }
 
 pub fn get_initial_fsm(comp: &FsmComponent, now_ms: i64) -> Vec<DFsm> {

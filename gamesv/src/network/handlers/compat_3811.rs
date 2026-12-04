@@ -2,7 +2,7 @@ use sonoro_gamesv_fs::quest_info::QuestInfo;
 use sonoro_gamesv_logic::component::player::PlayerCosmeticComponent;
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::fsm::types::wake_reason;
-use sonoro_gamesv_logic::helpers::{attributes, energy, pb_kv, quest_actions, quest_engine};
+use sonoro_gamesv_logic::helpers::{attributes, client_compat, energy, pb_kv, quest_actions, quest_engine};
 use sonoro_gamesv_logic::sink::PushSink;
 use sonoro_proto::PbEnum;
 use sonoro_proto::enums::{DetectionType, EAttributeType, ErrorCode, IllustratedType};
@@ -81,6 +81,7 @@ pub fn handle_get_detection_target_request(
     req: GetDetectionTargetRequest,
 ) -> Result<GetDetectionTargetResponse, String> {
     let mut tids = Vec::new();
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let req_type = req.Type.unwrap_or(DetectionType::NormalMonster);
     let det_id = req.DetectionId;
     let map_id = state
@@ -116,6 +117,9 @@ pub fn handle_get_detection_target_request(
                 }
             } else {
                 for md in &state.assets.tables.monster_detection.items {
+                    if pre_4_0 && client_compat::is_v4_only_monster_detection(md.Id) {
+                        continue;
+                    }
                     if md.EntityConfigId != 0 {
                         tids.push(md.EntityConfigId as i32);
                         if tids.len() >= 16 {
@@ -139,6 +143,9 @@ pub fn handle_get_detection_target_request(
                 }
             } else {
                 for dd in &state.assets.tables.dungeon_detection.items {
+                    if pre_4_0 && client_compat::is_v4_only_dungeon_detection(dd.Id) {
+                        continue;
+                    }
                     let entrance_id = if dd.InstanceDungeonEntranceId != 0 {
                         dd.InstanceDungeonEntranceId
                     } else {
@@ -168,6 +175,9 @@ pub fn handle_get_detection_target_request(
                 }
             } else {
                 for sd in &state.assets.tables.silent_area_detection.items {
+                    if pre_4_0 && client_compat::is_v4_only_silent_area_detection(sd.Id) {
+                        continue;
+                    }
                     if let Some(&lp_id) = sd.LevelPlayList.first() {
                         tids.push(lp_id);
                     }

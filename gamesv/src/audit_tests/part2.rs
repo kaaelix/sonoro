@@ -26895,5 +26895,121 @@ fn audit_121_missing_client_rpcs_and_upgraded_handlers_dispatch() {
     assert_eq!(h.state.player_components.progress.info.get_key_int("vehicle:cur"), 1001);
 }
 
+#[test]
+fn audit_123_pre_4_0_fsm_versions_and_compat_filters() {
+    use sonoro_gamesv_logic::helpers::client_compat;
+    use sonoro_proto::pb;
+
+    let mut h = TestHarness::new("audit_123_pre_4_0_compat", Some(8));
+    let pid = h.state.player_id;
+    client_compat::set_player_pre_4_0(pid, true);
+
+    // 1) EntityFsmComponentPb & FsmResetNotify apply pre-4.0 CommonHashCode (463786409) & entity FSM versions
+    let mut fsm_comp = FsmComponent::from_graph(
+        Arc::new(Graph {
+            hash_code: 328_202_689, // v4.0 SM_ML1AiShengGuYuanMd00501
+            common_hash_code: 352_270_720,
+            ..Default::default()
+        }),
+        0,
+    )
+    .expect("fsm from graph");
+    let mut storage = EntityComponentStorage::new(
+        777_001,
+        ConfigComponent {
+            camp: 1,
+            config_id: 666_900_010,
+            config_type: ConfigType::Character,
+            entity_type: EntityType::Monster,
+            state: EntityState::Default,
+        },
+    );
+    storage.fsm = Some(fsm_comp.clone());
+    let ent_pb = storage.to_proto_for_player(&h.state.assets, 0, pid);
+    let fsm_pb = ent_pb
+        .ComponentPbs
+        .iter()
+        .find_map(|c| match &c.ComponentPb {
+            Some(EntityComponentPbComponentPbOneof::EntityFsmComponentPb(f)) => Some(f),
+            _ => None,
+        })
+        .expect("EntityFsmComponentPb must be present");
+    assert_eq!(fsm_pb.CommonHashCode, client_compat::PRE_4_0_COMMON_FSM_VERSION);
+    assert_eq!(fsm_pb.HashCode, 1_798_539_456);
+
+    let mut reset_out = Vec::new();
+    fsm_comp.append_reset_notify_for_player(777_001, 0, Some(pid), &mut reset_out);
+    let reset_pb = reset_out
+        .iter()
+        .find_map(|d| match &d.Message {
+            Some(CombatReceiveDataMessageOneof::CombatNotifyData(n)) => match &n.Message {
+                Some(CombatNotifyDataMessageOneof::FsmResetNotify(r)) => r.EntityFsmComponentPb.as_ref(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("FsmResetNotify must include EntityFsmComponentPb");
+    assert_eq!(reset_pb.CommonHashCode, client_compat::PRE_4_0_COMMON_FSM_VERSION);
+    assert_eq!(reset_pb.HashCode, 1_798_539_456);
+
+    // Clear pre_4_0 flag and verify 4.0 clients still get original v4 hashes
+    client_compat::set_player_pre_4_0(pid, false);
+    let ent_pb_v4 = storage.to_proto_for_player(&h.state.assets, 0, pid);
+    let fsm_pb_v4 = ent_pb_v4
+        .ComponentPbs
+        .iter()
+        .find_map(|c| match &c.ComponentPb {
+            Some(EntityComponentPbComponentPbOneof::EntityFsmComponentPb(f)) => Some(f),
+            _ => None,
+        })
+        .expect("v4 EntityFsmComponentPb");
+    assert_eq!(fsm_pb_v4.CommonHashCode, 352_270_720);
+    assert_eq!(fsm_pb_v4.HashCode, 328_202_689);
+    client_compat::set_player_pre_4_0(pid, true);
+
+    // 2) GuideInfoRequest excludes v4-only GuideGroups for pre_4_0 when autocomplete_guides is on
+    let guide_resp = crate::network::handlers::guide::handle_guide_info_request(
+        &mut h.state,
+        pb::GuideInfoRequest::default(),
+    )
+    .expect("guide_info");
+    assert!(
+        !guide_resp
+            .GuideGroupFinishList
+            .iter()
+            .any(|&gid| client_compat::is_v4_only_guide_group(gid)),
+        "pre_4_0 client must not receive v4-only GuideGroups"
+    );
+
+    // 3) RoleIllustratedInfoRequest excludes v4-only roles
+    h.state.player_components.role.role_map.entry(1213).or_default();
+    let role_illu = crate::network::handlers::guide::handle_role_illustrated_info_request(
+        &mut h.state,
+        pb::RoleIllustratedInfoRequest::default(),
+    )
+    .expect("role_illustrated_info");
+    assert!(!role_illu.Roles.iter().any(|r| client_compat::is_v4_only_role(r.RoleId)));
+
+    // 4) GetDetectionLabelInfoRequest & GetDetectionTargetRequest filter v4-only detection IDs
+    let det_labels = minimal::handle_get_detection_label_info_request(
+        &mut h.state,
+        pb::GetDetectionLabelInfoRequest::default(),
+    )
+    .expect("detection_label_info");
+    assert!(det_labels.UnlockLabelInfo.is_some());
+
+    let det_target = compat_3811::handle_get_detection_target_request(
+        &mut h.state,
+        pb::GetDetectionTargetRequest {
+            Type: Some(sonoro_proto::enums::DetectionType::NormalMonster),
+            DetectionId: 0,
+        },
+    )
+    .expect("detection_target");
+    assert!(!det_target.DetectionTargetDatas.is_empty());
+
+    client_compat::clear_player_compat(pid);
+}
+
 
 

@@ -613,13 +613,14 @@ fn populate_board_entities<S: PushSink + ?Sized>(
         if let Some(gt) = grid_tpl
             && let Some((net_id, _)) = spawn_template_entity(scene, assets, &gt.TemplateId, fpos, session.center_rot)
         {
+            let scene_player_id = scene.player_id;
             if let Some(ent) = scene.entity_mut(net_id) {
                 ent.world_item.rb_floor = Some(RbFloorComponentPb {
                     GamePlayIncId: session.inc_id,
                     Type: floor_type_code(&cell.Type),
                     OccupiedCellPositions: vec![RbGridPosition { X: x, Y: y }],
                 });
-                add_pbs.push(ent.to_proto(assets, now_ms));
+                add_pbs.push(ent.to_proto_for_player(assets, now_ms, scene_player_id));
             }
             session.floor_entities.insert((x, y), net_id);
             session.spawned_net_ids.push(net_id);
@@ -652,6 +653,7 @@ fn populate_board_entities<S: PushSink + ?Sized>(
                     .iter()
                     .map(|&(ox, oy)| RbGridPosition { X: ox, Y: oy })
                     .collect();
+                let scene_player_id = scene.player_id;
                 if let Some(ent) = scene.entity_mut(net_id) {
                     ent.world_item.rb_block = Some(RbBlockComponentPb {
                         Type: Some(RbBlockComponentPbTypeOneof::DefaultBlockType(
@@ -669,7 +671,7 @@ fn populate_board_entities<S: PushSink + ?Sized>(
                         GamePlayIncId: session.inc_id,
                         OccupiedCellPositions: occ_pb,
                     });
-                    add_pbs.push(ent.to_proto(assets, now_ms));
+                    add_pbs.push(ent.to_proto_for_player(assets, now_ms, scene_player_id));
                 }
                 session.blocks.push(RollBlockEntityState {
                     block_id: blk.BlockId,
@@ -778,8 +780,9 @@ fn populate_board_entities<S: PushSink + ?Sized>(
                         state_name,
                     );
                 }
+                let scene_player_id = scene.player_id;
                 if let Some(ent) = scene.entity(net_id) {
-                    add_pbs.push(ent.to_proto(assets, now_ms));
+                    add_pbs.push(ent.to_proto_for_player(assets, now_ms, scene_player_id));
                 }
                 let _ = is_obs;
                 session.spawned_net_ids.push(net_id);

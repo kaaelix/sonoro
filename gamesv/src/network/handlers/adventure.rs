@@ -184,6 +184,7 @@ fn count_tuned_echoes(snap: &AdventureSnapshot<'_>) -> i32 {
 }
 
 fn count_discovered_echoes(snap: &AdventureSnapshot<'_>, min_quality: i32) -> i32 {
+    let pre_4_0 = client_compat::is_player_pre_4_0(snap.basic_comp.player_id);
     snap.assets
         .tables
         .calabash_develop_reward
@@ -191,6 +192,7 @@ fn count_discovered_echoes(snap: &AdventureSnapshot<'_>, min_quality: i32) -> i3
         .iter()
         .filter(|r| {
             r.IsShow
+                && (!pre_4_0 || !client_compat::is_v4_only_calabash_monster(r.MonsterId))
                 && calabash::discovered_max_quality(snap.assets, snap.echo_comp, r.MonsterId)
                     >= min_quality
         })

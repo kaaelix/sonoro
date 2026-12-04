@@ -5,7 +5,7 @@ use sonoro_gamesv_fs::guide_info::GuideInfo;
 use sonoro_gamesv_logic::component::comp_util;
 use sonoro_gamesv_logic::component::player::PlayerCosmeticComponent;
 use sonoro_gamesv_logic::event_queue::EventQueue;
-use sonoro_gamesv_logic::helpers::{calabash, energy, quest_engine, reward};
+use sonoro_gamesv_logic::helpers::{calabash, client_compat, energy, quest_engine, reward};
 use sonoro_proto::enums::{ErrorCode, IllustratedType};
 use sonoro_proto::pb::{
     GuideFinishRequest, GuideFinishResponse, GuideInfoRequest, GuideInfoResponse,
@@ -34,6 +34,7 @@ pub fn handle_guide_info_request(
     state: &mut State,
     _req: GuideInfoRequest,
 ) -> Result<GuideInfoResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let mut finished = Vec::new();
     if GameConfig::embedded().autocomplete_guides {
         finished.extend(
@@ -43,6 +44,7 @@ pub fn handle_guide_info_request(
                 .guide_group
                 .items
                 .iter()
+                .filter(|g| !pre_4_0 || !client_compat::is_v4_only_guide_group(g.Id))
                 .map(|g| g.Id),
         );
     } else {
@@ -96,6 +98,7 @@ pub fn handle_illustrated_info_request(
     state: &mut State,
     req: IllustratedInfoRequest,
 ) -> Result<IllustratedInfoResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let mut classes = Vec::new();
     let cosmetic = &state.player_components.cosmetic;
     let echo = &state.player_components.echo;
@@ -107,7 +110,9 @@ pub fn handle_illustrated_info_request(
 
         if illustrated_type == IllustratedType::VocalCorpse {
             for reward_cfg in &state.assets.tables.calabash_develop_reward.items {
-                if !reward_cfg.IsShow {
+                if !reward_cfg.IsShow
+                    || (pre_4_0 && client_compat::is_v4_only_calabash_monster(reward_cfg.MonsterId))
+                {
                     continue;
                 }
                 let max_q = calabash::discovered_max_quality(&state.assets, echo, reward_cfg.MonsterId);
@@ -137,7 +142,9 @@ pub fn handle_illustrated_info_request(
             }
         } else if illustrated_type == IllustratedType::Weapon {
             for w in weapon.weapon_map.values() {
-                if entries.iter().any(|e| e.Id == w.id) {
+                if (pre_4_0 && client_compat::is_v4_only_weapon(w.id))
+                    || entries.iter().any(|e| e.Id == w.id)
+                {
                     continue;
                 }
                 let copies = weapon
@@ -158,6 +165,14 @@ pub fn handle_illustrated_info_request(
 
         for rec in &cosmetic.info.illustrated_entries {
             if rec.entry_type != type_int || entries.iter().any(|e| e.Id == rec.id) {
+                continue;
+            }
+            if pre_4_0
+                && ((illustrated_type == IllustratedType::VocalCorpse
+                    && client_compat::is_v4_only_calabash_monster(rec.id))
+                    || (illustrated_type == IllustratedType::Weapon
+                        && client_compat::is_v4_only_weapon(rec.id)))
+            {
                 continue;
             }
             entries.push(IllustratedEntry {
@@ -229,9 +244,12 @@ pub fn handle_role_illustrated_info_request(
     state: &mut State,
     _req: RoleIllustratedInfoRequest,
 ) -> Result<RoleIllustratedInfoResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let mut roles = Vec::new();
     for (&role_id, role) in &state.player_components.role.role_map {
-        if state.player_components.role.is_trial_role(role_id) || !(1000..2000).contains(&role_id)
+        if state.player_components.role.is_trial_role(role_id)
+            || !(1000..2000).contains(&role_id)
+            || (pre_4_0 && client_compat::is_v4_only_role(role_id))
         {
             continue;
         }
@@ -247,7 +265,9 @@ pub fn handle_role_illustrated_info_request(
 
     let mut weapons: Vec<WeaponHandbookInfo> = Vec::new();
     for w in state.player_components.weapon.weapon_map.values() {
-        if weapons.iter().any(|existing| existing.WeaponId == w.id) {
+        if (pre_4_0 && client_compat::is_v4_only_weapon(w.id))
+            || weapons.iter().any(|existing| existing.WeaponId == w.id)
+        {
             continue;
         }
         weapons.push(WeaponHandbookInfo {

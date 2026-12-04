@@ -1738,7 +1738,7 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
 
     let mut aoi_entities = Vec::with_capacity(scene.entities.len());
     for storage in &scene.entities {
-        let mut pb_ent = storage.to_proto(assets, now_ms);
+        let mut pb_ent = storage.to_proto_for_player(assets, now_ms, scene.player_id);
         entity_cmd::attach_dynamic_interact_infos(scene, &mut pb_ent);
         if force_hidden_ids.contains(&storage.net_id) {
             pb_ent.IsVisible = false;

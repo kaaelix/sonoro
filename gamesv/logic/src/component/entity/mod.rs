@@ -669,6 +669,19 @@ impl EntityComponentStorage {
     }
 
     pub fn to_proto(&self, assets: &Assets, now_ms: i64) -> EntityPb {
+        self.to_proto_with_player(assets, now_ms, self.player_id)
+    }
+
+    pub fn to_proto_for_player(&self, assets: &Assets, now_ms: i64, player_id: i32) -> EntityPb {
+        self.to_proto_with_player(assets, now_ms, self.player_id.or(Some(player_id)))
+    }
+
+    fn to_proto_with_player(
+        &self,
+        assets: &Assets,
+        now_ms: i64,
+        resolved_player_id: Option<i32>,
+    ) -> EntityPb {
         let base_skin_comp = self.base_skin.unwrap_or_default();
         let living_status = self.attribute.as_ref().and_then(|attr_comp| {
             let life_idx = EAttributeType::Life.to_i32() as usize;
@@ -1483,7 +1496,9 @@ impl EntityComponentStorage {
         if let Some(comp) = &self.fsm {
             push(
                 &mut entity.ComponentPbs,
-                EntityComponentPbComponentPbOneof::EntityFsmComponentPb(comp.to_proto(now_ms)),
+                EntityComponentPbComponentPbOneof::EntityFsmComponentPb(
+                    comp.to_proto_for_player(now_ms, resolved_player_id),
+                ),
             );
         }
         if let Some(comp) = &self.vision_skills {

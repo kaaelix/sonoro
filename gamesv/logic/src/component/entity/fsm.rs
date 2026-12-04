@@ -503,6 +503,16 @@ impl FsmComponent {
         blackboard::append_blackboard_notify(self, entity_id, output);
     }
 
+    pub fn append_reset_notify_for_player(
+        &mut self,
+        entity_id: i64,
+        now_ms: i64,
+        player_id: Option<i32>,
+        output: &mut Vec<CombatReceiveData>,
+    ) {
+        blackboard::append_reset_notify_for_player(self, entity_id, now_ms, player_id, output);
+    }
+
     pub fn append_reset_notify(
         &mut self,
         entity_id: i64,
@@ -570,6 +580,14 @@ impl FsmComponent {
 
     pub fn get_common_fsm(assets: &Assets) -> Option<AiStateMachineConfig> {
         config_loader::get_common_fsm(assets)
+    }
+
+    pub fn to_proto_for_player(
+        &self,
+        now_ms: i64,
+        player_id: Option<i32>,
+    ) -> EntityFsmComponentPb {
+        blackboard::to_proto_for_player(self, now_ms, player_id)
     }
 
     pub fn to_proto(&self, now_ms: i64) -> EntityFsmComponentPb {

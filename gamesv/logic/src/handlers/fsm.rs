@@ -281,13 +281,15 @@ pub fn handle_fsm_wake_qctx<S: PushSink + ?Sized>(
             update_paralysis(&mut scene.entities[handle.index], now_ms, qctx.sink);
         }
 
+        let scene_player_id = scene.player_id;
         let lifecycle_deferred = {
             let storage = &mut scene.entities[handle.index];
+            let fsm_player_id = storage.player_id.or(Some(scene_player_id));
             let Some(fsm) = storage.fsm.as_mut() else {
                 continue;
             };
             if fsm.recover_expired_pending(now_ms).unwrap_or(false) {
-                fsm.append_reset_notify(entity_id, now_ms, &mut data);
+                fsm.append_reset_notify_for_player(entity_id, now_ms, fsm_player_id, &mut data);
             }
             let deferred = fsm_lifecycle::enqueue_effects(handle, fsm, qctx.events, now_ms);
             if !deferred {
