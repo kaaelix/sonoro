@@ -786,9 +786,13 @@ pub fn handle_awake_item_vehicle_request(
             .first()
             .map(|p| (p.location, p.rotation))
     });
-    if let Some((pos, _)) = target_transform {
+    if let Some((pos, rot)) = target_transform {
         let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
-        for (field, val) in ["x", "y", "z"].into_iter().zip(pos) {
+        for (field, val) in ["x", "y", "z"]
+            .into_iter()
+            .zip(pos)
+            .chain(["roll", "pitch", "yaw"].into_iter().zip(rot))
+        {
             sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
                 &mut state.player_components.progress.info,
                 Some(&state.assets),
@@ -800,16 +804,20 @@ pub fn handle_awake_item_vehicle_request(
             );
         }
     }
+    let cur_veh_cfg = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("vehicle:cur");
     if let Some(scene) = state.scene.as_mut() {
         let stale_summon_nids: Vec<i64> = scene
             .entities
             .iter()
             .filter(|s| {
-                s.config.config_id != req.ItemID
-                    && s.vehicle.as_ref().is_some_and(|v| {
-                        v.source == Some(VehicleSource::VehicleSourceGongduolaSummon)
-                            && !v.occupied
-                    })
+                s.vehicle.as_ref().is_some_and(|v| {
+                    v.source == Some(VehicleSource::VehicleSourceGongduolaSummon)
+                        && (!v.occupied || cur_veh_cfg != i64::from(s.config.config_id))
+                })
             })
             .map(|s| s.net_id)
             .collect();
@@ -832,6 +840,13 @@ pub fn handle_awake_item_vehicle_request(
             );
         }
     }
+    let resolved_tpl_bp = state
+        .assets
+        .find_template_config_by_id(req.ItemID)
+        .map_or_else(
+            || "branch2.2_14_Gameplay628".to_string(),
+            |tpl| tpl.BlueprintType.clone(),
+        );
     {
         let mut qctx = state.quest_context(events);
         quest_actions::ensure_quest_entity_spawned(&mut qctx, req.ItemID);
@@ -846,7 +861,7 @@ pub fn handle_awake_item_vehicle_request(
                 qctx.assets,
                 qctx.sink,
                 qctx.basic_comp,
-                "branch2.2_14_Gameplay628",
+                &resolved_tpl_bp,
                 i64::from(req.ItemID),
                 pos,
                 rot,
@@ -856,21 +871,44 @@ pub fn handle_awake_item_vehicle_request(
     if let Some(scene) = state.scene.as_mut()
         && let Some(veh_nid) = scene.find_entity_net_id_by_config_id(req.ItemID)
     {
-        if let Some((pos, rot)) = target_transform
-            && scene.set_entity_position(veh_nid, pos, Some(rot[2]))
-            && sonoro_gamesv_logic::helpers::entity_motion::entity_supports_move_package(
-                Some(scene),
-                veh_nid,
-            )
-        {
-            let notify = sonoro_gamesv_logic::helpers::entity_motion::build_move_package_notify(
-                veh_nid,
-                pos,
-                Some(rot),
-                sonoro_gamesv_logic::scene::now_millis(),
-                true,
-            );
-            let _ = state.conn.push_msg(MovePackageNotify::MSG_ID, &notify);
+        if let Some((pos, rot)) = target_transform {
+            let fallback_role_grav = (req.PosEntityId <= 0)
+                .then(|| {
+                    scene
+                        .entity(scene.current_role_entity_id())
+                        .and_then(|e| e.world_item.gravity.map(|g| g.location))
+                })
+                .flatten();
+            let moved = scene.set_entity_position(veh_nid, pos, Some(rot[2]));
+            if let Some(storage) = scene.entity_mut(veh_nid) {
+                if let Some(p) = storage.position.as_mut() {
+                    p.location = pos;
+                    p.rotation = rot;
+                }
+                storage.world_item.gravity =
+                    sonoro_gamesv_logic::helpers::gravity::gravity_from_rotation(rot)
+                        .or(fallback_role_grav)
+                        .map(|dir| {
+                            sonoro_gamesv_logic::component::entity::small::GravityComponent {
+                                location: dir,
+                            }
+                        });
+            }
+            if moved
+                && sonoro_gamesv_logic::helpers::entity_motion::entity_supports_move_package(
+                    Some(scene),
+                    veh_nid,
+                )
+            {
+                let notify = sonoro_gamesv_logic::helpers::entity_motion::build_move_package_notify(
+                    veh_nid,
+                    pos,
+                    Some(rot),
+                    sonoro_gamesv_logic::scene::now_millis(),
+                    true,
+                );
+                let _ = state.conn.push_msg(MovePackageNotify::MSG_ID, &notify);
+            }
         }
         if let Some(storage) = scene.entity_mut(veh_nid) {
             let veh = storage.vehicle.get_or_insert_with(VehicleComponent::default);

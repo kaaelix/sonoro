@@ -566,12 +566,64 @@ pub fn reevaluate_condition_listeners<S: PushSink + ?Sized>(
                     acts,
                 );
                 execute_entity_actions(ctx, net_id, cfg_id, acts)?;
+                let mut reset_keys = Vec::new();
+                collect_reset_self_event_keys(cond_val, &mut reset_keys);
+                if !reset_keys.is_empty() {
+                    if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                        let mut cleared = false;
+                        for ev_key in &reset_keys {
+                            for id in [i64::from(cfg_id), net_id] {
+                                if id <= 0 {
+                                    continue;
+                                }
+                                let key = format!("ent_self_ev:{id}:{ev_key}");
+                                if pc.info.remove_claim(&key) {
+                                    cleared = true;
+                                }
+                                if pc.info.get_key_int(&key) != 0 {
+                                    pc.info.set_key_int(&key, 0);
+                                    cleared = true;
+                                }
+                            }
+                        }
+                        if cleared {
+                            pc.save(ctx.fs)?;
+                        }
+                    }
+                    if let Some(sc) = ctx.scene.as_deref_mut() {
+                        sc.fired_condition_listeners.remove(&dedupe_key);
+                    }
+                }
             } else if let Some(sc) = ctx.scene.as_deref_mut() {
                 sc.fired_condition_listeners.remove(&dedupe_key);
             }
         }
     }
     Ok(())
+}
+
+fn collect_reset_self_event_keys(cond_val: &Value, out: &mut Vec<String>) {
+    let Some(obj) = cond_val.as_object() else {
+        return;
+    };
+    if obj.get("Type").and_then(Value::as_str) == Some("ListenEntitySelfEvent")
+        && obj
+            .get("ResetAfterConditionMet")
+            .and_then(Value::as_bool)
+            == Some(true)
+        && let Some(ev_key) = obj
+            .get("EventKey")
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+        && !out.iter().any(|existing| existing == ev_key)
+    {
+        out.push(ev_key.to_string());
+    }
+    if let Some(Value::Array(items)) = obj.get("Conditions") {
+        for item in items {
+            collect_reset_self_event_keys(item, out);
+        }
+    }
 }
 
 pub fn check_auto_interact_triggers<S: PushSink + ?Sized>(

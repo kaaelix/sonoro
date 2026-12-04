@@ -27011,5 +27011,334 @@ fn audit_123_pre_4_0_fsm_versions_and_compat_filters() {
     client_compat::clear_player_compat(pid);
 }
 
+#[test]
+fn audit_124_water_rise_gondola_vehicle_and_awake_summon() {
+    use sonoro_gamesv_logic::helpers::{condition, quest_actions, quest_engine};
+    use sonoro_proto::enums::VehicleSource;
+    use sonoro_proto::pb::{
+        AwakeItemVehicleRequest, EntityRemoveNotify, EntitySendEventRequest, LevelEventNotify,
+        VehicleRequest,
+    };
+
+    let mut h = TestHarness::new("audit_124_water_rise_gondola", Some(903));
+    let mut events = EventQueue::new();
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.instance
+            .players
+            .push(sonoro_gamesv_fs::scene_instance::ScenePlayer {
+                id: h.state.player_id,
+                group_type: 0,
+                location: [-44_719.45, 29_486.77, 51_310.32],
+                rotation: [0.0, 0.0, 0.0],
+            });
+        let mut role_storage = EntityComponentStorage::new(
+            110_201,
+            ConfigComponent {
+                camp: 1,
+                config_id: 1102,
+                config_type: ConfigType::Character,
+                entity_type: EntityType::Player,
+                state: EntityState::Default,
+            },
+        );
+        role_storage.position = Some(PositionComponent {
+            location: [-44_719.45, 29_486.77, 51_310.32],
+            rotation: [0.0, 0.0, 0.0],
+        });
+        role_storage.direct_control = true;
+        role_storage.player_id = Some(h.state.player_id);
+        let role_ent = sc.spawn_with_net_id(110_201, role_storage).unwrap();
+        sc.formation_info.cur_formation = 0;
+        sc.formation_info.formations[0].cur_role = 1102;
+        sc.formation_info.formations[0].roles[0] = Some(FormationRole {
+            role_id: 1102,
+            entity_id: role_ent.net_id,
+            ..Default::default()
+        });
+    }
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 145_750_028);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 14_750_002);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_605);
+    }
+
+    let gondola_cond: serde_json::Value = serde_json::json!({
+        "Type": 0,
+        "Conditions": [{
+            "Type": "CheckVehicleCondition",
+            "Condition": {
+                "Type": "PlayerInVehicle",
+                "CheckType": true,
+                "VehicleType": "Gongduola"
+            }
+        }]
+    });
+
+    // Not in gondola yet -> false
+    assert!(!condition::eval_inline_condition_block(
+        &h.state.eval_context(),
+        &gondola_cond
+    ));
+
+    // Board map 903 gondola 145750028 (BlueprintType = branch2.2_36_Gameplay627 / DA_Gongduola_FishingBoat)
+    let veh_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(145_750_028)
+        .expect("gondola 145750028 spawned");
+    let ride_resp = scene::handle_vehicle_request(
+        &mut h.state,
+        &mut events,
+        VehicleRequest {
+            EntityId: veh_nid,
+            IsGetOn: true,
+            SeatId: 0,
+            ExitType: None,
+            ClientPredicted: true,
+            ..Default::default()
+        },
+    )
+    .expect("board gondola");
+    assert_eq!(ride_resp.ErrorCode, Some(ErrorCode::Success));
+    assert!(
+        condition::eval_inline_condition_block(&h.state.eval_context(), &gondola_cond),
+        "CheckVehicleCondition PlayerInVehicle(Gongduola) must match 145750028"
+    );
+
+    // Trigger WaterRise QTE success on 14750002 -> ConditionListener must fire VehicleWaterfallClimbing + gravity
+    let _ = h.drain_push_msg_ids();
+    let qte_resp = world_puzzle::handle_entity_send_event_request(
+        &mut h.state,
+        EntitySendEventRequest {
+            EntityId: 14_750_002,
+            EventKey: b"LevelQteSuccess".to_vec(),
+        },
+    )
+    .expect("14750002 LevelQteSuccess");
+    assert_eq!(qte_resp.ErrorCode, Some(ErrorCode::Success));
+
+    let lvl_events: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+    assert!(
+        lvl_events.iter().any(|ev| {
+            ev.StartIndex == 1
+                && ev.EndIndex == 1
+                && ev.TotalCount == 2
+                && ev.GameCtx.as_ref().is_some_and(|ctx| {
+                    matches!(
+                        ctx.CtxInfo,
+                        Some(sonoro_proto::pb::GameCtxPbCtxInfoOneof::EntityConditionListeningAction(
+                            ref cl
+                        )) if cl.EntityConditionListeningIndex == 0
+                            && cl.EntityCtx.as_ref().is_some_and(|ec| ec.ConfigId == 14_750_002)
+                    )
+                })
+        }),
+        "ConditionListener on 14750002 must push LevelEventNotify span (StartIndex=1..=1) for VehicleWaterfallClimbing, got: {lvl_events:?}"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(903, 14_750_002, false),
+        Some("关卡.Common.状态.完成"),
+        "14750002 must transition to 完成"
+    );
+    assert!(
+        !h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("ent_self_ev:14750002:LevelQteSuccess")
+            && h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("ent_self_ev:14750002:LevelQteSuccess")
+                == 0,
+        "ListenEntitySelfEvent ResetAfterConditionMet must clear ent_self_ev claim"
+    );
+    let role_nid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(role_nid)
+            .and_then(|e| e.world_item.gravity.map(|g| g.location)),
+        Some([0.0, 0.0, 1.0]),
+        "VehicleWaterfallClimbing ChangeGravity PositiveZ must update server role gravity"
+    );
+
+    // Paired ceiling waterfall 109750605: reset states via 14750004 exit path, then flip back PositiveZ -> NegativeZ
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let cbs = quest_engine::action_callbacks();
+        quest_actions::apply_entity_state_change(&mut qctx, &cbs, 14_750_002, "关卡.Common.状态.常态")
+            .expect("reset 14750002");
+        quest_actions::apply_entity_state_change(&mut qctx, &cbs, 109_750_605, "关卡.Common.状态.常态")
+            .expect("reset 109750605");
+    }
+    let _ = h.drain_push_msg_ids();
+    let rev_qte = world_puzzle::handle_entity_send_event_request(
+        &mut h.state,
+        EntitySendEventRequest {
+            EntityId: 109_750_605,
+            EventKey: b"LevelQteSuccess".to_vec(),
+        },
+    )
+    .expect("109750605 LevelQteSuccess");
+    assert_eq!(rev_qte.ErrorCode, Some(ErrorCode::Success));
+    let rev_lvl: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+    assert!(
+        rev_lvl.iter().any(|ev| {
+            ev.StartIndex == 1
+                && ev.EndIndex == 1
+                && ev.GameCtx.as_ref().is_some_and(|ctx| {
+                    matches!(
+                        ctx.CtxInfo,
+                        Some(sonoro_proto::pb::GameCtxPbCtxInfoOneof::EntityConditionListeningAction(
+                            ref cl
+                        )) if cl.EntityCtx.as_ref().is_some_and(|ec| ec.ConfigId == 109_750_605)
+                    )
+                })
+        }),
+        "109750605 ConditionListener must push VehicleWaterfallClimbing(109750608)"
+    );
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(role_nid)
+            .and_then(|e| e.world_item.gravity.map(|g| g.location)),
+        Some([0.0, 0.0, -1.0]),
+        "109750605 ChangeGravity NegativeZ must restore server role gravity"
+    );
+
+    // Re-summoning the SAME unoccupied Gondola 70140050 preserves full 3D rotation and replaces stale actor cleanly
+    let _ = scene::handle_vehicle_request(
+        &mut h.state,
+        &mut events,
+        VehicleRequest {
+            EntityId: veh_nid,
+            IsGetOn: false,
+            SeatId: 0,
+            ExitType: None,
+            ClientPredicted: true,
+            ..Default::default()
+        },
+    );
+    h.state.scene.as_mut().unwrap().instance.players[0].rotation = [180.0, 0.0, 45.0];
+    scene::handle_awake_item_vehicle_request(
+        &mut h.state,
+        &mut events,
+        AwakeItemVehicleRequest {
+            ItemID: 70_140_050,
+            PosEntityId: 0,
+            ..Default::default()
+        },
+    )
+    .expect("summon 70140050 upside down");
+    let first_summon_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(70_140_050)
+        .expect("70140050 spawned");
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(first_summon_nid)
+            .and_then(|s| s.position.map(|p| p.rotation)),
+        Some([180.0, 0.0, 45.0]),
+        "Summoned gondola must preserve full Roll/Pitch/Yaw rotation"
+    );
+
+    // Dismounted 70140050 must still satisfy Gongduola condition when boarded
+    let _ = scene::handle_vehicle_request(
+        &mut h.state,
+        &mut events,
+        VehicleRequest {
+            EntityId: first_summon_nid,
+            IsGetOn: true,
+            SeatId: 0,
+            ExitType: None,
+            ClientPredicted: true,
+            ..Default::default()
+        },
+    );
+    assert!(condition::eval_inline_condition_block(
+        &h.state.eval_context(),
+        &gondola_cond
+    ));
+    let _ = scene::handle_vehicle_request(
+        &mut h.state,
+        &mut events,
+        VehicleRequest {
+            EntityId: first_summon_nid,
+            IsGetOn: false,
+            SeatId: 0,
+            ExitType: None,
+            ClientPredicted: true,
+            ..Default::default()
+        },
+    );
+
+    let _ = h.drain_push_msg_ids();
+    h.state.scene.as_mut().unwrap().instance.players[0].rotation = [0.0, 0.0, 90.0];
+    scene::handle_awake_item_vehicle_request(
+        &mut h.state,
+        &mut events,
+        AwakeItemVehicleRequest {
+            ItemID: 70_140_050,
+            PosEntityId: 0,
+            ..Default::default()
+        },
+    )
+    .expect("re-summon same 70140050");
+    let removals: Vec<EntityRemoveNotify> = h.drain_decoded(EntityRemoveNotify::MSG_ID);
+    assert!(
+        removals
+            .iter()
+            .any(|n| n.RemoveInfos.iter().any(|r| r.EntityId == first_summon_nid)),
+        "Re-summoning same unoccupied 70140050 must despawn stale entity cleanly"
+    );
+    let second_summon_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(70_140_050)
+        .expect("fresh 70140050 spawned");
+    assert_ne!(second_summon_nid, first_summon_nid);
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(second_summon_nid)
+            .and_then(|s| s.position.map(|p| p.rotation)),
+        Some([0.0, 0.0, 90.0])
+    );
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(second_summon_nid)
+            .and_then(|s| s.vehicle.as_ref().and_then(|v| v.source)),
+        Some(VehicleSource::VehicleSourceGongduolaSummon)
+    );
+}
+
 
 

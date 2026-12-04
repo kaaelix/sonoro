@@ -5378,24 +5378,109 @@ fn contains_case_insensitive(haystack: &str, needle: &str) -> bool {
         .contains(&needle.to_ascii_lowercase())
 }
 
+fn matches_vehicle_descriptor(
+    want_vtype: &str,
+    cat_vtype: Option<&str>,
+    vc_config: Option<&str>,
+    blueprint: Option<&str>,
+) -> bool {
+    if let Some(vt) = cat_vtype.filter(|s| !s.is_empty()) {
+        if vt.eq_ignore_ascii_case(want_vtype) {
+            return true;
+        }
+        // Gondola variants (excluding AutoMoveGongduola city auto-boat) also satisfy Gongduola checks.
+        if want_vtype == "Gongduola" && vt == "FishingBoat" {
+            return true;
+        }
+    }
+    if let Some(cfg_path) = vc_config.filter(|s| !s.is_empty()) {
+        let matched = match want_vtype {
+            "Gongduola" => {
+                contains_case_insensitive(cfg_path, "DA_Gongduola")
+                    && !contains_case_insensitive(cfg_path, "chengqu")
+            }
+            "AutoMoveGongduola" => contains_case_insensitive(cfg_path, "Gongduola_chengqu"),
+            "FishingBoat" => {
+                contains_case_insensitive(cfg_path, "Fishing")
+                    || contains_case_insensitive(cfg_path, "Boat")
+            }
+            "Motorcycle" => contains_case_insensitive(cfg_path, "DA_Motor"),
+            "Thunderbird" => contains_case_insensitive(cfg_path, "Leiniao"),
+            "WoodenOxenAndFlowingHorses" => contains_case_insensitive(cfg_path, "WoodenOxen"),
+            _ => contains_case_insensitive(cfg_path, want_vtype),
+        };
+        if matched {
+            return true;
+        }
+    }
+    if let Some(bp) = blueprint.filter(|s| !s.is_empty()) {
+        return contains_case_insensitive(bp, want_vtype)
+            || (want_vtype == "Motorcycle" && contains_case_insensitive(bp, "Motor"))
+            || (want_vtype == "FishingBoat"
+                && (contains_case_insensitive(bp, "Fishing")
+                    || contains_case_insensitive(bp, "Boat")))
+            || (want_vtype == "Gongduola" && contains_case_insensitive(bp, "Gondola"));
+    }
+    false
+}
+
+fn components_vehicle_descriptor(c: &Components) -> (Option<&str>, Option<&str>) {
+    let cat_vtype = c
+        .BaseInfoComponent
+        .as_ref()
+        .and_then(|bi| bi.Category.as_ref())
+        .and_then(|cat| cat.VehicleType.as_deref());
+    let vc_config = c.find_extra_entry(ExtraKind::VehicleComponent).and_then(|e| {
+        if let ExtraEntry::VehicleComponent(vc) = e {
+            vc.Config.as_deref()
+        } else {
+            None
+        }
+    });
+    (cat_vtype, vc_config)
+}
+
 fn matches_vehicle_type(ctx: &EvalContext<'_>, cfg_id: i64, want_vtype: &str) -> bool {
     if want_vtype.is_empty() {
         return true;
     }
     if let Some(assets) = ctx.assets {
         let map_id = ctx.scene.map_or(8, |sc| sc.instance_id);
-        if let Some(cfg) = assets.find_level_entity(map_id, cfg_id)
-            && (contains_case_insensitive(&cfg.BlueprintType, want_vtype)
-                || (want_vtype == "Motorcycle"
-                    && contains_case_insensitive(&cfg.BlueprintType, "Motor"))
-                || (want_vtype == "FishingBoat"
-                    && (contains_case_insensitive(&cfg.BlueprintType, "Fishing")
-                        || contains_case_insensitive(&cfg.BlueprintType, "Boat")))
-                || (want_vtype == "Gongduola"
-                    && contains_case_insensitive(&cfg.BlueprintType, "Gondola")))
-        {
-            return true;
+        if let Some(cfg) = assets.find_level_entity(map_id, cfg_id) {
+            let (lvl_vt, lvl_vc) = components_vehicle_descriptor(&cfg.ComponentsData);
+            let tpl = assets.find_template_config(&cfg.BlueprintType);
+            let (tpl_vt, tpl_vc) = tpl
+                .as_ref()
+                .map(|t| components_vehicle_descriptor(&t.ComponentsData))
+                .unwrap_or((None, None));
+            if matches_vehicle_descriptor(
+                want_vtype,
+                lvl_vt.or(tpl_vt),
+                lvl_vc.or(tpl_vc),
+                Some(&cfg.BlueprintType),
+            ) {
+                return true;
+            }
         }
+        if let Ok(tpl_id) = i32::try_from(cfg_id)
+            && let Some(tpl) = assets.find_template_config_by_id(tpl_id)
+        {
+            let (tpl_vt, tpl_vc) = components_vehicle_descriptor(&tpl.ComponentsData);
+            if matches_vehicle_descriptor(want_vtype, tpl_vt, tpl_vc, Some(&tpl.BlueprintType)) {
+                return true;
+            }
+        }
+    }
+    if let Some(scene) = ctx.scene
+        && let Ok(cid) = i32::try_from(cfg_id)
+        && let Some(nid) = scene.find_entity_net_id_by_config_id(cid)
+        && let Some(storage) = scene.entity(nid)
+        && storage.vehicle.as_ref().is_some_and(|v| {
+            v.source == Some(sonoro_proto::enums::VehicleSource::VehicleSourceGongduolaSummon)
+        })
+        && matches!(want_vtype, "Gongduola" | "FishingBoat")
+    {
+        return true;
     }
     if want_vtype == "FishingBoat" {
         return ctx

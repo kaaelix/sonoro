@@ -1236,6 +1236,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
             let qid = json_int(params.get("QteId")).unwrap_or(1);
             record_progress_int(ctx, "qte:open", i64::from(qid), false)?;
         }
+        "VehicleWaterfallClimbing" => apply_vehicle_waterfall_climbing(ctx, params)?,
         _ if is_tracked_or_client_action(name) => return Ok(()),
         "ClearEntityVisibleTag" => apply_entity_visibility_list(ctx, params.get("EntityIds"), true)?,
         "MoveSceneItem"
@@ -9893,6 +9894,34 @@ fn apply_vehicle_enter_for_player<S: PushSink + ?Sized>(
         if let Some(scene) = ctx.scene.as_deref_mut() {
             crate::helpers::role::sync_player_vehicle_position_state(scene, true);
         }
+    }
+    Ok(())
+}
+
+fn apply_vehicle_waterfall_climbing<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    params: &Map<String, Value>,
+) -> io::Result<()> {
+    let Some(cg) = params.get("ChangeGravity").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let Some(raw_dir) = cg.get("GravityDirection") else {
+        return Ok(());
+    };
+    let grav_dir = match raw_dir {
+        Value::String(axis) => sonoro_gamesv_data::tables::entity_components::base_info::GravityDirection {
+            Type: Some("WorldAxis".to_string()),
+            WorldAxis: Some(axis.clone()),
+            Direction: None,
+        },
+        Value::Object(_) => serde_json::from_value(raw_dir.clone()).unwrap_or_default(),
+        _ => return Ok(()),
+    };
+    let resolved = crate::helpers::gravity::resolve_direction(&grav_dir, [0.0; 3]);
+    if resolved.configured
+        && let Some(scene) = ctx.scene.as_deref_mut()
+    {
+        scene.set_current_role_gravity(resolved.dir);
     }
     Ok(())
 }
