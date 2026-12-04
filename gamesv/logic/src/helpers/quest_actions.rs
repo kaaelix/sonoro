@@ -3414,24 +3414,68 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
                 }
             }
             if vehicle_id > 0 {
-                ensure_quest_entity_spawned(ctx, vehicle_id);
-                let player_id = ctx.basic_comp.player_id;
-                let scene = ctx.scene.as_deref_mut().expect("checked");
-                if let Some(net_id) = scene.find_entity_net_id_by_config_id(vehicle_id)
-                    && let Some(storage) = scene.entity_mut(net_id)
-                    && let Some(veh) = storage.vehicle.as_mut()
-                {
-                    veh.occupied = true;
-                    ctx.sink.push(
-                        VehicleUpdateNotify::MSG_ID,
-                        &VehicleUpdateNotify {
-                            EntityId: net_id,
-                            PlayerId: player_id,
-                            SeatId: vehicle_seat,
-                            ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
-                            ..Default::default()
-                        },
-                    );
+                let dismounted_on_join = {
+                    let scene = ctx.scene.as_deref_mut().expect("checked");
+                    let flag = std::mem::take(&mut scene.login_dismounted_vehicle);
+                    let player_loc = scene
+                        .instance
+                        .players
+                        .first()
+                        .map(|p| p.location);
+                    let far = if let Some(ploc) = player_loc {
+                        let vloc = scene
+                            .find_entity_net_id_by_config_id(vehicle_id)
+                            .and_then(|nid| scene.entity(nid))
+                            .and_then(|s| s.position.map(|p| p.location))
+                            .or_else(|| {
+                                ctx.assets
+                                    .find_level_entity(scene.instance_id, i64::from(vehicle_id))
+                                    .and_then(|cfg| asset_indexes::entity_world_pos(&cfg))
+                            });
+                        match vloc {
+                            Some(vl) => {
+                                let dx = vl[0] - ploc[0];
+                                let dy = vl[1] - ploc[1];
+                                dx * dx + dy * dy > 400.0 * 400.0
+                            }
+                            None => true,
+                        }
+                    } else {
+                        false
+                    };
+                    flag || far
+                };
+                if dismounted_on_join {
+                    if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                        pc.info.set_key_int("vehicle:cur", 0);
+                        pc.info.set_key_int("vehicle:seat", -1);
+                        pc.info.set_key_int("motor:riding", 0);
+                        pc.info.set_key_int("motor:entity_id", 0);
+                        let _ = pc.save(ctx.fs);
+                    }
+                    if let Some(scene) = ctx.scene.as_deref_mut() {
+                        crate::helpers::role::sync_player_vehicle_position_state(scene, false);
+                    }
+                } else {
+                    ensure_quest_entity_spawned(ctx, vehicle_id);
+                    let player_id = ctx.basic_comp.player_id;
+                    let scene = ctx.scene.as_deref_mut().expect("checked");
+                    if let Some(net_id) = scene.find_entity_net_id_by_config_id(vehicle_id)
+                        && let Some(storage) = scene.entity_mut(net_id)
+                        && let Some(veh) = storage.vehicle.as_mut()
+                    {
+                        veh.occupied = true;
+                        ctx.sink.push(
+                            VehicleUpdateNotify::MSG_ID,
+                            &VehicleUpdateNotify {
+                                EntityId: net_id,
+                                PlayerId: player_id,
+                                SeatId: vehicle_seat,
+                                ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
             }
             if let (Some(scene), Some(pc)) = (ctx.scene.as_deref_mut(), ctx.progress_comp.as_deref())

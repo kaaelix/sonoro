@@ -981,6 +981,7 @@ fn apply_save_block_pos_rollback(
     assets: &Assets,
     rollback: crate::helpers::save_block::PosRollback,
 ) {
+    scene.login_pos_rolled_back = false;
     if scene.instance.players.is_empty() {
         return;
     }
@@ -1039,6 +1040,7 @@ fn apply_save_block_pos_rollback(
         rollback.position_entity_id
     );
     scene.instance.players[0].location = target;
+    scene.login_pos_rolled_back = true;
     let target_rot = entity_world_rot(&position_cfg);
     scene.instance.players[0].rotation = target_rot;
     if rollback.gravity_flip {
@@ -1501,17 +1503,54 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
             Z: -1.0,
         });
 
+    let pos_rolled_back = std::mem::take(&mut scene.login_pos_rolled_back);
     let vehicle_player_data = {
-        let veh_cid = progress_comp.info.get_key_int("vehicle:cur");
+        let mut veh_cid = progress_comp.info.get_key_int("vehicle:cur");
         let seat_id = i32::try_from(progress_comp.info.get_key_int("vehicle:seat")).unwrap_or(0);
-        let veh_net_id = i32::try_from(veh_cid)
+        let mut veh_net_id = i32::try_from(veh_cid)
             .ok()
             .filter(|&cid| cid > 0)
             .and_then(|cid| scene.find_entity_net_id_by_config_id(cid))
             .unwrap_or(0);
+        let vehicle_far_from_player = if veh_cid > 0 {
+            let veh_loc = if veh_net_id > 0 {
+                scene.entity(veh_net_id).and_then(|s| s.position.map(|p| p.location))
+            } else {
+                assets
+                    .find_level_entity(scene.instance_id, veh_cid)
+                    .and_then(|cfg| entity_world_pos(&cfg))
+            };
+            match veh_loc {
+                Some(vloc) => {
+                    let dx = vloc[0] - player_entry.location[0];
+                    let dy = vloc[1] - player_entry.location[1];
+                    dx * dx + dy * dy > 400.0 * 400.0
+                }
+                None => true,
+            }
+        } else {
+            false
+        };
+        // Dismount on SaveBlock position rollback (or when player spawns away from vehicle) so
+        // Unreal does not yank/clip a docked Gondola into the player's on-foot respawn point.
+        if veh_cid > 0 && (pos_rolled_back || vehicle_far_from_player) {
+            scene.login_dismounted_vehicle = true;
+            for ent in &mut scene.entities {
+                if let Some(veh) = ent.vehicle.as_mut() {
+                    veh.occupied = false;
+                }
+            }
+            role_helper::sync_player_vehicle_position_state(scene, false);
+            veh_cid = 0;
+            veh_net_id = 0;
+        }
         sonoro_proto::pb::VehiclePlayerData {
             EntityId: veh_net_id,
-            Seat: if veh_net_id != 0 { seat_id.max(0) } else { 0 },
+            Seat: if veh_cid > 0 && veh_net_id != 0 {
+                seat_id.max(0)
+            } else {
+                0
+            },
         }
     };
 

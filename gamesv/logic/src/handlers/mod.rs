@@ -183,6 +183,15 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                 rt.buff_timers,
                 rt.dirty_saves,
             )?;
+            if rt.scene.as_ref().is_some_and(|s| s.login_pos_rolled_back)
+                && rt.progress_comp.info.get_key_int("vehicle:cur") > 0
+            {
+                rt.progress_comp.info.set_key_int("vehicle:cur", 0);
+                rt.progress_comp.info.set_key_int("vehicle:seat", -1);
+                rt.progress_comp.info.set_key_int("motor:riding", 0);
+                rt.progress_comp.info.set_key_int("motor:entity_id", 0);
+                rt.progress_comp.save(rt.fs)?;
+            }
         }
         Event::SceneSwitch {
             player_id,

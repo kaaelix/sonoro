@@ -354,6 +354,8 @@ pub struct Scene {
     pub flow_deferred_awake_ids: Vec<i32>,
     pub stashed_role_entities: HashMap<i32, i64>,
     pub login_rollback_gravity: Option<[f32; 3]>,
+    pub login_pos_rolled_back: bool,
+    pub login_dismounted_vehicle: bool,
 }
 
 impl Scene {
@@ -487,6 +489,8 @@ impl Scene {
             flow_deferred_awake_ids: Vec::new(),
             stashed_role_entities: HashMap::new(),
             login_rollback_gravity: None,
+            login_pos_rolled_back: false,
+            login_dismounted_vehicle: false,
         }
     }
 

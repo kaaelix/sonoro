@@ -27340,5 +27340,119 @@ fn audit_124_water_rise_gondola_vehicle_and_awake_summon() {
     );
 }
 
+#[test]
+fn audit_125_save_block_login_dismounts_gondola_at_respawn() {
+    use sonoro_gamesv_logic::handlers::scene as scene_logic;
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_proto::pb::{JoinSceneNotify, VehicleUpdateNotify};
+
+    let mut h = TestHarness::new("audit_125_save_block_gondola", Some(903));
+    let pid = h.state.player_id;
+    let mut events = EventQueue::new();
+
+    // Simulate player logging back into Map 903 while still flagged in Gondola 145750028,
+    // and SaveBlock [478] rolling player position back onto dock 145750199 (-49222.92, 53127.88, 63079.51).
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("vehicle:cur", 145_750_028);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("vehicle:seat", 0);
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 145_750_028);
+    }
+    let veh_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(145_750_028)
+        .expect("145750028 spawned");
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        if let Some(s) = sc.entity_mut(veh_nid)
+            && let Some(veh) = s.vehicle.as_mut()
+        {
+            veh.occupied = true;
+        }
+        sc.login_pos_rolled_back = true;
+        sc.instance.players.push(ScenePlayer {
+            id: pid,
+            group_type: 0,
+            location: [-49_222.92, 53_127.88, 63_079.51],
+            rotation: [0.0, 0.0, -40.2],
+        });
+    }
+
+    let _ = h.drain_push_msg_ids();
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("notify_join_scene");
+
+    let joins: Vec<JoinSceneNotify> = h.drain_decoded(JoinSceneNotify::MSG_ID);
+    let join = joins.last().expect("JoinSceneNotify emitted");
+    let vpd = join
+        .SceneInfo
+        .as_ref()
+        .and_then(|si| si.PlayerInfos.first())
+        .and_then(|pi| pi.VehiclePlayerData.as_ref())
+        .expect("VehiclePlayerData present");
+    assert_eq!(
+        vpd.EntityId, 0,
+        "SaveBlock login rollback must clear VehiclePlayerData so Gondola does not snap/clip to dock respawn"
+    );
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(veh_nid)
+            .and_then(|s| s.vehicle.map(|v| v.occupied)),
+        Some(false)
+    );
+
+    let _ = h.drain_push_msg_ids();
+    quest_actions::sync_world_state_on_join(&mut h.state.quest_context(&mut events))
+        .expect("sync_world_state_on_join");
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("vehicle:cur"),
+        0,
+        "sync_world_state_on_join must persist dismounted vehicle:cur=0"
+    );
+    let updates: Vec<VehicleUpdateNotify> = h.drain_decoded(VehicleUpdateNotify::MSG_ID);
+    assert!(
+        updates.is_empty(),
+        "sync_world_state_on_join must not auto-board rolled back Gondola: {updates:?}"
+    );
+}
+
 
 
