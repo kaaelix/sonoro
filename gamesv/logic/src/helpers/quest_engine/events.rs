@@ -780,15 +780,8 @@ fn check_avinoleum_void_respawn<S: PushSink + ?Sized>(
                 && let Some(tpos) = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg)
             {
                 let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
-                let gres = crate::helpers::gravity::resolve_entity_gravity(&cfg, trot);
-                let tgrav = if gres.configured {
-                    Some(gres.dir)
-                } else if rb.gravity_flip {
-                    crate::helpers::gravity::gravity_from_rotation(trot)
-                        .or(Some([0.0, 0.0, 1.0]))
-                } else {
-                    Some([0.0, 0.0, -1.0])
-                };
+                let tgrav = crate::helpers::gravity::resolve_rollback_gravity(&cfg, trot, rb.gravity_flip)
+                    .or(Some([0.0, 0.0, -1.0]));
                 target = Some((tpos, Some(trot), tgrav));
                 break;
             }

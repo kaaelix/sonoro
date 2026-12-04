@@ -353,6 +353,7 @@ pub struct Scene {
     pub player_reported_range_state: HashMap<i32, bool>,
     pub flow_deferred_awake_ids: Vec<i32>,
     pub stashed_role_entities: HashMap<i32, i64>,
+    pub login_rollback_gravity: Option<[f32; 3]>,
 }
 
 impl Scene {
@@ -485,6 +486,7 @@ impl Scene {
             player_reported_range_state: HashMap::new(),
             flow_deferred_awake_ids: Vec::new(),
             stashed_role_entities: HashMap::new(),
+            login_rollback_gravity: None,
         }
     }
 

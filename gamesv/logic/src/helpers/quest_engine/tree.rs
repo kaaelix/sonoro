@@ -3304,16 +3304,9 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
             && let Some(pos) = entity_world_pos(&cfg)
         {
             let rot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
-            let gres = crate::helpers::gravity::resolve_entity_gravity(&cfg, rot);
             tpos = Some(pos);
             trot = Some(rot);
-            tgrav = if gres.configured {
-                Some(gres.dir)
-            } else if flip_grav {
-                crate::helpers::gravity::gravity_from_rotation(rot).or(Some([0.0, 0.0, 1.0]))
-            } else {
-                None
-            };
+            tgrav = crate::helpers::gravity::resolve_rollback_gravity(&cfg, rot, flip_grav);
         } else if let Some(pos_obj) = ft.get("Position").and_then(Value::as_object)
             && let (Some(x), Some(y), Some(z)) = (
                 crate::helpers::quest_types::json_float(pos_obj.get("X")),
@@ -3339,11 +3332,7 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
         && let Some(pos) = entity_world_pos(&cfg)
     {
         let rot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
-        let grav = if rb.gravity_flip {
-            crate::helpers::gravity::gravity_from_rotation(rot).or(Some([0.0, 0.0, 1.0]))
-        } else {
-            None
-        };
+        let grav = crate::helpers::gravity::resolve_rollback_gravity(&cfg, rot, rb.gravity_flip);
         revive_target = Some((pos, Some(rot), grav));
         let _ = quest_actions::apply_quest_rollback_teleport(ctx, pos, Some(rot), grav);
     }

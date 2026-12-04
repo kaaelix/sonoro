@@ -179,7 +179,10 @@ pub fn create_concomitant_entity(
     );
     storage.player_id = Some(player_id);
     storage.position = Some(PositionComponent { location, rotation });
-    if let Some(dir) = crate::helpers::gravity::gravity_from_rotation(rotation) {
+    if let Some(dir) = scene
+        .login_rollback_gravity
+        .or_else(|| crate::helpers::gravity::gravity_from_rotation(rotation))
+    {
         storage.world_item.gravity = Some(crate::component::entity::small::GravityComponent {
             location: dir,
         });
@@ -238,7 +241,10 @@ pub fn create_vision_entity(
     );
     storage.player_id = Some(player_id);
     storage.position = Some(PositionComponent { location, rotation });
-    if let Some(dir) = crate::helpers::gravity::gravity_from_rotation(rotation) {
+    if let Some(dir) = scene
+        .login_rollback_gravity
+        .or_else(|| crate::helpers::gravity::gravity_from_rotation(rotation))
+    {
         storage.world_item.gravity = Some(crate::component::entity::small::GravityComponent {
             location: dir,
         });
@@ -499,7 +505,10 @@ pub fn create_role_entity(
     storage.tag = Some(TagComponent::default());
     storage.buffs = Some(FightBuffComponent::default());
     storage.position = Some(PositionComponent { location, rotation });
-    if let Some(dir) = crate::helpers::gravity::gravity_from_rotation(rotation) {
+    if let Some(dir) = scene
+        .login_rollback_gravity
+        .or_else(|| crate::helpers::gravity::gravity_from_rotation(rotation))
+    {
         storage.world_item.gravity = Some(crate::component::entity::small::GravityComponent {
             location: dir,
         });

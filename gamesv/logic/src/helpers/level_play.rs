@@ -6139,14 +6139,9 @@ fn apply_rollback_teleport_if_any<S: PushSink + ?Sized>(
             && let Some(pos) = entity_world_pos(&cfg)
         {
             let rot = entity_world_rot(&cfg);
-            let grav = crate::helpers::gravity::resolve_entity_gravity(&cfg, rot);
             target_pos = Some(pos);
             target_rot = Some(rot);
-            if grav.configured {
-                target_grav = Some(grav.dir);
-            } else if flip_grav {
-                target_grav = crate::helpers::gravity::gravity_from_rotation(rot);
-            }
+            target_grav = crate::helpers::gravity::resolve_rollback_gravity(&cfg, rot, flip_grav);
         } else if let Some(pos_obj) = ft.get("Position").and_then(Value::as_object)
             && let (Some(x), Some(y), Some(z)) = (
                 json_float(pos_obj.get("X")),
@@ -6172,16 +6167,14 @@ fn apply_rollback_teleport_if_any<S: PushSink + ?Sized>(
         let rot = entity_world_rot(&cfg);
         target_pos = Some(pos);
         target_rot = Some(rot);
-        if rb.gravity_flip {
-            target_grav = crate::helpers::gravity::gravity_from_rotation(rot);
-        }
+        target_grav = crate::helpers::gravity::resolve_rollback_gravity(&cfg, rot, rb.gravity_flip);
     }
 
     let Some(pos) = target_pos else {
         return Ok(false);
     };
     let mut qctx = ctx.as_quest_ctx();
-    let grav = target_grav.or(if flip_grav { Some([0.0, 0.0, 1.0]) } else { None });
+    let grav = target_grav.or(if flip_grav { Some([0.0, 0.0, -1.0]) } else { None });
     quest_actions::apply_quest_rollback_teleport(&mut qctx, pos, target_rot, grav)?;
     Ok(true)
 }

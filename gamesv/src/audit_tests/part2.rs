@@ -25671,6 +25671,117 @@ fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
             .set_key_int("dice_game:challenge:1106", 2);
         assert!(eval_single_inline_condition(&h71.state.eval_context(), &dice_cond));
     }
+
+    // 5. Rollback gravity resolution must respect BaseInfo.GravityConfig (161750507 -> -Z, 161750628 -> +Z)
+    //    without flipping upright Roll=0 floor entities upside down, and propagate into spawned roles on login.
+    {
+        use sonoro_gamesv_logic::helpers::save_block;
+        use sonoro_gamesv_logic::scene::Scene;
+
+        let mut h_rb = TestHarness::new("audit184_pos_rollback_grav", Some(903));
+        let mut ev_rb = EventQueue::new();
+        h_rb.state.player_components.basic.info.attributes.sex = 1;
+        sonoro_gamesv_logic::handlers::phase::notify_push_data_complete(
+            &mut h_rb.state.quest_context(&mut ev_rb),
+        )
+        .expect("notify_push_data_complete");
+        let cfg_floor = h_rb.state.assets.find_level_entity(903, 161750507).expect("161750507");
+        let rot_floor = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg_floor);
+        assert_eq!(
+            gravity::resolve_rollback_gravity(&cfg_floor, rot_floor, true),
+            Some([0.0, 0.0, -1.0]),
+            "161750507 has NegativeZ GravityConfig with Roll=0 and must stay -Z"
+        );
+        let cfg_ceil = h_rb.state.assets.find_level_entity(903, 161750628).expect("161750628");
+        let rot_ceil = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg_ceil);
+        assert_eq!(
+            gravity::resolve_rollback_gravity(&cfg_ceil, rot_ceil, true),
+            Some([0.0, 0.0, 1.0]),
+            "161750628 has PositiveZ GravityConfig with Roll=0 and must become +Z"
+        );
+
+        h_rb.state.scene = None;
+        h_rb.state.player_components.scene.last_scene_info.instance_id = 903;
+        let ceil_range = h_rb.state.assets.find_level_entity(903, 161750509).expect("161750509");
+        let range_pos = sonoro_gamesv_data::asset_indexes::entity_world_pos(&ceil_range).unwrap();
+        {
+            let mut sc903 = Scene::init(&h_rb.state.fs, 1, 903).expect("init 903");
+            sc903.instance.players = vec![sonoro_gamesv_fs::scene_instance::ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: range_pos,
+                rotation: [0.0, 0.0, 0.0],
+            }];
+            sc903.save_persistent(&h_rb.state.fs).expect("save 903");
+        }
+        h_rb.state.player_components.quest.login_restore.pos_rollback =
+            Some(save_block::PosRollback {
+                range_entity_id: 161750509,
+                position_entity_id: 161750628,
+                gravity_flip: true,
+            });
+        scene_logic::on_initial_scene_join(
+            Some(903),
+            None,
+            None,
+            None,
+            &mut ev_rb,
+            &h_rb.state.fs,
+            1,
+            &h_rb.state.assets,
+            &mut h_rb.state.player_components.scene,
+            &h_rb.state.player_components.basic,
+            &mut h_rb.state.player_components.role,
+            &mut h_rb.state.player_components.weapon,
+            &mut h_rb.state.player_components.echo,
+            &h_rb.state.player_components.quest,
+            &mut h_rb.state.scene,
+            &mut h_rb.state.buff_timers,
+            &mut h_rb.state.dirty_saves,
+        )
+        .expect("on_initial_scene_join 903");
+        let _ = h_rb.drain_count();
+        let mut sc = h_rb.state.scene.take().unwrap();
+        scene_logic::notify_join_scene(
+            None,
+            &mut ev_rb,
+            &h_rb.state.fs,
+            &h_rb.state.assets,
+            &mut h_rb.state.conn,
+            1,
+            &mut h_rb.state.player_components.scene,
+            &h_rb.state.player_components.basic,
+            &mut h_rb.state.player_components.role,
+            &mut h_rb.state.player_components.weapon,
+            &mut h_rb.state.player_components.motor,
+            &mut h_rb.state.player_components.echo,
+            &mut h_rb.state.player_components.inventory,
+            &h_rb.state.player_components.map,
+            &h_rb.state.player_components.quest,
+            &h_rb.state.player_components.progress,
+            &mut sc,
+            &mut h_rb.state.buff_timers,
+        )
+        .expect("notify_join_scene 903");
+        let joins: Vec<JoinSceneNotify> = h_rb.drain_decoded(JoinSceneNotify::MSG_ID);
+        let join_msg = joins.last().expect("JoinSceneNotify pushed");
+        let g = join_msg
+            .SceneInfo
+            .as_ref()
+            .and_then(|si| si.PlayerInfos.first())
+            .and_then(|pi| pi.Gravity.as_ref())
+            .expect("PlayerInfos[0].Gravity");
+        assert!(
+            (g.Z - 1.0).abs() < 0.01,
+            "PlayerInfos[0].Gravity must reflect 161750628 PositiveZ (+1), got {g:?}"
+        );
+        let cur_role_eid = sc.current_role_entity_id();
+        let role_grav = sc
+            .entity(cur_role_eid)
+            .and_then(|s| s.world_item.gravity)
+            .map(|gr| gr.location);
+        assert_eq!(role_grav, Some([0.0, 0.0, 1.0]));
+    }
 }
 
 

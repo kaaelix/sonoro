@@ -1001,7 +1001,10 @@ fn apply_save_block_pos_rollback(
     else {
         return;
     };
-    let inside = if shape.Type.as_deref().is_some_and(|t| !t.is_empty()) {
+    let inside = if shape.Type.as_deref().is_some_and(|t| !t.is_empty())
+        || shape.Size.is_some()
+        || shape.CombinationShapes.is_some()
+    {
         crate::helpers::condition::is_pos_inside_range_shape(
             player_loc,
             center,
@@ -1039,20 +1042,27 @@ fn apply_save_block_pos_rollback(
     let target_rot = entity_world_rot(&position_cfg);
     scene.instance.players[0].rotation = target_rot;
     if rollback.gravity_flip {
-        let grav = crate::helpers::gravity::gravity_from_rotation(target_rot)
-            .unwrap_or([0.0, 0.0, 1.0]);
-        for entity in &mut scene.entities {
-            if entity.player_id.is_some()
-                && matches!(
-                    entity.config.entity_type,
-                    EntityType::Player | EntityType::PlayerEntity
-                )
-            {
-                entity.world_item.gravity = Some(crate::component::entity::small::GravityComponent {
-                    location: grav,
-                });
+        let grav = crate::helpers::gravity::resolve_rollback_gravity(
+            &position_cfg,
+            target_rot,
+            true,
+        );
+        scene.login_rollback_gravity = grav;
+        if let Some(grav) = grav {
+            for entity in &mut scene.entities {
+                if entity.player_id.is_some()
+                    && matches!(
+                        entity.config.entity_type,
+                        EntityType::Player | EntityType::PlayerEntity
+                    )
+                {
+                    entity.world_item.gravity =
+                        Some(crate::component::entity::small::GravityComponent { location: grav });
+                }
             }
         }
+    } else {
+        scene.login_rollback_gravity = None;
     }
 }
 
@@ -1477,7 +1487,9 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
         IsFixedLocation: false,
     };
 
-    let player_gravity = crate::helpers::gravity::gravity_from_rotation(player_entry.rotation)
+    let player_gravity = scene
+        .login_rollback_gravity
+        .or_else(|| crate::helpers::gravity::gravity_from_rotation(player_entry.rotation))
         .map(|g| Vector {
             X: g[0],
             Y: g[1],

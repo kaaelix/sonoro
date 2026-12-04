@@ -296,3 +296,21 @@ pub fn resolve_hook_gravity(
         configured: false,
     }
 }
+
+/// Resolves down gravity for a quest/level-play rollback or failure teleport target entity.
+/// Prefers explicit `BaseInfo.GravityConfig`, falling back to `rot_deg` when tilted or when
+/// `gravity_flip` is true (never flipping upright `Roll=0` spawns upside down to `+Z`).
+pub fn resolve_rollback_gravity(
+    entity_cfg: &LevelEntityConfig,
+    rot_deg: [f32; 3],
+    gravity_flip: bool,
+) -> Option<[f32; 3]> {
+    let gres = resolve_entity_gravity(entity_cfg, rot_deg);
+    if gres.configured {
+        Some(gres.dir)
+    } else if gravity_flip {
+        Some(gravity_from_rotation(rot_deg).unwrap_or([0.0, 0.0, -1.0]))
+    } else {
+        gravity_from_rotation(rot_deg)
+    }
+}
