@@ -222,35 +222,146 @@ fn has_combat_attributes(components: &Components) -> bool {
         .is_some_and(|attr| !attr.Disabled.unwrap_or(false))
 }
 
+fn add_startup_tag(
+    result: &mut TagComponent,
+    tag_remaps: &Table<GameplayTagRemap, i32>,
+    tag_name: &str,
+    repeat_boss_startup: bool,
+) {
+    let Some(mut tag_id) = gameplay_tags::id_from_name(tag_remaps, tag_name) else {
+        return;
+    };
+    if tag_id == 0 {
+        return;
+    }
+    if repeat_boss_startup && tag_id == STORY_BOSS_TAG_ID {
+        tag_id = REPEAT_BOSS_TAG_ID;
+    }
+    result.add_tag(tag_id, 1);
+}
+
+fn standby_tag_has_non_empty_condition(conditions: Option<&Value>, idx: usize) -> bool {
+    let Some(conds) = conditions else {
+        return false;
+    };
+    let entry = match conds {
+        Value::Object(map) => map.get(&idx.to_string()),
+        Value::Array(arr) => arr.get(idx),
+        _ => None,
+    };
+    entry
+        .and_then(|v| v.get("Conditions"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+fn apply_ai_startup_tags(
+    result: &mut TagComponent,
+    ai: &sonoro_gamesv_data::tables::entity_components::ai::AiComponent,
+    tag_remaps: &Table<GameplayTagRemap, i32>,
+    repeat_boss_startup: bool,
+) {
+    if let Some(init_obj) = ai.InitState.as_ref().and_then(Value::as_object) {
+        match init_obj.get("Type").and_then(Value::as_i64) {
+            Some(0) => {
+                add_startup_tag(
+                    result,
+                    tag_remaps,
+                    "怪物.common.状态标识.播放出生",
+                    repeat_boss_startup,
+                );
+                if let Some(bt) = init_obj
+                    .get("BirthTag")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    add_startup_tag(result, tag_remaps, bt, repeat_boss_startup);
+                }
+            }
+            Some(1) => {
+                if let Some(standby) = init_obj.get("StandbyTags").and_then(Value::as_array) {
+                    let conds = init_obj.get("Conditions");
+                    for (idx, tag_val) in standby.iter().enumerate() {
+                        if standby_tag_has_non_empty_condition(conds, idx) {
+                            continue;
+                        }
+                        if let Some(tag_name) = tag_val.as_str().filter(|s| !s.is_empty()) {
+                            add_startup_tag(result, tag_remaps, tag_name, repeat_boss_startup);
+                        }
+                    }
+                }
+            }
+            Some(2) => {
+                add_startup_tag(
+                    result,
+                    tag_remaps,
+                    "怪物.common.关卡.无音区专用.怪物首次出场",
+                    repeat_boss_startup,
+                );
+            }
+            Some(3) => {
+                add_startup_tag(
+                    result,
+                    tag_remaps,
+                    "怪物.common.关卡.屏障锁定中",
+                    repeat_boss_startup,
+                );
+            }
+            Some(4) => {
+                add_startup_tag(
+                    result,
+                    tag_remaps,
+                    "怪物.common.关卡.数码效果出生",
+                    repeat_boss_startup,
+                );
+            }
+            Some(5) => {
+                add_startup_tag(
+                    result,
+                    tag_remaps,
+                    "怪物.common.关卡.定制出生.拉海洛磁暴",
+                    repeat_boss_startup,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(rep_list) = &ai.StateRepPerfList {
+        for item in rep_list {
+            if let Some(state_tag) = item.StateTag.as_deref().filter(|s| !s.is_empty()) {
+                add_startup_tag(result, tag_remaps, state_tag, repeat_boss_startup);
+            }
+        }
+    }
+}
+
 fn initial_tag_component(
     components: &Components,
     tag_remaps: &Table<GameplayTagRemap, i32>,
     repeat_boss_startup: bool,
 ) -> TagComponent {
     let mut result = TagComponent::default();
-    let Some(monster) = &components.MonsterComponent else {
-        return result;
-    };
     let has_combat_attrs = has_combat_attributes(components);
-    if let Some(startup_tags) = &monster.InitGasTag {
+    if let Some(monster) = &components.MonsterComponent
+        && let Some(startup_tags) = &monster.InitGasTag
+    {
         for tag_name in startup_tags {
             if has_combat_attrs && tag_name == "功能.逻辑状态标识.隐藏状态条" {
                 continue;
             }
-            let Some(mut tag_id) = gameplay_tags::id_from_name(tag_remaps, tag_name) else {
-                continue;
-            };
-            if tag_id == 0 {
-                continue;
-            }
-            if repeat_boss_startup && tag_id == STORY_BOSS_TAG_ID {
-                tag_id = REPEAT_BOSS_TAG_ID;
-            }
-            result.add_tag(tag_id, 1);
+            add_startup_tag(&mut result, tag_remaps, tag_name, repeat_boss_startup);
         }
     }
 
-    if has_combat_attrs {
+    if (components.MonsterComponent.is_some() || has_combat_attrs)
+        && let Some(ai) = &components.AiComponent
+    {
+        // Match CharacterBirthTagComponent.OnStart so server FSMs see standby/birth/barrier tags on spawn.
+        apply_ai_startup_tags(&mut result, ai, tag_remaps, repeat_boss_startup);
+    }
+
+    if components.MonsterComponent.is_some() && has_combat_attrs {
         if let Some(fight_tag_id) =
             gameplay_tags::id_from_name(tag_remaps, "行为状态.逻辑状态.进入战斗")
             && fight_tag_id != 0
@@ -442,6 +553,22 @@ pub fn attach_dynamic_interact_infos(scene: &Scene, entity_pb: &mut EntityPb) {
     });
 }
 
+fn apply_persisted_common_tag(storage: &mut EntityComponentStorage, tid: i32, active: bool) {
+    if active {
+        let tags = storage.tag.get_or_insert_with(TagComponent::default);
+        if !tags.entity_common_tags.contains(&tid) {
+            tags.entity_common_tags.push(tid);
+        }
+        let cur = tags.tag_count(tid);
+        if cur <= 0 {
+            tags.add_tag(tid, 1 - cur);
+        }
+    } else if let Some(tags) = storage.tag.as_mut() {
+        tags.entity_common_tags.retain(|&t| t != tid);
+        tags.remove_tag(tid);
+    }
+}
+
 pub fn apply_persisted_entity_attribute_tags(
     progress_info: &ProgressInfo,
     config_id: i32,
@@ -450,9 +577,14 @@ pub fn apply_persisted_entity_attribute_tags(
     if config_id <= 0 {
         return;
     }
-    let prefix = format!("tag_ent:{config_id}:");
+    let attr_prefix = format!("tag_ent:{config_id}:");
+    let battle_prefix = format!("battle_tag_ent:{config_id}:");
     for entry in &progress_info.dynamic.ints {
-        let Some(raw_tid) = entry.key.strip_prefix(&prefix) else {
+        let (is_scene_attr, raw_tid) = if let Some(rest) = entry.key.strip_prefix(&attr_prefix) {
+            (true, rest)
+        } else if let Some(rest) = entry.key.strip_prefix(&battle_prefix) {
+            (false, rest)
+        } else {
             continue;
         };
         let Ok(tid) = raw_tid.parse::<i32>() else {
@@ -461,31 +593,21 @@ pub fn apply_persisted_entity_attribute_tags(
         if tid == 0 {
             continue;
         }
-        if entry.val > 0 {
-            let attrs = storage
-                .world_item
-                .scene_item_attributes
-                .get_or_insert_with(Vec::new);
-            if !attrs.contains(&tid) {
-                attrs.push(tid);
-            }
-            let tags = storage.tag.get_or_insert_with(TagComponent::default);
-            if !tags.entity_common_tags.contains(&tid) {
-                tags.entity_common_tags.push(tid);
-            }
-            let cur = tags.tag_count(tid);
-            if cur <= 0 {
-                tags.add_tag(tid, 1 - cur);
-            }
-        } else {
-            if let Some(attrs) = storage.world_item.scene_item_attributes.as_mut() {
+        let active = entry.val > 0;
+        if is_scene_attr {
+            if active {
+                let attrs = storage
+                    .world_item
+                    .scene_item_attributes
+                    .get_or_insert_with(Vec::new);
+                if !attrs.contains(&tid) {
+                    attrs.push(tid);
+                }
+            } else if let Some(attrs) = storage.world_item.scene_item_attributes.as_mut() {
                 attrs.retain(|&id| id != tid);
             }
-            if let Some(tags) = storage.tag.as_mut() {
-                tags.entity_common_tags.retain(|&t| t != tid);
-                tags.remove_tag(tid);
-            }
         }
+        apply_persisted_common_tag(storage, tid, active);
     }
 }
 

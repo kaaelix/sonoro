@@ -261,6 +261,19 @@ pub struct SpringFestivalSkipEntryCfg {
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct BattleTagConfigEntry {
+    #[serde(default)]
+    pub Id: i32,
+    #[serde(default)]
+    pub Desc: String,
+    #[serde(default)]
+    pub AddTag: String,
+    #[serde(default)]
+    pub FinishTag: String,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct SpringFestivalRewardEntry {
     #[serde(default)]
     pub Id: i32,
@@ -291,6 +304,7 @@ pub struct Assets {
     pub spring_festival_areas: Vec<SpringFestivalAreaEntry>,
     pub spring_festival_skip_entries: Vec<SpringFestivalSkipEntryCfg>,
     pub spring_festival_rewards: Vec<SpringFestivalRewardEntry>,
+    pub battle_tags: HashMap<i32, BattleTagConfigEntry>,
     pub gameplay_cache: crate::gameplay_tables::GameplayTableCache,
 }
 
@@ -406,6 +420,12 @@ impl Assets {
         );
         let spring_festival_rewards =
             parse_raw_vec::<SpringFestivalRewardEntry>(base_path, &tables, "SpringFestivalReward");
+        let mut battle_tags = HashMap::new();
+        for entry in parse_raw_vec::<BattleTagConfigEntry>(base_path, &tables, "BattleTag") {
+            if entry.Id > 0 {
+                battle_tags.insert(entry.Id, entry);
+            }
+        }
 
         Ok(Self {
             tables,
@@ -423,6 +443,7 @@ impl Assets {
             spring_festival_areas,
             spring_festival_skip_entries,
             spring_festival_rewards,
+            battle_tags,
             gameplay_cache: Default::default(),
         })
     }
@@ -884,6 +905,10 @@ impl Assets {
                 (lo, hi)
             })
             .unwrap_or((0.0, 100.0))
+    }
+
+    pub fn battle_tag(&self, id: i32) -> Option<&BattleTagConfigEntry> {
+        self.battle_tags.get(&id)
     }
 }
 

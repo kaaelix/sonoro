@@ -871,8 +871,8 @@ pub fn execute_action<S: PushSink + ?Sized>(
                 record_progress_int(ctx, "region:revive_id", i64::from(rid), false)?;
             }
         }
-        "SetBattleState" => apply_set_battle_state_action(ctx, params),
-        "ExecBattleAction" => apply_exec_battle_action(ctx, params)?,
+        "SetBattleState" => apply_set_battle_state_action(ctx, callbacks, quest_id, node_id, params)?,
+        "ExecBattleAction" => apply_exec_battle_action(ctx, callbacks, quest_id, node_id, params)?,
         "ExecAlertSystemAction" => {
             crate::helpers::alert::apply_exec_alert_system_action(ctx, callbacks, Some(params))?
         }
@@ -1188,14 +1188,18 @@ pub fn execute_action<S: PushSink + ?Sized>(
         }
         "ClientModifyTargetTag" => {
             let is_add = json_bool(params.get("IsAddTag")).unwrap_or(true);
-            let is_player = params
-                .get("Target")
-                .and_then(Value::as_object)
+            let target_obj = params.get("Target").and_then(Value::as_object);
+            let is_player = target_obj
                 .and_then(|t| json_str(t.get("Type")))
                 .is_some_and(|ty| ty == "Player");
+            let explicit_cfg_id = target_obj
+                .and_then(|t| json_int(t.get("EntityId")))
+                .filter(|&eid| eid > 0);
             let tag_names = parse_str_list(params.get("PerformanceTag"));
             if let Some(scene) = ctx.scene.as_deref_mut() {
-                let target_nid = if is_player {
+                let target_nid = if let Some(cfg_id) = explicit_cfg_id {
+                    scene.find_entity_net_id_by_config_id(cfg_id).unwrap_or(0)
+                } else if is_player {
                     scene.current_role_entity_id()
                 } else {
                     scene.active_flow_owner_entity_id
@@ -1212,6 +1216,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
                             tag_comp.add_tag(tid, delta);
                         }
                     }
+                    scene.mark_fsm_dirty(target_nid, wake_reason::TAG);
                 }
             }
         }
@@ -8206,12 +8211,76 @@ pub fn apply_entity_gameplay_tag_change<S: PushSink + ?Sized>(
     scene.mark_fsm_dirty(net_id, wake_reason::TAG);
 }
 
+const MONSTER_MOVE_WALK_TAG: &str = "怪物.common.关卡.朝目标点移动.走";
+const MONSTER_MOVE_RUN_TAG: &str = "怪物.common.关卡.朝目标点移动.跑";
+const MONSTER_WUYINQU_FIRST_APPEAR_TAG: &str = "怪物.common.关卡.无音区专用.怪物首次出场";
+
+fn resolve_battle_tag_id(assets: &Assets, tag_config_id: i32) -> Option<i32> {
+    if let Some(entry) = assets.battle_tag(tag_config_id)
+        && !entry.AddTag.is_empty()
+    {
+        return gameplay_tags::id_from_name(&assets.tables.gameplay_tag_remap, &entry.AddTag);
+    }
+    // Allow synthetic hashed gameplay tag IDs in tests, but never forward raw small config IDs.
+    (tag_config_id.unsigned_abs() > 10_000_000).then_some(tag_config_id)
+}
+
+fn persist_entity_battle_tag<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    cfg_id: i32,
+    tag_id: i32,
+    is_add: bool,
+) -> io::Result<()> {
+    if cfg_id > 0 && tag_id != 0 {
+        record_progress_int(
+            ctx,
+            &format!("battle_tag_ent:{cfg_id}:{tag_id}"),
+            i64::from(is_add),
+            false,
+        )?;
+    }
+    Ok(())
+}
+
+fn schedule_delayed_battle_action<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    owner_id: i32,
+    node_id: i32,
+    self_entity_config_id: i32,
+    bt_type: BtType,
+    delay_secs: f32,
+    action_val: Value,
+) -> bool {
+    if !delay_secs.is_finite() || delay_secs <= 0.0 {
+        return false;
+    }
+    let Some(scene) = ctx.scene.as_deref_mut() else {
+        return false;
+    };
+    let delay_ms = ((f64::from(delay_secs) * 1000.0).round() as i64).clamp(1, 300_000);
+    let due_ms = crate::scene::now_millis().saturating_add(delay_ms);
+    scene
+        .pending_delayed_actions
+        .push(crate::scene::PendingDelayedActions {
+            owner_id,
+            node_id,
+            self_entity_config_id,
+            bt_type,
+            actions: vec![action_val],
+            due_ms,
+        });
+    true
+}
+
 fn apply_set_battle_state_action<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
+    callbacks: &ActionCallbacks<'_, S>,
+    owner_id: i32,
+    node_id: i32,
     params: &Map<String, Value>,
-) {
+) -> io::Result<()> {
     if ctx.scene.is_none() {
-        return;
+        return Ok(());
     }
     if let Some(so) = params.get("StateOption").and_then(|v| v.as_object())
         && json_str(so.get("Type")) == Some("SetBattleTag")
@@ -8225,6 +8294,47 @@ fn apply_set_battle_state_action<S: PushSink + ?Sized>(
             if cfg_id <= 0 {
                 continue;
             }
+            if json_bool(obj.get("BeforeHide")) == Some(true)
+                && let Some(hide_tid) = gameplay_tags::id_from_name(
+                    &ctx.assets.tables.gameplay_tag_remap,
+                    MONSTER_WUYINQU_FIRST_APPEAR_TAG,
+                )
+            {
+                persist_entity_battle_tag(ctx, cfg_id, hide_tid, true)?;
+                if let Some(net_id) = ctx
+                    .scene
+                    .as_deref()
+                    .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
+                {
+                    apply_entity_gameplay_tag_change(ctx, net_id, &[hide_tid], true);
+                }
+            }
+            let delay_secs = json_float(obj.get("DelayTime")).unwrap_or(0.0);
+            if delay_secs > 0.0 {
+                let mut clean_entry = obj.clone();
+                clean_entry.remove("DelayTime");
+                clean_entry.remove("BeforeHide");
+                let delayed_action = serde_json::json!({
+                    "Name": "SetBattleState",
+                    "Params": {
+                        "StateOption": {
+                            "Type": "SetBattleTag",
+                            "SetTags": [clean_entry],
+                        }
+                    }
+                });
+                if schedule_delayed_battle_action(
+                    ctx,
+                    owner_id,
+                    node_id,
+                    callbacks.self_entity_config_id,
+                    callbacks.bt_type,
+                    delay_secs,
+                    delayed_action,
+                ) {
+                    continue;
+                }
+            }
             let set_type = json_str(obj.get("SetType")).unwrap_or("Add");
             let is_add = set_type != "Remove";
             let Some(tag_name) = json_str(obj.get("GameplayTag")) else {
@@ -8234,6 +8344,7 @@ fn apply_set_battle_state_action<S: PushSink + ?Sized>(
             else {
                 continue;
             };
+            persist_entity_battle_tag(ctx, cfg_id, tid, is_add)?;
             if is_add {
                 ensure_quest_entity_spawned(ctx, cfg_id);
             }
@@ -8245,7 +8356,7 @@ fn apply_set_battle_state_action<S: PushSink + ?Sized>(
                 apply_entity_gameplay_tag_change(ctx, net_id, &[tid], is_add);
             }
         }
-        return;
+        return Ok(());
     }
     let in_battle = json_bool(params.get("InBattle"))
         .or_else(|| json_bool(params.get("IsInBattle")))
@@ -8253,10 +8364,77 @@ fn apply_set_battle_state_action<S: PushSink + ?Sized>(
     if let Some(scene) = ctx.scene.as_deref_mut() {
         scene.force_battle_state(in_battle);
     }
+    Ok(())
+}
+
+fn apply_battle_tag_configs<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    callbacks: &ActionCallbacks<'_, S>,
+    owner_id: i32,
+    node_id: i32,
+    btype: &str,
+    configs: &[Value],
+    wake_on_untagged: bool,
+) -> io::Result<()> {
+    for entry in configs {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let cfg_id = json_int(obj.get("EntityId")).unwrap_or(0);
+        let tag_cfg_id = json_int(obj.get("TagConfigId")).unwrap_or(0);
+        if cfg_id <= 0 || (!wake_on_untagged && tag_cfg_id == 0) {
+            continue;
+        }
+        let delay_secs = json_float(obj.get("DelayTime")).unwrap_or(0.0);
+        if delay_secs > 0.0 {
+            let mut clean_entry = obj.clone();
+            clean_entry.remove("DelayTime");
+            let delayed_action = serde_json::json!({
+                "Name": "ExecBattleAction",
+                "Params": {
+                    "BattleOption": {
+                        "Type": btype,
+                        "Configs": [clean_entry],
+                    }
+                }
+            });
+            if schedule_delayed_battle_action(
+                ctx,
+                owner_id,
+                node_id,
+                callbacks.self_entity_config_id,
+                callbacks.bt_type,
+                delay_secs,
+                delayed_action,
+            ) {
+                continue;
+            }
+        }
+        if tag_cfg_id != 0
+            && let Some(real_tid) = resolve_battle_tag_id(ctx.assets, tag_cfg_id)
+        {
+            persist_entity_battle_tag(ctx, cfg_id, real_tid, true)?;
+            ensure_quest_entity_spawned(ctx, cfg_id);
+            if let Some(net_id) = ctx
+                .scene
+                .as_deref()
+                .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
+            {
+                apply_entity_gameplay_tag_change(ctx, net_id, &[real_tid], true);
+            }
+        }
+        if wake_on_untagged && let Some(scene) = ctx.scene.as_deref_mut() {
+            wake_entity_fsm(scene, cfg_id, wake_reason::EVENT | wake_reason::TAG);
+        }
+    }
+    Ok(())
 }
 
 fn apply_exec_battle_action<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
+    callbacks: &ActionCallbacks<'_, S>,
+    owner_id: i32,
+    node_id: i32,
     params: &Map<String, Value>,
 ) -> io::Result<()> {
     let Some(bo_val) = params.get("BattleOption") else {
@@ -8275,27 +8453,20 @@ fn apply_exec_battle_action<S: PushSink + ?Sized>(
         return Ok(());
     };
 
+    let walk_tid = gameplay_tags::id_from_name(&ctx.assets.tables.gameplay_tag_remap, MONSTER_MOVE_WALK_TAG)
+        .unwrap_or(0);
+    let run_tid = gameplay_tags::id_from_name(&ctx.assets.tables.gameplay_tag_remap, MONSTER_MOVE_RUN_TAG)
+        .unwrap_or(0);
+
     match btype {
         "SetBattleTags" => {
             if let Some(Value::Array(cfgs)) = bo.get("Configs") {
-                for entry in cfgs {
-                    let Some(obj) = entry.as_object() else {
-                        continue;
-                    };
-                    let cfg_id = json_int(obj.get("EntityId")).unwrap_or(0);
-                    let tid = json_int(obj.get("TagConfigId")).unwrap_or(0);
-                    if cfg_id <= 0 || tid == 0 {
-                        continue;
-                    }
-                    ensure_quest_entity_spawned(ctx, cfg_id);
-                    if let Some(net_id) = ctx
-                        .scene
-                        .as_deref()
-                        .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
-                    {
-                        apply_entity_gameplay_tag_change(ctx, net_id, &[tid], true);
-                    }
-                }
+                apply_battle_tag_configs(ctx, callbacks, owner_id, node_id, btype, cfgs, false)?;
+            }
+        }
+        "SendBattleEvents" => {
+            if let Some(Value::Array(cfgs)) = bo.get("Configs") {
+                apply_battle_tag_configs(ctx, callbacks, owner_id, node_id, btype, cfgs, true)?;
             }
         }
         "SetMonsterMoveTarget" => {
@@ -8315,11 +8486,43 @@ fn apply_exec_battle_action<S: PushSink + ?Sized>(
                     target_pos = asset_indexes::entity_world_pos(&lcfg);
                 }
             }
+            let move_event_name = json_str(bo.get("MoveEvent")).unwrap_or(MONSTER_MOVE_RUN_TAG);
+            let move_tid =
+                gameplay_tags::id_from_name(&ctx.assets.tables.gameplay_tag_remap, move_event_name)
+                    .unwrap_or(0);
             for mid in parse_int_list(bo.get("MonsterEntityIds")) {
                 if mid <= 0 {
                     continue;
                 }
                 ensure_quest_entity_spawned(ctx, mid);
+                if move_tid != 0 {
+                    for &other_tid in &[walk_tid, run_tid] {
+                        if other_tid != 0 && other_tid != move_tid {
+                            persist_entity_battle_tag(ctx, mid, other_tid, false)?;
+                            if let Some(mnid) = ctx
+                                .scene
+                                .as_deref()
+                                .and_then(|s| s.find_entity_net_id_by_config_id(mid))
+                                && ctx
+                                    .scene
+                                    .as_deref()
+                                    .and_then(|s| s.entity(mnid))
+                                    .and_then(|st| st.tag.as_ref())
+                                    .is_some_and(|t| t.has_direct_tag(other_tid))
+                            {
+                                apply_entity_gameplay_tag_change(ctx, mnid, &[other_tid], false);
+                            }
+                        }
+                    }
+                    persist_entity_battle_tag(ctx, mid, move_tid, true)?;
+                    if let Some(mnid) = ctx
+                        .scene
+                        .as_deref()
+                        .and_then(|s| s.find_entity_net_id_by_config_id(mid))
+                    {
+                        apply_entity_gameplay_tag_change(ctx, mnid, &[move_tid], true);
+                    }
+                }
                 if let Some(pos) = target_pos
                     && let Some(mnid) = ctx
                         .scene
@@ -8330,22 +8533,35 @@ fn apply_exec_battle_action<S: PushSink + ?Sized>(
                     push_entity_moved(ctx.sink, ctx.scene.as_deref(), mnid, pos, None);
                 }
                 if let Some(scene) = ctx.scene.as_deref_mut() {
-                    wake_entity_fsm(scene, mid, wake_reason::EVENT);
+                    wake_entity_fsm(scene, mid, wake_reason::EVENT | wake_reason::TAG);
                 }
             }
         }
-        "SendBattleEvents" => {
-            if let Some(Value::Array(cfgs)) = bo.get("Configs") {
-                for entry in cfgs {
-                    let Some(obj) = entry.as_object() else {
-                        continue;
-                    };
-                    if let Some(cfg_id) = json_int(obj.get("EntityId"))
-                        && cfg_id > 0
-                        && let Some(scene) = ctx.scene.as_deref_mut()
-                    {
-                        wake_entity_fsm(scene, cfg_id, wake_reason::EVENT);
-                    }
+        "ExitMonsterMoveTarget" => {
+            let mut targets = parse_int_list(bo.get("TargetEntities"));
+            if targets.is_empty() {
+                targets = parse_int_list(bo.get("MonsterEntityIds"));
+            }
+            let move_tags: Vec<i32> = [walk_tid, run_tid]
+                .into_iter()
+                .filter(|&tid| tid != 0)
+                .collect();
+            for cfg_id in targets {
+                if cfg_id <= 0 {
+                    continue;
+                }
+                for &tid in &move_tags {
+                    persist_entity_battle_tag(ctx, cfg_id, tid, false)?;
+                }
+                if let Some(net_id) = ctx
+                    .scene
+                    .as_deref()
+                    .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
+                {
+                    apply_entity_gameplay_tag_change(ctx, net_id, &move_tags, false);
+                }
+                if let Some(scene) = ctx.scene.as_deref_mut() {
+                    wake_entity_fsm(scene, cfg_id, wake_reason::TAG | wake_reason::EVENT);
                 }
             }
         }

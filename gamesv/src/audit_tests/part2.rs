@@ -23209,3 +23209,694 @@ fn audit_181_gravity_flip_proto3_wire_and_defaults() {
         "omitted IllustratedType (Monster=0) must mark Monster entry read"
     );
 }
+
+#[test]
+fn audit_182_td_monster_battle_tags_and_barrier_unlock() {
+    use sonoro_proto::pb::{
+        ChangeStateConfirmRequest, ChangeStateNotify, ChangeStateRequest, CombatCommon,
+        CombatReceivePackNotify, EntityCommonTagNotify, FsmConditionPassPush,
+    };
+
+    let spawn_cfg = |h: &mut TestHarness, events: &mut EventQueue, cfg_id: i64| -> i64 {
+        {
+            let mut sc = h.state.scene.take().unwrap();
+            entity_cmd::call(
+                events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut h.state.conn,
+                &h.state.player_components.basic,
+                cfg_id,
+                None,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("spawn {cfg_id}: {e}"));
+            h.state.scene = Some(sc);
+        }
+        crate::network::connection::drain_event_queue_best_effort(events, &mut h.state);
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(i32::try_from(cfg_id).expect("cfg_id fits i32"))
+            .unwrap_or_else(|| panic!("find net id for {cfg_id}"))
+    };
+
+    let advance_from_conduit_10017 =
+        |h: &mut TestHarness,
+         events: &mut EventQueue,
+         nid: i64,
+         to_state: i32,
+         cond_indices: &[i32]| {
+            let common = CombatCommon {
+                EntityId: nid,
+                ..Default::default()
+            };
+            let mut pack = Vec::new();
+            for &cond_idx in cond_indices {
+                crate::network::handlers::fsm::handle_fsm_condition_pass_push(
+                    &mut h.state,
+                    events,
+                    Some(&common),
+                    &mut pack,
+                    FsmConditionPassPush {
+                        FsmId: 10007,
+                        FromState: 10017,
+                        ToState: to_state,
+                        ConditionIndex: cond_idx,
+                        Value: true,
+                    },
+                );
+            }
+            let resp = crate::network::handlers::fsm::handle_change_state_request(
+                &mut h.state,
+                events,
+                Some(&common),
+                &mut pack,
+                ChangeStateRequest {
+                    FsmId: 10007,
+                    FromState: 10017,
+                    ToState: to_state,
+                },
+            );
+            assert_eq!(
+                resp.Error.as_ref().and_then(|e| e.ErrorCode),
+                Some(ErrorCode::Success),
+                "ChangeState 10017 -> {to_state} on nid={nid} failed: {:?}",
+                resp.Error
+            );
+            let expected_leaf = if to_state == 10354 { 10355 } else { to_state };
+            assert_eq!(
+                resp.CurrentState, expected_leaf,
+                "CurrentState after 10017 -> {to_state}"
+            );
+            crate::network::connection::drain_event_queue_best_effort(events, &mut h.state);
+            pack
+        };
+
+    let extract_change_state = |item: &CombatReceiveData| -> Option<(i64, ChangeStateNotify)> {
+        let Some(CombatReceiveDataMessageOneof::CombatNotifyData(notify)) = &item.Message else {
+            return None;
+        };
+        let eid = notify.CombatCommon.as_ref().map_or(0, |c| c.EntityId);
+        match &notify.Message {
+            Some(CombatNotifyDataMessageOneof::ChangeStateNotify(ch)) => Some((eid, ch.clone())),
+            _ => None,
+        }
+    };
+
+    let extract_pack_changes = |pack: Vec<CombatReceiveData>| -> Vec<(i64, ChangeStateNotify)> {
+        pack.iter().filter_map(extract_change_state).collect()
+    };
+
+    let drain_change_states = |h: &mut TestHarness| -> Vec<(i64, ChangeStateNotify)> {
+        h.drain_decoded::<CombatReceivePackNotify>(CombatReceivePackNotify::MSG_ID)
+            .into_iter()
+            .flat_map(|pkt| pkt.Data.into_iter().filter_map(|item| extract_change_state(&item)))
+            .collect()
+    };
+
+    let wake_fsm = |h: &mut TestHarness, events: &mut EventQueue, now_ms: i64| {
+        events.enqueue(Event::FsmWake {
+            entity_id: 0,
+            now_ms,
+        });
+        crate::network::connection::drain_event_queue_best_effort(events, &mut h.state);
+    };
+
+    let exec_action =
+        |h: &mut TestHarness, events: &mut EventQueue, owner: i32, node: i32, json_str: &str| {
+            let act: Value = serde_json::from_str(json_str).expect("parse action json");
+            let mut qctx = h.state.quest_context(events);
+            let mut cbs = ActionCallbacks::default();
+            execute_action(&mut qctx, &mut cbs, owner, node, &act)
+                .expect("execute_action succeeds");
+        };
+
+    // 1. Assets.battle_tags loaded from assets.db and resolves exact AddTag hashes.
+    let mut h903 = TestHarness::new("audit182_903", Some(903));
+    let mut events = EventQueue::new();
+    assert!(
+        h903.state.assets.battle_tags.len() >= 100,
+        "expected >=100 BattleTag entries loaded, got {}",
+        h903.state.assets.battle_tags.len()
+    );
+    for (cfg_id, expected_tid, expected_name) in [
+        (11, 1_057_052_684i32, "怪物.common.关卡.通信专用.屏障解除"),
+        (1, 654_257_360i32, "怪物.common.关卡.通信专用.幻象落地开启"),
+        (700_021, -1_185_800_379i32, "怪物.common.关卡.91a8c355.e95f0cb4"),
+        (50_001, -1_388_064_516i32, "怪物.ML1ShiXiangGuiMd00201.复刷专用.触发进战"),
+        (850_001, -1_860_812_214i32, "怪物.bcc9a8e3.d86bb03a.0fe8a616"),
+    ] {
+        let entry = h903
+            .state
+            .assets
+            .battle_tag(cfg_id)
+            .unwrap_or_else(|| panic!("missing BattleTag Id={cfg_id}"));
+        assert_eq!(entry.AddTag, expected_name);
+        let tid = gameplay_tags::id_from_name(
+            &h903.state.assets.tables.gameplay_tag_remap,
+            &entry.AddTag,
+        )
+        .unwrap_or_else(|| panic!("missing remap for {}", entry.AddTag));
+        assert_eq!(tid, expected_tid);
+    }
+
+    let barrier_lock_tid = gameplay_tags::id_from_name(
+        &h903.state.assets.tables.gameplay_tag_remap,
+        "怪物.common.关卡.屏障锁定中",
+    )
+    .expect("屏障锁定中");
+    let sleep_tid = gameplay_tags::id_from_name(
+        &h903.state.assets.tables.gameplay_tag_remap,
+        "怪物.common.关卡.生态.通用.睡觉",
+    )
+    .expect("睡觉");
+
+    // 2. Real Map 903 LP 109000060 knights: spawn tags, SetBattleTags(11) -> 1057052684 -> 2 -> 1, relog persistence.
+    let knight_cfgs = [109_008_676i64, 109_008_677, 161_750_635, 161_750_636];
+    let mut knight_nids = Vec::new();
+    for &cfg in &knight_cfgs {
+        let nid = spawn_cfg(&mut h903, &mut events, cfg);
+        {
+            let sc = h903.state.scene.as_ref().unwrap();
+            let tc = sc.entity(nid).unwrap().tag.as_ref().expect("knight tags");
+            assert!(
+                tc.tag_count(barrier_lock_tid) > 0,
+                "knight {cfg} must spawn with 屏障锁定中 in gameplay_tags"
+            );
+            assert!(
+                tc.tag_count(sleep_tid) > 0,
+                "knight {cfg} must spawn with AiComponent.InitState.StandbyTags (睡觉) in gameplay_tags"
+            );
+            assert!(
+                !tc.entity_common_tags.contains(&sleep_tid),
+                "knight {cfg} StandbyTag 睡觉 must not be pushed as EntityCommonTags"
+            );
+        }
+        let _ = advance_from_conduit_10017(&mut h903, &mut events, nid, 2, &[0]);
+        knight_nids.push((cfg, nid));
+    }
+
+    let _ = h903.drain_count();
+    exec_action(
+        &mut h903,
+        &mut events,
+        109_000_060,
+        13,
+        r#"{
+            "Name": "ExecBattleAction",
+            "Params": {
+                "BattleOption": {
+                    "Type": "SetBattleTags",
+                    "Configs": [
+                        {"EntityId": 109008676, "TagConfigId": 11},
+                        {"EntityId": 109008677, "TagConfigId": 11},
+                        {"EntityId": 161750635, "TagConfigId": 11},
+                        {"EntityId": 161750636, "TagConfigId": 11}
+                    ]
+                }
+            }
+        }"#,
+    );
+
+    let tag_notifies: Vec<EntityCommonTagNotify> =
+        h903.drain_decoded(EntityCommonTagNotify::MSG_ID);
+    for &(cfg, nid) in &knight_nids {
+        assert!(
+            tag_notifies.iter().any(|n| {
+                n.Id == nid && n.Tags.iter().any(|t| t.TagId == 1_057_052_684 && t.RemoveTagIds)
+            }),
+            "knight {cfg} (nid={nid}) must receive EntityCommonTagNotify(1057052684, true): {tag_notifies:?}"
+        );
+        assert!(
+            !tag_notifies
+                .iter()
+                .any(|n| n.Id == nid && n.Tags.iter().any(|t| t.TagId == 11)),
+            "knight {cfg} must NEVER receive raw TagConfigId=11: {tag_notifies:?}"
+        );
+    }
+
+    wake_fsm(&mut h903, &mut events, 2_000_000);
+    let unlock_changes = drain_change_states(&mut h903);
+    for &(cfg, nid) in &knight_nids {
+        assert!(
+            unlock_changes
+                .iter()
+                .any(|(eid, ch)| *eid == nid && ch.FsmId == 10007 && ch.FromState == 2 && ch.ToState == 1),
+            "knight {cfg} (nid={nid}) must transition 2 -> 1 (C锁定屏障解除): {unlock_changes:?}"
+        );
+        let confirm = crate::network::handlers::fsm::handle_change_state_confirm_request(
+            &mut h903.state,
+            &mut events,
+            Some(&CombatCommon {
+                EntityId: nid,
+                ..Default::default()
+            }),
+            &mut Vec::new(),
+            ChangeStateConfirmRequest {
+                FsmId: 10007,
+                State: 1,
+            },
+        );
+        assert_eq!(confirm.State, 1, "knight {cfg} confirms state 1");
+        assert_eq!(
+            h903.state
+                .player_components
+                .progress
+                .info
+                .get_key_int(&format!("battle_tag_ent:{cfg}:1057052684")),
+            1,
+            "knight {cfg} battle tag must persist in ProgressInfo"
+        );
+    }
+
+    // Relog/respawn test on 109008676 with saved ProgressInfo.
+    let saved_progress = h903.state.player_components.progress.info.clone();
+    let mut h_relog = TestHarness::new("audit182_relog", Some(903));
+    let mut ev_relog = EventQueue::new();
+    h_relog.state.player_components.progress.info = saved_progress;
+    let relog_cfg = h_relog
+        .state
+        .assets
+        .find_level_entity(903, 109_008_676)
+        .expect("109008676 cfg");
+    let relog_pos = sonoro_gamesv_data::asset_indexes::entity_world_pos(&relog_cfg);
+    let relog_nid = {
+        let mut sc = h_relog.state.scene.take().unwrap();
+        let handle = entity_cmd::spawn_with_location_and_progress(
+            &mut ev_relog,
+            &mut sc,
+            &h_relog.state.fs,
+            &h_relog.state.assets,
+            &mut h_relog.state.conn,
+            &h_relog.state.player_components.basic,
+            109_008_676,
+            None,
+            None,
+            None,
+            relog_pos,
+            false,
+            &h_relog.state.player_components.progress.info,
+            false,
+            false,
+        )
+        .expect("respawn knight 109008676")
+        .expect("knight handle");
+        h_relog.state.scene = Some(sc);
+        handle.net_id
+    };
+    crate::network::connection::drain_event_queue_best_effort(&mut ev_relog, &mut h_relog.state);
+    {
+        let sc = h_relog.state.scene.as_ref().unwrap();
+        let st = sc.entity(relog_nid).unwrap();
+        let tc = st.tag.as_ref().unwrap();
+        assert!(tc.tag_count(1_057_052_684) > 0);
+        assert!(tc.entity_common_tags.contains(&1_057_052_684));
+        assert!(
+            !st.world_item
+                .scene_item_attributes
+                .as_ref()
+                .is_some_and(|a| a.contains(&1_057_052_684)),
+            "battle_tag_ent must NOT pollute scene_item_attributes"
+        );
+    }
+    let _ = h_relog.drain_count();
+    let pack_relog = advance_from_conduit_10017(&mut h_relog, &mut ev_relog, relog_nid, 2, &[0]);
+    wake_fsm(&mut h_relog, &mut ev_relog, 2_100_000);
+    let mut relog_changes = extract_pack_changes(pack_relog);
+    relog_changes.extend(drain_change_states(&mut h_relog));
+    assert!(
+        relog_changes
+            .iter()
+            .any(|(eid, ch)| *eid == relog_nid && ch.FsmId == 10007 && ch.FromState == 2 && ch.ToState == 1),
+        "relogged knight with persisted battle_tag_ent:109008676:1057052684 must unseal 2 -> 1: {relog_changes:?}"
+    );
+
+    // 3. SendBattleEvents with TagConfigId=11 also resolves BattleTag and transitions 2 -> 1.
+    let mut h_send = TestHarness::new("audit182_send", Some(903));
+    let mut ev_send = EventQueue::new();
+    let send_nid = spawn_cfg(&mut h_send, &mut ev_send, 109_008_676);
+    let _ = advance_from_conduit_10017(&mut h_send, &mut ev_send, send_nid, 2, &[0]);
+    let _ = h_send.drain_count();
+    exec_action(
+        &mut h_send,
+        &mut ev_send,
+        109_000_060,
+        13,
+        r#"{
+            "Name": "ExecBattleAction",
+            "Params": {
+                "BattleOption": {
+                    "Type": "SendBattleEvents",
+                    "Configs": [{"EntityId": 109008676, "TagConfigId": 11}]
+                }
+            }
+        }"#,
+    );
+    let send_tags: Vec<EntityCommonTagNotify> = h_send.drain_decoded(EntityCommonTagNotify::MSG_ID);
+    assert!(
+        send_tags.iter().any(|n| {
+            n.Id == send_nid && n.Tags.iter().any(|t| t.TagId == 1_057_052_684 && t.RemoveTagIds)
+        }),
+        "SendBattleEvents(TagConfigId=11) must push 1057052684: {send_tags:?}"
+    );
+    wake_fsm(&mut h_send, &mut ev_send, 2_200_000);
+    let send_changes = drain_change_states(&mut h_send);
+    assert!(
+        send_changes
+            .iter()
+            .any(|(eid, ch)| *eid == send_nid && ch.FsmId == 10007 && ch.FromState == 2 && ch.ToState == 1),
+        "SendBattleEvents(11) must transition 2 -> 1: {send_changes:?}"
+    );
+
+    // 4. WuYinQu (InitState.Type == 2) landing via SetBattleTags(TagConfigId=1): 2000277 in Map 100.
+    let mut h100 = TestHarness::new("audit182_100", Some(100));
+    let mut ev100 = EventQueue::new();
+    let wuyinqu_tag_id = gameplay_tags::id_from_name(
+        &h100.state.assets.tables.gameplay_tag_remap,
+        "怪物.common.关卡.无音区专用.怪物首次出场",
+    )
+    .expect("怪物首次出场");
+    let wy_nid = spawn_cfg(&mut h100, &mut ev100, 2_000_277);
+    {
+        let tc = h100
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(wy_nid)
+            .unwrap()
+            .tag
+            .as_ref()
+            .unwrap();
+        assert!(
+            tc.tag_count(wuyinqu_tag_id) > 0,
+            "InitState.Type=2 must add 怪物首次出场 ({wuyinqu_tag_id})"
+        );
+        assert!(
+            !tc.entity_common_tags.contains(&wuyinqu_tag_id),
+            "InitState.Type=2 tag must stay out of entity_common_tags"
+        );
+    }
+    let _ = advance_from_conduit_10017(&mut h100, &mut ev100, wy_nid, 10019, &[0]);
+    let _ = h100.drain_count();
+    exec_action(
+        &mut h100,
+        &mut ev100,
+        2_000_024,
+        4,
+        r#"{
+            "Name": "ExecBattleAction",
+            "Params": {
+                "BattleOption": {
+                    "Type": "SetBattleTags",
+                    "Configs": [{"EntityId": 2000277, "TagConfigId": 1}]
+                }
+            }
+        }"#,
+    );
+    let wy_tags: Vec<EntityCommonTagNotify> = h100.drain_decoded(EntityCommonTagNotify::MSG_ID);
+    assert!(
+        wy_tags
+            .iter()
+            .any(|n| n.Id == wy_nid && n.Tags.iter().any(|t| t.TagId == 654_257_360 && t.RemoveTagIds)),
+        "SetBattleTags(1) must push 654257360: {wy_tags:?}"
+    );
+    wake_fsm(&mut h100, &mut ev100, 2_300_000);
+    let wy_changes = drain_change_states(&mut h100);
+    assert!(
+        wy_changes
+            .iter()
+            .any(|(eid, ch)| *eid == wy_nid && ch.FsmId == 10007 && ch.FromState == 10019 && ch.ToState == 10020),
+        "WuYinQu SetBattleTags(1) must transition 10019 -> 10020: {wy_changes:?}"
+    );
+
+    // 5. Special-birth (10354) wake via SetBattleTags(TagConfigId=700021) -> -1185800379 -> 10349.
+    let sb_nid = spawn_cfg(&mut h100, &mut ev100, 29_000_221);
+    let _ = advance_from_conduit_10017(&mut h100, &mut ev100, sb_nid, 10354, &[1, 2]);
+    let _ = h100.drain_count();
+    exec_action(
+        &mut h100,
+        &mut ev100,
+        915_000_003,
+        19,
+        r#"{
+            "Name": "ExecBattleAction",
+            "Params": {
+                "BattleOption": {
+                    "Type": "SetBattleTags",
+                    "Configs": [{"EntityId": 29000221, "TagConfigId": 700021}]
+                }
+            }
+        }"#,
+    );
+    let sb_tags: Vec<EntityCommonTagNotify> = h100.drain_decoded(EntityCommonTagNotify::MSG_ID);
+    assert!(
+        sb_tags.iter().any(|n| {
+            n.Id == sb_nid && n.Tags.iter().any(|t| t.TagId == -1_185_800_379 && t.RemoveTagIds)
+        }),
+        "SetBattleTags(700021) must push -1185800379: {sb_tags:?}"
+    );
+    wake_fsm(&mut h100, &mut ev100, 2_400_000);
+    let sb_changes = drain_change_states(&mut h100);
+    assert!(
+        sb_changes
+            .iter()
+            .any(|(eid, ch)| *eid == sb_nid && ch.FsmId == 10007 && ch.FromState == 10354 && ch.ToState == 10349),
+        "SpecialBirth SetBattleTags(700021) must transition 10354 -> 10349: {sb_changes:?}"
+    );
+
+    // 6. SetMonsterMoveTarget and ExitMonsterMoveTarget manage walk/run tags + persistence.
+    let walk_tid = gameplay_tags::id_from_name(
+        &h100.state.assets.tables.gameplay_tag_remap,
+        "怪物.common.关卡.朝目标点移动.走",
+    )
+    .expect("walk move tag");
+    let run_tid = gameplay_tags::id_from_name(
+        &h100.state.assets.tables.gameplay_tag_remap,
+        "怪物.common.关卡.朝目标点移动.跑",
+    )
+    .expect("run move tag");
+    let _ = h100.drain_count();
+    exec_action(
+        &mut h100,
+        &mut ev100,
+        29_000_024,
+        9,
+        r#"{
+            "Name": "ExecBattleAction",
+            "Params": {
+                "BattleOption": {
+                    "Type": "SetMonsterMoveTarget",
+                    "MonsterEntityIds": [29000221],
+                    "MoveEvent": "怪物.common.关卡.朝目标点移动.走"
+                }
+            }
+        }"#,
+    );
+    let move_walk_tags: Vec<EntityCommonTagNotify> = h100.drain_decoded(EntityCommonTagNotify::MSG_ID);
+    assert!(
+        move_walk_tags.iter().any(|n| {
+            n.Id == sb_nid && n.Tags.iter().any(|t| t.TagId == walk_tid && t.RemoveTagIds)
+        }),
+        "SetMonsterMoveTarget(walk) must push walk tag {walk_tid}: {move_walk_tags:?}"
+    );
+    assert_eq!(
+        h100.state
+            .player_components
+            .progress
+            .info
+            .get_key_int(&format!("battle_tag_ent:29000221:{walk_tid}")),
+        1
+    );
+
+    exec_action(
+        &mut h100,
+        &mut ev100,
+        29_000_024,
+        9,
+        r#"{
+            "Name": "ExecBattleAction",
+            "Params": {
+                "BattleOption": {
+                    "Type": "SetMonsterMoveTarget",
+                    "MonsterEntityIds": [29000221],
+                    "MoveEvent": "怪物.common.关卡.朝目标点移动.跑"
+                }
+            }
+        }"#,
+    );
+    let _ = h100.drain_decoded::<EntityCommonTagNotify>(EntityCommonTagNotify::MSG_ID);
+    {
+        let tc = h100
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(sb_nid)
+            .unwrap()
+            .tag
+            .as_ref()
+            .unwrap();
+        assert!(tc.tag_count(run_tid) > 0, "run tag must be active");
+        assert_eq!(tc.tag_count(walk_tid), 0, "walk tag must be cleared on run");
+    }
+    assert_eq!(
+        h100.state
+            .player_components
+            .progress
+            .info
+            .get_key_int(&format!("battle_tag_ent:29000221:{walk_tid}")),
+        0
+    );
+    assert_eq!(
+        h100.state
+            .player_components
+            .progress
+            .info
+            .get_key_int(&format!("battle_tag_ent:29000221:{run_tid}")),
+        1
+    );
+
+    let _ = h100.drain_count();
+    exec_action(
+        &mut h100,
+        &mut ev100,
+        683_000_002,
+        3000453,
+        r#"{
+            "Name": "ExecBattleAction",
+            "Params": {
+                "BattleOption": {
+                    "Type": "ExitMonsterMoveTarget",
+                    "TargetEntities": [29000221]
+                }
+            }
+        }"#,
+    );
+    let exit_tags: Vec<EntityCommonTagNotify> = h100.drain_decoded(EntityCommonTagNotify::MSG_ID);
+    assert!(
+        exit_tags.iter().any(|n| {
+            n.Id == sb_nid && n.Tags.iter().any(|t| !t.RemoveTagIds && (t.TagId == walk_tid || t.TagId == run_tid))
+        }),
+        "ExitMonsterMoveTarget must push removal notify: {exit_tags:?}"
+    );
+    {
+        let tc = h100
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(sb_nid)
+            .unwrap()
+            .tag
+            .as_ref()
+            .unwrap();
+        assert_eq!(tc.tag_count(walk_tid), 0);
+        assert_eq!(tc.tag_count(run_tid), 0);
+    }
+    assert_eq!(
+        h100.state
+            .player_components
+            .progress
+            .info
+            .get_key_int(&format!("battle_tag_ent:29000221:{run_tid}")),
+        0
+    );
+
+    // 7. AiComponent.InitState types 3 (BarrierLock), 4 (Digital), 5 (MagneticStorm) & StateRepPerfList.
+    let mut h8 = TestHarness::new("audit182_map8", Some(8));
+    let mut ev8 = EventQueue::new();
+    let assert_startup_tags = |h: &mut TestHarness, ev: &mut EventQueue, cfg_id: i64, tag_names: &[&str]| {
+        let nid = spawn_cfg(h, ev, cfg_id);
+        let tc = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(nid)
+            .unwrap()
+            .tag
+            .as_ref()
+            .unwrap();
+        for name in tag_names {
+            let tid = gameplay_tags::id_from_name(&h.state.assets.tables.gameplay_tag_remap, name)
+                .unwrap_or_else(|| panic!("missing tag {name}"));
+            assert!(
+                tc.tag_count(tid) > 0,
+                "entity {cfg_id} must have startup tag {name} ({tid})"
+            );
+        }
+    };
+    assert_startup_tags(&mut h100, &mut ev100, 42_750_086, &["怪物.common.关卡.屏障锁定中"]);
+    assert_startup_tags(&mut h8, &mut ev8, 134_001_233, &["怪物.common.关卡.数码效果出生"]);
+    assert_startup_tags(
+        &mut h8,
+        &mut ev8,
+        242_750_033,
+        &["怪物.common.关卡.定制出生.拉海洛磁暴"],
+    );
+    assert_startup_tags(
+        &mut h8,
+        &mut ev8,
+        102_750_125,
+        &[
+            "怪物.common.关卡.94388b81.add45e7c.c99d3918",
+            "怪物.common.关卡.94388b81.e8962848.7a6f53bc",
+        ],
+    );
+
+    // 8. WaitBattleCondition with TagConfigId=11 resolves via BattleTag.AddTag (1057052684).
+    let mut h_wait = TestHarness::new("audit182_wait", Some(903));
+    let mut ev_wait = EventQueue::new();
+    let _ = spawn_cfg(&mut h_wait, &mut ev_wait, 109_008_676);
+    let wait_cond: Value = serde_json::from_str(
+        r#"{"Type":"WaitBattleCondition","Count":0,"Option":[{"Type":"BattleTag","EntityId":109008676,"TagConfigId":11}]}"#,
+    )
+    .unwrap();
+    let cond_map = wait_cond.as_object().unwrap();
+    {
+        let qctx = h_wait.state.quest_context(&mut ev_wait);
+        assert!(
+            !quest_engine::triggers::is_battle_attr_or_wait_satisfied(
+                &qctx,
+                cond_map,
+                "WaitBattleCondition",
+                0,
+                1.0,
+            ),
+            "WaitBattleCondition(11) must be false before SetBattleTags(11)"
+        );
+    }
+    exec_action(
+        &mut h_wait,
+        &mut ev_wait,
+        109_000_060,
+        13,
+        r#"{
+            "Name": "ExecBattleAction",
+            "Params": {
+                "BattleOption": {
+                    "Type": "SetBattleTags",
+                    "Configs": [{"EntityId": 109008676, "TagConfigId": 11}]
+                }
+            }
+        }"#,
+    );
+    {
+        let qctx = h_wait.state.quest_context(&mut ev_wait);
+        assert!(
+            quest_engine::triggers::is_battle_attr_or_wait_satisfied(
+                &qctx,
+                cond_map,
+                "WaitBattleCondition",
+                0,
+                1.0,
+            ),
+            "WaitBattleCondition(11) must be true after SetBattleTags(11) applies 1057052684"
+        );
+    }
+}
+

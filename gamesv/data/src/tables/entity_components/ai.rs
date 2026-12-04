@@ -3,9 +3,20 @@
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct AiStateRepPerfItem {
+    #[serde(default)]
+    pub StateTag: Option<String>,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct AiComponent {
     #[serde(default)]
     pub AiId: Option<i32>,
     #[serde(default)]
     pub WeaponId: Option<serde_json::Value>,
+    #[serde(default)]
+    pub InitState: Option<serde_json::Value>,
+    #[serde(default)]
+    pub StateRepPerfList: Option<Vec<AiStateRepPerfItem>>,
 }

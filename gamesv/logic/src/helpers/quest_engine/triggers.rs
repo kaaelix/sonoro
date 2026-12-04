@@ -4355,6 +4355,30 @@ pub fn entity_has_tag_id<S: PushSink + ?Sized>(
     })
 }
 
+pub fn entity_has_battle_tag_config<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    target_cfg: i32,
+    tag_cfg_id: i32,
+) -> bool {
+    if target_cfg <= 0 || tag_cfg_id == 0 {
+        return false;
+    }
+    if let Some(entry) = ctx.assets.battle_tag(tag_cfg_id) {
+        for tag_name in [&entry.AddTag, &entry.FinishTag] {
+            if !tag_name.is_empty()
+                && let Some(tid) = crate::helpers::gameplay_tags::id_from_name(
+                    &ctx.assets.tables.gameplay_tag_remap,
+                    tag_name,
+                )
+                && entity_has_tag_id(ctx, target_cfg, tid)
+            {
+                return true;
+            }
+        }
+    }
+    entity_has_tag_id(ctx, target_cfg, tag_cfg_id)
+}
+
 pub fn entity_hp_percent<S: PushSink + ?Sized>(
     ctx: &QuestContext<'_, S>,
     target_cfg: i32,
@@ -4435,7 +4459,7 @@ pub fn is_battle_attr_or_wait_satisfied<S: PushSink + ?Sized>(
             let tag_cfg_id = json_int(obj.get("TagConfigId")).unwrap_or(0);
             let has_tag_or_state = !state_str.is_empty() || tag_cfg_id != 0;
             if (!state_str.is_empty() && tree::entity_has_state_tag(ctx, eid, state_str))
-                || (tag_cfg_id != 0 && entity_has_tag_id(ctx, eid, tag_cfg_id))
+                || (tag_cfg_id != 0 && entity_has_battle_tag_config(ctx, eid, tag_cfg_id))
                 || (!has_tag_or_state
                     && hit_cfg_id != 0
                     && (eid == 0 || eid == hit_cfg_id)

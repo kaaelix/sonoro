@@ -354,7 +354,7 @@ pub fn evaluate(
     } else if let Some(tag) = &condition.CondTag {
         tag.TagId.is_some_and(|tag_id| has_tag(comp, ctx, tag_id))
     } else if let Some(inst) = &condition.CondInstStateChange {
-        instance_state_matches(ctx, inst.TagId)
+        instance_state_matches(comp, ctx, inst.TagId)
     } else if let Some(buff) = &condition.CondBuffStack {
         buff_stack_in_range(ctx.buff_stacks, buff)
     } else if let Some(part_life) = &condition.CondPartLife {
@@ -611,20 +611,18 @@ fn has_tag(comp: &FsmComponent, ctx: &EvalContext<'_>, tag_id: i32) -> bool {
     has_fsm_tag(comp, i64::from(tag_id)) || ctx.tags.contains(&tag_id)
 }
 
-fn instance_state_matches(ctx: &EvalContext<'_>, expected: i32) -> bool {
+fn instance_state_matches(comp: &FsmComponent, ctx: &EvalContext<'_>, expected: i32) -> bool {
     if let Some(state_tag) = ctx.instance_state {
-        if let Some(parents) = ctx.parent_tags {
-            return gameplay_tags::contains(parents, state_tag, expected);
+        let matched = if let Some(parents) = ctx.parent_tags {
+            gameplay_tags::contains(parents, state_tag, expected)
+        } else {
+            state_tag == expected
+        };
+        if matched {
+            return true;
         }
-        return state_tag == expected;
     }
-    if let Some(parents) = ctx.parent_tags {
-        return ctx
-            .tags
-            .iter()
-            .any(|&actual| gameplay_tags::contains(parents, actual, expected));
-    }
-    ctx.tags.contains(&expected)
+    has_tag(comp, ctx, expected)
 }
 
 fn state_active_since_ms(comp: &FsmComponent, fsm_id: i32, activation_state: i32) -> Option<i64> {
@@ -708,6 +706,40 @@ mod tests {
             &server_cond,
             &ctx,
             10013,
+            0,
+        ));
+    }
+
+    #[test]
+    fn cond_inst_state_change_checks_entity_tags_even_when_instance_state_differs() {
+        let comp = FsmComponent::from_graph(Arc::new(Graph::default()), 0).unwrap();
+        let transition = StateMachineTransition {
+            From: 10157,
+            To: 10158,
+            ..Default::default()
+        };
+        let cond = StateMachineCondition {
+            Index: 0,
+            CondInstStateChange: Some(
+                sonoro_gamesv_data::tables::ai_state_machine_config::ConditionInstStateChange {
+                    TagId: 1057052684,
+                },
+            ),
+            ..Default::default()
+        };
+        let ctx = EvalContext {
+            tags: &[1057052684],
+            instance_state: Some(999_999),
+            ..Default::default()
+        };
+        assert!(evaluate(
+            &comp,
+            10007,
+            &transition,
+            &[cond.clone()],
+            &cond,
+            &ctx,
+            10157,
             0,
         ));
     }

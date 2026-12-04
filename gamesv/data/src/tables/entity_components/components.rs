@@ -241,6 +241,8 @@ impl MergeFields for super::ai::AiComponent {
     fn merge_fields_from(&mut self, template: &Self) {
         if self.AiId.is_none() { self.AiId = template.AiId.clone(); }
         if self.WeaponId.is_none() { self.WeaponId = template.WeaponId.clone(); }
+        if self.InitState.is_none() { self.InitState = template.InitState.clone(); }
+        if self.StateRepPerfList.is_none() { self.StateRepPerfList = template.StateRepPerfList.clone(); }
     }
 }
 
