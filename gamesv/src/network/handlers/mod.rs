@@ -417,6 +417,7 @@ fn bypasses_aki_logic_bridge(msg_id: u16) -> bool {
             | pb::MapTravelTaskRewardRequest::MSG_ID
             | pb::FarmGoldLevelPlayRequest::MSG_ID
             | pb::FarmGoldPointRequest::MSG_ID
+            | pb::EnableDamageRecordRequest::MSG_ID
     )
 }
 
@@ -7924,6 +7925,15 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::EntityFollowTrackRequest,
             pb::EntityFollowTrackResponse,
             minimal::handle_entity_follow_track_request
+        ),
+        pb::EnableDamageRecordRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::EnableDamageRecordRequest,
+            pb::EnableDamageRecordResponse,
+            minimal::handle_enable_damage_record_request
         ),
         pb::EntityOnLandedRequest::MSG_ID => req_noev!(
             state,

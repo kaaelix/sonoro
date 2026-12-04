@@ -2,7 +2,7 @@ use sonoro_gamesv_fs::quest_info::QuestInfo;
 use sonoro_gamesv_logic::component::player::PlayerCosmeticComponent;
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::fsm::types::wake_reason;
-use sonoro_gamesv_logic::helpers::{attributes, energy, quest_actions, quest_engine};
+use sonoro_gamesv_logic::helpers::{attributes, energy, pb_kv, quest_actions, quest_engine};
 use sonoro_gamesv_logic::sink::PushSink;
 use sonoro_proto::PbEnum;
 use sonoro_proto::enums::{DetectionType, EAttributeType, ErrorCode, IllustratedType};
@@ -251,9 +251,28 @@ pub fn handle_game_stats_show_request(
 }
 
 pub fn handle_third_party_share_request(
-    _state: &mut State,
+    state: &mut State,
     _req: ThirdPartyShareRequest,
 ) -> Result<ThirdPartyShareResponse, String> {
+    pb_kv::persist_claim(
+        &state.fs,
+        &mut state.player_components.progress,
+        "misc:third_party_share",
+    )
+    .map_err(|e| e.to_string())?;
+    let count = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("misc:third_party_share_cnt")
+        .saturating_add(1);
+    pb_kv::persist_int(
+        &state.fs,
+        &mut state.player_components.progress,
+        "misc:third_party_share_cnt",
+        count,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(ThirdPartyShareResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

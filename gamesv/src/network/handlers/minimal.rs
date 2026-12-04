@@ -26,11 +26,11 @@ use sonoro_proto::pb::{
     CombatMessagePrefixInfoResponse, CombatReceiveData, CombatReceiveDataMessageOneof,
     CombatReceivePackNotify, DErrorResult, DetectionRequest, DetectionResponse, DetectionTarget,
     DollDeliveryInfo, DollSmallMapInfoRequest, DollSmallMapInfoResponse, DrownEndTeleportRequest,
-    DrownEndTeleportResponse, DrownRequest, DrownResponse, EnterViewDirectionRequest,
-    EnterViewDirectionResponse, EntityFollowTrackRequest, EntityFollowTrackResponse,
-    EntityLivingStatusNotify, EntityOnLandedRequest, EntityOnLandedResponse,
-    EntityPatrolStopRequest, EntityPatrolStopResponse,
-    ExitViewDirectionRequest, ExitViewDirectionResponse,
+    DrownEndTeleportResponse, DrownRequest, DrownResponse, EnableDamageRecordRequest,
+    EnableDamageRecordResponse, EnterViewDirectionRequest, EnterViewDirectionResponse,
+    EntityFollowTrackRequest, EntityFollowTrackResponse, EntityLivingStatusNotify,
+    EntityOnLandedRequest, EntityOnLandedResponse, EntityPatrolStopRequest,
+    EntityPatrolStopResponse, ExitViewDirectionRequest, ExitViewDirectionResponse,
     FlowServerSkipNotify, FormationAttrNotify, FormationAttrRequest, FormationAttrResponse,
     FragmentMemoryItem, GetDetectionLabelInfoRequest, GetDetectionLabelInfoResponse,
     GivebackInfoRequest, GivebackInfoResponse, ItemExchangeInfo, ItemExchangeInfoRequest,
@@ -1689,4 +1689,28 @@ pub fn handle_max_message_id_push(
     _push: MaxMessageIdPush,
 ) -> Result<(), String> {
     Ok(())
+}
+
+pub fn handle_enable_damage_record_request(
+    state: &mut State,
+    req: EnableDamageRecordRequest,
+) -> Result<EnableDamageRecordResponse, String> {
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int("combat:damage_record", i64::from(req.Enable));
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int("combat:damage_record_seed", i64::from(req.DamageRandomSeed));
+    state
+        .player_components
+        .progress
+        .save(&state.fs)
+        .map_err(|e| e.to_string())?;
+    Ok(EnableDamageRecordResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
 }

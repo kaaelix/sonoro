@@ -26634,5 +26634,266 @@ fn audit_remaining_world_puzzle_mechanics_complete() {
     );
 }
 
+#[test]
+fn audit_121_missing_client_rpcs_and_upgraded_handlers_dispatch() {
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::{ButtonType, PhantomSettingType};
+    use sonoro_proto::pb;
+
+    let mut h = TestHarness::new("audit_121_missing_client_rpcs", Some(8));
+    let send_req = |h: &mut TestHarness, msg_id: u16, payload: Vec<u8>, rpc_id: u16| -> Vec<(u16, Vec<u8>)> {
+        let req_msg = crate::network::message::Message {
+            header: crate::network::message::Header::Request(
+                crate::network::message::RequestHeader {
+                    seq_no: u32::from(rpc_id),
+                    rpc_id,
+                    msg_id,
+                },
+            ),
+            payload,
+        };
+        crate::network::handlers::dispatch_message(&mut h.state, &req_msg)
+            .expect("dispatch request");
+        let mut frames = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                frames.push((msg.header.message_id(), msg.payload));
+            }
+        }
+        frames
+    };
+
+    // 1) AccessPathConfigRequest (wire alias for AccessPathTimeServerConfigRequest)
+    let f = send_req(&mut h, pb::AccessPathConfigRequest::MSG_ID, Vec::new(), 1);
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::AccessPathConfigResponse::MSG_ID
+            && pb::AccessPathConfigResponse::decode(p).is_ok()
+    }));
+
+    // 2) AchievementUpdateRequest (wire alias for UpdateAchievementInfoRequest)
+    let f = send_req(&mut h, pb::AchievementUpdateRequest::MSG_ID, Vec::new(), 2);
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::AchievementUpdateResponse::MSG_ID
+            && pb::AchievementUpdateResponse::decode(p)
+                .is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))
+    }));
+
+    // 3) ButtonIsEnableRequest (wire alias for BtnStateRequest)
+    let f = send_req(
+        &mut h,
+        pb::ButtonIsEnableRequest::MSG_ID,
+        pb::ButtonIsEnableRequest {
+            Types_: vec![ButtonType::Home],
+            Type: Some(ButtonType::Home),
+        }
+        .encode_to_vec(),
+        3,
+    );
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::ButtonIsEnableResponse::MSG_ID
+            && pb::ButtonIsEnableResponse::decode(p).is_ok_and(|r| {
+                r.ErrorCode == Some(ErrorCode::Success) && r.Enable && r.Result.len() == 1
+            })
+    }));
+
+    // 4) DirectTrainInfoRequest (wire alias for DirectTrainGetPlayerIdRequest)
+    let f = send_req(&mut h, pb::DirectTrainInfoRequest::MSG_ID, Vec::new(), 4);
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::DirectTrainInfoResponse::MSG_ID
+            && pb::DirectTrainInfoResponse::decode(p)
+                .is_ok_and(|r| !r.Activitys.is_empty() && r.MainActivity.is_some())
+    }));
+
+    // 5) EnableDamageRecordRequest (new unique MSG_ID 27554)
+    let f = send_req(
+        &mut h,
+        pb::EnableDamageRecordRequest::MSG_ID,
+        pb::EnableDamageRecordRequest {
+            Enable: true,
+            DamageRandomSeed: 4242,
+        }
+        .encode_to_vec(),
+        5,
+    );
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::EnableDamageRecordResponse::MSG_ID
+            && pb::EnableDamageRecordResponse::decode(p)
+                .is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))
+    }));
+    assert_eq!(h.state.player_components.progress.info.get_key_int("combat:damage_record"), 1);
+    assert_eq!(
+        h.state.player_components.progress.info.get_key_int("combat:damage_record_seed"),
+        4242
+    );
+
+    // 6) FollowTrackRequest (wire alias for EntityFollowTrackRequest)
+    let f = send_req(
+        &mut h,
+        pb::FollowTrackRequest::MSG_ID,
+        pb::FollowTrackRequest { EntityId: 123_456 }.encode_to_vec(),
+        6,
+    );
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::FollowTrackResponse::MSG_ID
+            && pb::FollowTrackResponse::decode(p)
+                .is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))
+    }));
+    assert!(h.state.player_components.progress.info.has_claim("wp:follow_track:123456"));
+
+    // 7) LevelPlayVarRequest (wire alias for LevelPlayVarAsyncRequest)
+    let f = send_req(
+        &mut h,
+        pb::LevelPlayVarRequest::MSG_ID,
+        pb::LevelPlayVarRequest {
+            InstId: 8,
+            LevelPlayId: 0,
+        }
+        .encode_to_vec(),
+        7,
+    );
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::LevelPlayVarResponse::MSG_ID
+            && pb::LevelPlayVarResponse::decode(p)
+                .is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))
+    }));
+
+    // 8) MotorOutlookInfoRequest (wire alias for MotorDiyInfoRequest)
+    let f = send_req(&mut h, pb::MotorOutlookInfoRequest::MSG_ID, Vec::new(), 8);
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::MotorOutlookInfoResponse::MSG_ID
+            && pb::MotorOutlookInfoResponse::decode(p)
+                .is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success) && r.MotorOutlook.is_some())
+    }));
+
+    // 9 & 10) PhantomMusicCollectUpdateRequest + PhantomMusicInfoRequest
+    let valid_music_id = h
+        .state
+        .assets
+        .tables
+        .phonograph_music
+        .items
+        .first()
+        .map_or(0, |m| m.Id);
+    let f = send_req(
+        &mut h,
+        pb::PhantomMusicCollectUpdateRequest::MSG_ID,
+        pb::PhantomMusicCollectUpdateRequest {
+            CollectMusicIds: if valid_music_id > 0 { vec![valid_music_id] } else { Vec::new() },
+        }
+        .encode_to_vec(),
+        9,
+    );
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::PhantomMusicCollectUpdateResponse::MSG_ID
+            && pb::PhantomMusicCollectUpdateResponse::decode(p)
+                .is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))
+    }));
+    let f = send_req(&mut h, pb::PhantomMusicInfoRequest::MSG_ID, Vec::new(), 10);
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::PhantomMusicInfoResponse::MSG_ID
+            && pb::PhantomMusicInfoResponse::decode(p).is_ok_and(|r| {
+                r.ErrorCode == Some(ErrorCode::Success)
+                    && (valid_music_id <= 0 || r.CollectMusicIds.contains(&valid_music_id))
+            })
+    }));
+
+    // 11 & 12) PhantomSettingUpdateRequest + PhantomSettingRequest (wire alias for PhantomManageConfig*)
+    let f = send_req(
+        &mut h,
+        pb::PhantomSettingUpdateRequest::MSG_ID,
+        pb::PhantomSettingUpdateRequest {
+            SettingType: Some(PhantomSettingType::AutoLock),
+            Setting: Some(pb::OnePhantomSetting {
+                Index: 1,
+                On: true,
+                Name: b"LockTest".to_vec(),
+                RuleList: Vec::new(),
+            }),
+        }
+        .encode_to_vec(),
+        11,
+    );
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::PhantomSettingUpdateResponse::MSG_ID
+            && pb::PhantomSettingUpdateResponse::decode(p).is_ok()
+    }));
+    let f = send_req(&mut h, pb::PhantomSettingRequest::MSG_ID, Vec::new(), 12);
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::PhantomSettingResponse::MSG_ID
+            && pb::PhantomSettingResponse::decode(p).is_ok_and(|r| {
+                r.AutoLockSettings
+                    .iter()
+                    .any(|s| s.Index == 1 && s.On && s.Name == b"LockTest")
+            })
+    }));
+
+    // 13) PlayerHeadRequest (wire alias for PlayerHeadDataRequest)
+    let f = send_req(&mut h, pb::PlayerHeadRequest::MSG_ID, Vec::new(), 13);
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::PlayerHeadResponse::MSG_ID
+            && pb::PlayerHeadResponse::decode(p).is_ok_and(|r| !r.PlayerHeadIds.is_empty())
+    }));
+
+    // 14) TraceEntityPosRequest (wire alias for EntityPositionRequest)
+    let f = send_req(
+        &mut h,
+        pb::TraceEntityPosRequest::MSG_ID,
+        pb::TraceEntityPosRequest {
+            DungeonId: 8,
+            ConfigId: 106_002_504,
+        }
+        .encode_to_vec(),
+        14,
+    );
+    assert!(f.iter().any(|(id, p)| {
+        *id == pb::TraceEntityPosResponse::MSG_ID
+            && pb::TraceEntityPosResponse::decode(p)
+                .is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success) && r.Pos.is_some())
+    }));
+    let f_miss = send_req(
+        &mut h,
+        pb::TraceEntityPosRequest::MSG_ID,
+        pb::TraceEntityPosRequest {
+            DungeonId: 8,
+            ConfigId: -1,
+        }
+        .encode_to_vec(),
+        15,
+    );
+    assert!(f_miss.iter().any(|(id, p)| {
+        *id == pb::TraceEntityPosResponse::MSG_ID
+            && pb::TraceEntityPosResponse::decode(p)
+                .is_ok_and(|r| r.ErrorCode == Some(ErrorCode::ErrSceneEntityNotExist))
+    }));
+
+    // 15) Upgraded ThirdPartyShareRequest
+    let share_res = compat_3811::handle_third_party_share_request(
+        &mut h.state,
+        pb::ThirdPartyShareRequest::default(),
+    )
+    .expect("third_party_share");
+    assert_eq!(share_res.ErrorCode, Some(ErrorCode::Success));
+    assert!(h.state.player_components.progress.info.has_claim("misc:third_party_share"));
+    assert_eq!(
+        h.state.player_components.progress.info.get_key_int("misc:third_party_share_cnt"),
+        1
+    );
+
+    // 16) VehicleFinishRequest acknowledges enter-perform without dismounting active vehicle
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("vehicle:cur", 1001);
+    let vf_res =
+        scene::handle_vehicle_finish_request(&mut h.state, pb::VehicleFinishRequest::default())
+            .expect("vehicle_finish");
+    assert_eq!(vf_res.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(h.state.player_components.progress.info.get_key_int("vehicle:cur"), 1001);
+}
+
 
 
