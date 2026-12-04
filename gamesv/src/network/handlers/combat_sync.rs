@@ -2472,11 +2472,28 @@ fn apply_throw_damage_inner(
                     );
                     fallback_destroyed = true;
                 }
-                state.player_components.quest.info.set_entity_hidden_in_map(
-                    scene_instance_id,
-                    cid32,
-                    multi_map,
-                );
+                let now_ms = sonoro_gamesv_logic::scene::now_millis();
+                let refresh_cd_due =
+                    sonoro_gamesv_logic::helpers::world_controllers::resolve_entity_refresh_due_ms(
+                        &state.assets,
+                        scene_instance_id,
+                        cfg_id,
+                        now_ms,
+                        30_000,
+                    )
+                    .and_then(|(enabled, due_ms)| enabled.then_some(due_ms));
+                if let Some(due_ms) = refresh_cd_due {
+                    if let Some(scene) = state.scene.as_mut() {
+                        scene.instance.set_respawn_cooldown(cid32, now_ms, due_ms);
+                        let _ = scene.save_instance(&state.fs);
+                    }
+                } else {
+                    state.player_components.quest.info.set_entity_hidden_in_map(
+                        scene_instance_id,
+                        cid32,
+                        multi_map,
+                    );
+                }
                 if let Some(scene) = state.scene.as_mut() {
                     let _ = scene.remove(&state.fs, net_id);
                 }

@@ -331,7 +331,11 @@ pub struct DollGrabShowcaseComponent {
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct DragActorPlayComponent {
     #[serde(default)]
+    pub Disabled: Option<bool>,
+    #[serde(default)]
     pub ExitSendSelfEvent: Option<String>,
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
+    pub Configs: Vec<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -1188,6 +1192,8 @@ pub struct ProjectorComponent {
     pub ProjectorPatternId: Option<i64>,
     #[serde(default)]
     pub RotationSpeed: Option<i64>,
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
+    pub RotationTargetAngles: Vec<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]

@@ -3985,15 +3985,22 @@ pub fn on_entity_killed<S: PushSink + ?Sized>(
                     let _ = ctx.quest_comp.save(ctx.fs);
                 }
             }
-            record_world_respawn_cooldown(
-                ctx,
-                cfg_id,
-                if is_boss {
-                    BOSS_MONSTER_RESPAWN_MS
-                } else {
-                    NORMAL_MONSTER_RESPAWN_MS
-                },
-            )?;
+            let default_ms = if is_boss {
+                BOSS_MONSTER_RESPAWN_MS
+            } else {
+                NORMAL_MONSTER_RESPAWN_MS
+            };
+            let now_ms = now_millis();
+            let due_ms = crate::helpers::world_controllers::resolve_entity_refresh_due_ms(
+                ctx.assets,
+                ctx.scene.instance_id,
+                i64::from(cfg_id),
+                now_ms,
+                default_ms,
+            )
+            .and_then(|(enabled, due)| enabled.then_some(due))
+            .unwrap_or_else(|| now_ms.saturating_add(default_ms));
+            record_world_respawn_cooldown(ctx, cfg_id, (due_ms - now_ms).max(1000))?;
             check_level_play_kill_progress(ctx, cfg_id, target_net_id)?;
             if (is_monster || reward_id > 0 || vision_id > 0)
                 && is_boss
@@ -4153,7 +4160,15 @@ pub fn on_entity_interact_fallback<S: PushSink + ?Sized>(
                     let _ = reward::grant_items(&mut ctx.as_reward_ctx(), 0, false, &items, 1)?;
                 }
             }
-            record_world_respawn_cooldown(ctx, cfg_id, COLLECTIBLE_RESPAWN_MS)?;
+            let due_ms = crate::helpers::world_controllers::resolve_entity_refresh_due_ms(
+                ctx.assets,
+                ctx.scene.instance_id,
+                i64::from(cfg_id),
+                now_ms,
+                COLLECTIBLE_RESPAWN_MS,
+            )
+            .map_or(now_ms + COLLECTIBLE_RESPAWN_MS, |(_, due)| due);
+            record_world_respawn_cooldown(ctx, cfg_id, (due_ms - now_ms).max(1000))?;
         }
         remove_entity_from_scene_and_notify(ctx, net_id);
         return Ok(true);

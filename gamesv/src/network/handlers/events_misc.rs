@@ -3721,58 +3721,7 @@ pub fn handle_vacuum_cleaner_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
-    let map_id = state
-        .scene
-        .as_ref()
-        .map(|s| state.assets.resolve_map_config_id(s.instance_id))
-        .unwrap_or(8);
-    let mut state_changes = Vec::new();
-    for raw_eid in &req.EntityIncIds {
-        let cfg_id = state
-            .scene
-            .as_ref()
-            .and_then(|s| s.find_config_id_by_net_id(*raw_eid))
-            .or_else(|| i32::try_from(*raw_eid).ok())
-            .unwrap_or(0);
-        if cfg_id <= 0 {
-            continue;
-        }
-        if let Some(resolved) =
-            level_play::resolve_entity_config(&state.assets, map_id, i64::from(cfg_id))
-        {
-            for entry in resolved
-                .components
-                .extra
-                .iter()
-                .chain(resolved.components.template_extra.iter())
-            {
-                if let ExtraEntry::InhaledItemComponent(ih) = entry
-                    && let Some(per) = &ih.InhaledPerResult
-                    && let Some(st) = per
-                        .get("ChangeSelfState")
-                        .or_else(|| per.get("ChangeState"))
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                {
-                    state_changes.push((cfg_id, st.to_string()));
-                    break;
-                }
-            }
-        }
-    }
-    if !state_changes.is_empty() {
-        let mut events = EventQueue::new();
-        {
-            let mut qctx = state.quest_context(&mut events);
-            let mut cbs = quest_engine::action_callbacks();
-            for (cfg_id, st) in &state_changes {
-                cbs.self_entity_config_id = *cfg_id;
-                let _ = quest_actions::apply_entity_state_change(&mut qctx, &cbs, *cfg_id, st);
-            }
-            let _ = quest_engine::on_condition_state_changed(&mut qctx);
-        }
-        drain_event_queue_best_effort(&mut events, state);
-    }
+    super::world_puzzle::apply_inhaled_item_results(state, &req.EntityIncIds);
     Ok(VacuumCleanerResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

@@ -26212,5 +26212,427 @@ fn world_puzzle_throw_robot_trample_foundation_deep_fixes() {
     );
 }
 
+#[test]
+fn audit_remaining_world_puzzle_mechanics_complete() {
+    use sonoro_proto::enums::AccessRangeType;
+    use sonoro_proto::pb::{
+        CombatCommon, EntityAdsorbRequest, EntityInteractRequest, EntitySendEventRequest,
+        MoveSampleSceneItem, MoveSceneItemPush, MoveSceneItemResetPositionRequest,
+        PlayerAccessRangeRequest, Rotator, Vector,
+    };
+
+    // 1. DragActorPlayComponent & LevelQteComponent self-event execution via EntitySendEventRequest.
+    let mut h8 = TestHarness::new("puzzle_complete_m8", Some(8));
+    let mut ev8 = EventQueue::new();
+    let drag_nid = {
+        let mut sc = h8.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut ev8,
+            &mut sc,
+            &h8.state.fs,
+            &h8.state.assets,
+            &mut h8.state.conn,
+            &h8.state.player_components.basic,
+            147_750_153,
+            None,
+            None,
+        )
+        .expect("spawn 147750153");
+        h8.state.scene = Some(sc);
+        h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(147_750_153)
+            .expect("147750153 nid")
+    };
+    let drag_resp = world_puzzle::handle_entity_send_event_request(
+        &mut h8.state,
+        EntitySendEventRequest {
+            EntityId: drag_nid,
+            EventKey: b"EventKeyA".to_vec(),
+        },
+    )
+    .expect("drag self event");
+    assert_eq!(drag_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 147_750_153, false),
+        Some("关卡.Common.状态.激活"),
+        "DragActorPlayComponent ReleaseClientActions must transition state"
+    );
+
+    let qte_resp = world_puzzle::handle_entity_send_event_request(
+        &mut h8.state,
+        EntitySendEventRequest {
+            EntityId: 108_750_044,
+            EventKey: b"LevelQteSuccess".to_vec(),
+        },
+    )
+    .expect("qte success event");
+    assert_eq!(qte_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h8.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("qte:result:899001"),
+        1,
+        "LevelQteComponent SuccessCallback must record qte:result:899001"
+    );
+
+    // 2. WuWaGoComponent: PullRod InteractConfig, MovableFloor MoveData GridPos sync, PressureTrigger.
+    for cfg in [150_750_111i64, 150_750_114, 150_750_829, 150_750_835] {
+        let mut sc = h8.state.scene.take().unwrap();
+        let _ = entity_cmd::call(
+            &mut ev8,
+            &mut sc,
+            &h8.state.fs,
+            &h8.state.assets,
+            &mut h8.state.conn,
+            &h8.state.player_components.basic,
+            cfg,
+            None,
+            None,
+        );
+        h8.state.scene = Some(sc);
+    }
+    let pull_nid = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(150_750_114)
+        .expect("150750114 pull rod nid");
+    let floor_nid = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(150_750_111)
+        .expect("150750111 movable floor nid");
+    let rod_resp = scene::handle_entity_interact_request(
+        &mut h8.state,
+        &mut ev8,
+        EntityInteractRequest {
+            EntityId: pull_nid,
+            OptionIndex: 0,
+            ..Default::default()
+        },
+    )
+    .expect("interact WuWaGo PullRod");
+    assert_eq!(rod_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 150_750_111, false),
+        Some("关卡.Common.状态.激活"),
+        "WuWaGo PullRod must activate linked MovableFloor"
+    );
+    let floor_loc = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(floor_nid)
+        .and_then(|e| e.position.as_ref())
+        .map(|p| p.location)
+        .expect("movable floor pos");
+    assert!(
+        (floor_loc[0] - (-599_161.94)).abs() < 1.0 && (floor_loc[1] - (-99_755.58)).abs() < 1.0,
+        "WuWaGo MovableFloor must sync to GridPos for 激活 state, got {floor_loc:?}"
+    );
+
+    let pressure_nid = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(150_750_835)
+        .expect("150750835 pressure nid");
+    let pr_enter = map::handle_player_access_range_request(
+        &mut h8.state,
+        &mut ev8,
+        PlayerAccessRangeRequest {
+            RangeEntityId: pressure_nid,
+            AccessRangeType: Some(AccessRangeType::RangeEnter),
+            ..Default::default()
+        },
+    )
+    .expect("WuWaGo PressureTrigger enter");
+    assert_eq!(pr_enter.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 150_750_829, false),
+        Some("关卡.Common.状态.激活"),
+        "WuWaGo PressureTrigger EnterActionList must activate linked entity 150750829"
+    );
+
+    // 3. ResetEntitiesPosComponent & MoveSceneItemResetPositionRequest.ResetEntityId respawns child entities.
+    let reset_child_nid = {
+        let mut sc = h8.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut ev8,
+            &mut sc,
+            &h8.state.fs,
+            &h8.state.assets,
+            &mut h8.state.conn,
+            &h8.state.player_components.basic,
+            106_003_312,
+            None,
+            None,
+        )
+        .expect("spawn 106003312");
+        let nid = sc
+            .find_entity_net_id_by_config_id(106_003_312)
+            .expect("106003312 nid");
+        sc.remove(&h8.state.fs, nid).expect("remove 106003312");
+        h8.state.scene = Some(sc);
+        nid
+    };
+    assert!(h8.state.scene.as_ref().unwrap().entity(reset_child_nid).is_none());
+    let reset_resp = world_puzzle::handle_move_scene_item_reset_position_request(
+        &mut h8.state,
+        MoveSceneItemResetPositionRequest {
+            ResetEntityId: 106_003_311,
+            SceneOwnerId: 1,
+            EntityId: 0,
+        },
+    )
+    .expect("ResetEntitiesPosComponent reset");
+    assert_eq!(reset_resp.ErrorCode, Some(ErrorCode::Success));
+    assert!(
+        h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(106_003_312)
+            .is_some(),
+        "ResetEntitiesPosComponent must respawn removed child 106003312"
+    );
+
+    // 4. RefreshComponent cooldown expiration respawns removed entity cleanly.
+    {
+        let past_due = sonoro_gamesv_logic::scene::now_millis() - 1000;
+        let sc = h8.state.scene.as_mut().unwrap();
+        if let Some(nid) = sc.find_entity_net_id_by_config_id(102_001_084) {
+            sc.remove(&h8.state.fs, nid).unwrap();
+        }
+        sc.instance
+            .set_respawn_cooldown(102_001_084, past_due - 5000, past_due);
+    }
+    let mut tick_ev = EventQueue::new();
+    {
+        let mut qctx = h8.state.quest_context(&mut tick_ev);
+        sonoro_gamesv_logic::helpers::world_controllers::tick_world_controllers(&mut qctx)
+            .expect("tick respawn cooldowns");
+    }
+    assert!(
+        h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(102_001_084)
+            .is_some(),
+        "Expired RefreshComponent/respawn_cooldown must respawn entity in scene"
+    );
+    assert!(
+        !h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .instance
+            .is_on_respawn_cooldown(102_001_084, sonoro_gamesv_logic::scene::now_millis()),
+        "Expired cooldown entry must be cleared after respawn"
+    );
+
+    // 5. InhaledItemComponent in EntityAdsorbRequest & ProjectorComponent rotation match in map 100.
+    let mut h100 = TestHarness::new("puzzle_complete_m100", Some(100));
+    let mut ev100 = EventQueue::new();
+    let inhale_nid = {
+        let mut sc = h100.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut ev100,
+            &mut sc,
+            &h100.state.fs,
+            &h100.state.assets,
+            &mut h100.state.conn,
+            &h100.state.player_components.basic,
+            2_900_097,
+            None,
+            None,
+        )
+        .expect("spawn 2900097");
+        let nid = sc
+            .find_entity_net_id_by_config_id(2_900_097)
+            .expect("2900097 nid");
+        h100.state.scene = Some(sc);
+        nid
+    };
+    let adsorb_resp = world_puzzle::handle_entity_adsorb_request(
+        &mut h100.state,
+        EntityAdsorbRequest {
+            EntityId: i32::try_from(inhale_nid).unwrap_or(2_900_097),
+        },
+    )
+    .expect("entity adsorb");
+    assert_eq!(adsorb_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 2_900_097, false),
+        Some("关卡.Common.状态.激活"),
+        "EntityAdsorbRequest must apply InhaledItemComponent.InhaledPerResult"
+    );
+
+    let proj_nid = {
+        let mut sc = h100.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut ev100,
+            &mut sc,
+            &h100.state.fs,
+            &h100.state.assets,
+            &mut h100.state.conn,
+            &h100.state.player_components.basic,
+            17_850_082,
+            None,
+            None,
+        )
+        .expect("spawn projector 17850082");
+        let nid = sc
+            .find_entity_net_id_by_config_id(17_850_082)
+            .expect("17850082 nid");
+        h100.state.scene = Some(sc);
+        nid
+    };
+    world_puzzle::handle_move_scene_item_push(
+        &mut h100.state,
+        MoveSceneItemPush {
+            CombatCommon: Some(CombatCommon {
+                EntityId: proj_nid,
+                ..Default::default()
+            }),
+            MoveInfos: vec![MoveSampleSceneItem {
+                Location: Some(Vector::default()),
+                Rotation: Some(Rotator {
+                    Roll: 90.0,
+                    Pitch: 0.0,
+                    Yaw: 0.0,
+                }),
+                ..Default::default()
+            }],
+        },
+    )
+    .expect("rotate projector to target angle");
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 17_850_082, false),
+        Some("关卡.Common.状态.完成"),
+        "ProjectorComponent rotation within MatchTolerance must complete projector state"
+    );
+
+    // 6. Flight / boost / movement LeisureInteract options, ClientTriggerCondition/MaxTriggerTimes, & client actions.
+    for opt_type in ["MechEscortFly", "Manipulate", "Soar", "Soar2", "MotorSoar", "WindProtagonistParkour1"] {
+        assert!(
+            quest_engine::triggers::is_safe_bt_leisure_interact(&serde_json::json!({
+                "Name": "LeisureInteract",
+                "Params": { "Option": { "Type": opt_type } }
+            })),
+            "LeisureInteract Option.Type `{opt_type}` must be allowed"
+        );
+    }
+    for act in [
+        "ActiveAntiGravitySafePoint",
+        "ClientSetPlayerOperationRestriction",
+        "ClientVehicleTeleport",
+        "DriveMotorInSpecConfig",
+        "EnableSplineMoveModel",
+        "FireBullet",
+        "FollowShooterLeisureInteract",
+        "MotorSoarInWindField",
+        "SetSportsState",
+        "VehicleSprint",
+    ] {
+        assert!(
+            quest_engine::triggers::is_client_action_name_registered(act),
+            "CLIENT_EXECUTABLE_BT_ACTIONS must include `{act}` in sorted order"
+        );
+    }
+
+    // AirPassage ClientTrigger (111900866) opens & closes SplineMoveModel via PlayerAccessRangeRequest.
+    let mut air_ev = EventQueue::new();
+    let air_nid = {
+        let mut sc = h8.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut air_ev,
+            &mut sc,
+            &h8.state.fs,
+            &h8.state.assets,
+            &mut h8.state.conn,
+            &h8.state.player_components.basic,
+            111_900_866,
+            None,
+            None,
+        )
+        .expect("spawn AirPassage 111900866");
+        let nid = sc
+            .find_entity_net_id_by_config_id(111_900_866)
+            .expect("111900866 nid");
+        h8.state.scene = Some(sc);
+        nid
+    };
+    map::handle_player_access_range_request(
+        &mut h8.state,
+        &mut air_ev,
+        PlayerAccessRangeRequest {
+            RangeEntityId: air_nid,
+            AccessRangeType: Some(AccessRangeType::RangeEnter),
+            ..Default::default()
+        },
+    )
+    .expect("enter AirPassage");
+    assert_eq!(
+        h8.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("spline_move:111900866"),
+        1,
+        "AirPassage ClientTrigger OnTriggerEnter must activate spline_move"
+    );
+    map::handle_player_access_range_request(
+        &mut h8.state,
+        &mut air_ev,
+        PlayerAccessRangeRequest {
+            RangeEntityId: air_nid,
+            AccessRangeType: Some(AccessRangeType::RangeLeave),
+            ..Default::default()
+        },
+    )
+    .expect("exit AirPassage");
+    assert_eq!(
+        h8.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("spline_move:111900866"),
+        0,
+        "AirPassage ClientTrigger OnTriggerExit must close spline_move"
+    );
+}
+
 
 

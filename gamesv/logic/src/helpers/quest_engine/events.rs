@@ -659,7 +659,75 @@ pub fn on_interact_handled<S: PushSink + ?Sized>(
         }
     }
 
+    if cfg_id > 0 && option_index == 0 && execute_wuwago_interact(ctx, entity_id, cfg_id)? {
+        finalize_progression(ctx)?;
+        return Ok(true);
+    }
+
     Ok(false)
+}
+
+fn execute_wuwago_interact<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    entity_id: i64,
+    cfg_id: i32,
+) -> io::Result<bool> {
+    let map_id = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
+    let Some(lcfg) = ctx.assets.find_level_entity(map_id, i64::from(cfg_id)) else {
+        return Ok(false);
+    };
+    let mut comps = lcfg.ComponentsData.clone();
+    if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
+        tpl.ComponentsData.merge_into(&mut comps);
+    }
+    let Some(interact_cfgs) = comps
+        .extra
+        .iter()
+        .chain(comps.template_extra.iter())
+        .find_map(|e| match e {
+            sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry::WuWaGoComponent(w) => {
+                w.WuWaGoEntity
+                    .as_ref()
+                    .and_then(|v| v.get("InteractConfig"))
+                    .and_then(Value::as_array)
+            }
+            _ => None,
+        })
+    else {
+        return Ok(false);
+    };
+    if interact_cfgs.is_empty() {
+        return Ok(false);
+    }
+    let multi_map = quest_actions::is_multi_map_entity(ctx.assets, i64::from(cfg_id));
+    let cur_state = ctx
+        .quest_comp
+        .info
+        .get_entity_state_in_map(map_id, i64::from(cfg_id), multi_map)
+        .map(str::to_string)
+        .or_else(|| {
+            comps
+                .EntityStateComponent
+                .as_ref()
+                .and_then(|e| e.State.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "关卡.Common.状态.常态".to_string());
+    let chosen = interact_cfgs
+        .iter()
+        .find(|c| json_str(c.get("EntityState")) == Some(cur_state.as_str()))
+        .or_else(|| interact_cfgs.first());
+    let Some(actions) = chosen
+        .and_then(|c| c.get("ActionList"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(false);
+    };
+    if actions.is_empty() {
+        return Ok(false);
+    }
+    super::triggers::execute_entity_actions(ctx, entity_id, cfg_id, actions)?;
+    Ok(true)
 }
 
 pub fn on_player_move<S: PushSink + ?Sized>(

@@ -212,6 +212,115 @@ fn next_fixed_daily_due_ms(now_ms: i64, hours: i64, minutes: i64, seconds: i64) 
     candidate * 1000
 }
 
+/// Computes the next respawn timestamp in milliseconds for a `RefreshRule` JSON block.
+pub fn compute_refresh_due_ms(
+    rule_val: &Value,
+    now_ms: i64,
+    default_cd_sec: i32,
+) -> Option<i64> {
+    let rule = rule_val.as_object()?;
+    match json_str(rule.get("Type")) {
+        Some("CD") => {
+            let cd_sec = json_int(rule.get("Cd"))
+                .unwrap_or(default_cd_sec)
+                .max(1);
+            Some(now_ms.saturating_add(i64::from(cd_sec) * 1000))
+        }
+        Some("FixedDateTime") => {
+            let h = i64::from(json_int(rule.get("Hours")).unwrap_or(4));
+            let m = i64::from(json_int(rule.get("Minutes")).unwrap_or(0));
+            let s = i64::from(json_int(rule.get("Seconds")).unwrap_or(0));
+            Some(next_fixed_daily_due_ms(now_ms, h, m, s))
+        }
+        _ => None,
+    }
+}
+
+/// Resolves whether an entity has an active `RefreshComponent` and its next respawn timestamp.
+pub fn resolve_entity_refresh_due_ms(
+    assets: &sonoro_gamesv_data::Assets,
+    map_id: i32,
+    cfg_id: i64,
+    now_ms: i64,
+    default_cd_ms: i64,
+) -> Option<(bool, i64)> {
+    let lcfg = assets.find_level_entity(map_id, cfg_id)?;
+    let components = merged_components(assets, &lcfg);
+    let rc = components.RefreshComponent.as_ref()?;
+    let enabled = !rc.Disabled.unwrap_or(false);
+    let default_secs = i32::try_from((default_cd_ms / 1000).max(1)).unwrap_or(300);
+    let due_ms = compute_refresh_due_ms(&rc.RefreshRule, now_ms, default_secs)
+        .unwrap_or_else(|| now_ms.saturating_add(default_cd_ms.max(1000)));
+    let disable_after_reward = rc.IsDisableRefreshAfterDroppingReward.unwrap_or(false);
+    Some((enabled && !disable_after_reward, due_ms))
+}
+
+fn tick_respawn_cooldowns<S: crate::sink::PushSink + ?Sized>(
+    qctx: &mut QuestContext<'_, S>,
+    now_ms: i64,
+    next_due_ms: &mut Option<i64>,
+) -> bool {
+    let Some((map_id, expired)) = qctx.scene.as_deref().map(|scene| {
+        let expired: Vec<i32> = scene
+            .instance
+            .respawn_cooldowns
+            .iter()
+            .filter_map(|entry| {
+                if entry.ready_at_ms <= 0 {
+                    None
+                } else if now_ms < entry.ready_at_ms {
+                    record_next_due(next_due_ms, entry.ready_at_ms, now_ms);
+                    None
+                } else {
+                    Some(entry.config_id)
+                }
+            })
+            .collect();
+        (scene.instance_id, expired)
+    }) else {
+        return false;
+    };
+    if expired.is_empty() {
+        return false;
+    }
+
+    let mut progress_dirty = false;
+    let mut scene_dirty = false;
+    for cfg_id in expired {
+        if cfg_id <= 0 {
+            continue;
+        }
+        if let Some(scene) = qctx.scene.as_deref_mut() {
+            scene.instance.clear_respawn_cooldown(cfg_id);
+            scene_dirty = true;
+        }
+        if qctx.quest_comp.info.has_opened_chest(cfg_id) {
+            continue;
+        }
+        let multi_map =
+            crate::helpers::quest_actions::is_multi_map_entity(qctx.assets, i64::from(cfg_id));
+        if let Some(lcfg) = qctx.assets.find_level_entity(map_id, i64::from(cfg_id))
+            && (lcfg.InSleep || lcfg.IsHidden)
+            && !qctx
+                .quest_comp
+                .info
+                .is_entity_shown_in_map(map_id, cfg_id, multi_map)
+        {
+            continue;
+        }
+        clear_destroyed_entity(qctx, cfg_id);
+        progress_dirty = true;
+        let _ = try_spawn_level_entity_near_player(qctx, i64::from(cfg_id), None);
+    }
+    if scene_dirty && let Some(scene) = qctx.scene.as_deref() {
+        let _ = scene.save_instance(qctx.fs);
+    }
+    if progress_dirty {
+        let _ = qctx.quest_comp.save(qctx.fs);
+    }
+    progress_dirty
+}
+
 fn tick_refresh_groups<S: crate::sink::PushSink + ?Sized>(
     qctx: &mut QuestContext<'_, S>,
     controllers: &[std::sync::Arc<LevelEntityConfig>],
@@ -301,18 +410,9 @@ fn tick_refresh_groups<S: crate::sink::PushSink + ?Sized>(
         }
 
         if due_ms <= 0 {
-            let next_due = match rule_type {
-                "CD" => {
-                    let cd_sec = rule.and_then(|r| json_int(r.get("Cd"))).unwrap_or(86_400).max(1);
-                    now_ms.saturating_add(i64::from(cd_sec) * 1000)
-                }
-                "FixedDateTime" => {
-                    let h = i64::from(rule.and_then(|r| json_int(r.get("Hours"))).unwrap_or(4));
-                    let m = i64::from(rule.and_then(|r| json_int(r.get("Minutes"))).unwrap_or(0));
-                    let s = i64::from(rule.and_then(|r| json_int(r.get("Seconds"))).unwrap_or(0));
-                    next_fixed_daily_due_ms(now_ms, h, m, s)
-                }
-                _ => continue,
+            let Some(next_due) = compute_refresh_due_ms(&refresh.RefreshRule, now_ms, 86_400)
+            else {
+                continue;
             };
             if let Some(prog) = qctx.progress_comp.as_deref_mut() {
                 prog.info.set_key_int(&due_key, next_due);
@@ -1081,21 +1181,21 @@ pub fn tick_world_controllers<S: crate::sink::PushSink + ?Sized>(
     else {
         return Ok(());
     };
-    let controllers = qctx.assets.world_controller_entities(map_id);
-    if controllers.is_empty() {
-        return Ok(());
-    }
-
     let now_ms = crate::scene::now_millis();
     let mut changed = false;
     let mut next_due_ms: Option<i64> = None;
-    changed |= tick_refresh_groups(qctx, &controllers, now_ms, &mut next_due_ms);
-    changed |= tick_entity_batch_refreshes(qctx, &controllers);
-    changed |= tick_dynamic_spawn_monsters(qctx, &controllers, now_ms, &mut next_due_ms);
+    changed |= tick_respawn_cooldowns(qctx, now_ms, &mut next_due_ms);
+
+    let controllers = qctx.assets.world_controller_entities(map_id);
+    if !controllers.is_empty() {
+        changed |= tick_refresh_groups(qctx, &controllers, now_ms, &mut next_due_ms);
+        changed |= tick_entity_batch_refreshes(qctx, &controllers);
+        changed |= tick_dynamic_spawn_monsters(qctx, &controllers, now_ms, &mut next_due_ms);
+        tick_time_schedules(qctx, hour, minute)?;
+    }
     if let Some(sc) = qctx.scene.as_deref_mut() {
         sc.world_controller_next_due_ms = next_due_ms;
     }
-    tick_time_schedules(qctx, hour, minute)?;
 
     if changed && let Some(prog) = qctx.progress_comp.as_deref_mut() {
         prog.save(qctx.fs)?;

@@ -745,6 +745,35 @@ struct RangeEntityResolved {
     cfg_id: i32,
     trample: Option<sonoro_gamesv_data::tables::entity_components::extra::TrampleComponent>,
     trigger: Option<sonoro_gamesv_data::tables::entity_components::trigger::TriggerComponent>,
+    wuwago_entity: Option<Value>,
+}
+
+fn trigger_wuwago_pressure_actions(
+    state: &mut State,
+    events: &mut EventQueue,
+    range_entity_id: i64,
+    cfg_id: i32,
+    wuwago_entity: Option<&Value>,
+    is_enter: bool,
+) -> Result<bool, String> {
+    let Some(we) = wuwago_entity else {
+        return Ok(false);
+    };
+    let key = if is_enter {
+        "EnterActionList"
+    } else {
+        "ExitActionList"
+    };
+    let Some(actions) = we.get(key).and_then(Value::as_array) else {
+        return Ok(false);
+    };
+    if actions.is_empty() {
+        return Ok(false);
+    }
+    let mut qctx = state.quest_context(events);
+    quest_engine::triggers::execute_entity_actions(&mut qctx, range_entity_id, cfg_id, actions)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn merge_trample_component(
@@ -820,6 +849,7 @@ fn track_range_area(
     let mut trample_comp = None;
     let mut trigger_comp = None;
     let mut client_trigger_comp = None;
+    let mut wuwago_entity: Option<Value> = None;
     let mut effect_area_comp: Option<
         sonoro_gamesv_data::tables::entity_components::extra::EffectAreaComponent,
     > = None;
@@ -908,6 +938,11 @@ fn track_range_area(
                     | ExtraEntry::RollBlockItemComponent(_) => has_roll_block = true,
                     ExtraEntry::ClientTriggerComponent(ct) => {
                         client_trigger_comp = Some((**ct).clone());
+                    }
+                    ExtraEntry::WuWaGoComponent(w) => {
+                        if let Some(ref we) = w.WuWaGoEntity {
+                            wuwago_entity = Some(we.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -1065,6 +1100,12 @@ fn track_range_area(
     if has_roll_block {
         out_results.insert(7, ErrorCode::Success);
     }
+    if wuwago_entity
+        .as_ref()
+        .is_some_and(|we| we.get("EnterActionList").is_some() || we.get("ExitActionList").is_some())
+    {
+        out_results.insert(0, ErrorCode::Success);
+    }
 
     if let Some(ref trig) = trigger_comp
         && !trig.Disabled.unwrap_or(false)
@@ -1151,6 +1192,7 @@ fn track_range_area(
         cfg_id,
         trample: trample_comp,
         trigger: trigger_comp,
+        wuwago_entity,
     })
 }
 
@@ -1206,6 +1248,16 @@ pub fn handle_player_access_range_request(
                 progress_dirty = true;
             }
         }
+    }
+    if trigger_wuwago_pressure_actions(
+        state,
+        events,
+        req.RangeEntityId,
+        resolved.cfg_id,
+        resolved.wuwago_entity.as_ref(),
+        is_enter,
+    )? {
+        progress_dirty = true;
     }
     if progress_dirty {
         state
@@ -1405,6 +1457,19 @@ pub fn handle_entity_access_range_request(
                 progress_dirty = true;
             }
         }
+    }
+    if ((is_enter && prev_count == 0 && next_count > 0 && has_non_role)
+        || (!is_enter && prev_count > 0 && next_count == 0))
+        && trigger_wuwago_pressure_actions(
+            state,
+            events,
+            req.EntityId,
+            resolved.cfg_id,
+            resolved.wuwago_entity.as_ref(),
+            is_enter,
+        )?
+    {
+        progress_dirty = true;
     }
     if is_enter && prev_count == 0 && next_count > 0 && has_non_role {
         let mut qctx = state.quest_context(events);

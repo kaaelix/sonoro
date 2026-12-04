@@ -2929,7 +2929,7 @@ fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
                 .map(|s| s.net_id)
                 .collect()
         };
-        for nid in net_ids {
+        for &nid in &net_ids {
             let scene = ctx.scene.as_deref_mut().expect("checked");
             if let Some(storage) = scene.entity_mut(nid) {
                 storage.config.state = if state_str.contains("常态") {
@@ -2962,6 +2962,7 @@ fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
                 &sonoro_proto::pb::CombatReceivePackNotify { Data: combat_pack },
             );
         }
+        sync_wuwago_movable_floor_pos(ctx, map_id, entity_cfg_id, state_str, &net_ids);
     }
 
     if let Some(cb) = callbacks.on_entity_state_changed {
@@ -2979,6 +2980,57 @@ fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
     }
     execute_entity_state_change_behaviors(ctx, callbacks, entity_cfg_id, state_str)?;
     Ok(())
+}
+
+fn sync_wuwago_movable_floor_pos<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    map_id: i32,
+    entity_cfg_id: i32,
+    state_str: &str,
+    net_ids: &[i64],
+) {
+    let Some(lcfg) = ctx.assets.find_level_entity(map_id, i64::from(entity_cfg_id)) else {
+        return;
+    };
+    let mut comps = lcfg.ComponentsData.clone();
+    if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
+        tpl.ComponentsData.merge_into(&mut comps);
+    }
+    let Some(move_data) = comps
+        .extra
+        .iter()
+        .chain(comps.template_extra.iter())
+        .find_map(|e| match e {
+            sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry::WuWaGoComponent(w) => {
+                w.WuWaGoEntity
+                    .as_ref()
+                    .and_then(|v| v.get("MoveData"))
+                    .and_then(Value::as_array)
+            }
+            _ => None,
+        })
+    else {
+        return;
+    };
+    let Some(pos) = move_data.iter().find_map(|entry| {
+        (json_str(entry.get("EntityState")) == Some(state_str))
+            .then(|| parse_vector_pos(entry.get("GridPos")))
+            .flatten()
+    }) else {
+        return;
+    };
+    for &nid in net_ids {
+        let updated = ctx
+            .scene
+            .as_deref_mut()
+            .is_some_and(|sc| sc.set_entity_position(nid, pos, None));
+        if updated {
+            if let Some(sc) = ctx.scene.as_deref() {
+                push_entity_moved(ctx.sink, Some(sc), nid, pos, None);
+            }
+            let _ = persist_quest_entity_position(ctx, entity_cfg_id, nid, pos);
+        }
+    }
 }
 
 fn execute_entity_state_change_behaviors<S: PushSink + ?Sized>(
@@ -3734,7 +3786,7 @@ fn apply_hide_by_range_in_flow<S: PushSink + ?Sized>(
         let radius = json_float(params.get("Radius")).unwrap_or(2000.0);
         let mut net_ids = Vec::new();
         scene.collect_entities_in_radius(center, radius, false, &mut net_ids);
-        for nid in net_ids {
+        for &nid in &net_ids {
             if let Some(storage) = scene.entity(nid) {
                 let cfg_id = storage.config.config_id;
                 if cfg_id > 0 && !ids.contains(&cfg_id) {
@@ -6484,11 +6536,19 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
                 ctx.quest_comp.info.mark_chest_opened(cfg_id);
             } else if is_lp_reward || tb_type > 0 || !has_refresh {
                 ctx.quest_comp.info.mark_chest_opened(cfg_id);
-            } else if let Some(scene) = ctx.scene.as_deref_mut() {
-                scene
-                    .instance
-                    .set_respawn_cooldown(cfg_id, now_ms, now_ms + 300_000);
-                let _ = scene.save_persistent(ctx.fs);
+            } else {
+                let due_ms = crate::helpers::world_controllers::resolve_entity_refresh_due_ms(
+                    ctx.assets,
+                    inst_id,
+                    i64::from(cfg_id),
+                    now_ms,
+                    300_000,
+                )
+                .map_or(now_ms + 300_000, |(_, due)| due);
+                if let Some(scene) = ctx.scene.as_deref_mut() {
+                    scene.instance.set_respawn_cooldown(cfg_id, now_ms, due_ms);
+                    let _ = scene.save_persistent(ctx.fs);
+                }
             }
             if is_dyn_reward {
                 record_progress_claim(ctx, &format!("dyn_rw:{cfg_id}"))?;

@@ -423,13 +423,29 @@ pub fn handle_client_trigger_actions<S: PushSink + ?Sized>(
     let Some(Value::Object(block)) = block_val else {
         return Ok(());
     };
-    let Some(Value::Array(items)) = block.get("Actions") else {
-        return Ok(());
+    let max_times = json_int(block.get("MaxTriggerTimes")).unwrap_or(0);
+    let cnt_key = if max_times > 0 && cfg_id > 0 {
+        let k = format!("trig:cnt:{cfg_id}");
+        if let Some(pc) = ctx.progress_comp.as_deref()
+            && pc.info.get_key_int(&k) >= i64::from(max_times)
+        {
+            return Ok(());
+        }
+        Some(k)
+    } else {
+        None
     };
-    if items.is_empty() {
-        return Ok(());
+    let cond_val = block.get("Condition").unwrap_or(&Value::Null);
+    let actions_val = block.get("Actions").unwrap_or(&Value::Null);
+    let executed = execute_trigger_actions(ctx, entity_id, cfg_id, cond_val, actions_val)?;
+    if executed
+        && let Some(ref k) = cnt_key
+        && let Some(pc) = ctx.progress_comp.as_deref_mut()
+    {
+        let cur = pc.info.get_key_int(k);
+        pc.info.set_key_int(k, cur + 1);
     }
-    execute_entity_actions(ctx, entity_id, cfg_id, items)
+    Ok(())
 }
 
 fn push_trigger_level_events<S: PushSink + ?Sized>(
@@ -2156,23 +2172,30 @@ fn is_play_flow_client_flow<S: PushSink + ?Sized>(ctx: &QuestContext<'_, S>, act
 }
 
 const CLIENT_EXECUTABLE_BT_ACTIONS: &[&str] = &[
+    "ActiveAntiGravitySafePoint",
     "AddTrialCharacter",
     "AdjustPlayerCamera",
     "AdjustPlayerCameraGravity",
     "BvbPlayDialog",
     "BvbPlayerOperationConstraint",
+    "BvbSendAiEvent",
+    "BvbSendSystemEvent",
     "CameraLookAt",
     "ChangeEntityState",
+    "ChangeNpcAbpState",
     "ChangeNpcPerformState",
     "ChangePhantomFormation",
     "CharacterLookAt",
     "CharacterMoveToPoint",
+    "ClearFishingCabinInSaleItems",
     "ClientChangeTeamPosition",
     "ClientModifyTargetTag",
     "ClientPreEnableSubLevels",
+    "ClientSetPlayerOperationRestriction",
     "ClientSetPlayerPos",
     "ClientSetSeasonState",
     "ClientUnlockAchievementSystemItem",
+    "ClientVehicleTeleport",
     "CloseWalkingOverlayMontage",
     "CommonTip",
     "CommonTip2",
@@ -2182,6 +2205,7 @@ const CLIENT_EXECUTABLE_BT_ACTIONS: &[&str] = &[
     "DriveMotorInSpecConfig",
     "EnableAI",
     "EnableActor",
+    "EnableAoiNotify",
     "EnableClientFunction",
     "EnableEntityLookAt",
     "EnableHostility",
@@ -2203,7 +2227,10 @@ const CLIENT_EXECUTABLE_BT_ACTIONS: &[&str] = &[
     "ExitOrbitalCamera",
     "FadeInScreen",
     "FadeOutScreen",
+    "FireBullet",
+    "FireBulletEffect",
     "FocusOnMapMark",
+    "FollowShooterLeisureInteract",
     "GiantTriggerResponse",
     "GuestOperateUiAnimation",
     "GuideTrigger",
@@ -2241,14 +2268,22 @@ const CLIENT_EXECUTABLE_BT_ACTIONS: &[&str] = &[
     "PromptQuestChapterUI",
     "RemoveNpcGroupPerform",
     "RemovePreloadResource",
+    "ReportTrackingEvent",
+    "RequestSystemFunction",
     "ResetPlayerCameraFocus",
     "RestoreAiBehaviorTree",
     "RestorePhantomFormation",
     "RestorePlayerCameraAdjustment",
+    "ResumeSystemRewardPopup",
+    "RunActorCustomEvent",
     "RunActions",
     "SendAiEvent",
     "SendClientEvent",
     "SendSceneActorsEvent",
+    "SeqEventAddTagToSelf",
+    "SeqEventFireBullet",
+    "SetActorVar",
+    "SetAudioEnable",
     "SetBattleState",
     "SetEntityClientVisibleSave",
     "SetNpcGroupPerform",
@@ -2347,6 +2382,8 @@ pub fn is_safe_bt_leisure_interact(act: &Value) -> bool {
             | "FaithJump"
             | "HookLock"
             | "KiteHook"
+            | "Manipulate"
+            | "MechEscortFly"
             | "MoneHackingDoor"
             | "Glide"
             | "GameplayPose1"

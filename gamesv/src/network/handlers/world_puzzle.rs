@@ -780,6 +780,61 @@ pub fn handle_update_scene_item_blackboard_request(
     })
 }
 
+pub(crate) fn apply_inhaled_item_results(state: &mut State, raw_eids: &[i64]) {
+    let map_id = state
+        .scene
+        .as_ref()
+        .map(|s| state.assets.resolve_map_config_id(s.instance_id))
+        .unwrap_or(8);
+    let mut state_changes = Vec::new();
+    for raw_eid in raw_eids {
+        let cfg_id = state
+            .scene
+            .as_ref()
+            .and_then(|s| s.find_config_id_by_net_id(*raw_eid))
+            .or_else(|| i32::try_from(*raw_eid).ok())
+            .unwrap_or(0);
+        if cfg_id <= 0 {
+            continue;
+        }
+        if let Some(resolved) =
+            level_play::resolve_entity_config(&state.assets, map_id, i64::from(cfg_id))
+        {
+            for entry in resolved
+                .components
+                .extra
+                .iter()
+                .chain(resolved.components.template_extra.iter())
+            {
+                if let ExtraEntry::InhaledItemComponent(ih) = entry
+                    && let Some(per) = &ih.InhaledPerResult
+                    && let Some(st) = per
+                        .get("ChangeSelfState")
+                        .or_else(|| per.get("ChangeState"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                {
+                    state_changes.push((cfg_id, st.to_string()));
+                    break;
+                }
+            }
+        }
+    }
+    if !state_changes.is_empty() {
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = state.quest_context(&mut events);
+            let mut cbs = quest_engine::action_callbacks();
+            for (cfg_id, st) in &state_changes {
+                cbs.self_entity_config_id = *cfg_id;
+                let _ = quest_actions::apply_entity_state_change(&mut qctx, &cbs, *cfg_id, st);
+            }
+            let _ = quest_engine::on_condition_state_changed(&mut qctx);
+        }
+        drain_event_queue_best_effort(&mut events, state);
+    }
+}
+
 pub fn handle_entity_adsorb_request(
     state: &mut State,
     req: EntityAdsorbRequest,
@@ -817,6 +872,7 @@ pub fn handle_entity_adsorb_request(
             let _ = state.conn.push_msg(MovePackageNotify::MSG_ID, &notify);
         }
     }
+    apply_inhaled_item_results(state, &[entity_id]);
     flush_quest_condition_changed(state);
     Ok(EntityAdsorbResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1238,6 +1294,118 @@ pub fn handle_entity_random_interact_request(
     })
 }
 
+fn collect_self_event_component_actions(
+    state: &State,
+    cfg_id: i64,
+    event_key: &str,
+) -> (Vec<Value>, bool, Option<(i64, i64)>) {
+    let mut actions = Vec::new();
+    let mut clear_drag = false;
+    let mut qte_outcome = None;
+    if cfg_id <= 0 || event_key.is_empty() {
+        return (actions, clear_drag, qte_outcome);
+    }
+    let inst_id = state.scene.as_ref().map_or(8, |s| s.instance_id);
+    let Some(resolved) = level_play::resolve_entity_config(&state.assets, inst_id, cfg_id) else {
+        return (actions, clear_drag, qte_outcome);
+    };
+    let mut eval_ctx = state.eval_context();
+    eval_ctx.self_entity_config_id = i32::try_from(cfg_id).unwrap_or(0);
+
+    let mut matched_qte_comp = false;
+    for entry in resolved
+        .components
+        .extra
+        .iter()
+        .chain(resolved.components.template_extra.iter())
+    {
+        match entry {
+            ExtraEntry::DragActorPlayComponent(drag) if !drag.Disabled.unwrap_or(false) => {
+                if drag.ExitSendSelfEvent.as_deref() == Some(event_key) {
+                    clear_drag = true;
+                }
+                for cfg in &drag.Configs {
+                    if cfg.get("ExitSendSelfEvent").and_then(Value::as_str) == Some(event_key) {
+                        clear_drag = true;
+                    }
+                    let Some(kps) = cfg.get("KeyPoints").and_then(Value::as_array) else {
+                        continue;
+                    };
+                    for kp in kps {
+                        let matched_key = ["ReleaseSendSelfEvent", "ExitSendSelfEvent", "EnterSendSelfEvent"]
+                            .into_iter()
+                            .any(|field| kp.get(field).and_then(Value::as_str) == Some(event_key));
+                        if !matched_key {
+                            continue;
+                        }
+                        if let Some(cond) = kp.get("Condition")
+                            && !condition::eval_inline_condition_block(&eval_ctx, cond)
+                        {
+                            continue;
+                        }
+                        for act_field in ["ReleaseClientActions", "ReleaseActions", "ExitActions", "EnterActions", "Actions"] {
+                            if let Some(arr) = kp.get(act_field).and_then(Value::as_array) {
+                                actions.extend(arr.iter().cloned());
+                            }
+                        }
+                    }
+                }
+            }
+            ExtraEntry::LevelQteComponent(qte)
+                if !matched_qte_comp && !qte.Disabled.unwrap_or(false) =>
+            {
+                matched_qte_comp = true;
+                let Some(qcfg) = qte.QteConfig.as_ref() else {
+                    continue;
+                };
+                let qid = qcfg.get("QteId").and_then(Value::as_i64).unwrap_or(1);
+                for (cb_key, default_ev, outcome_val) in [
+                    ("SuccessCallback", "LevelQteSuccess", 1i64),
+                    ("FailureCallback", "LevelQteFailure", 0i64),
+                ] {
+                    let Some(cb) = qcfg.get(cb_key) else {
+                        continue;
+                    };
+                    if cb
+                        .get("SendSelfEvent")
+                        .and_then(Value::as_str)
+                        .unwrap_or(default_ev)
+                        == event_key
+                    {
+                        qte_outcome = Some((qid, outcome_val));
+                        if let Some(arr) = cb.get("Actions").and_then(Value::as_array) {
+                            actions.extend(arr.iter().cloned());
+                        }
+                    }
+                }
+            }
+            ExtraEntry::SceneItemEventListenerComponent(listener)
+                if !listener.Disabled.unwrap_or(false) =>
+            {
+                for ev in &listener.Events {
+                    let Some(seq_evs) = ev.get("SequenceEvents").and_then(Value::as_array) else {
+                        continue;
+                    };
+                    for se in seq_evs {
+                        let Some(cbs) = se.get("EventCallbacks").and_then(Value::as_array) else {
+                            continue;
+                        };
+                        for cb in cbs {
+                            if cb.get("EventName").and_then(Value::as_str) == Some(event_key)
+                                && let Some(act) = cb.get("Action")
+                            {
+                                actions.push(act.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (actions, clear_drag, qte_outcome)
+}
+
 pub fn handle_entity_send_event_request(
     state: &mut State,
     req: EntitySendEventRequest,
@@ -1254,22 +1422,22 @@ pub fn handle_entity_send_event_request(
             scene.fsm_wakes.mark_dirty(req.EntityId);
         }
     }
-    state
-        .player_components
-        .progress
-        .info
-        .mark_claim(&format!("ent_evt:{}:{event_key}", req.EntityId));
-    state
-        .player_components
-        .progress
-        .info
-        .mark_claim(&format!("ent_self_ev:{cfg_id}:{event_key}"));
-    if cfg_id != req.EntityId {
-        state
-            .player_components
-            .progress
-            .info
-            .mark_claim(&format!("ent_self_ev:{}:{event_key}", req.EntityId));
+    let (self_actions, clear_drag, qte_outcome) =
+        collect_self_event_component_actions(state, cfg_id, &event_key);
+    {
+        let info = &mut state.player_components.progress.info;
+        info.mark_claim(&format!("ent_evt:{}:{event_key}", req.EntityId));
+        info.mark_claim(&format!("ent_self_ev:{cfg_id}:{event_key}"));
+        if cfg_id != req.EntityId {
+            info.mark_claim(&format!("ent_self_ev:{}:{event_key}", req.EntityId));
+        }
+        if clear_drag {
+            info.set_key_int("drag_actor:in_play", 0);
+        }
+        if let Some((qid, val)) = qte_outcome {
+            info.set_key_int("qte:open", 0);
+            info.set_key_int(&format!("qte:result:{qid}"), val);
+        }
     }
     state
         .player_components
@@ -1279,6 +1447,12 @@ pub fn handle_entity_send_event_request(
     let mut events = EventQueue::new();
     {
         let mut qctx = state.quest_context(&mut events);
+        if !self_actions.is_empty()
+            && let Ok(cid32) = i32::try_from(cfg_id)
+            && cid32 > 0
+        {
+            let _ = quest_engine::triggers::execute_entity_actions(&mut qctx, req.EntityId, cid32, &self_actions);
+        }
         if let Ok(cid32) = i32::try_from(cfg_id)
             && cid32 > 0
         {
@@ -2519,75 +2693,38 @@ pub fn handle_scene_item_stop_request(
     })
 }
 
-pub fn handle_move_scene_item_reset_position_request(
+fn reset_single_scene_item(
     state: &mut State,
-    req: MoveSceneItemResetPositionRequest,
-) -> Result<MoveSceneItemResetPositionResponse, String> {
-    super::map::detach_entity_from_scene_ranges(state, req.EntityId)?;
-    let (inst_id, cfg_id, reset_pos, reset_rot) = if let Some(scene) = state.scene.as_mut()
-        && let Some(&idx) = scene.net_id_map.get(&req.EntityId)
-    {
-        let cfg_id = scene.entities[idx].config.config_id;
-        let inst_id = scene.instance_id;
-        scene.entities[idx].world_item.move_spline = None;
-        scene.entities[idx].world_item.move_to_point = None;
-        scene.entities[idx].world_item.be_controlled_player_id = None;
-        if let Some(sc_item) = scene.entities[idx].world_item.scene_item.as_mut() {
-            sc_item.manipulatable_state = None;
-        }
-        let mut cpack = Vec::new();
-        if scene.set_entity_visibility(req.EntityId, true, &mut cpack) && !cpack.is_empty() {
-            let _ = state.conn.push_msg(
-                CombatReceivePackNotify::MSG_ID,
-                &CombatReceivePackNotify { Data: cpack },
-            );
-        }
-        if cfg_id > 0 {
-            let info = &mut state.player_components.progress.info;
-            let cid = i64::from(cfg_id);
-            for prefix in [
-                "scene_item_spline_active",
-                "scene_item_move_target_active",
-                "quest_spline_active",
-                "vehicle:spline_active",
-            ] {
-                sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
-                    info,
-                    Some(&state.assets),
-                    inst_id,
-                    prefix,
-                    cid,
-                    "",
-                    0,
-                );
-            }
-            sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
-                info,
-                Some(&state.assets),
-                inst_id,
-                "scene_item_spline_status",
-                cid,
-                "",
-                i64::from(MoveStatus::Stop.to_i32()),
-            );
-            info.set_key_int(&format!("be_ctrl:active:{cfg_id}"), 0);
-            info.set_key_int(&format!("item_bb:{cfg_id}:0"), 0);
-        }
-        let ecfg = state.assets.find_level_entity(inst_id, i64::from(cfg_id));
-        let pos = ecfg.as_deref().and_then(entity_world_pos);
-        let rot = ecfg.as_deref().map(entity_world_rot);
-        if let (Some(p), Some(ent_pos)) = (pos, scene.entities[idx].position.as_mut()) {
-            ent_pos.location = p;
-            if let Some(r) = rot {
-                ent_pos.rotation = r;
-            }
-        }
-        (inst_id, cfg_id, pos, rot)
-    } else {
-        let inst_id = state.scene.as_ref().map_or(8, |s| s.instance_id);
-        let cid = i32::try_from(req.EntityId).unwrap_or(0);
-        (inst_id, cid, None, None)
-    };
+    target_id: i64,
+    reset_cfg_ids: &mut Vec<i32>,
+) -> Result<(), String> {
+    if target_id == 0 {
+        return Ok(());
+    }
+    let inst_id = state.scene.as_ref().map_or(8, |s| s.instance_id);
+    let mut resolved_net_id = state
+        .scene
+        .as_ref()
+        .and_then(|s| s.net_id_map.contains_key(&target_id).then_some(target_id));
+    let mut cfg_id = state
+        .scene
+        .as_ref()
+        .and_then(|s| s.find_config_id_by_net_id(target_id))
+        .unwrap_or_else(|| i32::try_from(target_id).unwrap_or(0));
+    if resolved_net_id.is_none() && cfg_id > 0 {
+        resolved_net_id = state
+            .scene
+            .as_ref()
+            .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id));
+    }
+    if cfg_id > 0 && !reset_cfg_ids.contains(&cfg_id) {
+        reset_cfg_ids.push(cfg_id);
+    }
+
+    if let Some(nid) = resolved_net_id {
+        super::map::detach_entity_from_scene_ranges(state, nid)?;
+    }
+
     if cfg_id > 0 {
         let multi_map = quest_actions::is_multi_map_entity(&state.assets, i64::from(cfg_id));
         state
@@ -2595,12 +2732,109 @@ pub fn handle_move_scene_item_reset_position_request(
             .quest
             .info
             .clear_entity_visibility_in_map(inst_id, cfg_id, multi_map);
-        let _ = state.player_components.quest.save(&state.fs);
+        let map_cfg_id = state.assets.resolve_map_config_id(inst_id);
+        let info = &mut state.player_components.progress.info;
+        for prefix in [
+            "scene_item_spline_active",
+            "scene_item_move_target_active",
+            "quest_spline_active",
+            "vehicle:spline_active",
+        ] {
+            sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                info,
+                Some(&state.assets),
+                inst_id,
+                prefix,
+                i64::from(cfg_id),
+                "",
+                0,
+            );
+        }
+        sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+            info,
+            Some(&state.assets),
+            inst_id,
+            "scene_item_spline_status",
+            i64::from(cfg_id),
+            "",
+            i64::from(MoveStatus::Stop.to_i32()),
+        );
+        info.set_key_int(&format!("be_ctrl:active:{cfg_id}"), 0);
+        info.set_key_int(&format!("item_bb:{cfg_id}:0"), 0);
+        info.set_key_int(&format!("entity_dead:{cfg_id}"), 0);
+        if map_cfg_id > 0 {
+            info.remove_claim(&format!("durability_empty:m{map_cfg_id}:{cfg_id}"));
+            info.set_key_int(&format!("durability:m{map_cfg_id}:{cfg_id}"), 0);
+        }
+        if map_cfg_id <= 0 || !multi_map {
+            info.remove_claim(&format!("durability_empty:{cfg_id}"));
+            info.set_key_int(&format!("durability:{cfg_id}"), 0);
+        }
     }
+
+    let mut net_id_for_notify = resolved_net_id.unwrap_or(target_id);
+    let ecfg = (cfg_id > 0)
+        .then(|| state.assets.find_level_entity(inst_id, i64::from(cfg_id)))
+        .flatten();
+    let reset_pos = ecfg.as_deref().and_then(entity_world_pos);
+    let reset_rot = ecfg.as_deref().map(entity_world_rot);
+
+    if let Some(nid) = resolved_net_id
+        && let Some(scene) = state.scene.as_mut()
+        && let Some(&idx) = scene.net_id_map.get(&nid)
+    {
+        cfg_id = scene.entities[idx].config.config_id;
+        scene.entities[idx].world_item.move_spline = None;
+        scene.entities[idx].world_item.move_to_point = None;
+        scene.entities[idx].world_item.be_controlled_player_id = None;
+        if let Some(sc_item) = scene.entities[idx].world_item.scene_item.as_mut() {
+            sc_item.manipulatable_state = None;
+        }
+        if let (Some(p), Some(ent_pos)) = (reset_pos, scene.entities[idx].position.as_mut()) {
+            ent_pos.location = p;
+            if let Some(r) = reset_rot {
+                ent_pos.rotation = r;
+            }
+        }
+        let mut cpack = Vec::new();
+        if scene.set_entity_visibility(nid, true, &mut cpack) && !cpack.is_empty() {
+            let _ = state.conn.push_msg(
+                CombatReceivePackNotify::MSG_ID,
+                &CombatReceivePackNotify { Data: cpack },
+            );
+        }
+    } else if cfg_id > 0 && ecfg.is_some() {
+        let mut events = EventQueue::new();
+        let progress_info = state.player_components.progress.info.clone();
+        if let Some(scene) = state.scene.as_mut() {
+            scene.instance.clear_respawn_cooldown(cfg_id);
+            if let Ok(Some(handle)) = sonoro_gamesv_logic::commands::entity::spawn_with_location_and_progress(
+                &mut events,
+                scene,
+                &state.fs,
+                &state.assets,
+                &mut state.conn,
+                &state.player_components.basic,
+                i64::from(cfg_id),
+                None,
+                None,
+                None,
+                reset_pos,
+                false,
+                &progress_info,
+                false,
+                false,
+            ) {
+                net_id_for_notify = handle.net_id;
+            }
+        }
+        drain_event_queue_best_effort(&mut events, state);
+    }
+
     {
         let info = &mut state.player_components.progress.info;
-        info.set_key_int(&format!("be_ctrl:active:{}", req.EntityId), 0);
-        let net_destroy = format!("be_ctrl:destroy:{}", req.EntityId);
+        info.set_key_int(&format!("be_ctrl:active:{net_id_for_notify}"), 0);
+        let net_destroy = format!("be_ctrl:destroy:{net_id_for_notify}");
         let cfg_destroy = format!("be_ctrl:destroy:{cfg_id}");
         info.dynamic
             .claims
@@ -2612,13 +2846,13 @@ pub fn handle_move_scene_item_reset_position_request(
             Pitch: r[1],
             Yaw: r[2],
         });
-        let _ = persist_world_entity_transform(state, req.EntityId, pos, rot_pb)?;
+        let _ = persist_world_entity_transform(state, net_id_for_notify, pos, rot_pb)?;
         if sonoro_gamesv_logic::helpers::entity_motion::entity_supports_move_package(
             state.scene.as_ref(),
-            req.EntityId,
+            net_id_for_notify,
         ) {
             let notify = sonoro_gamesv_logic::helpers::entity_motion::build_move_package_notify(
-                req.EntityId,
+                net_id_for_notify,
                 pos,
                 reset_rot,
                 sonoro_gamesv_logic::scene::now_millis(),
@@ -2630,17 +2864,81 @@ pub fn handle_move_scene_item_reset_position_request(
     let _ = state.conn.push_msg(
         MoveSplineStatusNotify::MSG_ID,
         &MoveSplineStatusNotify {
-            EntityId: req.EntityId,
+            EntityId: net_id_for_notify,
             MoveStatus: Some(MoveStatus::Stop),
             ..Default::default()
         },
     );
-    pb_kv::persist_claim(
-        &state.fs,
-        &mut state.player_components.progress,
-        &format!("item_reset:{}", req.EntityId),
-    )
-    .map_err(|e| e.to_string())?;
+    state
+        .player_components
+        .progress
+        .info
+        .mark_claim(&format!("item_reset:{net_id_for_notify}"));
+    Ok(())
+}
+
+pub fn handle_move_scene_item_reset_position_request(
+    state: &mut State,
+    req: MoveSceneItemResetPositionRequest,
+) -> Result<MoveSceneItemResetPositionResponse, String> {
+    let mut targets = Vec::new();
+    for raw in [req.EntityId, req.ResetEntityId] {
+        if raw != 0 && !targets.contains(&raw) {
+            targets.push(raw);
+        }
+    }
+    let inst_id = state.scene.as_ref().map_or(8, |s| s.instance_id);
+    let mut extra_targets = Vec::new();
+    for &raw in &targets {
+        let cfg_id = state
+            .scene
+            .as_ref()
+            .and_then(|s| s.find_config_id_by_net_id(raw))
+            .map_or(raw, i64::from);
+        if cfg_id <= 0 {
+            continue;
+        }
+        if let Some(resolved) = level_play::resolve_entity_config(&state.assets, inst_id, cfg_id) {
+            for entry in resolved
+                .components
+                .extra
+                .iter()
+                .chain(resolved.components.template_extra.iter())
+            {
+                if let ExtraEntry::ResetEntitiesPosComponent(rc) = entry
+                    && !rc.Disabled.unwrap_or(false)
+                    && let Some(eids) = &rc.EntityIds
+                {
+                    for &eid in eids {
+                        if eid > 0 && !targets.contains(&eid) && !extra_targets.contains(&eid) {
+                            extra_targets.push(eid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    targets.extend(extra_targets);
+
+    let mut reset_cfg_ids = Vec::new();
+    for tid in targets {
+        reset_single_scene_item(state, tid, &mut reset_cfg_ids)?;
+    }
+    let _ = state.player_components.quest.save(&state.fs);
+    state
+        .player_components
+        .progress
+        .save(&state.fs)
+        .map_err(|e| e.to_string())?;
+    if !reset_cfg_ids.is_empty() {
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = state.quest_context(&mut events);
+            let _ = quest_engine::events::on_non_player_entity_moves(&mut qctx, &reset_cfg_ids);
+            let _ = quest_engine::on_condition_state_changed(&mut qctx);
+        }
+        drain_event_queue_best_effort(&mut events, state);
+    }
     Ok(MoveSceneItemResetPositionResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -8299,7 +8597,7 @@ pub fn handle_move_scene_item_push(
     };
     let pos = [loc.X, loc.Y, loc.Z];
     let mut changed =
-        persist_world_entity_transform(state, combat_common.EntityId, pos, mv.Rotation)?;
+        persist_world_entity_transform(state, combat_common.EntityId, pos, mv.Rotation.clone())?;
     if clear_reached_scene_item_move_target(state, combat_common.EntityId, pos) {
         changed = true;
     }
@@ -8316,14 +8614,95 @@ pub fn handle_move_scene_item_push(
         .and_then(|s| s.find_config_id_by_net_id(combat_common.EntityId))
         && cfg_id > 0
     {
+        let projector_matched = mv.Rotation.as_ref().is_some_and(|rot| {
+            let inst_id = state.scene.as_ref().map_or(8, |s| s.instance_id);
+            projector_rotation_matched(&state.assets, inst_id, cfg_id, rot)
+        });
         let mut events = EventQueue::new();
         {
             let mut qctx = state.quest_context(&mut events);
+            if projector_matched {
+                let mut cbs = quest_engine::action_callbacks();
+                cbs.self_entity_config_id = cfg_id;
+                let _ = quest_actions::apply_entity_state_change(
+                    &mut qctx,
+                    &cbs,
+                    cfg_id,
+                    "关卡.Common.状态.完成",
+                );
+            }
             let _ = quest_engine::events::on_non_player_entity_moves(&mut qctx, &[cfg_id]);
+            if projector_matched {
+                let _ = quest_engine::on_condition_state_changed(&mut qctx);
+            }
         }
         drain_event_queue_best_effort(&mut events, state);
     }
     Ok(())
+}
+
+fn projector_rotation_matched(
+    assets: &Assets,
+    inst_id: i32,
+    cfg_id: i32,
+    rot: &Rotator,
+) -> bool {
+    let has_instance_listener = assets
+        .find_level_entity(inst_id, i64::from(cfg_id))
+        .and_then(|lcfg| lcfg.ComponentsData.ConditionListenerComponent.clone())
+        .is_some_and(|cl| !cl.Disabled.unwrap_or(false));
+    if has_instance_listener {
+        return false;
+    }
+    let Some(resolved) = level_play::resolve_entity_config(assets, inst_id, i64::from(cfg_id))
+    else {
+        return false;
+    };
+    let Some(proj) = resolved
+        .components
+        .extra
+        .iter()
+        .chain(resolved.components.template_extra.iter())
+        .find_map(|e| match e {
+            ExtraEntry::ProjectorComponent(p) if !p.Disabled.unwrap_or(false) => Some(p),
+            _ => None,
+        })
+    else {
+        return false;
+    };
+    if proj.RotationTargetAngles.is_empty() {
+        return false;
+    }
+    let tol = proj.MatchTolerance.unwrap_or(10).max(1) as f32;
+    let angle_close = |cur: f32, target: f64| -> bool {
+        let diff = ((cur - target as f32).rem_euclid(360.0) + 540.0).rem_euclid(360.0) - 180.0;
+        diff.abs() <= tol
+    };
+    proj.RotationTargetAngles.iter().any(|entry| {
+        let Some(obj) = entry.as_object() else {
+            return false;
+        };
+        let mut checked = false;
+        if let Some(x) = obj.get("X").and_then(Value::as_f64) {
+            checked = true;
+            if !angle_close(rot.Roll, x) {
+                return false;
+            }
+        }
+        if let Some(y) = obj.get("Y").and_then(Value::as_f64) {
+            checked = true;
+            if !angle_close(rot.Pitch, y) {
+                return false;
+            }
+        }
+        if let Some(z) = obj.get("Z").and_then(Value::as_f64) {
+            checked = true;
+            if !angle_close(rot.Yaw, z) {
+                return false;
+            }
+        }
+        checked
+    })
 }
 
 fn clear_reached_scene_item_move_target(

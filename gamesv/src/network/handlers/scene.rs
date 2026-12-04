@@ -1267,20 +1267,42 @@ fn normal_interact_request_error(
     if let Some(tpl) = state.assets.find_template_config(&level_entity.BlueprintType) {
         tpl.ComponentsData.merge_into(&mut components);
     }
-    let interact = components.InteractComponent.as_ref()?;
-    if interact.Disabled.unwrap_or(false) {
-        return Some(ErrorCode::ErrInteractComponentNotExist);
+    let has_wuwago = option_index == 0 && has_wuwago_interact_config(&components);
+    let Some(ot) = components.InteractComponent.as_ref() else {
+        return (!has_wuwago).then_some(ErrorCode::ErrInteractComponentNotExist);
+    };
+    if ot.Disabled.unwrap_or(false) {
+        return (!has_wuwago).then_some(ErrorCode::ErrInteractComponentNotExist);
     }
     let idx = usize::try_from(option_index).ok()?;
-    if idx >= interact.Options.len() {
+    if idx >= ot.Options.len() {
         let has_dyn = scene.dynamic_interact_options.iter().any(|o| {
             o.entity_net_id == entity_net_id || (config_id > 0 && o.entity_config_id == config_id)
         });
-        if !has_dyn {
+        if !has_dyn && !has_wuwago {
             return Some(ErrorCode::ErrInteractOptionGuidInvalid);
         }
     }
     None
+}
+
+fn has_wuwago_interact_config(
+    comps: &sonoro_gamesv_data::tables::entity_components::Components,
+) -> bool {
+    comps
+        .extra
+        .iter()
+        .chain(comps.template_extra.iter())
+        .any(|e| match e {
+            sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry::WuWaGoComponent(w) => {
+                w.WuWaGoEntity
+                    .as_ref()
+                    .and_then(|v| v.get("InteractConfig"))
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| !arr.is_empty())
+            }
+            _ => false,
+        })
 }
 
 fn try_unlock_teleporter_for_interaction(state: &mut State, entity_id: i64) -> Result<bool, String> {
