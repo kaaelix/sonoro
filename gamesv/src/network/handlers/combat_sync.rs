@@ -44,7 +44,8 @@ use sonoro_proto::pb::{
     FsmStateBehaviorResponse, GameplayCueNotify, GameplayCuePush, GameplayTagPush,
     GmEntityFsmGroupInfoRequest,
     GmEntityFsmGroupInfoResponse, GmEntityFsmMachineInfo, GmEntityFsmStateInfo, HitEndPush,
-    HitRequest, HitResponse, InterruptSkillInDelayPush, LogicStateInitPush, MaterialPush,
+    HitInformation, HitRequest, HitResponse, InterruptSkillInDelayPush, LogicStateInitPush,
+    MaterialPush,
     ModifyBulletParamsPush, MonsterBoomPush, MonsterDrownPush, NewLinkBurstPush,
     OrderApplyBuffRequest, OrderApplyBuffResponse, OrderRemoveBuffByTagsRequest,
     OrderRemoveBuffByTagsResponse, OrderRemoveBuffRequest, OrderRemoveBuffResponse,
@@ -1623,7 +1624,7 @@ pub fn handle_deadeye_shoot_hit_request(
             .as_ref()
             .is_some_and(|di| !di.Disabled.unwrap_or(false))
         {
-            let _ = apply_throw_damage_inner(state, &mut events, eid, 0, Some(i32::MAX));
+            let _ = apply_throw_damage_inner(state, &mut events, eid, 0, Some(i32::MAX), false);
             continue;
         }
         let (ent_tg, tpl_tg) = resolved
@@ -1697,30 +1698,31 @@ fn hit_bullet_matches(hb: &serde_json::Value, bullet_types: &[i32], bullet_id: i
         Some("PlayerOrThrenodianAttack") => 5,
         None | Some(_) => return true,
     };
-    if expected == 3
-        && bullet_id > 0
-        && hb
-            .get("BulletId")
-            .and_then(|v| v.as_array())
-            .is_some_and(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_i64())
-                    .any(|id| id == i64::from(bullet_id))
-            })
-    {
-        return true;
-    }
-    if bullet_types.is_empty() {
-        return expected != 3
-            || bullet_id <= 0
-            || hb
+    if expected == 3 {
+        if bullet_id > 0
+            && hb
                 .get("BulletId")
                 .and_then(|v| v.as_array())
-                .is_none_or(|arr| {
+                .is_some_and(|arr| {
                     arr.iter()
                         .filter_map(|v| v.as_i64())
                         .any(|id| id == i64::from(bullet_id))
-                });
+                })
+        {
+            return true;
+        }
+        if hb.get("PlayerAttack").and_then(|v| v.as_bool()) == Some(true)
+            && (bullet_types.is_empty() || bullet_types.contains(&2))
+        {
+            return true;
+        }
+        if bullet_id == 0 && bullet_types.is_empty() {
+            return true;
+        }
+        return !bullet_types.is_empty() && bullet_types.contains(&3) && bullet_id == 0;
+    }
+    if bullet_types.is_empty() {
+        return true;
     }
     bullet_types.contains(&expected)
         || (expected == 4 && bullet_types.contains(&2))
@@ -2005,11 +2007,53 @@ fn resolve_target_gear_hit(
     }
 }
 
+fn resolve_target_gear_entry(
+    state: &State,
+    map_id: i32,
+    cfg_id: i64,
+) -> (
+    Option<sonoro_gamesv_data::tables::entity_components::extra::TargetGearComponent>,
+    Option<sonoro_gamesv_data::tables::entity_components::extra::TargetGearComponent>,
+    Option<sonoro_gamesv_data::tables::entity_components::destructible_item::DestructibleItem>,
+    Option<String>,
+) {
+    let Some(le) = state.assets.find_level_entity(map_id, cfg_id) else {
+        return (None, None, None, None);
+    };
+    let mut comps = le.ComponentsData.clone();
+    if let Some(tpl) = state.assets.find_template_config(&le.BlueprintType) {
+        tpl.ComponentsData.merge_into(&mut comps);
+    }
+    let esc_type = comps.EntityStateComponent.as_ref().and_then(|e| e.Type.clone());
+    let (ent_e, tpl_e) = comps.find_extra_entry_pair(ExtraKind::TargetGearComponent);
+    let ent_tg = ent_e.and_then(|e| match e {
+        ExtraEntry::TargetGearComponent(t) => Some((**t).clone()),
+        _ => None,
+    });
+    let tpl_tg = tpl_e.and_then(|e| match e {
+        ExtraEntry::TargetGearComponent(t) => Some((**t).clone()),
+        _ => None,
+    });
+    (ent_tg, tpl_tg, comps.DestructibleItem, esc_type)
+}
+
 pub fn handle_target_gear_hit_request(
     state: &mut State,
     events: &mut EventQueue,
     req: TargetGearHitRequest,
 ) -> Result<TargetGearHitResponse, String> {
+    apply_target_gear_hit_inner(state, events, req, false)?;
+    Ok(TargetGearHitResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+fn apply_target_gear_hit_inner(
+    state: &mut State,
+    events: &mut EventQueue,
+    req: TargetGearHitRequest,
+    skip_destructible_fallback: bool,
+) -> Result<(), String> {
     let mut cfg_id = req.EntityId;
     let mut net_id_opt = None;
     if let Some(scene) = state.scene.as_ref() {
@@ -2022,6 +2066,29 @@ pub fn handle_target_gear_hit_request(
             net_id_opt = Some(nid);
         }
     }
+    let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
+    if !skip_destructible_fallback && cfg_id > 0 {
+        let (ent_tg, tpl_tg, di_opt, _) = resolve_target_gear_entry(state, map_id, cfg_id);
+        let has_enabled_tg = (ent_tg.is_some() || tpl_tg.is_some())
+            && ent_tg
+                .as_ref()
+                .and_then(|t| t.Disabled)
+                .or_else(|| tpl_tg.as_ref().and_then(|t| t.Disabled))
+                != Some(true);
+        if !has_enabled_tg
+            && di_opt.as_ref().is_some_and(|di| !di.Disabled.unwrap_or(false))
+        {
+            let _ = apply_throw_damage_inner(
+                state,
+                events,
+                req.EntityId,
+                i64::from(req.BulletId),
+                None,
+                true,
+            )?;
+            return Ok(());
+        }
+    }
     let _ = state
         .player_components
         .progress
@@ -2032,7 +2099,6 @@ pub fn handle_target_gear_hit_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
-    let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
     let multi_map = cfg_id > 0 && quest_actions::is_multi_map_entity(&state.assets, cfg_id);
     let resolution = if cfg_id > 0 {
         resolve_target_gear_hit(state, map_id, cfg_id, multi_map, &req)
@@ -2099,9 +2165,7 @@ pub fn handle_target_gear_hit_request(
             }
         }
     }
-    Ok(TargetGearHitResponse {
-        ErrorCode: Some(ErrorCode::Success),
-    })
+    Ok(())
 }
 
 fn current_role_weapon_kind(
@@ -2125,7 +2189,7 @@ pub fn handle_throw_damage_request(
     events: &mut EventQueue,
     req: ThrowDamageRequest,
 ) -> Result<ThrowDamageResponse, String> {
-    apply_throw_damage_inner(state, events, req.EntityId, req.CalculateId, None)
+    apply_throw_damage_inner(state, events, req.EntityId, req.CalculateId, None, false)
 }
 
 fn apply_throw_damage_inner(
@@ -2134,12 +2198,14 @@ fn apply_throw_damage_inner(
     eid: i64,
     calculate_id: i64,
     damage_override: Option<i32>,
+    skip_target_gear_fallback: bool,
 ) -> Result<ThrowDamageResponse, String> {
     let mut net_id = eid;
     let mut cfg_id = eid;
     let mut max_dur = 1i32;
     let mut hit_damage = damage_override.unwrap_or(1);
     let mut found_in_scene = false;
+    let mut has_enabled_destructible = false;
 
     if let Some(scene) = state.scene.as_ref() {
         if let Some(cid) = scene.find_config_id_by_net_id(eid) {
@@ -2156,7 +2222,9 @@ fn apply_throw_damage_inner(
         if cfg_id > 0
             && let Some(res) = level_play::resolve_entity_config(&state.assets, scene.instance_id, cfg_id)
             && let Some(di) = res.components.DestructibleItem
+            && !di.Disabled.unwrap_or(false)
         {
+            has_enabled_destructible = true;
             max_dur = destructible::initial_durability(di.Durability, 0);
             if let Some(ov) = damage_override {
                 hit_damage = ov;
@@ -2179,6 +2247,33 @@ fn apply_throw_damage_inner(
                     calculate_id,
                 );
             }
+        }
+    }
+
+    if !skip_target_gear_fallback && !has_enabled_destructible && cfg_id > 0 {
+        let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
+        let (ent_tg, tpl_tg, _, _) = resolve_target_gear_entry(state, map_id, cfg_id);
+        let has_enabled_tg = (ent_tg.is_some() || tpl_tg.is_some())
+            && ent_tg
+                .as_ref()
+                .and_then(|t| t.Disabled)
+                .or_else(|| tpl_tg.as_ref().and_then(|t| t.Disabled))
+                != Some(true);
+        if has_enabled_tg {
+            apply_target_gear_hit_inner(
+                state,
+                events,
+                TargetGearHitRequest {
+                    EntityId: net_id,
+                    BulletId: i32::try_from(calculate_id).unwrap_or(0),
+                    BulletTypes: vec![2],
+                    ..Default::default()
+                },
+                true,
+            )?;
+            return Ok(ThrowDamageResponse {
+                ErrorCode: Some(ErrorCode::Success),
+            });
         }
     }
 
@@ -2289,7 +2384,19 @@ fn apply_throw_damage_inner(
             .get("DurabilityStates")
             .and_then(|v| v.as_array());
         let prev_matched = dur_states.and_then(|arr| match_dur_state(arr, cur_dur));
-        let matched = dur_states.and_then(|arr| match_dur_state(arr, next_dur));
+        let mut matched = dur_states.and_then(|arr| match_dur_state(arr, next_dur));
+        if matched.is_none() && next_dur <= 0 && non_destructable {
+            matched = match res
+                .components
+                .EntityStateComponent
+                .as_ref()
+                .and_then(|e| e.Type.as_deref())
+            {
+                Some("物体阶段") => Some("物体.物体阶段.完全破坏".to_string()),
+                Some("激活态") => Some("关卡.Common.状态.激活".to_string()),
+                _ => None,
+            };
+        }
         let acts = di
             .DestructionActions
             .as_array()
@@ -2314,6 +2421,7 @@ fn apply_throw_damage_inner(
     }
 
     if next_dur <= 0 {
+        let _ = super::map::detach_entity_from_scene_ranges(state, net_id);
         state
             .player_components
             .progress
@@ -2414,6 +2522,150 @@ fn apply_throw_damage_inner(
     Ok(ThrowDamageResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
+}
+
+pub(crate) fn maybe_apply_combat_damage_to_puzzle_target(
+    state: &mut State,
+    events: &mut EventQueue,
+    target_id: i64,
+    damage_id: i64,
+) {
+    if target_id <= 0 {
+        return;
+    }
+    let Some((inst_id, cfg_id)) = state.scene.as_ref().and_then(|sc| {
+        let ent = sc.entity(target_id)?;
+        (ent.attribute.is_none() && ent.config.config_id > 0)
+            .then_some((sc.instance_id, ent.config.config_id))
+    }) else {
+        return;
+    };
+    let (ent_tg, tpl_tg, di_opt, _) = resolve_target_gear_entry(state, inst_id, i64::from(cfg_id));
+    if di_opt
+        .as_ref()
+        .is_some_and(|di| !di.Disabled.unwrap_or(false))
+    {
+        let _ = apply_throw_damage_inner(state, events, target_id, damage_id, None, true);
+        return;
+    }
+    let has_enabled_tg = (ent_tg.is_some() || tpl_tg.is_some())
+        && ent_tg
+            .as_ref()
+            .and_then(|t| t.Disabled)
+            .or_else(|| tpl_tg.as_ref().and_then(|t| t.Disabled))
+            != Some(true);
+    if has_enabled_tg {
+        let _ = apply_target_gear_hit_inner(
+            state,
+            events,
+            TargetGearHitRequest {
+                EntityId: target_id,
+                BulletId: i32::try_from(damage_id).unwrap_or(0),
+                BulletTypes: vec![2],
+                ..Default::default()
+            },
+            true,
+        );
+    }
+}
+
+pub(crate) fn maybe_apply_hit_info_to_puzzle_target(
+    state: &mut State,
+    events: &mut EventQueue,
+    fallback_target_id: i64,
+    hit_info: Option<&HitInformation>,
+) {
+    let target_id = hit_info
+        .and_then(|h| (h.TargetId != 0).then_some(h.TargetId))
+        .unwrap_or(fallback_target_id);
+    if target_id <= 0 {
+        return;
+    }
+    let Some((inst_id, cfg_id, cur_dur)) = state.scene.as_ref().and_then(|sc| {
+        let ent = sc.entity(target_id)?;
+        (ent.attribute.is_none() && ent.config.config_id > 0).then_some((
+            sc.instance_id,
+            ent.config.config_id,
+            ent.world_item.durability,
+        ))
+    }) else {
+        return;
+    };
+    let bullet_id = hit_info
+        .and_then(|h| i32::try_from(h.BulletId).ok())
+        .unwrap_or(0);
+    let calc_id = hit_info
+        .map(|h| h.SkillId.max(h.BulletId))
+        .unwrap_or(0);
+    let (ent_tg, tpl_tg, di_opt, _) = resolve_target_gear_entry(state, inst_id, i64::from(cfg_id));
+    let has_enabled_tg = (ent_tg.is_some() || tpl_tg.is_some())
+        && ent_tg
+            .as_ref()
+            .and_then(|t| t.Disabled)
+            .or_else(|| tpl_tg.as_ref().and_then(|t| t.Disabled))
+            != Some(true);
+    if has_enabled_tg && bullet_id > 0 {
+        let hl_type = ent_tg
+            .as_ref()
+            .and_then(|t| t.HitLogicType.as_ref())
+            .and_then(|h| h.get("Type"))
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                tpl_tg
+                    .as_ref()
+                    .and_then(|t| t.HitLogicType.as_ref())
+                    .and_then(|h| h.get("Type"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("");
+        let is_cycle = ent_tg
+            .as_ref()
+            .and_then(|t| t.IsCycle)
+            .or_else(|| tpl_tg.as_ref().and_then(|t| t.IsCycle))
+            .unwrap_or(false);
+        if !is_cycle
+            && matches!(
+                hl_type,
+                "ChangeTargetState"
+                    | "ChangeNextAndLockTargetState"
+                    | "ChangeByPartHit"
+                    | "ActionByHitType"
+            )
+        {
+            let hit_parts = hit_info
+                .map(|h| {
+                    if h.HitPart.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![h.HitPart.clone()]
+                    }
+                })
+                .unwrap_or_default();
+            let _ = apply_target_gear_hit_inner(
+                state,
+                events,
+                TargetGearHitRequest {
+                    EntityId: target_id,
+                    BulletId: bullet_id,
+                    BulletTypes: vec![2],
+                    HitParts: hit_parts,
+                },
+                true,
+            );
+            return;
+        }
+    }
+    if let Some(di) = di_opt
+        && !di.Disabled.unwrap_or(false)
+    {
+        let single_hit = destructible::initial_durability(di.Durability, i64::from(cur_dur)) <= 1;
+        let explicit_fixed_bullet = bullet_id > 0
+            && di.HitBullet.get("Type").and_then(|v| v.as_str()) == Some("FixedBulletId")
+            && hit_bullet_matches(&di.HitBullet, &[], bullet_id);
+        if (bullet_id > 0 && explicit_fixed_bullet) || (bullet_id > 0 && single_hit) {
+            let _ = apply_throw_damage_inner(state, events, target_id, calc_id, None, true);
+        }
+    }
 }
 
 pub fn handle_explore_skill_action_request(

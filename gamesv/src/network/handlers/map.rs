@@ -458,6 +458,289 @@ pub fn handle_mul_explore_score_reward_request(
     })
 }
 
+fn entity_matches_range_filter(
+    state: &State,
+    map_id: i32,
+    scene: &sonoro_gamesv_logic::scene::Scene,
+    candidate_eid: i64,
+    match_val: Option<&Value>,
+    match_role_opt: &[Value],
+) -> bool {
+    let ent_opt = scene.entity(candidate_eid);
+    let is_role = candidate_eid == scene.current_role_entity_id()
+        || ent_opt.is_some_and(|e| {
+            matches!(
+                e.config.entity_type,
+                EntityType::Player | EntityType::PlayerEntity
+            )
+        });
+
+    if is_role && !match_role_opt.is_empty() {
+        let role_cfg = ent_opt.map(|e| e.config.config_id).unwrap_or(0);
+        let role_phantom = ent_opt
+            .and_then(|e| e.concomitant.as_ref())
+            .map(|c| c.phantom_role_id)
+            .filter(|&id| id > 0);
+        let is_phantom_ent = ent_opt.is_some_and(|e| e.summoner.is_some() || e.config.config_id >= 5_000_000);
+        let role_ok = match_role_opt.iter().any(|opt| {
+            let ty = opt.get("Type").and_then(Value::as_str).unwrap_or("");
+            match ty {
+                "Player" => !is_phantom_ent,
+                "Phantom" => {
+                    let want_id = opt.get("Id").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    want_id > 0 && (role_cfg == want_id || role_phantom == Some(i64::from(want_id)))
+                }
+                _ => false,
+            }
+        });
+        if !role_ok {
+            return false;
+        }
+    }
+
+    let Some(Value::Object(m)) = match_val else {
+        return true;
+    };
+
+    let only_player = m.get("OnlyPlayer").and_then(Value::as_bool);
+    let cats = m
+        .get("Categories")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+    let eids = m
+        .get("EntityIds")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+    let states = m
+        .get("States")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+
+    if is_role {
+        if only_player == Some(true) {
+            return true;
+        }
+        if only_player == Some(false) {
+            return false;
+        }
+        return cats.is_none() && eids.is_none();
+    }
+
+    if only_player == Some(true) && cats.is_none() && eids.is_none() {
+        return false;
+    }
+
+    let candidate_cfg = scene
+        .find_config_id_by_net_id(candidate_eid)
+        .or_else(|| i32::try_from(candidate_eid).ok())
+        .unwrap_or(0);
+    if let Some(ex) = m.get("ExcludeEntityIds").and_then(Value::as_array)
+        && ex
+            .iter()
+            .filter_map(Value::as_i64)
+            .any(|id| id == i64::from(candidate_cfg))
+    {
+        return false;
+    }
+
+    let eid_matched = if let Some(arr) = eids {
+        let hit = candidate_cfg > 0
+            && arr
+                .iter()
+                .filter_map(Value::as_i64)
+                .any(|id| id == i64::from(candidate_cfg));
+        if !hit && cats.is_none() {
+            return false;
+        }
+        hit
+    } else {
+        false
+    };
+
+    if let Some(arr) = cats
+        && !eid_matched
+    {
+        let cat_opt = (candidate_cfg > 0)
+            .then(|| {
+                sonoro_gamesv_logic::helpers::level_play::resolve_entity_config(
+                    &state.assets,
+                    map_id,
+                    i64::from(candidate_cfg),
+                )
+                .and_then(|r| r.components.BaseInfoComponent)
+                .and_then(|b| b.Category)
+            })
+            .flatten();
+        let Some(ref cat) = cat_opt else {
+            return false;
+        };
+        if !arr
+            .iter()
+            .any(|c| super::events_misc::info_category_matches_json(cat, c))
+        {
+            return false;
+        }
+    }
+
+    if let Some(arr) = states
+        && candidate_cfg > 0
+    {
+        let cur_state =
+            super::events_misc::resolve_entity_current_state(state, map_id, candidate_cfg);
+        let state_ok = arr.iter().any(|sv| {
+            sv.as_str()
+                .or_else(|| sv.get("State").and_then(Value::as_str))
+                .is_some_and(|want| !want.is_empty() && want == cur_state)
+        });
+        if !state_ok {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn current_player_matches_range_filter(
+    state: &State,
+    match_val: Option<&Value>,
+    match_role_opt: &[Value],
+) -> bool {
+    let Some(scene) = state.scene.as_ref() else {
+        return true;
+    };
+    let role_nid = scene.current_role_entity_id();
+    let map_id = state.assets.resolve_map_config_id(scene.instance_id);
+    if role_nid <= 0 {
+        return match_val
+            .and_then(|m| m.get("OnlyPlayer"))
+            .and_then(Value::as_bool)
+            != Some(false);
+    }
+    entity_matches_range_filter(state, map_id, scene, role_nid, match_val, match_role_opt)
+}
+
+pub(crate) fn detach_entity_from_scene_ranges(
+    state: &mut State,
+    entity_net_id: i64,
+) -> Result<(), String> {
+    if entity_net_id <= 0 {
+        return Ok(());
+    }
+    let range_eids: Vec<i64> = {
+        let Some(scene) = state.scene.as_mut() else {
+            return Ok(());
+        };
+        let mut affected = Vec::new();
+        for ent in &mut scene.entities {
+            let wi = &mut ent.world_item;
+            let mut i = 0usize;
+            let mut removed = false;
+            while i < usize::from(wi.in_range_entity_len) {
+                if wi.in_range_entity_ids[i] == entity_net_id {
+                    wi.in_range_entity_len -= 1;
+                    let last = usize::from(wi.in_range_entity_len);
+                    wi.in_range_entity_ids[i] = wi.in_range_entity_ids[last];
+                    wi.in_range_entity_ids[last] = 0;
+                    removed = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if removed {
+                affected.push(ent.net_id);
+            }
+        }
+        affected
+    };
+    if range_eids.is_empty() {
+        return Ok(());
+    }
+    let mut events = EventQueue::new();
+    let mut progress_dirty = false;
+    for reid in range_eids {
+        let ekey = format!("range:ent:{reid}:{entity_net_id}");
+        if state.player_components.progress.info.get_key_int(&ekey) != 0 {
+            state.player_components.progress.info.set_key_int(&ekey, 0);
+            progress_dirty = true;
+        }
+        let mut results = BTreeMap::new();
+        let resolved = track_range_area(
+            state,
+            &mut events,
+            reid,
+            false,
+            false,
+            false,
+            &mut results,
+            &mut progress_dirty,
+        )?;
+        let (next_count, player_in, trample_down) = state
+            .scene
+            .as_ref()
+            .and_then(|s| s.entity(reid))
+            .map_or((0usize, false, false), |ent| {
+                (
+                    usize::from(ent.world_item.in_range_entity_len),
+                    ent.world_item.in_range_player_id > 0,
+                    ent.world_item.trample_down,
+                )
+            });
+        if next_count == 0 {
+            if let Some(ref tc) = resolved.trample
+                && trample_down
+                && (!player_in
+                    || !current_player_matches_range_filter(
+                        state,
+                        tc.Match.as_ref(),
+                        &tc.MatchRoleOption,
+                    ))
+            {
+                let mut qctx = state.quest_context(&mut events);
+                if quest_engine::triggers::handle_entity_trample_transition(
+                    &mut qctx,
+                    reid,
+                    resolved.cfg_id,
+                    tc,
+                    false,
+                )
+                .map_err(|e| e.to_string())?
+                {
+                    progress_dirty = true;
+                }
+            } else if let Some(ref trig) = resolved.trigger
+                && !trig.Disabled.unwrap_or(false)
+                && !player_in
+            {
+                let mut qctx = state.quest_context(&mut events);
+                if quest_engine::triggers::handle_entity_range_trigger(
+                    &mut qctx,
+                    reid,
+                    resolved.cfg_id,
+                    trig,
+                    false,
+                )
+                .map_err(|e| e.to_string())?
+                {
+                    progress_dirty = true;
+                }
+            }
+        }
+    }
+    if progress_dirty {
+        state
+            .player_components
+            .progress
+            .save(&state.fs)
+            .map_err(|e| e.to_string())?;
+    }
+    {
+        let mut qctx = state.quest_context(&mut events);
+        let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
+    }
+    crate::network::connection::drain_event_queue_best_effort(&mut events, state);
+    Ok(())
+}
+
 struct RangeEntityResolved {
     cfg_id: i32,
     trample: Option<sonoro_gamesv_data::tables::entity_components::extra::TrampleComponent>,
@@ -786,39 +1069,47 @@ fn track_range_area(
     if let Some(ref trig) = trigger_comp
         && !trig.Disabled.unwrap_or(false)
     {
-        if trigger_events
-            && let Some(scene) = state.scene.as_mut()
-            && let Some(ent) = scene.entity_mut(range_entity_id)
-        {
-            if is_enter {
-                ent.world_item.trigger_count = ent.world_item.trigger_count.saturating_add(1);
-            } else {
-                ent.world_item.exit_trigger_count =
-                    ent.world_item.exit_trigger_count.saturating_add(1);
-            }
-        }
-        out_results.insert(0, ErrorCode::Success);
-        if trigger_events {
-            if is_enter
-                && quest_engine::triggers::trigger_has_preload_action(trig)
-                && let Some(sc) = state.scene.as_mut()
-                && let Some(st) = sc.player_range_states.get_mut(&range_entity_id)
+        let player_matches_trig = !is_player_range
+            || current_player_matches_range_filter(
+                state,
+                trig.Match.as_ref(),
+                &trig.MatchRoleOption,
+            );
+        if player_matches_trig {
+            if trigger_events
+                && let Some(scene) = state.scene.as_mut()
+                && let Some(ent) = scene.entity_mut(range_entity_id)
             {
-                // Client sends PlayerAccessRange after the entity finishes spawning; re-emit
-                // Preload even if position-based sweep previously set enter_fired pre-load.
-                st.enter_fired = false;
+                if is_enter {
+                    ent.world_item.trigger_count = ent.world_item.trigger_count.saturating_add(1);
+                } else {
+                    ent.world_item.exit_trigger_count =
+                        ent.world_item.exit_trigger_count.saturating_add(1);
+                }
             }
-            let mut qctx = state.quest_context(events);
-            if quest_engine::triggers::handle_entity_range_trigger(
-                &mut qctx,
-                range_entity_id,
-                cfg_id,
-                trig,
-                is_enter,
-            )
-            .map_err(|e| e.to_string())?
-            {
-                *progress_dirty = true;
+            out_results.insert(0, ErrorCode::Success);
+            if trigger_events {
+                if is_enter
+                    && quest_engine::triggers::trigger_has_preload_action(trig)
+                    && let Some(sc) = state.scene.as_mut()
+                    && let Some(st) = sc.player_range_states.get_mut(&range_entity_id)
+                {
+                    // Client sends PlayerAccessRange after the entity finishes spawning; re-emit
+                    // Preload even if position-based sweep previously set enter_fired pre-load.
+                    st.enter_fired = false;
+                }
+                let mut qctx = state.quest_context(events);
+                if quest_engine::triggers::handle_entity_range_trigger(
+                    &mut qctx,
+                    range_entity_id,
+                    cfg_id,
+                    trig,
+                    is_enter,
+                )
+                .map_err(|e| e.to_string())?
+                {
+                    *progress_dirty = true;
+                }
             }
         }
     }
@@ -875,7 +1166,7 @@ pub fn handle_player_access_range_request(
     );
     let mut results = BTreeMap::new();
     let mut progress_dirty = false;
-    let _ = track_range_area(
+    let resolved = track_range_area(
         state,
         events,
         req.RangeEntityId,
@@ -885,6 +1176,37 @@ pub fn handle_player_access_range_request(
         &mut results,
         &mut progress_dirty,
     )?;
+    if let Some(ref tc) = resolved.trample
+        && !tc.Disabled.unwrap_or(false)
+        && current_player_matches_range_filter(state, tc.Match.as_ref(), &tc.MatchRoleOption)
+    {
+        let (other_count, trample_down) = state
+            .scene
+            .as_ref()
+            .and_then(|s| s.entity(req.RangeEntityId))
+            .map_or((0usize, false), |ent| {
+                (
+                    usize::from(ent.world_item.in_range_entity_len),
+                    ent.world_item.trample_down,
+                )
+            });
+        let should_press = is_enter && !trample_down;
+        let should_release = !is_enter && other_count == 0 && trample_down;
+        if should_press || should_release {
+            let mut qctx = state.quest_context(events);
+            if quest_engine::triggers::handle_entity_trample_transition(
+                &mut qctx,
+                req.RangeEntityId,
+                resolved.cfg_id,
+                tc,
+                should_press,
+            )
+            .map_err(|e| e.to_string())?
+            {
+                progress_dirty = true;
+            }
+        }
+    }
     if progress_dirty {
         state
             .player_components
@@ -928,24 +1250,58 @@ pub fn handle_entity_access_range_request(
         &mut progress_dirty,
     )?;
 
-    let (prev_count, prev_trample_down, role_nid) = state
+    let (prev_count, prev_trample_down, role_nid, map_id, player_in_trample_range) = state
         .scene
         .as_ref()
-        .map_or((0usize, false, 0i64), |scene| {
-            let (cnt, down) = scene.entity(req.EntityId).map_or((0usize, false), |ent| {
+        .map_or((0usize, false, 0i64, 8i32, false), |scene| {
+            let (cnt, down, p_in) = scene.entity(req.EntityId).map_or((0usize, false, false), |ent| {
                 (
                     usize::from(ent.world_item.in_range_entity_len),
                     ent.world_item.trample_down,
+                    ent.world_item.in_range_player_id > 0,
                 )
             });
-            (cnt, down, scene.current_role_entity_id())
+            (
+                cnt,
+                down,
+                scene.current_role_entity_id(),
+                state.assets.resolve_map_config_id(scene.instance_id),
+                p_in,
+            )
         });
+
+    let active_filter: Option<(Option<&Value>, &[Value])> = if let Some(ref tc) = resolved.trample
+        && !tc.Disabled.unwrap_or(false)
+    {
+        Some((tc.Match.as_ref(), &tc.MatchRoleOption))
+    } else if let Some(ref trig) = resolved.trigger
+        && !trig.Disabled.unwrap_or(false)
+    {
+        Some((trig.Match.as_ref(), &trig.MatchRoleOption))
+    } else {
+        None
+    };
 
     let next_val = i64::from(is_enter);
     let mut infos = Vec::with_capacity(req.EntitiesToCheck.len());
     let mut has_non_role = false;
+    let mut any_matched_enter = false;
+    let mut role_left_via_entity_check = false;
     for &eid in &req.EntitiesToCheck {
-        if role_nid > 0 && eid != role_nid {
+        let matched_filter = match (state.scene.as_ref(), active_filter) {
+            (Some(sc), Some((m_val, m_roles))) => {
+                entity_matches_range_filter(state, map_id, sc, eid, m_val, m_roles)
+            }
+            _ => true,
+        };
+        if is_enter && matched_filter {
+            any_matched_enter = true;
+            if role_nid > 0 && eid != role_nid {
+                has_non_role = true;
+            }
+        } else if !is_enter && role_nid > 0 && eid == role_nid {
+            role_left_via_entity_check = true;
+        } else if !is_enter && role_nid > 0 && eid != role_nid {
             has_non_role = true;
         }
         let ekey = format!("range:ent:{}:{eid}", req.EntityId);
@@ -964,6 +1320,7 @@ pub fn handle_entity_access_range_request(
             if is_enter {
                 let n = usize::from(wi.in_range_entity_len).min(wi.in_range_entity_ids.len());
                 if eid > 0
+                    && matched_filter
                     && !wi.in_range_entity_ids[..n].contains(&eid)
                     && n < wi.in_range_entity_ids.len()
                 {
@@ -971,6 +1328,9 @@ pub fn handle_entity_access_range_request(
                     wi.in_range_entity_len += 1;
                 }
             } else {
+                if role_nid > 0 && eid == role_nid {
+                    wi.in_range_player_id = 0;
+                }
                 let mut i = 0usize;
                 while i < usize::from(wi.in_range_entity_len) {
                     if wi.in_range_entity_ids[i] == eid {
@@ -998,8 +1358,12 @@ pub fn handle_entity_access_range_request(
         .map_or(0usize, |ent| usize::from(ent.world_item.in_range_entity_len));
 
     if let Some(ref tc) = resolved.trample {
-        let should_press = is_enter && next_count > 0 && !prev_trample_down;
-        let should_release = !is_enter && next_count == 0 && prev_trample_down;
+        let player_still_holds = player_in_trample_range
+            && !role_left_via_entity_check
+            && current_player_matches_range_filter(state, tc.Match.as_ref(), &tc.MatchRoleOption);
+        let should_press = is_enter && any_matched_enter && next_count > 0 && !prev_trample_down;
+        let should_release =
+            !is_enter && next_count == 0 && !player_still_holds && prev_trample_down;
         if should_press || should_release {
             let mut qctx = state.quest_context(events);
             if quest_engine::triggers::handle_entity_trample_transition(
@@ -1017,9 +1381,17 @@ pub fn handle_entity_access_range_request(
     } else if let Some(ref trig) = resolved.trigger
         && !trig.Disabled.unwrap_or(false)
     {
-        let should_fire = (is_enter && prev_count == 0 && next_count > 0)
+        let should_fire = (is_enter && any_matched_enter && prev_count == 0 && next_count > 0)
             || (!is_enter && prev_count > 0 && next_count == 0);
         if should_fire && has_non_role {
+            if is_enter
+                && let Some(sc) = state.scene.as_mut()
+                && let Some(st) = sc.player_range_states.get_mut(&req.EntityId)
+                && st.enter_fired
+            {
+                // Player proximity may have marked enter_fired earlier; reset so object placement fires.
+                st.enter_fired = false;
+            }
             let mut qctx = state.quest_context(events);
             if quest_engine::triggers::handle_entity_range_trigger(
                 &mut qctx,

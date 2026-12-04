@@ -92,6 +92,20 @@ pub fn handle_damage_execute_request(
     receive_data_pack: &mut Vec<CombatReceiveData>,
     req: DamageExecuteRequest,
 ) -> DamageExecuteResponse {
+    if req.TargetEntityId > 0
+        && state
+            .scene
+            .as_ref()
+            .and_then(|s| s.entity(req.TargetEntityId))
+            .is_some_and(|e| e.attribute.is_none())
+    {
+        super::combat_sync::maybe_apply_combat_damage_to_puzzle_target(
+            state,
+            events,
+            req.TargetEntityId,
+            req.DamageId,
+        );
+    }
     let Some(damage) = state
         .assets
         .tables

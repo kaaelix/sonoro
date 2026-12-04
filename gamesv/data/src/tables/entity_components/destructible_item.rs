@@ -52,4 +52,8 @@ pub struct DestructibleItem {
     pub DurabilityStateConfig: serde_json::Value,
     #[serde(default)]
     pub DestructionActions: serde_json::Value,
+    #[serde(default)]
+    pub HitBullet: serde_json::Value,
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
+    pub MatchRoleOption: Vec<serde_json::Value>,
 }

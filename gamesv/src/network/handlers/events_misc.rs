@@ -2176,9 +2176,10 @@ pub(crate) struct FoundationMatchResult {
     pub match_index: i32,
     pub self_state: Option<String>,
     pub item_state: Option<String>,
+    pub is_destroy: bool,
 }
 
-fn resolve_entity_current_state(state: &State, map_id: i32, cfg_id: i32) -> String {
+pub(crate) fn resolve_entity_current_state(state: &State, map_id: i32, cfg_id: i32) -> String {
     if cfg_id <= 0 {
         return "关卡.Common.状态.常态".to_string();
     }
@@ -2199,7 +2200,7 @@ fn resolve_entity_current_state(state: &State, map_id: i32, cfg_id: i32) -> Stri
         .unwrap_or_else(|| "关卡.Common.状态.常态".to_string())
 }
 
-fn info_category_matches_json(
+pub(crate) fn info_category_matches_json(
     cat: &sonoro_gamesv_data::tables::entity_components::base_info::InfoCategory,
     matcher: &serde_json::Value,
 ) -> bool {
@@ -2319,35 +2320,51 @@ fn foundation_entity_match_satisfied(
     true
 }
 
+fn extract_cb_state(
+    cb: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<String> {
+    keys.iter().find_map(|k| {
+        let v = cb.get(*k)?;
+        v.as_str()
+            .or_else(|| v.get("State").and_then(|s| s.as_str()))
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+fn foundation_condition_satisfied(
+    state: &State,
+    map_id: i32,
+    found_cfg: i32,
+    item_cfg: i32,
+    active: bool,
+    cond: &serde_json::Value,
+) -> bool {
+    let self_ok = if active {
+        cond.get("SelfState")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .is_none_or(|want| resolve_entity_current_state(state, map_id, found_cfg) == want)
+    } else {
+        true
+    };
+    self_ok && (item_cfg <= 0 || foundation_entity_match_satisfied(state, map_id, item_cfg, cond))
+}
+
 fn extract_foundation_callback(
     cb: &serde_json::Map<String, serde_json::Value>,
     active: bool,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, bool) {
     if active {
-        let self_st = cb
-            .get("ChangeSelfState")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let item_st = cb
-            .get("ChangeItemState")
-            .or_else(|| cb.get("ChangeAdsorbateState"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        (self_st, item_st)
+        let self_st = extract_cb_state(cb, &["ChangeSelfState"]);
+        let item_st = extract_cb_state(cb, &["ChangeItemState", "ChangeAdsorbateState"]);
+        let is_destroy = cb.get("IsDestroy").and_then(|v| v.as_bool()).unwrap_or(false);
+        (self_st, item_st, is_destroy)
     } else {
-        let self_st = cb
-            .get("ChangeSelfStateAfterDischarged")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        let item_st = cb
-            .get("ChangeItemStateAfterDischarged")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
-        (self_st, item_st)
+        let self_st = extract_cb_state(cb, &["ChangeSelfStateAfterDischarged"]);
+        let item_st = extract_cb_state(cb, &["ChangeItemStateAfterDischarged"]);
+        (self_st, item_st, false)
     }
 }
 
@@ -2363,6 +2380,7 @@ pub(crate) fn resolve_foundation_match(
         match_index: 1,
         self_state: None,
         item_state: None,
+        is_destroy: false,
     };
     if found_cfg <= 0 {
         return result;
@@ -2406,24 +2424,45 @@ pub(crate) fn resolve_foundation_match(
                 .filter(|a| !a.is_empty())
         });
     if let Some(mcs) = matching_configs {
-        let picked = if item_cfg > 0 {
-            mcs.iter()
-                .enumerate()
-                .find(|(_, mc)| {
-                    mc.get("Condition")
-                        .is_none_or(|c| foundation_entity_match_satisfied(state, map_id, item_cfg, c))
-                })
-                .or_else(|| mcs.first().map(|mc| (0usize, mc)))
+        let saved_idx = if !active && item_cfg > 0 {
+            usize::try_from(
+                state
+                    .player_components
+                    .progress
+                    .info
+                    .get_key_int(&format!("controlled_foundation_match_idx:{item_cfg}")),
+            )
+            .ok()
+            .filter(|&i| i > 0 && i <= mcs.len())
+            .map(|i| i - 1)
+        } else {
+            None
+        };
+        let picked = if let Some(sidx) = saved_idx {
+            Some((sidx, &mcs[sidx]))
+        } else if item_cfg > 0 {
+            let found = mcs.iter().enumerate().find(|(_, mc)| {
+                mc.get("Condition")
+                    .is_none_or(|c| foundation_condition_satisfied(state, map_id, found_cfg, item_cfg, active, c))
+            });
+            if active {
+                found
+            } else {
+                found.or_else(|| mcs.first().map(|mc| (0usize, mc)))
+            }
         } else {
             mcs.first().map(|mc| (0usize, mc))
         };
         if let Some((idx, mc)) = picked {
             result.match_index = (idx + 1) as i32;
             if let Some(cb) = mc.get("Callback").and_then(|v| v.as_object()) {
-                let (s_st, i_st) = extract_foundation_callback(cb, active);
+                let (s_st, i_st, is_destroy) = extract_foundation_callback(cb, active);
                 result.self_state = s_st;
                 result.item_state = i_st;
+                result.is_destroy = is_destroy;
             }
+        } else if active && item_cfg > 0 {
+            result.match_index = -1;
         }
         return result;
     }
@@ -2432,16 +2471,7 @@ pub(crate) fn resolve_foundation_match(
             .and_then(|c| c.get("Condition"))
             .or_else(|| tpl_cfg.and_then(|c| c.get("Condition")));
         let cond_ok = cond_opt.is_none_or(|c| {
-            let self_ok = if active {
-                c.get("SelfState")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .is_none_or(|want| resolve_entity_current_state(state, map_id, found_cfg) == want)
-            } else {
-                true
-            };
-            self_ok
-                && (item_cfg <= 0 || foundation_entity_match_satisfied(state, map_id, item_cfg, c))
+            foundation_condition_satisfied(state, map_id, found_cfg, item_cfg, active, c)
         });
         if cond_ok
             && let Some(cb) = ent_cfg
@@ -2453,9 +2483,12 @@ pub(crate) fn resolve_foundation_match(
                         .and_then(|v| v.as_object())
                 })
         {
-            let (s_st, i_st) = extract_foundation_callback(cb, active);
+            let (s_st, i_st, is_destroy) = extract_foundation_callback(cb, active);
             result.self_state = s_st;
             result.item_state = i_st;
+            result.is_destroy = is_destroy;
+        } else if !cond_ok && active && item_cfg > 0 {
+            result.match_index = -1;
         }
     }
     result
@@ -2467,9 +2500,6 @@ pub(crate) fn apply_foundation_match_callbacks(
     item_cfg: i32,
     matched: &FoundationMatchResult,
 ) {
-    if matched.self_state.is_none() && matched.item_state.is_none() {
-        return;
-    }
     let mut events = EventQueue::new();
     {
         let mut qctx = state.quest_context(&mut events);
@@ -2482,9 +2512,18 @@ pub(crate) fn apply_foundation_match_callbacks(
         }
         if let Some(s) = &matched.item_state
             && item_cfg > 0
+            && !matched.is_destroy
         {
             cbs.self_entity_config_id = item_cfg;
             let _ = quest_actions::apply_entity_state_change(&mut qctx, &cbs, item_cfg, s);
+        }
+        if matched.is_destroy && item_cfg > 0 {
+            let act = serde_json::json!({
+                "Name": "DestroyEntity",
+                "Params": { "EntityIds": [item_cfg] }
+            });
+            cbs.self_entity_config_id = found_cfg.max(0);
+            let _ = quest_actions::execute_action(&mut qctx, &mut cbs, 0, 0, &act);
         }
         let _ = quest_engine::on_condition_state_changed(&mut qctx);
     }
@@ -2535,7 +2574,14 @@ pub fn handle_foundation_request(
         ExtraKind::ItemFoundation2,
         active,
     );
+    if active && matched.match_index < 0 {
+        return Ok(FoundationResponse {
+            ErrorCode: Some(ErrorCode::Success),
+            ActiveOperate: req.ActiveOperate,
+        });
+    }
     let match_index = matched.match_index;
+    let keep_link = active && found_cfg > 0 && item_cfg > 0 && !matched.is_destroy;
     {
         let info = &mut state.player_components.progress.info;
         info.set_key_int(
@@ -2543,7 +2589,7 @@ pub fn handle_foundation_request(
             i64::from(req.ActiveOperate),
         );
         if found_cfg > 0 && item_cfg > 0 {
-            if active {
+            if keep_link {
                 info.set_key_int(&format!("foundation_match:{found_cfg}"), i64::from(item_cfg));
                 info.set_key_int(
                     &format!("controlled_foundation:{item_cfg}"),
@@ -2568,7 +2614,7 @@ pub fn handle_foundation_request(
     if let (Some(sc), Some(inet)) = (state.scene.as_mut(), item_net)
         && let Some(st) = sc.entity_mut(inet)
     {
-        if active && found_cfg > 0 {
+        if keep_link {
             st.world_item.be_controlled_relation_id = found_cfg;
             st.world_item.be_controlled_match_index = match_index;
         } else {
@@ -2576,7 +2622,7 @@ pub fn handle_foundation_request(
             st.world_item.be_controlled_match_index = 0;
         }
     }
-    if found_cfg > 0 && item_cfg > 0 {
+    if found_cfg > 0 && item_cfg > 0 && !matched.is_destroy {
         let _ = state.conn.push_msg(
             sonoro_proto::pb::BeControlledPosInFoundationNotify::MSG_ID,
             &sonoro_proto::pb::BeControlledPosInFoundationNotify {

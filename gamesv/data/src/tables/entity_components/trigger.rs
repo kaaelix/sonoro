@@ -19,6 +19,8 @@ pub struct TriggerComponent {
     pub Condition: serde_json::Value,
     pub Actions: serde_json::Value,
     pub ExitConfig: serde_json::Value,
+    pub Match: Option<serde_json::Value>,
+    pub MatchRoleOption: Vec<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]
@@ -36,6 +38,10 @@ struct TriggerComponentRaw {
     Actions: serde_json::Value,
     #[serde(default)]
     ExitConfig: serde_json::Value,
+    #[serde(default)]
+    Match: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
+    MatchRoleOption: Vec<serde_json::Value>,
 }
 
 impl<'de> serde::Deserialize<'de> for TriggerComponent {
@@ -57,6 +63,8 @@ impl<'de> serde::Deserialize<'de> for TriggerComponent {
             Condition: raw.Condition,
             Actions: raw.Actions,
             ExitConfig: raw.ExitConfig,
+            Match: raw.Match,
+            MatchRoleOption: raw.MatchRoleOption,
         })
     }
 }

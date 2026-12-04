@@ -117,7 +117,11 @@ pub fn execute_entity_actions<S: PushSink + ?Sized>(
         0
     };
 
-    let res = execute_actions(ctx, 0, 0, actions);
+    let mut cbs = action_callbacks::<S>();
+    if cfg_id > 0 {
+        cbs.self_entity_config_id = cfg_id;
+    }
+    let res = quest_actions::execute_action_list(ctx, &mut cbs, 0, 0, actions);
     if let Some(scene) = ctx.scene.as_deref_mut() {
         scene.active_flow_owner_entity_id = prev_owner;
     }

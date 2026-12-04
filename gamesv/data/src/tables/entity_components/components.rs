@@ -390,8 +390,18 @@ impl MergeFields for super::trigger::TriggerComponent {
             self.MaxTriggerTimes = template.MaxTriggerTimes.clone();
         }
         if self.ChangeRoleTrigger.is_none() { self.ChangeRoleTrigger = template.ChangeRoleTrigger.clone(); }
+        if self.Condition.is_null() && !template.Condition.is_null() {
+            self.Condition = template.Condition.clone();
+        }
+        if self.Actions.is_null() && !template.Actions.is_null() {
+            self.Actions = template.Actions.clone();
+        }
         if !self.Disabled.unwrap_or(false) && self.ExitConfig.is_null() && !template.ExitConfig.is_null() {
             self.ExitConfig = template.ExitConfig.clone();
+        }
+        if self.Match.is_none() { self.Match = template.Match.clone(); }
+        if self.MatchRoleOption.is_empty() && !template.MatchRoleOption.is_empty() {
+            self.MatchRoleOption = template.MatchRoleOption.clone();
         }
     }
 }
@@ -430,9 +440,24 @@ impl MergeFields for super::destructible_item::DestructibleItem {
         if self.SkillDamage.is_none() { self.SkillDamage = template.SkillDamage.clone(); }
         if self.DurabilityStateConfig.is_null() {
             self.DurabilityStateConfig = template.DurabilityStateConfig.clone();
+        } else if let (Some(dst), Some(src)) = (
+            self.DurabilityStateConfig.as_object_mut(),
+            template.DurabilityStateConfig.as_object(),
+        ) {
+            for (k, v) in src {
+                if dst.get(k).is_none_or(serde_json::Value::is_null) {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
         }
         if self.DestructionActions.is_null() {
             self.DestructionActions = template.DestructionActions.clone();
+        }
+        if self.HitBullet.is_null() {
+            self.HitBullet = template.HitBullet.clone();
+        }
+        if self.MatchRoleOption.is_empty() && !template.MatchRoleOption.is_empty() {
+            self.MatchRoleOption = template.MatchRoleOption.clone();
         }
     }
 }

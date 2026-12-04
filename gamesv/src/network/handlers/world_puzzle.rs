@@ -1570,6 +1570,7 @@ pub fn handle_progress_bar_finish_request(
     if cfg_id > 0
         && (in_scene || level_play::resolve_entity_config(&state.assets, map_id, i64::from(cfg_id)).is_some())
     {
+        let explore_actions = resolve_explore_skill_actions(state, map_id, cfg_id);
         let mut events = EventQueue::new();
         {
             let mut qctx = state.quest_context(&mut events);
@@ -1581,6 +1582,14 @@ pub fn handle_progress_bar_finish_request(
                 cfg_id,
                 "关卡.Common.状态.完成",
             );
+            if !explore_actions.is_empty() {
+                let _ = quest_engine::triggers::execute_entity_actions(
+                    &mut qctx,
+                    req.EntityId,
+                    cfg_id,
+                    &explore_actions,
+                );
+            }
             let _ = quest_engine::on_condition_state_changed(&mut qctx);
         }
         drain_event_queue_best_effort(&mut events, state);
@@ -2514,7 +2523,8 @@ pub fn handle_move_scene_item_reset_position_request(
     state: &mut State,
     req: MoveSceneItemResetPositionRequest,
 ) -> Result<MoveSceneItemResetPositionResponse, String> {
-    let (cfg_id, reset_pos, reset_rot) = if let Some(scene) = state.scene.as_mut()
+    super::map::detach_entity_from_scene_ranges(state, req.EntityId)?;
+    let (inst_id, cfg_id, reset_pos, reset_rot) = if let Some(scene) = state.scene.as_mut()
         && let Some(&idx) = scene.net_id_map.get(&req.EntityId)
     {
         let cfg_id = scene.entities[idx].config.config_id;
@@ -2572,10 +2582,21 @@ pub fn handle_move_scene_item_reset_position_request(
                 ent_pos.rotation = r;
             }
         }
-        (cfg_id, pos, rot)
+        (inst_id, cfg_id, pos, rot)
     } else {
-        (0, None, None)
+        let inst_id = state.scene.as_ref().map_or(8, |s| s.instance_id);
+        let cid = i32::try_from(req.EntityId).unwrap_or(0);
+        (inst_id, cid, None, None)
     };
+    if cfg_id > 0 {
+        let multi_map = quest_actions::is_multi_map_entity(&state.assets, i64::from(cfg_id));
+        state
+            .player_components
+            .quest
+            .info
+            .clear_entity_visibility_in_map(inst_id, cfg_id, multi_map);
+        let _ = state.player_components.quest.save(&state.fs);
+    }
     {
         let info = &mut state.player_components.progress.info;
         info.set_key_int(&format!("be_ctrl:active:{}", req.EntityId), 0);
@@ -3873,6 +3894,56 @@ pub fn handle_connector_connect_entity_request(
     })
 }
 
+fn clear_controlled_foundation_link(state: &mut State, item_cfg_id: i32) -> i32 {
+    if item_cfg_id <= 0 {
+        return 0;
+    }
+    let k = format!("controlled_foundation:{item_cfg_id}");
+    let info = &mut state.player_components.progress.info;
+    let fid = info.get_key_int(&k) as i32;
+    if fid > 0 {
+        info.set_key_int(&k, 0);
+        info.set_key_int(&format!("foundation_match:{fid}"), 0);
+    }
+    fid
+}
+
+fn discharge_controlled_foundation(state: &mut State, foundation_cfg_id: i32, item_cfg_id: i32) {
+    if foundation_cfg_id <= 0 || item_cfg_id <= 0 {
+        return;
+    }
+    let inst_id = state.scene.as_ref().map_or(8, |s| s.instance_id);
+    let map_id = state.assets.resolve_map_config_id(inst_id);
+    let _ = state.conn.push_msg(
+        sonoro_proto::pb::BeControlledPosInFoundationNotify::MSG_ID,
+        &sonoro_proto::pb::BeControlledPosInFoundationNotify {
+            FoundationEntityId: 0,
+            BeControlledEntityId: i64::from(item_cfg_id),
+            InstId: inst_id,
+            MatchIndex: -1,
+        },
+    );
+    let matched = super::events_misc::resolve_foundation_match(
+        state,
+        map_id,
+        foundation_cfg_id,
+        item_cfg_id,
+        ExtraKind::ItemFoundation2,
+        false,
+    );
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int(&format!("controlled_foundation_match_idx:{item_cfg_id}"), 0);
+    super::events_misc::apply_foundation_match_callbacks(
+        state,
+        foundation_cfg_id,
+        item_cfg_id,
+        &matched,
+    );
+}
+
 pub fn handle_be_controlled_request(
     state: &mut State,
     req: BeControlledRequest,
@@ -3903,23 +3974,8 @@ pub fn handle_be_controlled_request(
             }
         }
     }
-    let linked_foundation = if req.IsControl && item_cfg_id > 0 {
-        let k = format!("controlled_foundation:{item_cfg_id}");
-        let fid = state.player_components.progress.info.get_key_int(&k) as i32;
-        if fid > 0 {
-            state.player_components.progress.info.set_key_int(&k, 0);
-            state
-                .player_components
-                .progress
-                .info
-                .set_key_int(&format!("controlled_foundation_match_idx:{item_cfg_id}"), 0);
-            state
-                .player_components
-                .progress
-                .info
-                .set_key_int(&format!("foundation_match:{fid}"), 0);
-        }
-        fid
+    let linked_foundation = if req.IsControl {
+        clear_controlled_foundation_link(state, item_cfg_id)
     } else {
         0
     };
@@ -3928,32 +3984,12 @@ pub fn handle_be_controlled_request(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+    if req.IsControl {
+        super::map::detach_entity_from_scene_ranges(state, req.EntityId)?;
+    }
     if linked_foundation > 0 {
-        let inst_id = state.scene.as_ref().map_or(8, |s| s.instance_id);
-        let map_id = state.assets.resolve_map_config_id(inst_id);
-        let _ = state.conn.push_msg(
-            sonoro_proto::pb::BeControlledPosInFoundationNotify::MSG_ID,
-            &sonoro_proto::pb::BeControlledPosInFoundationNotify {
-                FoundationEntityId: 0,
-                BeControlledEntityId: i64::from(item_cfg_id),
-                InstId: inst_id,
-                MatchIndex: -1,
-            },
-        );
-        let matched = super::events_misc::resolve_foundation_match(
-            state,
-            map_id,
-            linked_foundation,
-            item_cfg_id,
-            ExtraKind::ItemFoundation2,
-            false,
-        );
-        super::events_misc::apply_foundation_match_callbacks(
-            state,
-            linked_foundation,
-            item_cfg_id,
-            &matched,
-        );
+        discharge_controlled_foundation(state, linked_foundation, item_cfg_id);
+        let _ = state.player_components.progress.save(&state.fs);
     }
     flush_quest_condition_changed(state);
     Ok(BeControlledResponse {
@@ -4110,7 +4146,7 @@ pub fn handle_be_controlled_throw_request(
         }
     }
 
-    let mut discharged_foundation = 0i32;
+    let discharged_foundation;
     {
         let info = &mut state.player_components.progress.info;
         info.set_key_int(&format!("be_ctrl:throw:{}", req.EntityId), i64::from(req.ThrowType));
@@ -4118,20 +4154,14 @@ pub fn handle_be_controlled_throw_request(
         if item_cfg_id > 0 {
             info.set_key_int(&format!("be_ctrl:active:{item_cfg_id}"), 0);
             info.set_key_int(&format!("item_bb:{item_cfg_id}:0"), i64::from(bb_state));
-            let f_key = format!("controlled_foundation:{item_cfg_id}");
-            let fid = info.get_key_int(&f_key) as i32;
-            if fid > 0 {
-                discharged_foundation = fid;
-                info.set_key_int(&f_key, 0);
-                info.set_key_int(&format!("controlled_foundation_match_idx:{item_cfg_id}"), 0);
-                info.set_key_int(&format!("foundation_match:{fid}"), 0);
-            }
         }
+        discharged_foundation = clear_controlled_foundation_link(state, item_cfg_id);
     }
 
     let should_destroy =
         item_cfg_id > 0 && tele_control2_destroy_triggers(state, inst_id, item_cfg_id, is_let_go);
     if should_destroy {
+        super::map::detach_entity_from_scene_ranges(state, req.EntityId)?;
         if let Some(scene) = state.scene.as_mut() {
             let mut cpack = Vec::new();
             if scene.set_entity_visibility(req.EntityId, false, &mut cpack) && !cpack.is_empty() {
@@ -4161,30 +4191,8 @@ pub fn handle_be_controlled_throw_request(
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
     if discharged_foundation > 0 && item_cfg_id > 0 {
-        let map_id = state.assets.resolve_map_config_id(inst_id);
-        let _ = state.conn.push_msg(
-            sonoro_proto::pb::BeControlledPosInFoundationNotify::MSG_ID,
-            &sonoro_proto::pb::BeControlledPosInFoundationNotify {
-                FoundationEntityId: 0,
-                BeControlledEntityId: i64::from(item_cfg_id),
-                InstId: inst_id,
-                MatchIndex: -1,
-            },
-        );
-        let matched = super::events_misc::resolve_foundation_match(
-            state,
-            map_id,
-            discharged_foundation,
-            item_cfg_id,
-            ExtraKind::ItemFoundation2,
-            false,
-        );
-        super::events_misc::apply_foundation_match_callbacks(
-            state,
-            discharged_foundation,
-            item_cfg_id,
-            &matched,
-        );
+        discharge_controlled_foundation(state, discharged_foundation, item_cfg_id);
+        let _ = state.player_components.progress.save(&state.fs);
     }
     if should_destroy {
         let mut events = EventQueue::new();
@@ -4206,6 +4214,7 @@ pub fn handle_be_controlled_destroy_request(
     state: &mut State,
     req: BeControlledDestroyRequest,
 ) -> Result<BeControlledDestroyResponse, String> {
+    super::map::detach_entity_from_scene_ranges(state, req.EntityId)?;
     let Some((scene_instance_id, cfg_id)) = state.scene.as_mut().and_then(|scene| {
         if !scene.net_id_map.contains_key(&req.EntityId) {
             return None;
@@ -4235,7 +4244,7 @@ pub fn handle_be_controlled_destroy_request(
         .progress
         .info
         .mark_claim(&format!("be_ctrl:destroy:{}", req.EntityId));
-    if cfg_id > 0 {
+    let discharged_foundation = if cfg_id > 0 {
         let multi_map = quest_actions::is_multi_map_entity(&state.assets, i64::from(cfg_id));
         state
             .player_components
@@ -4247,6 +4256,12 @@ pub fn handle_be_controlled_destroy_request(
             .progress
             .info
             .mark_claim(&format!("be_ctrl:destroy:{cfg_id}"));
+        clear_controlled_foundation_link(state, cfg_id)
+    } else {
+        0
+    };
+    if discharged_foundation > 0 && cfg_id > 0 {
+        discharge_controlled_foundation(state, discharged_foundation, cfg_id);
     }
     state
         .player_components

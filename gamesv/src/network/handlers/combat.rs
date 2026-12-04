@@ -529,10 +529,19 @@ fn handle_combat_request_inner(
             buff::handle_passive_skill_remove_request(state, common.as_ref(), pack, r),
         ),
         Req::HitRequest(r) => {
-            if let Some(eid) = common.as_ref().map(|c| c.EntityId).filter(|&id| id != 0) {
+            let common_eid = common.as_ref().map(|c| c.EntityId).filter(|&id| id != 0);
+            if let Some(eid) = common_eid {
                 fsm::apply_hit_to_entity_fsm(state, events, eid, pack, r.HitInfo.as_ref());
             }
-            Resp::HitResponse(fsm::handle_hit_request(common.as_ref(), pack, r))
+            let hit_info = r.HitInfo.clone();
+            let resp = fsm::handle_hit_request(common.as_ref(), pack, r);
+            super::combat_sync::maybe_apply_hit_info_to_puzzle_target(
+                state,
+                events,
+                common_eid.unwrap_or(0),
+                hit_info.as_ref(),
+            );
+            Resp::HitResponse(resp)
         }
         Req::HitEndRequest(r) => {
             Resp::HitEndResponse(fsm::handle_hit_end_request(state, events, r))

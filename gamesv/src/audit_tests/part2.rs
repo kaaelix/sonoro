@@ -14149,7 +14149,7 @@ fn audit_243_3d_components_level_ai_motion_and_geometry_fixes() {
             &h.state.assets,
             &mut sink,
             &h.state.player_components.basic,
-            cfg_id,
+            i64::from(cfg_id),
             None,
             None,
             Some(8),
@@ -25782,6 +25782,434 @@ fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
             .map(|gr| gr.location);
         assert_eq!(role_grav, Some([0.0, 0.0, 1.0]));
     }
+}
+
+#[test]
+fn world_puzzle_throw_robot_trample_foundation_deep_fixes() {
+    use sonoro_gamesv_logic::commands::entity as entity_cmd;
+    use sonoro_proto::enums::{AccessRangeType, RangeType, TrampleGearTransition};
+    use sonoro_proto::pb::{
+        BeControlledDestroyRequest, BeControlledPosInFoundationNotify, BeControlledRequest,
+        CombatCommon, DamageExecuteRequest, EntityAccessRangeRequest,
+        ExploreSkillActionRequest, FoundationRequest, HitInformation, HitRequest,
+        MoveSceneItemResetPositionRequest, PlayerAccessRangeRequest, ProgressBarFinishRequest,
+        ThrowDamageRequest, TrampleGearTransitionNotify,
+    };
+
+    // 1. DestructibleItem partial DurabilityStateConfig merge + DamageExecuteRequest fallback + TrampleComponent fixes (Map 8).
+    let mut h8 = TestHarness::new("puzzle_deep_m8", Some(8));
+    let mut ev8 = EventQueue::new();
+    let spawn_m8 = |h: &mut TestHarness, ev: &mut EventQueue, cfg_id: i32| -> i64 {
+        let mut sc = h.state.scene.take().unwrap();
+        entity_cmd::call(
+            ev,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            i64::from(cfg_id),
+            None,
+            None,
+        )
+        .expect("spawn entity");
+        h.state.scene = Some(sc);
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(cfg_id)
+            .expect("spawned net id")
+    };
+
+    // 1a. 131000156 (Gameplay313) overrides DurabilityStateConfig: {"NonDestructable": true} without DurabilityStates;
+    //     merged DurabilityStates must be preserved and DamageExecuteRequest must trigger 物体.物体阶段.完全破坏.
+    let rock_nid = spawn_m8(&mut h8, &mut ev8, 131_000_156);
+    let _ = h8.drain_count();
+    combat_sync::handle_damage_execute_request(
+        &mut h8.state,
+        &mut ev8,
+        DamageExecuteRequest {
+            TargetEntityId: rock_nid,
+            DamageId: 0,
+            ..Default::default()
+        },
+    )
+    .expect("damage execute on puzzle destructible");
+    assert_eq!(
+        h8.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(
+                8,
+                131_000_156,
+                sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+                    &h8.state.assets,
+                    131_000_156,
+                ),
+            ),
+        Some("物体.物体阶段.完全破坏")
+    );
+
+    // 1b. TrampleComponent (102002394, Gameplay541): PlayerAccessRangeRequest enters -> Down, leaves -> Up;
+    //     unmatched entity is ignored; valid battery presses Down and BeControlled pickup releases Up.
+    let trample_nid = spawn_m8(&mut h8, &mut ev8, 102_002_394);
+    let bat_nid = spawn_m8(&mut h8, &mut ev8, 109_005_540);
+    let _ = h8.drain_count();
+
+    map::handle_player_access_range_request(
+        &mut h8.state,
+        &mut ev8,
+        PlayerAccessRangeRequest {
+            RangeEntityId: trample_nid,
+            AccessRangeType: Some(AccessRangeType::RangeEnter),
+        },
+    )
+    .expect("player access trample enter");
+    assert!(
+        h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(trample_nid)
+            .unwrap()
+            .world_item
+            .trample_down,
+        "PlayerAccessRangeRequest enter must press TrampleComponent"
+    );
+    map::handle_player_access_range_request(
+        &mut h8.state,
+        &mut ev8,
+        PlayerAccessRangeRequest {
+            RangeEntityId: trample_nid,
+            AccessRangeType: Some(AccessRangeType::RangeLeave),
+        },
+    )
+    .expect("player access trample leave");
+    assert!(
+        !h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(trample_nid)
+            .unwrap()
+            .world_item
+            .trample_down,
+        "PlayerAccessRangeRequest leave must release TrampleComponent"
+    );
+
+    // Unmatched entity (rock_nid) must NOT press Gameplay541 trample plate.
+    map::handle_entity_access_range_request(
+        &mut h8.state,
+        &mut ev8,
+        EntityAccessRangeRequest {
+            EntityId: trample_nid,
+            RangeType: Some(RangeType::RangeEnter),
+            EntitiesToCheck: vec![rock_nid],
+        },
+    )
+    .expect("unmatched entity range enter");
+    assert!(
+        !h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(trample_nid)
+            .unwrap()
+            .world_item
+            .trample_down,
+        "Non-matching category entity must not press TrampleComponent"
+    );
+
+    // Valid controlled battery (109005540) presses plate; picking it up via BeControlledRequest detaches & releases!
+    map::handle_entity_access_range_request(
+        &mut h8.state,
+        &mut ev8,
+        EntityAccessRangeRequest {
+            EntityId: trample_nid,
+            RangeType: Some(RangeType::RangeEnter),
+            EntitiesToCheck: vec![bat_nid],
+        },
+    )
+    .expect("battery enter trample");
+    assert!(
+        h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(trample_nid)
+            .unwrap()
+            .world_item
+            .trample_down
+    );
+    let _ = h8.drain_count();
+    world_puzzle::handle_be_controlled_request(
+        &mut h8.state,
+        BeControlledRequest {
+            EntityId: bat_nid,
+            IsControl: true,
+        },
+    )
+    .expect("pick up battery from trample");
+    assert!(
+        !h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(trample_nid)
+            .unwrap()
+            .world_item
+            .trample_down,
+        "Picking up item via BeControlledRequest must detach from trample and release Up"
+    );
+    let ups: Vec<TrampleGearTransitionNotify> =
+        h8.drain_decoded(TrampleGearTransitionNotify::MSG_ID);
+    assert!(ups.iter().any(|n| {
+        n.TrampleGearEntiyId == trample_nid
+            && n.TrampleGearTransition == Some(TrampleGearTransition::Up)
+    }));
+
+    // 1c. TriggerComponent with Match.Categories only (130800010, Gameplay534):
+    //     Player walking in must NOT prematurely fire or set enter_fired.
+    let trig_nid = spawn_m8(&mut h8, &mut ev8, 130_800_010);
+    map::handle_player_access_range_request(
+        &mut h8.state,
+        &mut ev8,
+        PlayerAccessRangeRequest {
+            RangeEntityId: trig_nid,
+            AccessRangeType: Some(AccessRangeType::RangeEnter),
+        },
+    )
+    .expect("player access Gameplay534");
+    assert!(
+        !h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .player_range_states
+            .get(&trig_nid)
+            .is_some_and(|st| st.enter_fired),
+        "Player must not prematurely fire object-only TriggerComponent"
+    );
+
+    // 1d. ItemFoundation2 (134000755) rejects mismatched item (131000156) cleanly.
+    let _ = h8.drain_count();
+    events_misc::handle_foundation_request(
+        &mut h8.state,
+        FoundationRequest {
+            EntityId: 134_000_755,
+            AccusedEntityId: rock_nid,
+            ActiveOperate: 1,
+            ..Default::default()
+        },
+    )
+    .expect("mismatched foundation request");
+    let bad_fnd: Vec<BeControlledPosInFoundationNotify> =
+        h8.drain_decoded(BeControlledPosInFoundationNotify::MSG_ID);
+    assert!(
+        bad_fnd.is_empty(),
+        "Mismatched item on CategoryMatching foundation must not attach or emit notify"
+    );
+
+    // 2. Map 100: FixedBulletId HitRequest (13750072 <- 200300005), MechascoutDrag Instant (13750059 -> 13750058),
+    //    MechascoutDrag LongPress via ProgressBarFinishRequest (13750061 -> 13750060), Reset clears destroy flag (13750055).
+    let mut h100 = TestHarness::new("puzzle_deep_m100", Some(100));
+    let mut ev100 = EventQueue::new();
+    let spawn_m100 = |h: &mut TestHarness, ev: &mut EventQueue, cfg_id: i32| -> i64 {
+        let mut sc = h.state.scene.take().unwrap();
+        entity_cmd::call(
+            ev,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            i64::from(cfg_id),
+            None,
+            None,
+        )
+        .expect("spawn m100 entity");
+        h.state.scene = Some(sc);
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(cfg_id)
+            .expect("spawned m100 net id")
+    };
+
+    let crate_nid = spawn_m100(&mut h100, &mut ev100, 13_750_072);
+    combat_sync::handle_hit_request(
+        &mut h100.state,
+        &mut ev100,
+        HitRequest {
+            CombatCommon: Some(CombatCommon {
+                EntityId: crate_nid,
+                ..Default::default()
+            }),
+            HitInfo: Some(HitInformation {
+                TargetId: crate_nid,
+                BulletId: 200_300_005,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .expect("FixedBulletId HitRequest on 13750072");
+    assert!(
+        h100.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(crate_nid)
+            .is_none(),
+        "13750072 crate must break on Mechascout javelin bullet 200300005 HitRequest"
+    );
+
+    let drag_base1 = spawn_m100(&mut h100, &mut ev100, 13_750_058);
+    let drag_pt1 = spawn_m100(&mut h100, &mut ev100, 13_750_059);
+    let _ = drag_base1;
+    combat_sync::handle_explore_skill_action_request(
+        &mut h100.state,
+        ExploreSkillActionRequest {
+            EntityId: drag_pt1,
+            ..Default::default()
+        },
+    )
+    .expect("MechascoutDrag instant");
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 13_750_058, false),
+        Some("关卡.Common.状态.激活")
+    );
+    assert!(
+        h100.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(drag_pt1)
+            .is_none(),
+        "MechascoutDrag FinishedActions DestroySelf must remove drag point"
+    );
+
+    let drag_base2 = spawn_m100(&mut h100, &mut ev100, 13_750_060);
+    let drag_pt2 = spawn_m100(&mut h100, &mut ev100, 13_750_061);
+    let _ = drag_base2;
+    world_puzzle::handle_progress_bar_finish_request(
+        &mut h100.state,
+        ProgressBarFinishRequest {
+            EntityId: drag_pt2,
+            ..Default::default()
+        },
+    )
+    .expect("MechascoutDrag long press progress finish");
+    assert_eq!(
+        h100.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(100, 13_750_060, false),
+        Some("关卡.Common.状态.激活")
+    );
+    assert!(
+        h100.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(drag_pt2)
+            .is_none()
+    );
+
+    let barrel_nid = spawn_m100(&mut h100, &mut ev100, 13_750_055);
+    world_puzzle::handle_be_controlled_destroy_request(
+        &mut h100.state,
+        BeControlledDestroyRequest {
+            EntityId: barrel_nid,
+        },
+    )
+    .expect("destroy barrel");
+    world_puzzle::handle_move_scene_item_reset_position_request(
+        &mut h100.state,
+        MoveSceneItemResetPositionRequest {
+            EntityId: 13_750_055,
+            ..Default::default()
+        },
+    )
+    .expect("reset barrel clears hidden visibility");
+    assert!(
+        !h100
+            .state
+            .player_components
+            .quest
+            .info
+            .is_entity_hidden_in_map(100, 13_750_055, false),
+        "MoveSceneItemResetPositionRequest must clear hidden state"
+    );
+    assert!(
+        !h100
+            .state
+            .player_components
+            .progress
+            .info
+            .has_claim("be_ctrl:destroy:13750055")
+    );
+
+    // 3. Map 903 thorn barrier (109008698) ThrowDamageRequest transitions state and executes DestroySelf.
+    let mut h903 = TestHarness::new("puzzle_deep_m903", Some(903));
+    let mut ev903 = EventQueue::new();
+    let barrier_nid = {
+        let mut sc = h903.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut ev903,
+            &mut sc,
+            &h903.state.fs,
+            &h903.state.assets,
+            &mut h903.state.conn,
+            &h903.state.player_components.basic,
+            109_008_698,
+            None,
+            None,
+        )
+        .expect("spawn 109008698");
+        h903.state.scene = Some(sc);
+        h903.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_008_698)
+            .expect("109008698 nid")
+    };
+    combat_sync::handle_throw_damage_request(
+        &mut h903.state,
+        &mut ev903,
+        ThrowDamageRequest {
+            EntityId: barrier_nid,
+            CalculateId: 200_000_023,
+            ..Default::default()
+        },
+    )
+    .expect("throw damage on 109008698");
+    assert_eq!(
+        h903.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(903, 109_008_698, false),
+        Some("物体.物体阶段.轻微破损")
+    );
+    assert!(
+        h903.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(barrier_nid)
+            .is_none(),
+        "109008698 StateChangeBehaviors DestroySelf must remove barrier entity"
+    );
 }
 
 
