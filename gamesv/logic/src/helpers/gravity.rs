@@ -297,6 +297,35 @@ pub fn resolve_hook_gravity(
     }
 }
 
+/// Default standing player capsule half-height in UE centimeters.
+pub const PLAYER_CAPSULE_HALF_HEIGHT: f32 = 85.0;
+
+/// Offsets a floor/marker position along the resolved up vector (`-gravity` when provided,
+/// otherwise local `+Z` rotated by `rot_deg`).
+#[inline]
+pub fn offset_along_up(
+    pos: [f32; 3],
+    rot_deg: [f32; 3],
+    gravity_dir: Option<[f32; 3]>,
+    dist: f32,
+) -> [f32; 3] {
+    if dist == 0.0 {
+        return pos;
+    }
+    let up = if let Some(g) = gravity_dir {
+        let len_sq = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+        if len_sq > 1e-6 {
+            let inv = dist / len_sq.sqrt();
+            [-g[0] * inv, -g[1] * inv, -g[2] * inv]
+        } else {
+            rotate_local_offset_ue([0.0, 0.0, dist], rot_deg)
+        }
+    } else {
+        rotate_local_offset_ue([0.0, 0.0, dist], rot_deg)
+    };
+    [pos[0] + up[0], pos[1] + up[1], pos[2] + up[2]]
+}
+
 /// Resolves down gravity for a quest/level-play rollback or failure teleport target entity.
 /// Prefers explicit `BaseInfo.GravityConfig`, falling back to `rot_deg` when tilted or when
 /// `gravity_flip` is true (never flipping upright `Roll=0` spawns upside down to `+Z`).

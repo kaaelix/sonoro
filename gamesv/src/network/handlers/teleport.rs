@@ -64,16 +64,21 @@ pub(crate) fn resolve_teleporter_spawn(
     }
 
     let rotated = gravity_helper::rotate_local_offset_ue([ox, oy, oz], base_rot);
-    let cap_up = if grav.configured {
-        [-grav.dir[0] * 85.0, -grav.dir[1] * 85.0, -grav.dir[2] * 85.0]
-    } else {
-        gravity_helper::rotate_local_offset_ue([0.0, 0.0, 85.0], base_rot)
-    };
+    let lifted = gravity_helper::offset_along_up(
+        [
+            base_pos[0] + rotated[0],
+            base_pos[1] + rotated[1],
+            base_pos[2] + rotated[2],
+        ],
+        base_rot,
+        grav.configured.then_some(grav.dir),
+        gravity_helper::PLAYER_CAPSULE_HALF_HEIGHT,
+    );
 
     Some(SpawnTransform {
-        x: base_pos[0] + rotated[0] + cap_up[0],
-        y: base_pos[1] + rotated[1] + cap_up[1],
-        z: base_pos[2] + rotated[2] + cap_up[2],
+        x: lifted[0],
+        y: lifted[1],
+        z: lifted[2],
         yaw,
         gravity: grav.dir,
         has_gravity_config: grav.configured,

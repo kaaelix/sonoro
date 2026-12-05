@@ -227,7 +227,24 @@ pub fn create_vision_entity(
         return None;
     }
     let template_config = assets.find_template_config(&summon_cfg.BlueprintType)?;
-    let (location, rotation) = player_or_born_pose(scene, instance_dungeon);
+    let (base_location, rotation) = player_or_born_pose(scene, instance_dungeon);
+    let grav_dir = scene
+        .login_rollback_gravity
+        .or_else(|| crate::helpers::gravity::gravity_from_rotation(rotation));
+    let bp_half_h = assets
+        .tables
+        .blueprint_config
+        .items
+        .iter()
+        .find(|b| b.BlueprintType == summon_cfg.BlueprintType)
+        .map_or(0.0, |b| b.HalfHeight as f32);
+    let vision_up = (bp_half_h - crate::helpers::gravity::PLAYER_CAPSULE_HALF_HEIGHT).max(60.0);
+    let location = crate::helpers::gravity::offset_along_up(
+        base_location,
+        rotation,
+        grav_dir.or(Some([0.0, 0.0, -1.0])),
+        vision_up,
+    );
 
     let mut storage = EntityComponentStorage::new(
         0,
@@ -241,10 +258,7 @@ pub fn create_vision_entity(
     );
     storage.player_id = Some(player_id);
     storage.position = Some(PositionComponent { location, rotation });
-    if let Some(dir) = scene
-        .login_rollback_gravity
-        .or_else(|| crate::helpers::gravity::gravity_from_rotation(rotation))
-    {
+    if let Some(dir) = grav_dir {
         storage.world_item.gravity = Some(crate::component::entity::small::GravityComponent {
             location: dir,
         });

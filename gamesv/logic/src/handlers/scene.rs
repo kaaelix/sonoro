@@ -1034,23 +1034,29 @@ fn apply_save_block_pos_rollback(
     let Some(target) = entity_world_pos(&position_cfg) else {
         return;
     };
+    let target_rot = entity_world_rot(&position_cfg);
+    let resolved_grav = crate::helpers::gravity::resolve_rollback_gravity(
+        &position_cfg,
+        target_rot,
+        rollback.gravity_flip,
+    );
+    let lifted_target = crate::helpers::gravity::offset_along_up(
+        target,
+        target_rot,
+        resolved_grav.or(Some([0.0, 0.0, -1.0])),
+        crate::helpers::gravity::PLAYER_CAPSULE_HALF_HEIGHT,
+    );
     tracing::info!(
         target: "initial_scene_join",
         "login restore: moving player to save block position entity {}",
         rollback.position_entity_id
     );
-    scene.instance.players[0].location = target;
+    scene.instance.players[0].location = lifted_target;
     scene.login_pos_rolled_back = true;
-    let target_rot = entity_world_rot(&position_cfg);
     scene.instance.players[0].rotation = target_rot;
     if rollback.gravity_flip {
-        let grav = crate::helpers::gravity::resolve_rollback_gravity(
-            &position_cfg,
-            target_rot,
-            true,
-        );
-        scene.login_rollback_gravity = grav;
-        if let Some(grav) = grav {
+        scene.login_rollback_gravity = resolved_grav;
+        if let Some(grav) = resolved_grav {
             for entity in &mut scene.entities {
                 if entity.player_id.is_some()
                     && matches!(

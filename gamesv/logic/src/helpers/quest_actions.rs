@@ -2429,6 +2429,21 @@ pub fn toggle_map_mark<S: PushSink + ?Sized>(
     );
 }
 
+fn lifted_entity_marker_pose(
+    cfg: &sonoro_gamesv_data::tables::level_entity_config::LevelEntityConfig,
+) -> Option<([f32; 3], [f32; 3], gravity::GravityResult)> {
+    let base_pos = asset_indexes::entity_world_pos(cfg)?;
+    let rot = asset_indexes::entity_world_rot(cfg);
+    let gres = gravity::resolve_entity_gravity(cfg, rot);
+    let lifted = gravity::offset_along_up(
+        base_pos,
+        rot,
+        gres.configured.then_some(gres.dir),
+        gravity::PLAYER_CAPSULE_HALF_HEIGHT,
+    );
+    Some((lifted, rot, gres))
+}
+
 pub fn resolve_teleport_dungeon_action<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     did: i32,
@@ -2442,9 +2457,10 @@ pub fn resolve_teleport_dungeon_action<S: PushSink + ?Sized>(
     if let Some(loc_eid) = opt_loc_eid
         && loc_eid > 0
         && let Some(cfg) = ctx.assets.find_level_entity(did, loc_eid)
+        && let Some((pos, rot, _)) = lifted_entity_marker_pose(&cfg)
     {
-        opt_pos = asset_indexes::entity_world_pos(&cfg);
-        opt_rot = Some(asset_indexes::entity_world_rot(&cfg));
+        opt_pos = Some(pos);
+        opt_rot = Some(rot);
     }
     transition_to_scene(ctx, did, opt_pos, opt_rot)
 }
@@ -4259,10 +4275,9 @@ fn apply_reset_player_pos_presentation<S: PushSink + ?Sized>(
             );
         }
     }
-    let Some(pos) = asset_indexes::entity_world_pos(&cfg) else {
+    let Some((pos, rot, _)) = lifted_entity_marker_pose(&cfg) else {
         return Ok(());
     };
-    let rot = asset_indexes::entity_world_rot(&cfg);
     update_player_scene_state(ctx, pos, Some(rot))?;
     push_teleport_notify(
         ctx,
@@ -5216,17 +5231,18 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
                 && let Some(first) = arr.first()
                 && let Some(eid) = json_i64(Some(first))
                 && let Some(cfg) = ctx.assets.find_level_entity(inst_id, eid)
+                && let Some((lifted_pos, entity_rot, _)) = lifted_entity_marker_pose(&cfg)
             {
-                pos_xyz = asset_indexes::entity_world_pos(&cfg);
-                rot_xyz = asset_indexes::entity_world_rot(&cfg);
+                pos_xyz = Some(lifted_pos);
+                rot_xyz = entity_rot;
             }
         } else if tp_type == 2
             && let Some(eid) = json_i64(tp_obj.get("GravityAndPosEntityId"))
             && let Some(cfg) = ctx.assets.find_level_entity(inst_id, eid)
+            && let Some((lifted_pos, entity_rot, gres)) = lifted_entity_marker_pose(&cfg)
         {
-            pos_xyz = asset_indexes::entity_world_pos(&cfg);
-            rot_xyz = asset_indexes::entity_world_rot(&cfg);
-            let gres = gravity::resolve_entity_gravity(&cfg, rot_xyz);
+            pos_xyz = Some(lifted_pos);
+            rot_xyz = entity_rot;
             if gres.configured {
                 resolved_gravity = Some(gres.dir);
                 if let Some(scene) = ctx.scene.as_deref_mut() {
@@ -6725,8 +6741,9 @@ fn apply_reset_point_action<S: PushSink + ?Sized>(
         let mut pos_opt = None;
         if cfg_id > 0
             && let Some(lcfg) = ctx.assets.find_level_entity(inst_id, i64::from(cfg_id))
+            && let Some((lifted, _, _)) = lifted_entity_marker_pose(&lcfg)
         {
-            pos_opt = asset_indexes::entity_world_pos(&lcfg);
+            pos_opt = Some(lifted);
         }
         if pos_opt.is_none() && !scene.instance.players.is_empty() {
             pos_opt = Some(scene.instance.players[0].location);
@@ -6754,8 +6771,9 @@ fn apply_reset_point_action<S: PushSink + ?Sized>(
             ]);
         } else if cfg_id > 0
             && let Some(lcfg) = ctx.assets.find_level_entity(inst_id, i64::from(cfg_id))
+            && let Some((lifted, _, _)) = lifted_entity_marker_pose(&lcfg)
         {
-            target_pos = asset_indexes::entity_world_pos(&lcfg);
+            target_pos = Some(lifted);
         }
     }
     if let Some(pos) = target_pos {
@@ -7779,9 +7797,20 @@ fn apply_reset_entity_pos<S: PushSink + ?Sized>(
     else {
         return Ok(());
     };
-    let Some(pos) = asset_indexes::entity_world_pos(&cfg) else {
+    let Some(base_pos) = asset_indexes::entity_world_pos(&cfg) else {
         return Ok(());
     };
+    let rot = asset_indexes::entity_world_rot(&cfg);
+    let gres = gravity::resolve_entity_gravity(&cfg, rot);
+    let half_h = ctx
+        .assets
+        .tables
+        .blueprint_config
+        .items
+        .iter()
+        .find(|b| b.BlueprintType == cfg.BlueprintType)
+        .map_or(0.0, crate::commands::entity::spawn_capsule_half_height);
+    let pos = gravity::offset_along_up(base_pos, rot, gres.configured.then_some(gres.dir), half_h);
     if let Some(net_id) = scene.find_entity_net_id_by_config_id(cfg_id) {
         push_entity_moved(ctx.sink, Some(scene), net_id, pos, None);
         let _ = persist_quest_entity_position(ctx, cfg_id, net_id, pos);

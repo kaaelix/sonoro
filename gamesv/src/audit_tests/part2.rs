@@ -27687,6 +27687,222 @@ fn audit_126_water_rise_transient_reset_and_gravity_protection() {
     );
 }
 
+#[test]
+fn audit_127_ground_spawn_clearance_vision_monster_rollback_and_quest_tp() {
+    use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+    use sonoro_gamesv_logic::commands::entity as entity_cmd;
+    use sonoro_gamesv_logic::handlers::scene as scene_logic;
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_gamesv_logic::helpers::quest_engine;
+    use sonoro_gamesv_logic::helpers::save_block;
+    use sonoro_gamesv_logic::templates::role_entity_templates;
+    use sonoro_proto::pb::TeleportNotify;
+
+    let mut h = TestHarness::new("audit_127_ground_spawn_clearance", Some(903));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+    let role_info = h
+        .state
+        .player_components
+        .role
+        .role_map
+        .values()
+        .next()
+        .cloned()
+        .unwrap_or_default();
+    let inst = h
+        .state
+        .assets
+        .tables
+        .instance_dungeon
+        .get_data_by_id(&903)
+        .expect("Map 903");
+    let player_loc = [-73_701.555f32, 13_140.422, 60_127.285];
+    h.state
+        .scene
+        .as_mut()
+        .unwrap()
+        .instance
+        .players
+        .push(sonoro_gamesv_fs::scene_instance::ScenePlayer {
+            id: pid,
+            group_type: 1,
+            location: player_loc,
+            rotation: [0.0, 0.0, -16.5],
+        });
+
+    // 1) Companion Vision summon (666900010 / VisionBoss024) must spawn above player Z to avoid floor bStartPenetrating.
+    let abby_summon_id = h
+        .state
+        .assets
+        .tables
+        .summon_cfg
+        .items
+        .iter()
+        .find(|s| s.BlueprintType == "VisionBoss024")
+        .expect("VisionBoss024 summon")
+        .Id;
+    {
+        let mut sc = h.state.scene.take().unwrap();
+        let vis = role_entity_templates::create_vision_entity(
+            &mut sc,
+            pid,
+            &h.state.assets,
+            &role_info,
+            &inst,
+            abby_summon_id,
+            1,
+        )
+        .expect("vision spawn");
+        let vis_z = sc.entity(vis.net_id).unwrap().position.unwrap().location[2];
+        h.state.scene = Some(sc);
+        assert!(
+            (vis_z - (player_loc[2] + 60.0)).abs() < 0.01,
+            "Vision companion must lift +60cm above player Z (player={}, got={vis_z})",
+            player_loc[2]
+        );
+    }
+
+    // 2) Monster level spawn (161750993, Monster_Branch2.2_001, HalfHeight=102) must lift by HalfHeight above raw Transform.Z.
+    {
+        let cfg = h
+            .state
+            .assets
+            .find_level_entity(903, 161_750_993)
+            .expect("Map 903 Monster 161750993");
+        let raw_pos = entity_world_pos(&cfg).unwrap();
+        let mut sc = h.state.scene.take().unwrap();
+        let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+        entity_cmd::spawn_with_location(
+            &mut events,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut sink,
+            &h.state.player_components.basic,
+            161_750_993,
+            None,
+            None,
+            Some(903),
+            Some(raw_pos),
+            true,
+        )
+        .expect("spawn monster");
+        let mid = sc
+            .find_entity_net_id_by_config_id(161_750_993)
+            .expect("monster net id");
+        let mon_z = sc.entity(mid).unwrap().position.unwrap().location[2];
+        h.state.scene = Some(sc);
+        assert!(
+            (mon_z - (raw_pos[2] + 102.0)).abs() < 0.01,
+            "Monster spawn Z must lift +HalfHeight(102) above raw {}, got {mon_z}",
+            raw_pos[2]
+        );
+    }
+
+    // 3) SaveBlock login rollback onto floor marker 145750199 must lift +85cm along -gravity (+Z),
+    //    and ceiling marker 161750628 (PositiveZ) must offset -85cm along -gravity (-Z).
+    for (range_id, pos_id, expected_dz) in [
+        (161_750_509i32, 145_750_199i32, 85.0f32),
+        (161_750_509i32, 161_750_628i32, -85.0f32),
+    ] {
+        let mut h_rb = TestHarness::new(&format!("audit127_rb_{pos_id}"), Some(903));
+        let mut ev_rb = EventQueue::new();
+        let range_cfg = h_rb
+            .state
+            .assets
+            .find_level_entity(903, i64::from(range_id))
+            .unwrap();
+        let range_pos = entity_world_pos(&range_cfg).unwrap();
+        let target_cfg = h_rb
+            .state
+            .assets
+            .find_level_entity(903, i64::from(pos_id))
+            .unwrap();
+        let raw_target = entity_world_pos(&target_cfg).unwrap();
+        h_rb.state.scene = None;
+        h_rb.state.player_components.scene.last_scene_info.instance_id = 903;
+        {
+            let mut sc = sonoro_gamesv_logic::scene::Scene::init(&h_rb.state.fs, 1, 903).unwrap();
+            sc.instance.players = vec![sonoro_gamesv_fs::scene_instance::ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: range_pos,
+                rotation: [0.0, 0.0, 0.0],
+            }];
+            sc.save_persistent(&h_rb.state.fs).unwrap();
+        }
+        h_rb.state.player_components.quest.login_restore.pos_rollback =
+            Some(save_block::PosRollback {
+                range_entity_id: range_id,
+                position_entity_id: pos_id,
+                gravity_flip: true,
+            });
+        scene_logic::on_initial_scene_join(
+            Some(903),
+            None,
+            None,
+            None,
+            &mut ev_rb,
+            &h_rb.state.fs,
+            1,
+            &h_rb.state.assets,
+            &mut h_rb.state.player_components.scene,
+            &h_rb.state.player_components.basic,
+            &mut h_rb.state.player_components.role,
+            &mut h_rb.state.player_components.weapon,
+            &mut h_rb.state.player_components.echo,
+            &h_rb.state.player_components.quest,
+            &mut h_rb.state.scene,
+            &mut h_rb.state.buff_timers,
+            &mut h_rb.state.dirty_saves,
+        )
+        .unwrap();
+        let got_z = h_rb
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .instance
+            .players[0]
+            .location[2];
+        assert!(
+            (got_z - (raw_target[2] + expected_dz)).abs() < 0.01,
+            "SaveBlock rollback to {pos_id} must apply capsule clearance {expected_dz} (raw={}, got={got_z})",
+            raw_target[2]
+        );
+    }
+
+    // 4) Quest entity-marker teleport (SetPlayerPos Type=1) must lift +85cm above entity Transform.Z.
+    let marker_cfg = h.state.assets.find_level_entity(903, 145_750_199).unwrap();
+    let marker_z = entity_world_pos(&marker_cfg).unwrap()[2];
+    let _ = h.drain_push_msg_ids();
+    let tp_act: serde_json::Value = serde_json::json!({
+        "Name": "SetPlayerPos",
+        "Params": {
+            "TelePortConfig": {
+                "Type": 1,
+                "EntityIds": [145_750_199]
+            }
+        }
+    });
+    let mut cb = quest_engine::action_callbacks();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::execute_action(&mut qctx, &mut cb, 903_001, 1, &tp_act).unwrap();
+    }
+    let tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    let tp_z = tps
+        .last()
+        .and_then(|t| t.Pos.as_ref())
+        .expect("TeleportNotify Pos")
+        .Z;
+    assert!(
+        (tp_z - (marker_z + 85.0)).abs() < 0.01,
+        "SetPlayerPos Type=1 EntityIds must lift +85cm above marker {marker_z}, got {tp_z}"
+    );
+}
+
 
 
 

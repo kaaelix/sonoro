@@ -1519,17 +1519,18 @@ fn resolve_teleporter_revive_point(
     }
 
     let rotated = gravity::rotate_local_offset_ue([ox, oy, oz], base_rot);
-    let cap_up = if grav.configured {
-        [-grav.dir[0] * 85.0, -grav.dir[1] * 85.0, -grav.dir[2] * 85.0]
-    } else {
-        gravity::rotate_local_offset_ue([0.0, 0.0, 85.0], base_rot)
-    };
-    let pos = [
-        base_pos[0] + rotated[0] + cap_up[0],
-        base_pos[1] + rotated[1] + cap_up[1],
-        base_pos[2] + rotated[2] + cap_up[2],
+    let shifted = [
+        base_pos[0] + rotated[0],
+        base_pos[1] + rotated[1],
+        base_pos[2] + rotated[2],
     ];
-    let grav_opt = if grav.configured { Some(grav.dir) } else { None };
+    let grav_opt = grav.configured.then_some(grav.dir);
+    let pos = gravity::offset_along_up(
+        shifted,
+        base_rot,
+        grav_opt,
+        gravity::PLAYER_CAPSULE_HALF_HEIGHT,
+    );
     Some((pos, [base_rot[0], base_rot[1], yaw], grav_opt))
 }
 

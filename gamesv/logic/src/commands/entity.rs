@@ -68,6 +68,25 @@ struct SpawnConfig {
     score: i32,
 }
 
+pub fn spawn_capsule_half_height(blueprint_config: &BlueprintConfig) -> f32 {
+    let Some(spawn_base) = spawn_base_from_logic(blueprint_config.EntityLogic) else {
+        return 0.0;
+    };
+    match spawn_base.entity_type {
+        EntityType::Npc => {
+            if blueprint_config.HalfHeight > 0 {
+                blueprint_config.HalfHeight as f32
+            } else {
+                77.0
+            }
+        }
+        EntityType::Monster if blueprint_config.HalfHeight > 0 => {
+            blueprint_config.HalfHeight as f32
+        }
+        _ => 0.0,
+    }
+}
+
 fn spawn_base_from_logic(entity_logic: EntityLogic) -> Option<EntitySpawnBase> {
     match entity_logic {
         EntityLogic::Item => Some(EntitySpawnBase {
@@ -1466,15 +1485,16 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
             (p.location, p.rotation)
         });
     let mut location = location_override.unwrap_or(default_loc);
-    if location_override.is_some() && spawn_base.entity_type == EntityType::Npc {
-        let half_h = if blueprint_config.HalfHeight > 0 {
-            blueprint_config.HalfHeight as f32
-        } else {
-            77.0
-        };
-        location[0] -= gravity[0] * half_h;
-        location[1] -= gravity[1] * half_h;
-        location[2] -= gravity[2] * half_h;
+    if location_override.is_some() {
+        let half_h = spawn_capsule_half_height(blueprint_config);
+        if half_h > 0.0 {
+            location = crate::helpers::gravity::offset_along_up(
+                location,
+                world_rot,
+                Some(gravity),
+                half_h,
+            );
+        }
     }
     let rotation = if location_override.is_some() {
         world_rot
