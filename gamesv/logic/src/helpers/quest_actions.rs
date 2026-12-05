@@ -5957,6 +5957,13 @@ pub fn ensure_quest_entity_awakened<S: PushSink + ?Sized>(
         scene
             .flow_deferred_awake_ids
             .retain(|&id| id != entity_config_id);
+        scene.instance.clear_respawn_cooldown(entity_config_id);
+    }
+    if let Some(prog) = ctx.progress_comp.as_deref_mut()
+        && prog.info.get_key_int(&format!("entity_dead:{entity_config_id}")) != 0
+    {
+        prog.info
+            .set_key_int(&format!("entity_dead:{entity_config_id}"), 0);
     }
     let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     let multi_map = is_multi_map_entity(ctx.assets, i64::from(entity_config_id));

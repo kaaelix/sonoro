@@ -284,31 +284,57 @@ fn tick_respawn_cooldowns<S: crate::sink::PushSink + ?Sized>(
         return false;
     }
 
+    let mut active_targets = std::collections::HashSet::new();
+    crate::helpers::quest_engine::collect_active_quest_targets_in_map(
+        qctx.assets,
+        qctx.quest_comp,
+        map_id,
+        &mut active_targets,
+    );
+    crate::helpers::level_play::collect_active_target_entity_ids(
+        qctx.assets,
+        qctx.quest_comp,
+        qctx.progress_comp.as_deref(),
+        &mut active_targets,
+    );
+
     let mut progress_dirty = false;
     let mut scene_dirty = false;
     for cfg_id in expired {
         if cfg_id <= 0 {
             continue;
         }
+        let killed_in_lp = qctx
+            .scene
+            .as_deref()
+            .is_some_and(|s| s.is_any_lp_entity_killed(cfg_id));
         if let Some(scene) = qctx.scene.as_deref_mut() {
             scene.instance.clear_respawn_cooldown(cfg_id);
             scene_dirty = true;
         }
-        if qctx.quest_comp.info.has_opened_chest(cfg_id) {
+        if qctx.quest_comp.info.has_opened_chest(cfg_id) || killed_in_lp {
             continue;
         }
         let multi_map =
             crate::helpers::quest_actions::is_multi_map_entity(qctx.assets, i64::from(cfg_id));
+        let was_shown = qctx
+            .quest_comp
+            .info
+            .is_entity_shown_in_map(map_id, cfg_id, multi_map);
+        let is_active_target = active_targets.contains(&cfg_id);
         if let Some(lcfg) = qctx.assets.find_level_entity(map_id, i64::from(cfg_id))
             && (lcfg.InSleep || lcfg.IsHidden)
-            && !qctx
-                .quest_comp
-                .info
-                .is_entity_shown_in_map(map_id, cfg_id, multi_map)
+            && !was_shown
+            && !is_active_target
         {
             continue;
         }
         clear_destroyed_entity(qctx, cfg_id);
+        if was_shown || is_active_target {
+            qctx.quest_comp
+                .info
+                .set_entity_shown_in_map(map_id, cfg_id, multi_map);
+        }
         progress_dirty = true;
         let _ = try_spawn_level_entity_near_player(qctx, i64::from(cfg_id), None);
     }

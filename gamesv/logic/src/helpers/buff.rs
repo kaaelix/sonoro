@@ -452,6 +452,7 @@ fn execute_buff_effects_inner(
             });
         }
         let due_ms = now_millis().saturating_add(300);
+        scene.record_buff_kill(target_id);
         scene.queue_killed_monster_removal_at(target_id, due_ms);
         let _ = scene.append_battle_state_notify(combat_receive_pack);
     }

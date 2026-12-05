@@ -1399,6 +1399,13 @@ pub fn on_entity_killed<S: PushSink + ?Sized>(
                             for tid in &to_awake {
                                 quest_actions::ensure_quest_entity_awakened(ctx, *tid);
                             }
+                            if !to_awake.is_empty() {
+                                let _ = quest_actions::send_quest_entity_visibility(
+                                    ctx,
+                                    &to_awake,
+                                    true,
+                                );
+                            }
                         }
                         push_node_progress_notify(ctx, &aq, &node);
                     }

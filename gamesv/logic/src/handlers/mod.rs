@@ -498,6 +498,17 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                 crate::helpers::quest_engine::triggers::evaluate_preload_range_triggers(&mut qctx, loc)?;
             }
         }
+        Event::NonPlayerEntityKilled { entity_id } => {
+            let mut qctx = rt.as_quest_ctx();
+            if let Err(err) =
+                crate::helpers::quest_engine::events::on_entity_killed(&mut qctx, entity_id, None)
+            {
+                tracing::warn!(
+                    target: "buff",
+                    "on_entity_killed({entity_id}) after buff death failed: {err}"
+                );
+            }
+        }
     }
     Ok(())
 }

@@ -28096,6 +28096,429 @@ fn audit_128_move_scene_item_relative_player_motor_and_extra_merge() {
     );
 }
 
+#[test]
+fn audit_129_monster_creator_multi_wave_and_respawn_visibility() {
+    use sonoro_gamesv_logic::events::Event;
+    use sonoro_gamesv_logic::helpers::world_controllers;
+
+    let mut h = TestHarness::new("audit_129_monster_creator_multi_wave", Some(903));
+    let mut events = EventQueue::new();
+
+    // Activate LevelPlay 109000065 at ChildQuest 136 (MonsterCreator [161750416]):
+    // Wave 0 = [161750420, 161750419], Wave 1 = [161750421, 109750059].
+    // Seed stale entity_dead + expired respawn_cooldown for Wave 0 to mirror world pre-kill.
+    let past_due = sonoro_gamesv_logic::scene::now_millis() - 1000;
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.instance
+            .set_respawn_cooldown(161_750_419, past_due - 5000, past_due);
+        sc.instance
+            .set_respawn_cooldown(161_750_420, past_due - 5000, past_due);
+    }
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("entity_dead:161750419", 1);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("entity_dead:161750420", 1);
+    h.state
+        .player_components
+        .quest
+        .info
+        .progress
+        .entered_level_plays
+        .push(109_000_065);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_state:109000065", 2);
+    h.state
+        .player_components
+        .progress
+        .info
+        .mark_claim("lp_bt:109000065");
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_act:109000065:144", 1);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_act:109000065:148", 1);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_act:109000065:136", 1);
+
+    // 1. Active target collection expands MonsterCreator 161750416 into ready Wave 0 targets.
+    let mut active_targets = std::collections::HashSet::new();
+    level_play::collect_active_target_entity_ids(
+        &h.state.assets,
+        &h.state.player_components.quest,
+        Some(&h.state.player_components.progress),
+        &mut active_targets,
+    );
+    assert!(active_targets.contains(&161_750_419));
+    assert!(active_targets.contains(&161_750_420));
+    assert!(!active_targets.contains(&161_750_421));
+    assert!(!active_targets.contains(&109_750_059));
+
+    // 2. sync_on_login on already-active Node 136 spawns missing Wave 0 targets & clears stale cooldown/dead state.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::sync_on_login(&mut lp_ctx).expect("sync_on_login");
+    }
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(161_750_419)
+            .is_some(),
+        "sync_on_login must spawn missing active Wave 0 target 161750419"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(161_750_420)
+            .is_some(),
+        "sync_on_login must spawn missing active Wave 0 target 161750420"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("entity_dead:161750419"),
+        0
+    );
+    assert!(
+        !h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .instance
+            .is_on_respawn_cooldown(161_750_419, sonoro_gamesv_logic::scene::now_millis()),
+        "ensure_quest_entity_awakened must clear stale respawn_cooldown"
+    );
+
+    // 3. Even if an expired cooldown ran via tick_world_controllers on an active InSleep target, shown_entities is preserved.
+    h.state
+        .scene
+        .as_mut()
+        .unwrap()
+        .instance
+        .set_respawn_cooldown(161_750_419, past_due - 5000, past_due);
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        world_controllers::tick_world_controllers(&mut qctx).expect("tick_world_controllers");
+    }
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_shown_in_map(903, 161_750_419, false),
+        "tick_respawn_cooldowns must preserve shown_entities for active InSleep target"
+    );
+
+    // 4. Kill Wave 0 (420 via standard kill hook, 419 via buff lethal tick -> record_buff_kill -> on_entity_killed) -> Wave 1 spawns!
+    let nid_420 = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(161_750_420)
+        .unwrap();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::events::on_entity_killed(&mut qctx, nid_420, Some(161_750_420))
+            .expect("kill 420");
+    }
+    let nid_419 = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(161_750_419)
+        .unwrap();
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        let ent = sc.entity_mut(nid_419).unwrap();
+        ent.dead_notified = true;
+        sc.record_buff_kill(nid_419);
+    }
+    let pending = h.state.scene.as_mut().unwrap().take_pending_buff_kills();
+    assert_eq!(pending, vec![nid_419]);
+    for killed_id in pending {
+        events.enqueue(Event::NonPlayerEntityKilled {
+            entity_id: killed_id,
+        });
+    }
+    while let Some(ev) = events.dequeue() {
+        if let Event::NonPlayerEntityKilled { entity_id } = ev {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::events::on_entity_killed(&mut qctx, entity_id, None)
+                .expect("buff kill event");
+        }
+    }
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("lp_kill:109000065:161750419")
+    );
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("lp_kill:109000065:161750420")
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(161_750_421)
+            .is_some(),
+        "Wave 1 target 161750421 must spawn after Wave 0 cleared"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_750_059)
+            .is_some(),
+        "Wave 1 target 109750059 must spawn after Wave 0 cleared"
+    );
+
+    // 5. Kill Wave 1 -> Node 136 finishes cleanly.
+    for cfg in [161_750_421, 109_750_059] {
+        let nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(cfg)
+            .unwrap();
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::events::on_entity_killed(&mut qctx, nid, Some(cfg)).expect("kill wave 1");
+    }
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("lp_node:109000065:136"),
+        "Node 136 must complete after all MonsterCreator waves are killed"
+    );
+}
+
+#[test]
+fn audit_130_explore_tool_common_ga_preload_and_roulette_sync() {
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::RouletteType;
+    use sonoro_proto::pb::{
+        ExploreSkillRoulette, ExploreSkillRouletteSetRequest, VisionExploreSkillNotify,
+        VisionExploreSkillSetRequest, VisionSkillChangeNotify,
+    };
+
+    let mut h = TestHarness::new("audit_130_explore_tools", Some(8));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+    role_helper::repair_account_roles_and_weapons(
+        &h.state.fs,
+        &h.state.assets,
+        h.state.scene.as_mut(),
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+    )
+    .expect("repair default role");
+    if let Some(sc) = h.state.scene.as_mut()
+        && sc.instance.players.is_empty()
+    {
+        sc.instance.players.push(ScenePlayer {
+            id: pid,
+            group_type: 0,
+            location: [0.0; 3],
+            rotation: [0.0; 3],
+        });
+    }
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("notify_join_scene");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let role_nid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+    assert!(role_nid > 0, "notify_join_scene must spawn active role entity");
+
+    // 1. Player role must preload common Explore Tool / Hover Shooter / Role GAs from CommonSkillPreload.
+    let passive_ids: Vec<i32> = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(role_nid)
+        .unwrap()
+        .passive_ga_skill
+        .as_ref()
+        .expect("role passive_ga_skill")
+        .skill_component_pb
+        .iter()
+        .map(|s| s.SkillId)
+        .collect();
+    for required_ga in [
+        100_010, // Jump
+        100_011, // Climb
+        210_001, // GA_Role_Hook (Grapple)
+        210_002, // GA_Role_AimThrow (Hover Shooter)
+        210_003, // GA_Role_Manipulate (Levitator)
+        210_004, // GA_Role_Saomiao (Sensor)
+        210_012, // GA_Tool_ScreenShot (Camera)
+        210_020, // GA_Floater_Aim_General_NM013
+    ] {
+        assert!(
+            passive_ids.contains(&required_ga),
+            "player role passive_ga_skill must include Explore/Role GA {required_ga}"
+        );
+    }
+
+    // 2. Switching via ExploreSkillRouletteSetRequest updates vision_skills Index=5 & notifies client.
+    let _ = h.drain_count();
+    crate::network::handlers::explore::handle_explore_skill_roulette_set_request(
+        &mut h.state,
+        ExploreSkillRouletteSetRequest {
+            RouletteType: Some(RouletteType::Explore),
+            SkillRoulette: Some(ExploreSkillRoulette {
+                SkillIds: vec![1001, 1003, 1004, 1007, 1009, 1013, 1015, 0],
+                ExtraItemId: 0,
+                ExploreSkill: 1004,
+            }),
+            SkillRoulettes: Vec::new(),
+        },
+    )
+    .expect("roulette set 1004");
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .explore_tools_info
+            .active_explore_skill,
+        1004
+    );
+    let slot5_skill = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(role_nid)
+        .unwrap()
+        .vision_skills
+        .as_ref()
+        .unwrap()
+        .vision_skills
+        .iter()
+        .find(|s| s.Index == 5)
+        .map(|s| s.SkillId);
+    assert_eq!(
+        slot5_skill,
+        Some(1004),
+        "ExploreSkillRouletteSetRequest must update role vision_skills Index=5 to 1004"
+    );
+    let mut vs_notifies: Vec<VisionSkillChangeNotify> = Vec::new();
+    let mut ve_notifies: Vec<VisionExploreSkillNotify> = Vec::new();
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() < 3 {
+            continue;
+        }
+        if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+            match msg.header.message_id() {
+                id if id == VisionSkillChangeNotify::MSG_ID => {
+                    if let Ok(decoded) = VisionSkillChangeNotify::decode(&msg.payload) {
+                        vs_notifies.push(decoded);
+                    }
+                }
+                id if id == VisionExploreSkillNotify::MSG_ID => {
+                    if let Ok(decoded) = VisionExploreSkillNotify::decode(&msg.payload) {
+                        ve_notifies.push(decoded);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        vs_notifies.iter().any(|n| n.EntityId == role_nid
+            && n.VisionSkillInfos.iter().any(|s| s.Index == 5 && s.SkillId == 1004)),
+        "roulette switch must emit VisionSkillChangeNotify for 1004"
+    );
+    assert!(
+        ve_notifies.iter().any(|n| n.ExploreSkill == 1004),
+        "roulette switch must emit VisionExploreSkillNotify(1004)"
+    );
+
+    // 3. Subsequent VisionExploreSkillSetRequest (1007) also updates Index=5 cleanly.
+    crate::network::handlers::explore::handle_vision_explore_skill_set_request(
+        &mut h.state,
+        &mut events,
+        VisionExploreSkillSetRequest {
+            SkillId: 1007,
+            IsAutoChange: false,
+            RouletteType: Some(RouletteType::Explore),
+        },
+    )
+    .expect("vision explore set 1007");
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .explore_tools_info
+            .active_explore_skill,
+        1007
+    );
+    let vs2: Vec<VisionSkillChangeNotify> = h.drain_decoded(VisionSkillChangeNotify::MSG_ID);
+    assert!(
+        vs2.iter().any(|n| n.EntityId == role_nid
+            && n.VisionSkillInfos.iter().any(|s| s.Index == 5 && s.SkillId == 1007)),
+        "VisionExploreSkillSetRequest must emit VisionSkillChangeNotify for 1007"
+    );
+}
+
 
 
 

@@ -211,4 +211,7 @@ pub enum Event {
     SpatialSpawnsCheck {
         player_id: i32,
     },
+    NonPlayerEntityKilled {
+        entity_id: i64,
+    },
 }

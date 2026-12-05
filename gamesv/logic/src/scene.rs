@@ -326,6 +326,7 @@ pub struct Scene {
     pub lp_save_node_keys: Vec<u64>,
     pub trial_role_ids: Vec<i32>,
     pub pending_killed_removals: Vec<KilledRemovalEntry>,
+    pub pending_buff_kills: Vec<i64>,
     pub dynamic_interact_options: Vec<DynamicInteractOption>,
     pub play_bubbles: Vec<PlayBubbleRecord>,
     pub player_range_states: HashMap<i64, RangeTriggerState>,
@@ -461,6 +462,7 @@ impl Scene {
             lp_save_node_keys: Vec::new(),
             trial_role_ids: Vec::new(),
             pending_killed_removals: Vec::new(),
+            pending_buff_kills: Vec::new(),
             dynamic_interact_options: Vec::new(),
             play_bubbles: Vec::new(),
             player_range_states: HashMap::new(),
@@ -1453,6 +1455,20 @@ impl Scene {
             due_ms,
             remove_type,
         });
+    }
+
+    pub fn record_buff_kill(&mut self, eid: i64) {
+        if self
+            .entity(eid)
+            .is_some_and(|e| e.config.entity_type != EntityType::Player)
+            && !self.pending_buff_kills.contains(&eid)
+        {
+            self.pending_buff_kills.push(eid);
+        }
+    }
+
+    pub fn take_pending_buff_kills(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.pending_buff_kills)
     }
 
     pub fn queue_killed_monster_removal_at(&mut self, eid: i64, due_ms: i64) {

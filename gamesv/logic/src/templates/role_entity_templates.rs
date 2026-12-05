@@ -39,6 +39,24 @@ fn append_passive_skill(skills: &mut Vec<SkillComponentPb>, skill_id: i32) {
     });
 }
 
+fn append_common_role_passive_skills(assets: &Assets, skills: &mut Vec<SkillComponentPb>) {
+    for entry in &assets.tables.common_skill_preload.items {
+        if !entry.IsCommon {
+            continue;
+        }
+        let is_non_role_vision_or_monster = entry.Others.iter().any(|path| {
+            path.contains("/Character/Monster/")
+                || path.contains("/Character/Vision/VM_")
+                || path.contains("/Character/Vision/Npc/")
+                || path.contains("/Character/Vision/GA/Base/")
+                || (path.contains("/Character/Vision/GA/GA_") && !path.contains("GA_ShowVehicle"))
+        });
+        if !is_non_role_vision_or_monster {
+            append_passive_skill(skills, entry.Id);
+        }
+    }
+}
+
 fn append_vision_passive_skills(
     assets: &Assets,
     skills: &mut Vec<SkillComponentPb>,
@@ -701,6 +719,7 @@ pub fn create_role_entity(
 
     append_passive_skill(&mut passive_skills, 100_005);
     append_passive_skill(&mut passive_skills, 100_035);
+    append_common_role_passive_skills(assets, &mut passive_skills);
     append_vision_passive_skills(
         assets,
         &mut passive_skills,

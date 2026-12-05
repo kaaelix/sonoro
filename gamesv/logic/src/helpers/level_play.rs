@@ -44,7 +44,7 @@ use crate::helpers::quest_actions;
 use crate::helpers::quest_engine;
 use crate::helpers::quest_types::{
     ActivityNotifyFn, DeferredBtVar, QuestContext, json_bool, json_float, json_int, json_str,
-    parse_int_list, repeater_cooldown_key, subtree_wait_delay_ms,
+    repeater_cooldown_key, subtree_wait_delay_ms,
 };
 use crate::helpers::reward::{self, RewardContext, RewardItem};
 use crate::scene::{Scene, now_millis};
@@ -2706,48 +2706,7 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                 if let Some(cond) = quest_engine::get_child_condition_pub(&node.data)
                     && matches!(json_str(cond.get("Type")), Some("Kill" | "MonsterCreator"))
                 {
-                    let mut awake_ids = Vec::new();
-                    for field in ["TargetsToAwake", "ExistTargets"] {
-                        for eid in parse_int_list(cond.get(field)) {
-                            let already_killed = ctx
-                                .progress_comp
-                                .as_deref()
-                                .is_some_and(|pc| pc.info.has_claim(&lp_key("lp_kill", lp_id, eid)));
-                            if eid > 0 && !already_killed && !awake_ids.contains(&eid) {
-                                awake_ids.push(eid);
-                            }
-                        }
-                    }
-                    let mut mc_ids = parse_int_list(cond.get("MonsterCreatorEntityIds"));
-                    if mc_ids.is_empty()
-                        && let Some(lp_data) = ctx.assets.tables.level_play_data.get_data_by_id(&lp_id)
-                    {
-                        for r in &lp_data.Data.Reference {
-                            if let Ok(rid) = r.trim().parse::<i32>()
-                                && rid > 0
-                                && !mc_ids.contains(&rid)
-                            {
-                                mc_ids.push(rid);
-                            }
-                        }
-                    }
-                    for mc_id in mc_ids {
-                        let wave_ids = quest_engine::ready_wave_targets_for_creator(
-                            ctx.assets,
-                            ctx.scene.instance_id,
-                            mc_id,
-                            |tid| {
-                                ctx.progress_comp
-                                    .as_deref()
-                                    .is_some_and(|pc| pc.info.has_claim(&lp_key("lp_kill", lp_id, tid)))
-                            },
-                        );
-                        for wid in wave_ids {
-                            if wid > 0 && !awake_ids.contains(&wid) {
-                                awake_ids.push(wid);
-                            }
-                        }
-                    }
+                    let awake_ids = collect_lp_node_awake_wave_targets(ctx, lp_id, cond);
                     if !awake_ids.is_empty() {
                         let mut qctx = ctx.as_quest_ctx();
                         for &eid in &awake_ids {
@@ -2782,6 +2741,49 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                         node,
                         None,
                     );
+                }
+            } else if push_updates
+                && !is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, node.id)
+                && let Some(cond) = quest_engine::get_child_condition_pub(&node.data)
+                && matches!(json_str(cond.get("Type")), Some("Kill" | "MonsterCreator"))
+            {
+                let map_id = ctx.scene.instance_id;
+                let now_ms = crate::scene::now_millis();
+                let missing_wave_ids: Vec<i32> =
+                    collect_lp_node_awake_wave_targets(ctx, lp_id, cond)
+                        .into_iter()
+                        .filter(|&eid| {
+                            let multi_map = quest_actions::is_multi_map_entity(
+                                ctx.assets,
+                                i64::from(eid),
+                            );
+                            let shown = ctx
+                                .quest_comp
+                                .info
+                                .is_entity_shown_in_map(map_id, eid, multi_map);
+                            let dead = ctx
+                                .progress_comp
+                                .as_deref()
+                                .is_some_and(|p| p.info.get_key_int(&format!("entity_dead:{eid}")) != 0);
+                            let on_cd = ctx.scene.instance.is_on_respawn_cooldown(eid, now_ms);
+                            let spawned_visible = ctx.scene.entities.iter().any(|e| {
+                                e.config.config_id == eid && e.visible && e.actor_visible
+                            });
+                            !spawned_visible || !shown || dead || on_cd
+                        })
+                        .collect();
+                if !missing_wave_ids.is_empty() {
+                    let mut qctx = ctx.as_quest_ctx();
+                    for &eid in &missing_wave_ids {
+                        quest_actions::ensure_quest_entity_awakened(&mut qctx, eid);
+                    }
+                    if !defer_bt_notifies {
+                        let _ = quest_actions::send_quest_entity_visibility(
+                            &mut qctx,
+                            &missing_wave_ids,
+                            true,
+                        );
+                    }
                 }
             }
             if !is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, node.id)
@@ -4387,6 +4389,48 @@ pub fn on_fail_timer_due<S: PushSink + ?Sized>(
     Ok(true)
 }
 
+fn collect_lp_kill_wave_awake_ids(
+    assets: &Assets,
+    map_id: i32,
+    progress_comp: Option<&PlayerProgressComponent>,
+    lp_id: i32,
+    cond: &Map<String, Value>,
+) -> Vec<i32> {
+    let mut extra_creators = Vec::new();
+    if cond
+        .get("MonsterCreatorEntityIds")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty)
+        && let Some(lp_data) = assets.tables.level_play_data.get_data_by_id(&lp_id)
+    {
+        for r in &lp_data.Data.Reference {
+            if let Some(rid) = parse_lp_ref_id(r)
+                && rid > 0
+                && !extra_creators.contains(&rid)
+            {
+                extra_creators.push(rid);
+            }
+        }
+    }
+    quest_engine::collect_ready_kill_or_wave_targets(assets, map_id, cond, &extra_creators, |tid| {
+        progress_comp.is_some_and(|pc| pc.info.has_claim(&lp_key("lp_kill", lp_id, tid)))
+    })
+}
+
+fn collect_lp_node_awake_wave_targets<S: PushSink + ?Sized>(
+    ctx: &LevelPlayContext<'_, S>,
+    lp_id: i32,
+    cond: &Map<String, Value>,
+) -> Vec<i32> {
+    collect_lp_kill_wave_awake_ids(
+        ctx.assets,
+        ctx.scene.instance_id,
+        ctx.progress_comp.as_deref(),
+        lp_id,
+        cond,
+    )
+}
+
 pub fn collect_active_target_entity_ids(
     assets: &Assets,
     quest_comp: &PlayerQuestComponent,
@@ -4400,11 +4444,17 @@ pub fn collect_active_target_entity_ids(
         let Ok(nodes) = assets.level_play_nodes.get_owner_nodes(lp_id) else {
             continue;
         };
+        let map_id = assets
+            .tables
+            .level_play_data
+            .get_data_by_id(&lp_id)
+            .map_or(8, |lp| if lp.Data.LevelId > 0 { lp.Data.LevelId } else { 8 });
         for node in nodes.iter() {
             if !is_lp_node_active(progress_comp, lp_id, node.id) {
                 continue;
             }
-            let is_kill_node = quest_engine::get_child_condition_pub(&node.data)
+            let cond = quest_engine::get_child_condition_pub(&node.data);
+            let is_kill_node = cond
                 .and_then(|c| json_str(c.get("Type")))
                 .is_some_and(|t| matches!(t, "Kill" | "KillMonster" | "MonsterCreator"));
             for eid in quest_engine::extract_node_target_entity_ids(node) {
@@ -4415,6 +4465,11 @@ pub fn collect_active_target_entity_ids(
                     continue;
                 }
                 out.insert(eid);
+            }
+            if is_kill_node && let Some(cond_map) = cond {
+                for tid in collect_lp_kill_wave_awake_ids(assets, map_id, progress_comp, lp_id, cond_map) {
+                    out.insert(tid);
+                }
             }
         }
     }

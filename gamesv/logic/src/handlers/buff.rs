@@ -739,6 +739,12 @@ pub fn add_buff_to_entity<S: PushSink + ?Sized>(
         buff_helper::sync_continuous_buff_modifiers(&mut notify_data, scene, target.net_id, assets);
     }
 
+    for killed_id in scene.take_pending_buff_kills() {
+        events.enqueue(Event::NonPlayerEntityKilled {
+            entity_id: killed_id,
+        });
+    }
+
     scene.push_combat_receive_pack(sink, notify_data);
     tracing::debug!(
         target: "buff_addition",
@@ -966,6 +972,11 @@ pub fn handle_buff_timers_due<S: PushSink + ?Sized>(
 ) -> Result<(), &'static str> {
     let mut combat_receive_pack = Vec::new();
     buff_timers.drain_one_due(now_ms, events, scene, assets, &mut combat_receive_pack)?;
+    for killed_id in scene.take_pending_buff_kills() {
+        events.enqueue(Event::NonPlayerEntityKilled {
+            entity_id: killed_id,
+        });
+    }
     scene.push_combat_receive_pack(sink, combat_receive_pack);
     Ok(())
 }

@@ -1591,7 +1591,13 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
     scene.save(fs)?;
 
     let mut active_quest_targets = HashSet::new();
-    collect_active_target_entity_ids(assets, quest_comp, Some(progress_comp), &mut active_quest_targets);
+    collect_active_target_entity_ids(
+        assets,
+        quest_comp,
+        Some(progress_comp),
+        scene.instance_id,
+        &mut active_quest_targets,
+    );
 
     let entity_snap: Vec<(i64, i32, EntityType)> = scene
         .entities
@@ -3535,27 +3541,10 @@ fn collect_active_target_entity_ids(
     assets: &Assets,
     quest_comp: &PlayerQuestComponent,
     progress_comp: Option<&PlayerProgressComponent>,
+    map_id: i32,
     out: &mut HashSet<i32>,
 ) {
-    for aq in &quest_comp.info.active_quests {
-        let Ok(nodes) = assets.quest_nodes.get_owner_nodes(aq.quest_id) else {
-            continue;
-        };
-        for &nid in &aq.active_nodes {
-            if let Some(node) = nodes.iter().find(|n| n.id == nid) {
-                let is_kill_node = quest_engine::get_child_condition_pub(&node.data)
-                    .and_then(|c| c.get("Type"))
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|t| matches!(t, "Kill" | "KillMonster" | "MonsterCreator"));
-                for eid in quest_engine::extract_node_target_entity_ids(node) {
-                    if is_kill_node && aq.has_killed_entity(eid) {
-                        continue;
-                    }
-                    out.insert(eid);
-                }
-            }
-        }
-    }
+    quest_engine::collect_active_quest_targets_in_map(assets, quest_comp, map_id, out);
     crate::helpers::level_play::collect_active_target_entity_ids(
         assets,
         quest_comp,
@@ -3600,7 +3589,13 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
     now_ms: i64,
 ) -> io::Result<Vec<i32>> {
     let mut active_quest_targets = HashSet::new();
-    collect_active_target_entity_ids(assets, quest_comp, Some(progress_comp), &mut active_quest_targets);
+    collect_active_target_entity_ids(
+        assets,
+        quest_comp,
+        Some(progress_comp),
+        scene.instance_id,
+        &mut active_quest_targets,
+    );
 
     // Always evict non-kept distant ambient NPCs/entities outside client streaming range (280m)
     // so ambient pedestrians/NPCs don't fall under unloaded terrain (`Z = -88000..-120000`).

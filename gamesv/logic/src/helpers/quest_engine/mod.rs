@@ -18,6 +18,7 @@ use sonoro_proto::pb::{
     SceneChangeDataLayerNotify, TraceQuestNotify, WaitQuestConfirmResourceNotify,
 };
 
+use crate::component::player::PlayerQuestComponent;
 use crate::helpers::client_compat;
 use crate::helpers::condition;
 use crate::helpers::level_play::LevelPlayContext;
@@ -798,19 +799,82 @@ pub fn interrupt_active_flow_for_bt<S: PushSink + ?Sized>(
     Some(ended_inc)
 }
 
-pub fn collect_active_quest_target_ids<S: PushSink + ?Sized>(
-    ctx: &QuestContext<'_, S>,
-) -> HashSet<i32> {
-    let mut targets = HashSet::new();
-    for aq in &ctx.quest_comp.info.active_quests {
-        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(aq.quest_id) else {
+pub fn collect_ready_kill_or_wave_targets<F>(
+    assets: &sonoro_gamesv_data::Assets,
+    map_id: i32,
+    cond: &serde_json::Map<String, Value>,
+    extra_creator_ids: &[i32],
+    is_killed: F,
+) -> Vec<i32>
+where
+    F: Fn(i32) -> bool,
+{
+    let mut out = Vec::new();
+    if let Some(eid) = json_int(cond.get("EntityId"))
+        && eid > 0
+        && !is_killed(eid)
+    {
+        push_unique_target(&mut out, eid);
+    }
+    for field in ["TargetsToAwake", "ExistTargets"] {
+        if let Some(Value::Array(arr)) = cond.get(field) {
+            for v in arr {
+                if let Some(eid) = json_int(Some(v))
+                    && eid > 0
+                    && !is_killed(eid)
+                {
+                    push_unique_target(&mut out, eid);
+                }
+            }
+        }
+    }
+    let mut creator_ids = Vec::new();
+    if let Some(Value::Array(arr)) = cond.get("MonsterCreatorEntityIds") {
+        for v in arr {
+            if let Some(mc_id) = json_int(Some(v))
+                && mc_id > 0
+                && !creator_ids.contains(&mc_id)
+            {
+                creator_ids.push(mc_id);
+            }
+        }
+    }
+    for &mc_id in extra_creator_ids {
+        if mc_id > 0 && !creator_ids.contains(&mc_id) {
+            creator_ids.push(mc_id);
+        }
+    }
+    for mc_id in creator_ids {
+        let ready = ready_wave_targets_for_creator(assets, map_id, mc_id, &is_killed);
+        if !ready.is_empty() {
+            for tid in ready {
+                push_unique_target(&mut out, tid);
+            }
+        } else if !assets.has_spawn_monster_component(map_id, i64::from(mc_id))
+            && !is_killed(mc_id)
+        {
+            push_unique_target(&mut out, mc_id);
+        }
+    }
+    out
+}
+
+pub fn collect_active_quest_targets_in_map(
+    assets: &sonoro_gamesv_data::Assets,
+    quest_comp: &PlayerQuestComponent,
+    map_id: i32,
+    targets: &mut HashSet<i32>,
+) {
+    for aq in &quest_comp.info.active_quests {
+        let Ok(nodes) = assets.quest_nodes.get_owner_nodes(aq.quest_id) else {
             continue;
         };
         for &nid in &aq.active_nodes {
             let Some(node) = triggers::find_node_by_id(&nodes, nid) else {
                 continue;
             };
-            let is_kill_node = triggers::get_child_condition(&node.data)
+            let cond = triggers::get_child_condition(&node.data);
+            let is_kill_node = cond
                 .and_then(|c| json_str(c.get("Type")))
                 .is_some_and(|t| matches!(t, "Kill" | "KillMonster" | "MonsterCreator"));
             for eid in extract_node_target_entity_ids(node) {
@@ -819,8 +883,23 @@ pub fn collect_active_quest_target_ids<S: PushSink + ?Sized>(
                 }
                 targets.insert(eid);
             }
+            if is_kill_node && let Some(cond_map) = cond {
+                for tid in collect_ready_kill_or_wave_targets(assets, map_id, cond_map, &[], |id| {
+                    aq.has_killed_entity(id)
+                }) {
+                    targets.insert(tid);
+                }
+            }
         }
     }
+}
+
+pub fn collect_active_quest_target_ids<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+) -> HashSet<i32> {
+    let mut targets = HashSet::new();
+    let map_id = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
+    collect_active_quest_targets_in_map(ctx.assets, ctx.quest_comp, map_id, &mut targets);
     targets
 }
 

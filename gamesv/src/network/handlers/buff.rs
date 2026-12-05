@@ -171,6 +171,11 @@ fn apply_buff_request_impl(
             &state.assets,
             effective_level,
         );
+        for killed_id in scene.take_pending_buff_kills() {
+            events.enqueue(Event::NonPlayerEntityKilled {
+                entity_id: killed_id,
+            });
+        }
         return true;
     }
 

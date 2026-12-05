@@ -23,8 +23,8 @@ use sonoro_proto::pb::{
     PlayerAccessCasketResponse, PlayerFollowerNotify, PlayerFollowerPb,
     RemoveSummonEntityRequest, RemoveSummonEntityResponse, Summon3Request, Summon3Response,
     SummonRequest, SummonRequestInfo, SummonResponse, UseDetectionSkillRequest,
-    UseDetectionSkillResponse, Vector, VisionExploreSkillSetRequest,
-    VisionExploreSkillSetResponse, VisionSkillChangeNotify,
+    UseDetectionSkillResponse, Vector, VisionExploreSkillNotify, VisionExploreSkillSetRequest,
+    VisionExploreSkillSetResponse, VisionSkillChangeNotify, VisionSkillInformation,
 };
 use sonoro_proto::wire::PbEnum;
 
@@ -69,12 +69,88 @@ pub fn handle_enter_area_request(
     })
 }
 
+fn sync_active_explore_skill_on_roles(
+    conn: &mut crate::network::connection::Connection,
+    fs: &sonoro_common::fs::FileSystem,
+    assets: &Assets,
+    scene: &mut sonoro_gamesv_logic::scene::Scene,
+    buff_timers: &mut sonoro_gamesv_logic::schedulers::BuffTimerScheduler,
+    now_ms: i64,
+    prev_skill: i32,
+    new_skill: i32,
+) -> Result<(), String> {
+    let target_ids: Vec<i64> = scene
+        .entities
+        .iter()
+        .filter_map(|s| s.vision_skills.as_ref().map(|_| s.net_id))
+        .collect();
+
+    for net_id in target_ids {
+        let mut changed = false;
+        let mut infos = Vec::new();
+        if let Some(s) = scene.entity_mut(net_id)
+            && let Some(vs) = s.vision_skills.as_mut()
+        {
+            if new_skill == 0 {
+                let prev_len = vs.vision_skills.len();
+                vs.vision_skills
+                    .retain(|skill| skill.Index != 5 && (prev_skill == 0 || skill.SkillId != prev_skill));
+                changed = vs.vision_skills.len() != prev_len;
+            } else {
+                let mut updated = false;
+                for skill in &mut vs.vision_skills {
+                    if skill.Index == 5 || (prev_skill != 0 && skill.SkillId == prev_skill) {
+                        if skill.SkillId != new_skill {
+                            skill.SkillId = new_skill;
+                            changed = true;
+                        }
+                        updated = true;
+                    }
+                }
+                if !updated {
+                    vs.vision_skills.push(VisionSkillInformation {
+                        SkillId: new_skill,
+                        Index: 5,
+                        ..Default::default()
+                    });
+                    changed = true;
+                }
+            }
+            infos = vs.vision_skills.clone();
+        }
+        buff_timers.ensure_entity_registered(scene, assets, net_id, now_ms);
+        buff_timers.sync_entity_left_durations(scene, net_id, now_ms);
+        if changed {
+            scene
+                .save_entity_by_net_id(fs, net_id)
+                .map_err(|e| e.to_string())?;
+            conn.push(
+                VisionSkillChangeNotify::MSG_ID,
+                &VisionSkillChangeNotify {
+                    EntityId: net_id,
+                    VisionSkillInfos: infos,
+                    PhantomSkillInfo: None,
+                },
+            );
+        }
+    }
+
+    conn.push(
+        VisionExploreSkillNotify::MSG_ID,
+        &VisionExploreSkillNotify {
+            ExploreSkill: new_skill,
+        },
+    );
+    Ok(())
+}
+
 pub fn handle_vision_explore_skill_set_request(
     state: &mut State,
     events: &mut EventQueue,
     req: VisionExploreSkillSetRequest,
 ) -> Result<VisionExploreSkillSetResponse, String> {
     let now_ms = quest_engine::tree::now_ms_pub();
+    let roulette_type = req.RouletteType.unwrap_or(RouletteType::Explore);
     let State {
         conn,
         fs,
@@ -87,40 +163,30 @@ pub fn handle_vision_explore_skill_set_request(
         return Err("no active scene".to_string());
     };
     {
-        let old_skill = scene.explore_tools_info.active_explore_skill;
-        scene.explore_tools_info.active_explore_skill = req.SkillId;
-
-        let target_ids: Vec<i64> = scene
-            .entities
-            .iter()
-            .filter_map(|s| s.vision_skills.as_ref().map(|_| s.net_id))
-            .collect();
-
-        for net_id in target_ids {
-            let mut infos = Vec::new();
-            if let Some(s) = scene.entity_mut(net_id)
-                && let Some(vs) = s.vision_skills.as_mut()
-            {
-                for skill in &mut vs.vision_skills {
-                    if skill.SkillId == old_skill {
-                        skill.SkillId = req.SkillId;
-                    }
-                }
-                infos = vs.vision_skills.clone();
+        match roulette_type {
+            RouletteType::Explore => {
+                let old_skill = scene.explore_tools_info.active_explore_skill;
+                scene.explore_tools_info.active_explore_skill = req.SkillId;
+                sync_active_explore_skill_on_roles(
+                    conn,
+                    fs,
+                    assets,
+                    scene,
+                    buff_timers,
+                    now_ms,
+                    old_skill,
+                    req.SkillId,
+                )?;
             }
-            buff_timers.ensure_entity_registered(scene, assets, net_id, now_ms);
-            buff_timers.sync_entity_left_durations(scene, net_id, now_ms);
-            scene
-                .save_entity_by_net_id(fs, net_id)
-                .map_err(|e| e.to_string())?;
-            conn.push(
-                VisionSkillChangeNotify::MSG_ID,
-                &VisionSkillChangeNotify {
-                    EntityId: net_id,
-                    VisionSkillInfos: infos,
-                    PhantomSkillInfo: None,
-                },
-            );
+            RouletteType::Function => {
+                scene.explore_tools_info.active_function_skill = req.SkillId;
+            }
+            RouletteType::Motorcycle => {
+                scene.explore_tools_info.active_motorcycle_skill = req.SkillId;
+            }
+            RouletteType::TrapDefense => {
+                scene.explore_tools_info.active_trap_defense_skill = req.SkillId;
+            }
         }
         scene.save_persistent(fs).map_err(|e| e.to_string())?;
     }
@@ -161,31 +227,49 @@ pub fn handle_explore_skill_roulette_set_request(
     let scene = scene_opt.as_mut().ok_or("no active scene")?;
 
     if let Some(ref roulette) = selected_roulette {
-        let info = &mut scene.explore_tools_info;
-        match roulette_type {
-            RouletteType::Explore => {
-                info.roulette = roulette_skill_ids(&roulette.SkillIds);
-                info.explore_extra_item_id = roulette.ExtraItemId;
-                info.active_explore_skill = roulette.ExploreSkill;
-            }
-            RouletteType::Function => {
-                info.function_roulette = roulette_skill_ids(&roulette.SkillIds);
-                info.function_extra_item_id = roulette.ExtraItemId;
-                info.active_function_skill = roulette.ExploreSkill;
-            }
-            RouletteType::Motorcycle => {
-                info.motorcycle_roulette = roulette_skill_ids(&roulette.SkillIds);
-                info.motorcycle_extra_item_id = roulette.ExtraItemId;
-                info.active_motorcycle_skill = roulette.ExploreSkill;
-            }
-            RouletteType::TrapDefense => {
-                info.trap_defense_roulette = roulette_skill_ids(&roulette.SkillIds);
-                info.trap_defense_extra_item_id = roulette.ExtraItemId;
-                info.active_trap_defense_skill = roulette.ExploreSkill;
+        let mut explore_sync = None;
+        {
+            let info = &mut scene.explore_tools_info;
+            match roulette_type {
+                RouletteType::Explore => {
+                    let old_skill = info.active_explore_skill;
+                    info.roulette = roulette_skill_ids(&roulette.SkillIds);
+                    info.explore_extra_item_id = roulette.ExtraItemId;
+                    info.active_explore_skill = roulette.ExploreSkill;
+                    explore_sync = Some((old_skill, roulette.ExploreSkill));
+                }
+                RouletteType::Function => {
+                    info.function_roulette = roulette_skill_ids(&roulette.SkillIds);
+                    info.function_extra_item_id = roulette.ExtraItemId;
+                    info.active_function_skill = roulette.ExploreSkill;
+                }
+                RouletteType::Motorcycle => {
+                    info.motorcycle_roulette = roulette_skill_ids(&roulette.SkillIds);
+                    info.motorcycle_extra_item_id = roulette.ExtraItemId;
+                    info.active_motorcycle_skill = roulette.ExploreSkill;
+                }
+                RouletteType::TrapDefense => {
+                    info.trap_defense_roulette = roulette_skill_ids(&roulette.SkillIds);
+                    info.trap_defense_extra_item_id = roulette.ExtraItemId;
+                    info.active_trap_defense_skill = roulette.ExploreSkill;
+                }
             }
         }
-        buff_timers.ensure_all_registered(scene, assets, now_ms);
-        buff_timers.sync_all_left_durations(scene, now_ms);
+        if let Some((old_skill, new_skill)) = explore_sync {
+            sync_active_explore_skill_on_roles(
+                conn,
+                fs,
+                assets,
+                scene,
+                buff_timers,
+                now_ms,
+                old_skill,
+                new_skill,
+            )?;
+        } else {
+            buff_timers.ensure_all_registered(scene, assets, now_ms);
+            buff_timers.sync_all_left_durations(scene, now_ms);
+        }
         scene.save_persistent(fs).map_err(|e| e.to_string())?;
     }
 
