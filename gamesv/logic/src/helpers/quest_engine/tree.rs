@@ -2386,11 +2386,25 @@ fn check_node_occupation_and_save<S: PushSink + ?Sized>(
     }
 
     if let Some(Value::Object(save_val)) = node.data.get("SaveConfig") {
-        let newly_entered = ctx
-            .scene
-            .as_deref_mut()
-            .is_some_and(|scene| scene.mark_save_node_entered_for_bt(bt_type, quest_id, node.id));
+        let lp_save_key = (bt_type == BtType::BtTypeLevelPlay)
+            .then(|| format!("lp_save_entered:{quest_id}:{}", node.id));
+        let already_entered_lp = lp_save_key.as_ref().is_some_and(|key| {
+            ctx.progress_comp
+                .as_deref()
+                .is_some_and(|pc| pc.info.has_claim(key))
+        });
+        let newly_entered = !already_entered_lp
+            && ctx
+                .scene
+                .as_deref_mut()
+                .is_some_and(|scene| scene.mark_save_node_entered_for_bt(bt_type, quest_id, node.id));
         if newly_entered {
+            if let Some(ref key) = lp_save_key
+                && let Some(pc) = ctx.progress_comp.as_deref_mut()
+                && pc.info.mark_claim(key)
+            {
+                let _ = pc.save(ctx.fs);
+            }
             if let Some(Value::Array(init_acts)) = save_val.get("InitConditionActions")
                 && !init_acts.is_empty()
             {
@@ -2425,6 +2439,10 @@ fn check_node_occupation_and_save<S: PushSink + ?Sized>(
                 cbs.bt_type = bt_type;
                 quest_actions::execute_action_list(ctx, &mut cbs, quest_id, node.id, enter_acts)?;
             }
+        } else if already_entered_lp
+            && let Some(scene) = ctx.scene.as_deref_mut()
+        {
+            scene.mark_save_node_entered_for_bt(bt_type, quest_id, node.id);
         }
     }
 

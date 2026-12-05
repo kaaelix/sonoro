@@ -1842,17 +1842,31 @@ impl Scene {
             "关卡.Common.状态.已破坏",
             "关卡.Common.状态.未激活",
         ];
+        const MULTI_SEAL_STATE_TAGS: &[&str] = &[
+            "关卡.Common.状态.常态",
+            "关卡.多层封锁.一层",
+            "关卡.多层封锁.二层",
+            "关卡.多层封锁.三层",
+            "关卡.多层封锁.四层",
+        ];
         let new_tag_id = if state_name.is_empty() {
             0
         } else {
             gameplay_tags::id_from_name(remaps, state_name).unwrap_or(0)
         };
+        let sibling_list: Option<&[&str]> = if state_name.starts_with("关卡.Common.状态.") {
+            Some(COMMON_STATE_TAGS)
+        } else if state_name.starts_with("关卡.多层封锁.") {
+            Some(MULTI_SEAL_STATE_TAGS)
+        } else {
+            None
+        };
         let mut removed_sibling_id = 0i32;
-        if state_name.starts_with("关卡.Common.状态.")
+        if let Some(siblings) = sibling_list
             && let Some(&idx) = self.net_id_map.get(&net_id)
             && let Some(tags) = self.entities[idx].tag.as_mut()
         {
-            for &sibling in COMMON_STATE_TAGS {
+            for &sibling in siblings {
                 let Some(sib_id) = gameplay_tags::id_from_name(remaps, sibling) else {
                     continue;
                 };
@@ -1863,6 +1877,17 @@ impl Scene {
                         if removed_sibling_id == 0 {
                             removed_sibling_id = sib_id;
                         }
+                        tags.entity_common_tags.retain(|&t| t != sib_id);
+                        tags.remove_tag(sib_id);
+                    }
+                }
+            }
+            if state_name == "关卡.Common.状态.常态" {
+                for &sibling in MULTI_SEAL_STATE_TAGS {
+                    let Some(sib_id) = gameplay_tags::id_from_name(remaps, sibling) else {
+                        continue;
+                    };
+                    if sib_id != 0 && sib_id != new_tag_id {
                         tags.entity_common_tags.retain(|&t| t != sib_id);
                         tags.remove_tag(sib_id);
                     }
@@ -2230,6 +2255,11 @@ impl Scene {
         let prefix = ((owner_id as u32) as u64) << 32;
         let mask = 0xFFFF_FFFF_0000_0000u64;
         self.save_nodes_vec_mut(bt_type).retain(|&k| (k & mask) != prefix);
+    }
+
+    pub fn clear_save_node_entered_for_bt(&mut self, bt_type: BtType, owner_id: i32, node_id: i32) {
+        let target = save_node_key(owner_id, node_id);
+        self.save_nodes_vec_mut(bt_type).retain(|&k| k != target);
     }
 
     pub fn has_save_node_entered(&self, owner_id: i32, node_id: i32) -> bool {

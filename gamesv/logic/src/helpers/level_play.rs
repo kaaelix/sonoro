@@ -671,6 +671,8 @@ fn clear_lp_node_finished<S: PushSink + ?Sized>(
     dirty_pc: &mut bool,
 ) {
     set_lp_node_active(ctx, lp_id, node_id, false, dirty_pc);
+    ctx.scene
+        .clear_save_node_entered_for_bt(BtType::BtTypeLevelPlay, lp_id, node_id);
     let Some(pc) = ctx.progress_comp.as_deref_mut() else {
         return;
     };
@@ -680,6 +682,10 @@ fn clear_lp_node_finished<S: PushSink + ?Sized>(
     }
     if pc.info.get_key_int(&node_key) != 0 {
         pc.info.set_key_int(&node_key, 0);
+        *dirty_pc = true;
+    }
+    let save_key = lp_key("lp_save_entered", lp_id, node_id);
+    if pc.info.remove_claim(&save_key) {
         *dirty_pc = true;
     }
 }

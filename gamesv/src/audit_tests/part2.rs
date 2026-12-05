@@ -29083,6 +29083,46 @@ fn audit_243_lp_109750001_sword_altar_lock_and_upper_portal_146750006() {
             .is_entity_locked_in_map(903, 145_000_271, false),
         "LP 109750001 Node 32 intentionally locks sword altar 145000271 until upper portal step completes"
     );
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(903, 146_750_000, false),
+        Some("关卡.多层封锁.一层"),
+        "Node 32 must lift multi-layer seal 146750000 to layer 1"
+    );
+
+    // Simulate a server restart / re-login: volatile scene.lp_save_node_keys is cleared and
+    // evaluate_entered_level_play_trees resumes LP 109750001 from root Node 1 (SaveConfig).
+    // Node 1's SaveConfig.EnterActions must NOT re-run and reset 146750000 or unlock 145000271.
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.clear_save_nodes_for_bt(sonoro_proto::enums::BtType::BtTypeLevelPlay, 109_750_001);
+        sc.sent_lp_bt_trees.remove(&109_750_001);
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::sync_on_login(&mut lp_ctx)
+            .expect("resume entered LP across re-login");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(903, 146_750_000, false),
+        Some("关卡.多层封锁.一层"),
+        "re-login must NOT re-execute LP Node 1 SaveConfig.EnterActions to revert 146750000"
+    );
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_locked_in_map(903, 145_000_271, false),
+        "re-login must NOT unlock 145000271 via LP Node 1 SaveConfig.EnterActions"
+    );
 
     // Move near upper portal 146750006 ([-45112.31, -31425.22, 56434.47]) and verify TriggerComponent + InteractComponent!
     if let Some(sc) = h.state.scene.as_mut() {
