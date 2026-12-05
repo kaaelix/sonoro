@@ -27903,6 +27903,199 @@ fn audit_127_ground_spawn_clearance_vision_monster_rollback_and_quest_tp() {
     );
 }
 
+#[test]
+fn audit_128_move_scene_item_relative_player_motor_and_extra_merge() {
+    use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+    use sonoro_gamesv_data::tables::entity_components::components::Components;
+    use sonoro_gamesv_data::tables::entity_components::extra::{
+        AdsorbComponent, ExtraEntry, ExtraKind,
+    };
+    use sonoro_gamesv_logic::commands::entity as entity_cmd;
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_gamesv_logic::helpers::quest_engine;
+    use sonoro_gamesv_logic::templates::player_entity_templates;
+    use sonoro_proto::pb::{SceneItemMoveTargetNotify, VehicleUpdateNotify};
+
+    // 1) Partial ExtraEntry field merge preserves entity overrides and fills template defaults.
+    {
+        let mut tpl = Components::default();
+        tpl.extra.push(ExtraEntry::AdsorbComponent(Box::new(AdsorbComponent {
+            Disabled: Some(true),
+            Range: Some(500),
+            StartVelocity: Some(250),
+            ..Default::default()
+        })));
+        let mut ent = Components::default();
+        ent.extra.push(ExtraEntry::AdsorbComponent(Box::new(AdsorbComponent {
+            Disabled: None,
+            ..Default::default()
+        })));
+        tpl.merge_into(&mut ent);
+        match ent.find_extra_entry(ExtraKind::AdsorbComponent) {
+            Some(ExtraEntry::AdsorbComponent(merged)) => {
+                assert_eq!(
+                    merged.Disabled, None,
+                    "entity-defined Extra component must not inherit template Disabled=true"
+                );
+                assert_eq!(merged.Range, Some(500), "template Range filled into partial Extra");
+                assert_eq!(
+                    merged.StartVelocity,
+                    Some(250),
+                    "template StartVelocity filled into partial Extra"
+                );
+            }
+            other => panic!("unexpected merged extra entry: {other:?}"),
+        }
+    }
+
+    // 2) MoveSceneItem MoveToRelativePosition applies rotated relative delta + MoveMotion.Time.
+    {
+        let mut h = TestHarness::new("audit_128_move_rel", Some(1511));
+        let mut events = EventQueue::new();
+        let cfg = h
+            .state
+            .assets
+            .find_level_entity(1511, 150_900_049)
+            .expect("Map 1511 laser 150900049");
+        let base_pos = entity_world_pos(&cfg).unwrap();
+        {
+            let mut sc = h.state.scene.take().unwrap();
+            let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+            entity_cmd::spawn_with_location(
+                &mut events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut sink,
+                &h.state.player_components.basic,
+                150_900_049,
+                None,
+                None,
+                Some(1511),
+                Some(base_pos),
+                true,
+            )
+            .expect("spawn 150900049");
+            let nid = sc.find_entity_net_id_by_config_id(150_900_049).unwrap();
+            // Place at clean known pose with zero Roll/Pitch and Yaw=90 so local +X(1000) maps to world +Y(1000).
+            if let Some(pos) = sc.entity_mut(nid).and_then(|e| e.position.as_mut()) {
+                pos.location = [10_000.0, 20_000.0, 500.0];
+                pos.rotation = [0.0, 0.0, 90.0];
+            }
+            h.state.scene = Some(sc);
+        }
+        let _ = h.drain_push_msg_ids();
+        let act = serde_json::json!({
+            "Name": "MoveSceneItem",
+            "Params": {
+                "EntityId": 150_900_049,
+                "MoveConfig": {
+                    "Type": "MoveToRelativePosition",
+                    "Point": { "X": 1000.0, "Y": 0.0, "Z": 0.0 },
+                    "MoveMotion": { "Type": "UniformMotion", "Time": 4.0 }
+                }
+            }
+        });
+        let mut cb = quest_engine::action_callbacks();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_actions::execute_action(&mut qctx, &mut cb, 1511_001, 1, &act).unwrap();
+        }
+        let notifies: Vec<SceneItemMoveTargetNotify> =
+            h.drain_decoded(SceneItemMoveTargetNotify::MSG_ID);
+        let info = notifies
+            .last()
+            .and_then(|n| n.MoveInfo.as_ref())
+            .expect("SceneItemMoveTargetNotify");
+        assert!((info.MoveTime - 4.0).abs() < 0.01, "MoveMotion.Time must be used");
+        let loc = info.Location.as_ref().expect("Location");
+        assert!(
+            (loc.X - 10_000.0).abs() < 1.0
+                && (loc.Y - 21_000.0).abs() < 1.0
+                && (loc.Z - 500.0).abs() < 1.0,
+            "Relative move from (10000,20000,500) yaw=90 +X(1000) must target (10000,21000,500), got {loc:?}"
+        );
+    }
+
+    // 3) VehicleEnter VehicleTarget.Type=PlayerMotor summons/positions motor and enters seat.
+    let mut h = TestHarness::new("audit_128_player_motor", Some(903));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+    h.state
+        .scene
+        .as_mut()
+        .unwrap()
+        .instance
+        .players
+        .push(sonoro_gamesv_fs::scene_instance::ScenePlayer {
+            id: pid,
+            group_type: 1,
+            location: [-49_000.0, 53_000.0, 63_200.0],
+            rotation: [0.0, 0.0, 0.0],
+        });
+    let motor_cfg_id = h
+        .state
+        .assets
+        .get_motorcycle_config_id()
+        .expect("motorcycle config id");
+    let motor_handle = {
+        let mut sc = h.state.scene.take().unwrap();
+        let m = player_entity_templates::create_motorcycle_entity(
+            &mut sc,
+            pid,
+            &h.state.assets,
+            &h.state.player_components.motor,
+        )
+        .expect("create_motorcycle_entity");
+        h.state.scene = Some(sc);
+        m
+    };
+    let _ = h.drain_push_msg_ids();
+    let ve_act = serde_json::json!({
+        "Name": "VehicleEnter",
+        "Params": {
+            "EnteringTarget": { "Type": "Player" },
+            "Seat": 0,
+            "VehicleTarget": {
+                "Type": "PlayerMotor",
+                "SummonPositionEntityId": 145_750_199
+            },
+            "ForceExitLastVehicle": true
+        }
+    });
+    let mut cb = quest_engine::action_callbacks();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::execute_action(&mut qctx, &mut cb, 903_002, 1, &ve_act).unwrap();
+    }
+    assert_eq!(h.state.player_components.progress.info.get_key_int("motor:riding"), 1);
+    assert_eq!(h.state.player_components.progress.info.get_key_int("motor:summoned"), 1);
+    assert_eq!(
+        h.state.player_components.progress.info.get_key_int("motor:entity_id"),
+        motor_handle.net_id
+    );
+    assert_eq!(
+        h.state.player_components.progress.info.get_key_int("vehicle:cur"),
+        i64::from(motor_cfg_id)
+    );
+    let sc = h.state.scene.as_ref().unwrap();
+    let m_ent = sc.entity(motor_handle.net_id).unwrap();
+    assert!(m_ent.vehicle.as_ref().is_some_and(|v| v.occupied));
+    let marker_z = entity_world_pos(&h.state.assets.find_level_entity(903, 145_750_199).unwrap())
+        .unwrap()[2];
+    assert!(
+        (m_ent.position.unwrap().location[2] - (marker_z + 85.0)).abs() < 0.01,
+        "PlayerMotor SummonPositionEntityId must position motor above marker Z"
+    );
+    let veh_notifies: Vec<VehicleUpdateNotify> = h.drain_decoded(VehicleUpdateNotify::MSG_ID);
+    assert!(
+        veh_notifies
+            .iter()
+            .any(|v| v.EntityId == motor_handle.net_id && v.SeatId == 0),
+        "PlayerMotor VehicleEnter must emit VehicleUpdateNotify for motor entity"
+    );
+}
+
 
 
 

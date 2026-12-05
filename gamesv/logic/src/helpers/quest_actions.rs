@@ -9566,17 +9566,57 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
             let Some(mc) = params.get("MoveConfig").and_then(|v| v.as_object()) else {
                 return Ok(());
             };
-            let Some(pos) = parse_vector_pos(mc.get("Point")) else {
+            let Some(point) = parse_vector_pos(mc.get("Point")) else {
                 return Ok(());
             };
-            let move_time = json_float(mc.get("Time")).unwrap_or(0.0);
+            let mc_type = json_str(mc.get("Type")).unwrap_or("MoveToPoint");
+            let move_time = json_float(mc.get("Time"))
+                .filter(|&t| t > 0.0)
+                .or_else(|| {
+                    mc.get("MoveMotion")
+                        .and_then(Value::as_object)
+                        .and_then(|mm| json_float(mm.get("Time")))
+                        .filter(|&t| t > 0.0)
+                })
+                .unwrap_or(0.0);
             ensure_quest_entity_spawned(ctx, cfg_id);
-            if let Some(net_id) = ctx
-                .scene
-                .as_deref()
-                .and_then(|s| s.find_entity_net_id_by_config_id(cfg_id))
+            let target_pos = if mc_type == "MoveToRelativePosition" {
+                let cur_pose = ctx
+                    .scene
+                    .as_deref()
+                    .and_then(|s| {
+                        s.find_entity_net_id_by_config_id(cfg_id)
+                            .and_then(|nid| s.entity(nid))
+                            .and_then(|e| e.position)
+                            .map(|p| (p.location, p.rotation))
+                    })
+                    .or_else(|| {
+                        let inst_id = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
+                        ctx.assets
+                            .find_level_entity(inst_id, i64::from(cfg_id))
+                            .and_then(|cfg| {
+                                asset_indexes::entity_world_pos(&cfg)
+                                    .map(|p| (p, asset_indexes::entity_world_rot(&cfg)))
+                            })
+                    });
+                if let Some((cur_pos, cur_rot)) = cur_pose {
+                    let rel = gravity::rotate_local_offset_ue(point, cur_rot);
+                    [cur_pos[0] + rel[0], cur_pos[1] + rel[1], cur_pos[2] + rel[2]]
+                } else {
+                    point
+                }
+            } else {
+                point
+            };
+            let mut moved_nid = None;
+            if let Some(scene) = ctx.scene.as_deref_mut()
+                && let Some(net_id) = scene.find_entity_net_id_by_config_id(cfg_id)
             {
-                persist_quest_entity_position(ctx, cfg_id, net_id, pos)?;
+                let _ = scene.set_entity_position(net_id, target_pos, None);
+                moved_nid = Some(net_id);
+            }
+            if let Some(net_id) = moved_nid {
+                persist_quest_entity_position(ctx, cfg_id, net_id, target_pos)?;
                 if move_time > 0.0 {
                     ctx.sink.push(
                         SceneItemMoveTargetNotify::MSG_ID,
@@ -9584,9 +9624,9 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
                             MoveInfo: Some(SceneItemMoveTargetInfo {
                                 EntityId: net_id,
                                 Location: Some(Vector {
-                                    X: pos[0],
-                                    Y: pos[1],
-                                    Z: pos[2],
+                                    X: target_pos[0],
+                                    Y: target_pos[1],
+                                    Z: target_pos[2],
                                 }),
                                 MoveTime: move_time,
                                 ..Default::default()
@@ -9594,7 +9634,7 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
                         },
                     );
                 } else {
-                    push_entity_moved(ctx.sink, ctx.scene.as_deref(), net_id, pos, None);
+                    push_entity_moved(ctx.sink, ctx.scene.as_deref(), net_id, target_pos, None);
                 }
             }
         }
@@ -10027,10 +10067,9 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
     params: &Map<String, Value>,
     self_entity_cfg_id: i32,
 ) -> io::Result<()> {
-    let fallback_self_cfg_id = || -> Option<i32> {
-        if self_entity_cfg_id > 0 {
-            return Some(self_entity_cfg_id);
-        }
+    let resolved_self_cfg_id: Option<i32> = if self_entity_cfg_id > 0 {
+        Some(self_entity_cfg_id)
+    } else {
         ctx.scene.as_deref().and_then(|scene| {
             (scene.active_flow_owner_entity_id != 0)
                 .then(|| scene.find_config_id_by_net_id(scene.active_flow_owner_entity_id))
@@ -10038,14 +10077,81 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                 .filter(|&id| id > 0)
         })
     };
+    let fallback_self_cfg_id = || resolved_self_cfg_id;
     match name {
         "VehicleEnter" | "TeleportToAndEnterVehicle" => {
             let seat = json_int(params.get("Seat")).unwrap_or(0);
             let is_teleport_enter = name == "TeleportToAndEnterVehicle";
-            let vt_vid = params
-                .get("VehicleTarget")
-                .and_then(|v| v.as_object())
-                .and_then(|vt| json_int(vt.get("VehicleId")));
+            let vt_obj = params.get("VehicleTarget").and_then(|v| v.as_object());
+            let vt_type = vt_obj.and_then(|vt| json_str(vt.get("Type"))).unwrap_or("");
+            let vt_vid = vt_obj.and_then(|vt| json_int(vt.get("VehicleId")));
+
+            if params.get("ForceExitLastVehicle").and_then(Value::as_bool) == Some(true)
+                && let (Some(scene), Some(pc)) =
+                    (ctx.scene.as_deref_mut(), ctx.progress_comp.as_deref_mut())
+            {
+                crate::helpers::role::dismount_active_vehicle(
+                    ctx.sink,
+                    Some(scene),
+                    pc,
+                    ctx.assets,
+                    ctx.fs,
+                    ctx.basic_comp.player_id,
+                );
+            }
+
+            if vt_type == "PlayerMotor" {
+                if let Some(motor_cfg_id) = ctx.assets.get_motorcycle_config_id() {
+                    let inst_id = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
+                    let summon_pose = vt_obj
+                        .and_then(|vt| json_i64(vt.get("SummonPositionEntityId")))
+                        .and_then(|eid| ctx.assets.find_level_entity(inst_id, eid))
+                        .and_then(|cfg| lifted_entity_marker_pose(&cfg))
+                        .map(|(pos, rot, _)| (pos, rot[2]));
+                    let mut motor_nid_opt = None;
+                    let mut moved_pose = None;
+                    if let Some(scene) = ctx.scene.as_deref_mut()
+                        && let Some(motor_nid) = scene.find_entity_net_id_by_config_id(motor_cfg_id)
+                    {
+                        motor_nid_opt = Some(motor_nid);
+                        let cur_pos = scene
+                            .entity(motor_nid)
+                            .and_then(|e| e.position)
+                            .map(|p| p.location);
+                        let target_pose = summon_pose.or_else(|| {
+                            let is_offscreen = cur_pos.is_none_or(|p| p[0] <= -9999.0 && p[2] <= -9999.0);
+                            is_offscreen
+                                .then(|| {
+                                    scene
+                                        .instance
+                                        .players
+                                        .first()
+                                        .map(|p| (p.location, p.rotation[2]))
+                                })
+                                .flatten()
+                        });
+                        if let Some((pos, yaw)) = target_pose {
+                            let _ = scene.set_entity_position(motor_nid, pos, Some(yaw));
+                            moved_pose = Some((pos, yaw));
+                        }
+                    }
+                    if let (Some(motor_nid), Some((pos, yaw))) = (motor_nid_opt, moved_pose) {
+                        push_entity_moved(ctx.sink, ctx.scene.as_deref(), motor_nid, pos, Some(yaw));
+                    }
+                    if let Some(motor_nid) = motor_nid_opt {
+                        record_progress_int(ctx, "motor:summoned", 1, false)?;
+                        record_progress_int(ctx, "motor:riding", 1, false)?;
+                        record_progress_int(ctx, "motor:entity_id", motor_nid, false)?;
+                    }
+                    return apply_vehicle_enter_for_player(
+                        ctx,
+                        motor_cfg_id,
+                        seat,
+                        is_teleport_enter || summon_pose.is_some(),
+                    );
+                }
+                return Ok(());
+            }
 
             if let Some(et) = params.get("EnteringTarget").and_then(|v| v.as_object()) {
                 let target_ty = json_str(et.get("Type")).unwrap_or("Player");

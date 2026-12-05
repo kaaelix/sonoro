@@ -2,7 +2,7 @@
 
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct Vec3 {
     #[serde(default)]
     pub X: Option<f32>,
@@ -13,7 +13,7 @@ pub struct Vec3 {
 }
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct ShapeConfig {
     #[serde(default)]
     pub Type: Option<String>,
@@ -42,7 +42,7 @@ pub struct ShapeConfig {
 }
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct RangeComponent {
     #[serde(default)]
     pub ExtraRange: Option<f32>,

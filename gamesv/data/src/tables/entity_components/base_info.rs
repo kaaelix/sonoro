@@ -2,7 +2,7 @@
 
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct GravityDirectionDirection {
     #[serde(default, deserialize_with = "super::super::de_null_default")]
     pub X: f32,
@@ -13,7 +13,7 @@ pub struct GravityDirectionDirection {
 }
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct TraceEffect {
     #[serde(default)]
     pub Target: Option<i32>,
@@ -22,7 +22,7 @@ pub struct TraceEffect {
 }
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct InfoScanFunction {
     #[serde(default)]
     pub ScanId: Option<i32>,
@@ -33,7 +33,7 @@ pub struct InfoScanFunction {
 }
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct InfoHeadStateViewConfig {
     #[serde(default)]
     pub HeadStateViewType: Option<i32>,
@@ -44,7 +44,7 @@ pub struct InfoHeadStateViewConfig {
 }
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct InfoCustomAoiZRadius {
     #[serde(default)]
     pub Up: Option<i32>,
@@ -53,7 +53,7 @@ pub struct InfoCustomAoiZRadius {
 }
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct InfoCategory {
     #[serde(default)]
     pub MainType: Option<String>,
@@ -86,7 +86,7 @@ pub struct InfoCategory {
 }
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct GravityDirection {
     #[serde(default)]
     pub Type: Option<String>,
@@ -97,7 +97,7 @@ pub struct GravityDirection {
 }
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct GravityConfigData {
     #[serde(default)]
     pub GravityDirection: Option<GravityDirection>,
@@ -108,7 +108,7 @@ pub struct GravityConfigData {
 }
 
 #[allow(non_snake_case)]
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct BaseInfoComponent {
     #[serde(default, deserialize_with = "super::super::de_present_bool")]
     pub Disabled: Option<bool>,

@@ -147,6 +147,11 @@ impl Components {
         if self.extra.is_empty() && !template.extra.is_empty() {
             self.extra = template.extra.clone();
         } else if !template.extra.is_empty() {
+            for tpl_entry in &template.extra {
+                if let Some(ent_entry) = self.extra.iter_mut().find(|e| e.kind() == tpl_entry.kind()) {
+                    ent_entry.merge_fields_from(tpl_entry);
+                }
+            }
             self.template_extra = template.extra.clone();
         }
         if let (Some(tpl_interact), Some(target_interact)) = (&template.InteractComponent, &mut self.InteractComponent) {
