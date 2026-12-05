@@ -9,7 +9,10 @@ use sonoro_gamesv_fs::role_info::RoleInfo;
 use sonoro_gamesv_logic::component::comp_util;
 use sonoro_gamesv_logic::component::player::{PlayerEchoComponent, PlayerWeaponComponent};
 use sonoro_gamesv_logic::event_queue::EventQueue;
-use sonoro_gamesv_logic::helpers::{consume, energy, quest_engine, reward, role as role_helper, role_stats};
+use sonoro_gamesv_logic::helpers::{
+    consume, energy, level_play::{self, LevelPlayContext}, quest_engine,
+    quest_types::decode_tree_inc_id, reward, role as role_helper, role_stats,
+};
 use sonoro_gamesv_logic::sink::PushSink;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
@@ -1266,6 +1269,12 @@ pub fn handle_hand_in_item_request(
     events: &mut EventQueue,
     req: HandInItemRequest,
 ) -> Result<HandInItemResponse, String> {
+    #[derive(Clone, Copy)]
+    enum HandInTarget {
+        Quest,
+        LevelPlay,
+    }
+
     let mut costs = Vec::new();
     for hand_in in &req.HandInItem {
         for info in &hand_in.HandItemInfo {
@@ -1277,6 +1286,58 @@ pub fn handle_hand_in_item_request(
             }
         }
     }
+    let target = if req.NodeId > 0 {
+        let (is_lp, _) = decode_tree_inc_id(req.TreeIncId);
+        let resolved = {
+            let mut qctx = state.quest_context(events);
+            if is_lp {
+                LevelPlayContext::from_quest_ctx(&mut qctx)
+                    .and_then(|lp_ctx| {
+                        level_play::has_active_hand_in_items_level_play_node(
+                            &lp_ctx,
+                            req.TreeOwnerId,
+                            req.TreeIncId,
+                            req.NodeId,
+                        )
+                    })
+                    .map(|needs| (HandInTarget::LevelPlay, needs))
+            } else if let Some(needs) = quest_engine::events::has_active_hand_in_items_node(
+                &qctx,
+                req.TreeOwnerId.max(0),
+                req.TreeIncId,
+                req.NodeId,
+            ) {
+                Some((HandInTarget::Quest, needs))
+            } else if req.TreeIncId <= 0 {
+                LevelPlayContext::from_quest_ctx(&mut qctx)
+                    .and_then(|lp_ctx| {
+                        level_play::has_active_hand_in_items_level_play_node(
+                            &lp_ctx,
+                            req.TreeOwnerId,
+                            req.TreeIncId,
+                            req.NodeId,
+                        )
+                    })
+                    .map(|needs| (HandInTarget::LevelPlay, needs))
+            } else {
+                None
+            }
+        };
+        let Some((tgt, needs_items)) = resolved else {
+            return Ok(HandInItemResponse {
+                ErrorId: Some(ErrorCode::ErrTreeNodeNotActive),
+            });
+        };
+        if needs_items && costs.is_empty() {
+            return Ok(HandInItemResponse {
+                ErrorId: Some(ErrorCode::ErrItemNotEnough),
+            });
+        }
+        Some(tgt)
+    } else {
+        None
+    };
+
     if !costs.is_empty() {
         let ok = {
             let State {
@@ -1300,15 +1361,30 @@ pub fn handle_hand_in_item_request(
             });
         }
     }
-    if req.NodeId > 0 {
+    if let Some(tgt) = target {
         let mut qctx = state.quest_context(events);
-        let _ = quest_engine::events::on_submit_node(
-            &mut qctx,
-            req.TreeOwnerId.max(0),
-            req.TreeIncId,
-            req.NodeId,
-        )
-        .map_err(|e| e.to_string())?;
+        match tgt {
+            HandInTarget::Quest => {
+                let _ = quest_engine::events::on_hand_in_items_node(
+                    &mut qctx,
+                    req.TreeOwnerId.max(0),
+                    req.TreeIncId,
+                    req.NodeId,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            HandInTarget::LevelPlay => {
+                if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx) {
+                    let _ = level_play::on_hand_in_items_level_play_node(
+                        &mut lp_ctx,
+                        req.TreeOwnerId.max(0),
+                        req.TreeIncId,
+                        req.NodeId,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
     }
     Ok(HandInItemResponse {
         ErrorId: Some(ErrorCode::Success),

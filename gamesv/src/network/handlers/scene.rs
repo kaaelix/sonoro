@@ -92,14 +92,18 @@ pub fn handle_update_scene_date_request(
         hour = s.instance.map_time.hour;
         minute = s.instance.map_time.minute;
     }
+    let mut day = 1u32;
+    if let Some(s) = state.scene.as_mut() {
+        if req.AddDays != 0 {
+            s.instance.map_time.day = s.instance.map_time.day.saturating_add(req.AddDays);
+        }
+        day = s.instance.map_time.day;
+    }
     {
         let mut qctx = state.quest_context(events);
         quest_engine::set_scene_time(&mut qctx, hour, minute, false).map_err(|e| e.to_string())?;
     }
-    let mut day = 1u32;
     if let Some(s) = state.scene.as_mut() {
-        s.instance.map_time.day = s.instance.map_time.day.saturating_add(req.AddDays);
-        day = s.instance.map_time.day;
         s.save_instance(&state.fs).map_err(|e| e.to_string())?;
     }
     Ok(UpdateSceneDateResponse {

@@ -5499,6 +5499,10 @@ pub fn on_dynamic_interact<S: PushSink + ?Sized>(
     let mut dirty_pc = false;
 
     if let Some(cond) = quest_engine::get_child_condition_pub(&node.data) {
+        // HandInItems dynamic options only open ItemDeliverView; completion waits for HandInItemRequest.
+        if json_str(cond.get("Type")) == Some("HandInItems") {
+            return Ok(true);
+        }
         let mut all_done = true;
         if cfg_id > 0
             && let Some(pc) = ctx.progress_comp.as_deref_mut()
@@ -6468,6 +6472,7 @@ pub fn allows_level_play_client_submit(ctype: &str) -> bool {
         ctype,
         "CompareActorVar"
             | "CheckConditionGroup"
+            | "CheckClientConditionGroup"
             | "CompareEntityState"
             | "CheckInRange"
             | "CheckInRangeProperly"
@@ -6480,7 +6485,6 @@ pub fn allows_level_play_client_submit(ctype: &str) -> bool {
             | "WaitBattleCondition"
             | "WaitUntilLevelSequenceReachMark"
             | "CheckLevelPlay"
-            | "HandInItems"
             | "InformationViewCheck"
             | "Guide"
             | "LeaveDungeon"
@@ -6494,6 +6498,7 @@ pub fn allows_level_play_client_submit(ctype: &str) -> bool {
             | "NewHandInItems"
             | "ParallaxAlign"
             | "PlaybackShowTimeline"
+            | "ScheduleTime"
             | "TakePicturesWithTimeScale"
             | "TakePhoto"
             | "TakePhoto2"
@@ -6677,6 +6682,60 @@ fn find_active_level_play_id<S: PushSink + ?Sized>(
     Some(candidate)
 }
 
+fn resolve_active_hand_in_level_play_node<S: PushSink + ?Sized>(
+    ctx: &LevelPlayContext<'_, S>,
+    owner_id: i32,
+    tree_inc_id: i64,
+    node_id: i32,
+) -> Option<(i32, bool)> {
+    let lp_id = find_active_level_play_id(ctx, owner_id, tree_inc_id)?;
+    let nodes = ctx.assets.level_play_nodes.get_owner_nodes(lp_id).ok()?;
+    let node = find_lp_node_by_id(&nodes, node_id)?;
+    if node.node_type != "ChildQuest"
+        || is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, node_id)
+    {
+        return None;
+    }
+    if is_lp_bt_booted(ctx.progress_comp.as_deref(), lp_id)
+        && !is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node_id)
+    {
+        return None;
+    }
+    let cond = quest_engine::get_child_condition_pub(&node.data)?;
+    if json_str(cond.get("Type")) != Some("HandInItems") {
+        return None;
+    }
+    Some((lp_id, quest_engine::events::hand_in_items_needs_items(cond)))
+}
+
+/// Checks whether `(owner_id, tree_inc_id, node_id)` identifies an active LevelPlay `HandInItems`
+/// `ChildQuest` node, returning `Some(needs_items)`.
+pub fn has_active_hand_in_items_level_play_node<S: PushSink + ?Sized>(
+    ctx: &LevelPlayContext<'_, S>,
+    owner_id: i32,
+    tree_inc_id: i64,
+    node_id: i32,
+) -> Option<bool> {
+    resolve_active_hand_in_level_play_node(ctx, owner_id, tree_inc_id, node_id)
+        .map(|(_, needs_items)| needs_items)
+}
+
+/// Completes an active LevelPlay `HandInItems` `ChildQuest` node after `HandInItemRequest` item
+/// delivery succeeds.
+pub fn on_hand_in_items_level_play_node<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    owner_id: i32,
+    tree_inc_id: i64,
+    node_id: i32,
+) -> io::Result<bool> {
+    let Some((lp_id, _)) =
+        resolve_active_hand_in_level_play_node(ctx, owner_id, tree_inc_id, node_id)
+    else {
+        return Ok(false);
+    };
+    finish_level_play_node_and_maybe_complete(ctx, lp_id, node_id, "HandInItems")
+}
+
 pub fn on_submit_level_play_node<S: PushSink + ?Sized>(
     ctx: &mut LevelPlayContext<'_, S>,
     owner_id: i32,
@@ -6849,7 +6908,7 @@ fn submit_level_play_node_inner<S: PushSink + ?Sized>(
     if ctype == "CompareActorVar" && !eval_lp_compare_actor_var(ctx, lp_id, cond, false) {
         return Ok(false);
     }
-    if ctype == "CompareVar"
+    if matches!(ctype, "CompareVar" | "ScheduleTime")
         && !quest_engine::triggers::eval_child_condition_auto_bt(
             &ctx.as_quest_ctx(),
             BtType::BtTypeLevelPlay,
@@ -7370,6 +7429,9 @@ mod tests {
         }
         assert!(!allows_level_play_client_submit("DoInteract"));
         assert!(!allows_level_play_client_submit("PlayFlow"));
+        assert!(!allows_level_play_client_submit("HandInItems"));
+        assert!(allows_level_play_client_submit("ScheduleTime"));
+        assert!(allows_level_play_client_submit("CheckClientConditionGroup"));
         assert!(allows_level_play_client_submit("FinishArcadeGameplay"));
     }
 }

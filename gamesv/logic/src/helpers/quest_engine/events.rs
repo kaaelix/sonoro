@@ -3010,6 +3010,85 @@ pub fn execute_level_play_dynamic_interact<S: PushSink + ?Sized>(
     }
 }
 
+pub(crate) fn hand_in_items_needs_items(cond: &Map<String, Value>) -> bool {
+    let Some(Value::Array(items)) = cond
+        .get("HandInItems")
+        .and_then(|v| v.get("Items"))
+    else {
+        return false;
+    };
+    items.iter().any(|item| {
+        item.as_object()
+            .and_then(|obj| json_int(obj.get("Count")).or(Some(1)))
+            .is_some_and(|count| count > 0)
+    })
+}
+
+fn resolve_active_hand_in_quest_node<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    owner_id: i32,
+    tree_inc_id: i64,
+    node_id: i32,
+) -> Option<(i32, std::sync::Arc<Vec<sonoro_gamesv_data::lazy_node_store::NodeEntry>>, sonoro_gamesv_data::lazy_node_store::NodeEntry, bool)> {
+    let (is_lp_inc, inc_owner) = crate::helpers::quest_types::decode_tree_inc_id(tree_inc_id);
+    if is_lp_inc {
+        return None;
+    }
+    let quest_id = if owner_id > 0 { owner_id } else { inc_owner };
+    if quest_id <= 0 || node_id <= 0 {
+        return None;
+    }
+    if !ctx
+        .quest_comp
+        .info
+        .find_active_quest(quest_id)
+        .is_some_and(|aq| aq.is_node_active(node_id))
+    {
+        return None;
+    }
+    let nodes = ctx.assets.quest_nodes.get_owner_nodes(quest_id).ok()?;
+    let node = find_node_by_id(&nodes, node_id)?.clone();
+    if node.node_type != "ChildQuest" {
+        return None;
+    }
+    let cond = get_child_condition(&node.data)?;
+    if json_str(cond.get("Type")) != Some("HandInItems") {
+        return None;
+    }
+    let needs_items = hand_in_items_needs_items(cond);
+    Some((quest_id, nodes, node, needs_items))
+}
+
+/// Checks whether `(owner_id, tree_inc_id, node_id)` identifies an active quest `HandInItems`
+/// `ChildQuest` node, returning `Some(needs_items)`.
+pub fn has_active_hand_in_items_node<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    owner_id: i32,
+    tree_inc_id: i64,
+    node_id: i32,
+) -> Option<bool> {
+    resolve_active_hand_in_quest_node(ctx, owner_id, tree_inc_id, node_id)
+        .map(|(_, _, _, needs_items)| needs_items)
+}
+
+/// Completes an active quest `HandInItems` `ChildQuest` node after `HandInItemRequest` item
+/// delivery succeeds.
+pub fn on_hand_in_items_node<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    owner_id: i32,
+    tree_inc_id: i64,
+    node_id: i32,
+) -> io::Result<bool> {
+    let Some((quest_id, nodes, node, _)) =
+        resolve_active_hand_in_quest_node(ctx, owner_id, tree_inc_id, node_id)
+    else {
+        return Ok(false);
+    };
+    complete_child_quest(ctx, quest_id, &nodes, &node)?;
+    finalize_progression(ctx)?;
+    Ok(true)
+}
+
 pub fn on_submit_node<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     owner_id: i32,
@@ -4684,6 +4763,9 @@ pub fn on_phone_message_event<S: PushSink + ?Sized>(
     } else {
         ctx.quest_comp.save(ctx.fs)?;
     }
+    if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
+        level_play::on_condition_state_changed(&mut lp_ctx)?;
+    }
     Ok(())
 }
 
@@ -4745,6 +4827,9 @@ pub fn on_time_changed<S: PushSink + ?Sized>(
         finalize_progression(ctx)?;
     } else {
         ctx.quest_comp.save(ctx.fs)?;
+    }
+    if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
+        level_play::on_condition_state_changed(&mut lp_ctx)?;
     }
     Ok(())
 }

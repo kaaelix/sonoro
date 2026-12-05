@@ -17,12 +17,13 @@ use sonoro_gamesv_logic::events::Event;
 use sonoro_gamesv_logic::fsm::types::wake_reason;
 use sonoro_gamesv_logic::handlers::tags as tags_handler;
 use sonoro_gamesv_logic::helpers::consume::CostItem;
-use sonoro_gamesv_logic::helpers::level_play::LevelPlayEventKind;
+use sonoro_gamesv_logic::helpers::level_play::{self, LevelPlayContext, LevelPlayEventKind};
 use sonoro_gamesv_logic::helpers::quest_actions;
 use sonoro_gamesv_logic::helpers::quest_engine;
+use sonoro_gamesv_logic::helpers::quest_types::decode_tree_inc_id;
 use sonoro_gamesv_logic::helpers::reward::RewardItem;
 use sonoro_gamesv_logic::helpers::{
-    condition, consume, energy, entity_proto, gameplay_tags, gravity, level_play, map as map_helper,
+    condition, consume, energy, entity_proto, gameplay_tags, gravity, map as map_helper,
     pb_kv, reward, role as role_helper, spline_state, world_controllers,
 };
 use sonoro_gamesv_logic::scene::{Scene, now_millis};
@@ -7229,6 +7230,28 @@ pub fn handle_flow_teleport_to_plot_pos_request(
     })
 }
 
+fn submit_fast_return_bt_node<S: sonoro_gamesv_logic::sink::PushSink + ?Sized>(
+    qctx: &mut sonoro_gamesv_logic::helpers::quest_types::QuestContext<'_, S>,
+    owner_id: i32,
+    tree_inc_id: i64,
+    node_id: i32,
+) {
+    let (is_lp, _) = decode_tree_inc_id(tree_inc_id);
+    if is_lp {
+        if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(qctx) {
+            let _ = level_play::on_submit_level_play_node(&mut lp_ctx, owner_id, tree_inc_id, node_id);
+        }
+    } else {
+        let err = quest_engine::on_submit_node(qctx, owner_id, tree_inc_id, node_id);
+        if err.is_ok_and(|e| e != ErrorCode::Success)
+            && tree_inc_id <= 0
+            && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(qctx)
+        {
+            let _ = level_play::on_submit_level_play_node(&mut lp_ctx, owner_id, tree_inc_id, node_id);
+        }
+    }
+}
+
 pub fn handle_quest_fast_return_pos_request(
     state: &mut State,
     req: QuestFastReturnPosRequest,
@@ -7237,12 +7260,7 @@ pub fn handle_quest_fast_return_pos_request(
         let mut events = EventQueue::new();
         {
             let mut qctx = state.quest_context(&mut events);
-            let _ = quest_engine::on_submit_node(
-                &mut qctx,
-                req.TreeOwnerId.max(0),
-                req.TreeIncId,
-                req.NodeId,
-            );
+            submit_fast_return_bt_node(&mut qctx, req.TreeOwnerId.max(0), req.TreeIncId, req.NodeId);
         }
         drain_event_queue_best_effort(&mut events, state);
     }
@@ -7273,12 +7291,7 @@ pub fn handle_fast_return_dungeon_request(
     {
         let mut qctx = state.quest_context(&mut events);
         if req.NodeId > 0 {
-            let _ = quest_engine::on_submit_node(
-                &mut qctx,
-                req.TreeOwnerId.max(0),
-                req.TreeIncId,
-                req.NodeId,
-            );
+            submit_fast_return_bt_node(&mut qctx, req.TreeOwnerId.max(0), req.TreeIncId, req.NodeId);
         }
         if !req.ContinueInst {
             quest_actions::leave_current_dungeon(&mut qctx, 0).map_err(|e| e.to_string())?;

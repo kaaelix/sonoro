@@ -6,7 +6,10 @@ use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::events::Event;
 use sonoro_gamesv_logic::helpers::consume::CostItem;
-use sonoro_gamesv_logic::helpers::{consume, energy, quest_actions, quest_engine, reward, role as role_helper};
+use sonoro_gamesv_logic::helpers::{
+    consume, energy, level_play::{self, LevelPlayContext}, quest_actions, quest_engine,
+    quest_types::decode_tree_inc_id, reward, role as role_helper,
+};
 use sonoro_proto::enums::{ErrorCode, TeleportReason};
 use sonoro_proto::pb::{
     ApplyRechallengeRequest, ApplyRechallengeResponse, ChangeDataLayerFinishRequest,
@@ -774,9 +777,29 @@ pub fn handle_level_play_fast_return_pos_request(
 ) -> Result<LevelPlayFastReturnPosResponse, String> {
     if req.NodeId > 0 {
         let owner_id = req.TreeOwnerId.max(0);
+        let (is_lp, _) = decode_tree_inc_id(req.TreeIncId);
         let mut qctx = state.quest_context(events);
-        let _ = quest_engine::on_submit_node(&mut qctx, owner_id, req.TreeIncId, req.NodeId)
-            .map_err(|e| e.to_string())?;
+        if is_lp || req.TreeIncId <= 0 {
+            let accepted = LevelPlayContext::from_quest_ctx(&mut qctx)
+                .map(|mut lp_ctx| {
+                    level_play::on_submit_level_play_node(
+                        &mut lp_ctx,
+                        owner_id,
+                        req.TreeIncId,
+                        req.NodeId,
+                    )
+                })
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(false);
+            if !accepted && !is_lp {
+                let _ = quest_engine::on_submit_node(&mut qctx, owner_id, req.TreeIncId, req.NodeId)
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            let _ = quest_engine::on_submit_node(&mut qctx, owner_id, req.TreeIncId, req.NodeId)
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(LevelPlayFastReturnPosResponse {
         ErrorCode: Some(ErrorCode::Success),

@@ -29188,8 +29188,439 @@ fn audit_243_lp_109750001_sword_altar_lock_and_upper_portal_146750006() {
     );
 }
 
+#[test]
+fn audit_263_hand_in_items_quest_and_level_play_and_lp_schedule_time() {
+    use sonoro_gamesv_fs::quest_info::ActiveQuest;
+    use sonoro_gamesv_fs::scene_instance::ScenePlayer;
+    use sonoro_gamesv_logic::event_queue::EventQueue;
+    use sonoro_gamesv_logic::handlers::scene as scene_logic;
+    use sonoro_gamesv_logic::helpers::reward::RewardItem;
+    use sonoro_gamesv_logic::helpers::{level_play, quest_types, reward};
+    use sonoro_proto::enums::{BtType, ErrorCode, SceneDateUpdateReason};
+    use sonoro_proto::pb::{
+        EntityDynamicInteractRequest, HandInItemRequest, PbHandInItem, PbHandInItemInfo,
+        SubmitNodeRequest, UpdateSceneDateRequest,
+    };
 
+    // Part 1: Quest 145000005 Node 74 (HandInItems: 70140016 Tyrvine on altar 145000271) on Map 903.
+    {
+        let mut h = TestHarness::new("audit244_q", Some(903));
+        let mut events = EventQueue::new();
+        let pid = h.state.player_id;
 
+        role_helper::repair_account_roles_and_weapons(
+            &h.state.fs,
+            &h.state.assets,
+            h.state.scene.as_mut(),
+            &mut h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+        )
+        .expect("repair default role");
+        if let Some(sc) = h.state.scene.as_mut() {
+            sc.instance.players.push(ScenePlayer {
+                id: pid,
+                group_type: 0,
+                location: [-44_749.1, -30_928.0, 52_316.9],
+                rotation: [0.0; 3],
+            });
+        }
+        h.state.player_components.quest.info.active_quests.push(ActiveQuest {
+            quest_id: 145_000_005,
+            active_nodes: vec![74],
+            finished_nodes: vec![2, 531, 67, 426, 477, 234, 478, 395, 481, 252, 552],
+            killed_entities: Vec::new(),
+        });
+        h.state
+            .player_components
+            .quest
+            .info
+            .completed_level_plays
+            .push(109_750_001);
+        {
+            let mut rctx = h.state.reward_context();
+            reward::grant_items(
+                &mut rctx,
+                0,
+                false,
+                &[
+                    RewardItem {
+                        item_id: 70_140_016,
+                        count: 1,
+                    },
+                    RewardItem {
+                        item_id: 70_000_002,
+                        count: 1,
+                    },
+                ],
+                2,
+            )
+            .expect("grant Tyrvine 70140016");
+        }
+        let _ = h.drain_count();
+        scene_logic::notify_join_scene(
+            None,
+            &mut events,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            pid,
+            &mut h.state.player_components.scene,
+            &h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.motor,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.map,
+            &mut h.state.player_components.quest,
+            &mut h.state.player_components.progress,
+            h.state.scene.as_mut().unwrap(),
+            &mut h.state.buff_timers,
+        )
+        .expect("join scene map 903");
+        crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
 
+        let altar_nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(145_000_271)
+            .expect("altar 145000271 spawned");
 
+        // 1a. Raw SubmitNodeRequest must still stay blocked on HandInItems.
+        let _ = crate::network::handlers::quest::handle_submit_node_request(
+            &mut h.state,
+            &mut events,
+            SubmitNodeRequest {
+                TreeOwnerId: 145_000_005,
+                TreeIncId: 145_000_005,
+                NodeId: 74,
+            },
+        )
+        .expect("submit node attempt");
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .find_active_quest(145_000_005)
+                .is_some_and(|aq| aq.is_node_active(74)),
+            "raw SubmitNodeRequest must not bypass HandInItems item delivery"
+        );
+        assert_eq!(
+            h.state.player_components.inventory.info.normal_item_count(70_140_016),
+            1
+        );
+
+        // 1b. Opening ItemDeliverView via EntityDynamicInteractRequest must NOT complete Node 74 prematurely.
+        let dyn_res = crate::network::handlers::scene::handle_entity_dynamic_interact_request(
+            &mut h.state,
+            &mut events,
+            EntityDynamicInteractRequest {
+                EntityId: altar_nid,
+                OptionGuid: b"ae726974c23240bb9a010ef4a7755197".to_vec(),
+                ..Default::default()
+            },
+        )
+        .expect("dynamic interact on HandInItems option");
+        assert_eq!(dyn_res.ErrorCode, Some(ErrorCode::Success));
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .find_active_quest(145_000_005)
+                .is_some_and(|aq| aq.is_node_active(74)),
+            "EntityDynamicInteractRequest must not consume/finish Quest HandInItems before HandInItemRequest"
+        );
+
+        // 1c. HandInItemRequest completes Node 74, consumes 70140016, activates 145750129, and advances to Node 75.
+        let hand_res = crate::network::handlers::inventory::handle_hand_in_item_request(
+            &mut h.state,
+            &mut events,
+            HandInItemRequest {
+                TreeOwnerId: 145_000_005,
+                TreeIncId: 145_000_005,
+                NodeId: 74,
+                HandInItem: vec![PbHandInItem {
+                    Count: 1,
+                    PbHandInItemType: None,
+                    HandItemInfo: vec![PbHandInItemInfo {
+                        IncId: 0,
+                        ItemId: 70_140_016,
+                        Num: 1,
+                    }],
+                }],
+            },
+        )
+        .expect("HandInItemRequest for Tyrvine");
+        assert_eq!(hand_res.ErrorId, Some(ErrorCode::Success));
+        assert_eq!(
+            h.state.player_components.inventory.info.normal_item_count(70_140_016),
+            0,
+            "HandInItemRequest + Node 74 FinishActions must consume 70140016"
+        );
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .find_active_quest(145_000_005)
+                .is_some_and(|aq| !aq.is_node_active(74)
+                    && aq.finished_nodes.contains(&74)
+                    && (aq.finished_nodes.contains(&640)
+                        || aq.finished_nodes.contains(&632)
+                        || aq.is_node_active(462))),
+            "Node 74 must finish and advance to Node 634 branch (640/632 -> 462)"
+        );
+        assert_ne!(
+            h.state.scene.as_ref().unwrap().active_flow_inc_id,
+            0,
+            "Node 74 -> Node 634 FinishActions must start the sword-placement flow"
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .get_entity_state_in_map(903, 145_750_129, false),
+            Some("关卡.Common.状态.激活"),
+            "Node 74 FinishActions must activate entity 145750129"
+        );
+
+        // 1d. Duplicate HandInItemRequest on already-finished Node 74 must reject without consuming items.
+        let dup_res = crate::network::handlers::inventory::handle_hand_in_item_request(
+            &mut h.state,
+            &mut events,
+            HandInItemRequest {
+                TreeOwnerId: 145_000_005,
+                TreeIncId: 145_000_005,
+                NodeId: 74,
+                HandInItem: vec![PbHandInItem {
+                    Count: 1,
+                    PbHandInItemType: None,
+                    HandItemInfo: vec![PbHandInItemInfo {
+                        IncId: 0,
+                        ItemId: 70_000_002,
+                        Num: 1,
+                    }],
+                }],
+            },
+        )
+        .expect("duplicate HandInItemRequest");
+        assert_eq!(dup_res.ErrorId, Some(ErrorCode::ErrTreeNodeNotActive));
+        assert_eq!(
+            h.state.player_components.inventory.info.normal_item_count(70_000_002),
+            1,
+            "rejected duplicate HandInItemRequest must not consume items"
+        );
+    }
+
+    // Part 2: LevelPlay HandInItems (LP 109850014 Node 4, Map 8) + LevelPlay ScheduleTime (LP 176700000 Node 4, Map 8).
+    {
+        let mut h = TestHarness::new("audit244_lp", Some(8));
+        let mut events = EventQueue::new();
+        let pid = h.state.player_id;
+
+        role_helper::repair_account_roles_and_weapons(
+            &h.state.fs,
+            &h.state.assets,
+            h.state.scene.as_mut(),
+            &mut h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+        )
+        .expect("repair default role");
+        if let Some(sc) = h.state.scene.as_mut() {
+            sc.instance.map_time.hour = 22;
+            sc.instance.map_time.minute = 0;
+            sc.instance.players.push(ScenePlayer {
+                id: pid,
+                group_type: 0,
+                location: [1_250_421.0, 1_108_557.0, 19_021.9],
+                rotation: [0.0; 3],
+            });
+        }
+        for lp_id in [109_850_014i32, 176_700_000] {
+            h.state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays
+                .push(lp_id);
+            h.state
+                .player_components
+                .progress
+                .info
+                .set_key_int(&format!("lp_state:{lp_id}"), 2);
+            h.state
+                .player_components
+                .progress
+                .info
+                .mark_claim(&format!("lp_bt:{lp_id}"));
+        }
+        // Let step_entered_tree_by_id naturally enter LP 109850014 Node 4 (awaking 109850231).
+        // For LP 176700000, mark Node 2 finished and Node 4 active (ScheduleTime 06:01..17:59).
+        h.state
+            .player_components
+            .progress
+            .info
+            .mark_claim("lp_node:176700000:2");
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_act:176700000:1", 1);
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_act:176700000:4", 1);
+
+        {
+            let mut rctx = h.state.reward_context();
+            reward::grant_items(
+                &mut rctx,
+                0,
+                false,
+                &[RewardItem {
+                    item_id: 42_400_010,
+                    count: 1,
+                }],
+                2,
+            )
+            .expect("grant fish item 42400010");
+        }
+        let _ = h.drain_count();
+        scene_logic::notify_join_scene(
+            None,
+            &mut events,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            pid,
+            &mut h.state.player_components.scene,
+            &h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.motor,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.map,
+            &mut h.state.player_components.quest,
+            &mut h.state.player_components.progress,
+            h.state.scene.as_mut().unwrap(),
+            &mut h.state.buff_timers,
+        )
+        .expect("join scene map 8");
+        crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+
+        // Ensure 109850231 is awake & registered with LP 109850014 Node 4's dynamic interact option.
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_850_014)
+                .expect("step LP 109850014");
+        }
+        let lp_target_nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_850_231)
+            .expect("LP 109850014 entity 109850231 spawned");
+        let lp_inc_id = quest_types::bt_tree_inc_id(BtType::BtTypeLevelPlay, 109_850_014);
+
+        // 2a. EntityDynamicInteractRequest must NOT prematurely complete LP HandInItems Node 4.
+        let lp_dyn_res = crate::network::handlers::scene::handle_entity_dynamic_interact_request(
+            &mut h.state,
+            &mut events,
+            EntityDynamicInteractRequest {
+                EntityId: lp_target_nid,
+                OptionGuid: b"efdf34f56d0a4b52b782fa374d7f0c66".to_vec(),
+                ..Default::default()
+            },
+        )
+        .expect("LP HandInItems dynamic interact");
+        assert_eq!(lp_dyn_res.ErrorCode, Some(ErrorCode::Success));
+        assert!(
+            !h.state
+                .player_components
+                .progress
+                .info
+                .has_claim("lp_node:109850014:4"),
+            "EntityDynamicInteractRequest must not finish LP HandInItems before HandInItemRequest"
+        );
+
+        // 2b. HandInItemRequest finishes LP 109850014 Node 4 and consumes item 42400010.
+        let lp_hand_res = crate::network::handlers::inventory::handle_hand_in_item_request(
+            &mut h.state,
+            &mut events,
+            HandInItemRequest {
+                TreeOwnerId: 109_850_014,
+                TreeIncId: lp_inc_id,
+                NodeId: 4,
+                HandInItem: vec![PbHandInItem {
+                    Count: 1,
+                    PbHandInItemType: None,
+                    HandItemInfo: vec![PbHandInItemInfo {
+                        IncId: 0,
+                        ItemId: 42_400_010,
+                        Num: 1,
+                    }],
+                }],
+            },
+        )
+        .expect("HandInItemRequest for LP 109850014");
+        assert_eq!(lp_hand_res.ErrorId, Some(ErrorCode::Success));
+        assert_eq!(
+            h.state.player_components.inventory.info.normal_item_count(42_400_010),
+            0
+        );
+        assert!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .has_claim("lp_node:109850014:4"),
+            "HandInItemRequest must complete LP HandInItems Node 4"
+        );
+
+        // 2c. UpdateSceneDateRequest advancing into 06:01..17:59 triggers LP 176700000 ScheduleTime Node 4.
+        assert!(
+            !h.state
+                .player_components
+                .progress
+                .info
+                .has_claim("lp_node:176700000:4"),
+            "LP 176700000 ScheduleTime Node 4 must stay pending at 22:00"
+        );
+        let time_res = crate::network::handlers::scene::handle_update_scene_date_request(
+            &mut h.state,
+            &mut events,
+            UpdateSceneDateRequest {
+                Hour: 12,
+                Minute: 0,
+                AddDays: 1,
+                Reason: Some(SceneDateUpdateReason::PlayerOperate),
+            },
+        )
+        .expect("UpdateSceneDateRequest to 12:00");
+        assert_eq!(time_res.ErrorCode, Some(ErrorCode::Success));
+        assert_eq!(time_res.CurrDate, 2, "AddDays must advance scene day before evaluating");
+        assert!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .has_claim("lp_node:176700000:4"),
+            "UpdateSceneDateRequest must advance LP ScheduleTime nodes via on_time_changed"
+        );
+    }
+}
 
