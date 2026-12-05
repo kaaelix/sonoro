@@ -77,6 +77,7 @@ pub struct Handoff {
     pub seq: u32,
     pub last_client_seq_no: u32,
     pub last_scene_transition_seq: u32,
+    pub downlink_history: connection::DownlinkHistory,
     created_at: Instant,
 }
 
@@ -330,6 +331,7 @@ impl SessionManager {
         seq: u32,
         last_client_seq_no: u32,
         last_scene_transition_seq: u32,
+        downlink_history: connection::DownlinkHistory,
     ) -> bool {
         let (accepted, unclaimed_state, expired) = {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -354,6 +356,7 @@ impl SessionManager {
                         seq,
                         last_client_seq_no,
                         last_scene_transition_seq,
+                        downlink_history,
                         created_at: Instant::now(),
                     },
                 ) {

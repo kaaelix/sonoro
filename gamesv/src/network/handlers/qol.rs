@@ -12,7 +12,8 @@ use sonoro_gamesv_logic::helpers::{
 use sonoro_proto::enums::{BattlePassPayStatus, BattlePassType, ErrorCode, PayUpdateType};
 use sonoro_proto::pb::{
     BattlePassEnterPush, BattlePassExpUpdateNotify, BattlePassLevelUpRequest,
-    BattlePassLevelUpResponse, BattlePassRecurringTakeRequest, BattlePassRecurringTakeResponse,
+    BattlePassLevelUpResponse, BattlePassPaidNotify, BattlePassRecurringTakeRequest,
+    BattlePassRecurringTakeResponse,
     BattlePassRequest, BattlePassResponse, BattlePassTakeAllRewardRequest,
     BattlePassTakeAllRewardResponse, BattlePassTakeRewardRequest, BattlePassTakeRewardResponse,
     BattlePassTaskRequest, BattlePassTaskResponse, BattlePassTaskTakeRequest,
@@ -1326,6 +1327,14 @@ pub fn handle_week_card_reward_request(
             1,
         )
         .map_err(|e| e.to_string())?;
+        let updated_wc = build_week_card_info(state, wid, now_ms);
+        state.conn.push(
+            EffectiveWeekCardInfoNotify::MSG_ID,
+            &EffectiveWeekCardInfoNotify {
+                WeekCardInfos: vec![updated_wc.clone()],
+                Infos: Some(updated_wc),
+            },
+        );
     }
     Ok(WeekCardRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1586,6 +1595,9 @@ fn build_pay_gift_info(state: &State, cfg: &PayGiftCfg, sort: i32) -> PayGiftInf
     let (product_id, amount) =
         resolve_pay_pricing(&state.assets, meta.pay_id, "com.kurogame.aki.gift");
     let sold_out = meta.buy_limit > 0 && bought >= meta.buy_limit;
+    let bp_paid = state.player_components.progress.info.get_key_int("bp:paid");
+    let bp_already_owned =
+        (cfg.Id == 43 && bp_paid >= 1) || (matches!(cfg.Id, 44 | 45) && bp_paid >= 2);
     let (begin_time, end_time) = if meta.is_active {
         (1, 2_000_000_000)
     } else {
@@ -1610,7 +1622,7 @@ fn build_pay_gift_info(state: &State, cfg: &PayGiftCfg, sort: i32) -> PayGiftInf
         Amount: amount.into_bytes(),
         TabId: meta.tab_id,
         Type: meta.gift_type,
-        IsCanBuy: meta.is_active && !sold_out,
+        IsCanBuy: meta.is_active && !sold_out && !bp_already_owned,
         UpdateType: Some(meta.update_type),
         UpdateTime: update_time,
         ShopId: meta.shop_id,
@@ -1737,6 +1749,8 @@ fn execute_pay_gift_purchase(
         .progress
         .info
         .add_key_int("topup:score", score_gain);
+    let mut bp_paid_notify: Option<BattlePassPayStatus> = None;
+    let mut bp_new_level: Option<i32> = None;
     match gift_id {
         42 => {
             state
@@ -1757,6 +1771,7 @@ fn execute_pay_gift_purchase(
                     .progress
                     .info
                     .set_key_int("bp:paid", 1);
+                bp_paid_notify = Some(BattlePassPayStatus::Paid);
             }
         }
         44 | 45 => {
@@ -1771,11 +1786,14 @@ fn execute_pay_gift_purchase(
                 .info
                 .get_key_int("bp:level")
                 .max(1);
+            let next_lvl = (cur_lvl + 10).min(70);
             state
                 .player_components
                 .progress
                 .info
-                .set_key_int("bp:level", (cur_lvl + 10).min(70));
+                .set_key_int("bp:level", next_lvl);
+            bp_paid_notify = Some(BattlePassPayStatus::Advanced);
+            bp_new_level = Some(next_lvl as i32);
         }
         _ => {}
     }
@@ -1808,6 +1826,37 @@ fn execute_pay_gift_purchase(
         .progress
         .save(&state.fs)
         .map_err(|e| e.to_string())?;
+    if let Some(pay_status) = bp_paid_notify {
+        state.conn.push(
+            BattlePassPaidNotify::MSG_ID,
+            &BattlePassPaidNotify {
+                PayStatus: Some(pay_status),
+            },
+        );
+    }
+    if let Some(level) = bp_new_level {
+        let cur_exp = state
+            .player_components
+            .progress
+            .info
+            .get_key_int("bp:exp")
+            .max(0) as i32;
+        let weekly_exp = state
+            .player_components
+            .progress
+            .info
+            .get_key_int("bp:weekly_exp")
+            .max(i64::from(cur_exp)) as i32;
+        state.conn.push(
+            BattlePassExpUpdateNotify::MSG_ID,
+            &BattlePassExpUpdateNotify {
+                Level: level,
+                Exp: cur_exp,
+                WeeklyTotalExp: weekly_exp,
+                RecurringRewards: Vec::new(),
+            },
+        );
+    }
     if let Some((wid, _)) = wk_card {
         let wc_info = build_week_card_info(state, wid, now_ms);
         state.conn.push(

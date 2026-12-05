@@ -1241,6 +1241,7 @@ pub fn on_initial_scene_join(
         &quest_comp.info.env.trial_roles,
     );
     trial_roles::sanitize_formation_for_login(
+        assets,
         &mut scene.formation_info,
         role_comp,
         basic_comp,

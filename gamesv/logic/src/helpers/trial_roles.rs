@@ -280,6 +280,7 @@ pub fn materialize_active_trial_roles(
 }
 
 pub fn sanitize_formation_for_login(
+    assets: &Assets,
     formation_info: &mut sonoro_gamesv_fs::formation_info::FormationInfo,
     role_comp: &PlayerRoleComponent,
     basic_comp: &PlayerBasicComponent,
@@ -289,8 +290,6 @@ pub fn sanitize_formation_for_login(
         .cur_formation
         .clamp(0, (formation_info.formations.len() - 1) as i32) as usize;
     for form in &mut formation_info.formations {
-        let mut any_valid = false;
-        let mut has_cur = false;
         for maybe_slot in &mut form.roles {
             if let Some(slot) = maybe_slot {
                 let is_trial_allowed = active_trial_ids.contains(&slot.role_id);
@@ -298,14 +297,48 @@ pub fn sanitize_formation_for_login(
                     && (!role_comp.is_trial_role(slot.role_id) || is_trial_allowed);
                 if !valid_owned {
                     *maybe_slot = None;
-                    continue;
-                }
-                any_valid = true;
-                if slot.role_id == form.cur_role {
-                    has_cur = true;
                 }
             }
         }
+        // Deduplicate same-family roles (e.g. trial Rover vs owned Rover), preferring active trial roles.
+        for i in 0..form.roles.len() {
+            let Some((role_i, trial_i, fam_i)) = form.roles[i].as_ref().map(|s| {
+                (
+                    s.role_id,
+                    active_trial_ids.contains(&s.role_id),
+                    canonical_role_family(assets, s.role_id),
+                )
+            }) else {
+                continue;
+            };
+            for j in (i + 1)..form.roles.len() {
+                let Some(role_j) = form.roles[j].as_ref().map(|s| s.role_id) else {
+                    continue;
+                };
+                if canonical_role_family(assets, role_j) != fam_i {
+                    continue;
+                }
+                let trial_j = active_trial_ids.contains(&role_j);
+                if trial_j && !trial_i {
+                    form.roles[i] = None;
+                    if form.cur_role == role_i {
+                        form.cur_role = role_j;
+                    }
+                    break;
+                } else {
+                    form.roles[j] = None;
+                    if form.cur_role == role_j {
+                        form.cur_role = role_i;
+                    }
+                }
+            }
+        }
+        let any_valid = form.roles.iter().any(|r| r.is_some());
+        let has_cur = form
+            .roles
+            .iter()
+            .flatten()
+            .any(|slot| slot.role_id == form.cur_role);
         if any_valid && !has_cur
             && let Some(first_slot) = form.roles.iter().flatten().next()
         {

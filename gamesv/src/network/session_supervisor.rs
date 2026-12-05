@@ -57,6 +57,7 @@ pub fn cleanup_gameplay(
             gameplay.connection.seq(),
             gameplay.connection.last_client_seq_no(),
             gameplay.connection.last_scene_transition_seq(),
+            gameplay.connection.take_downlink_history(),
         )
     {
         gameplay.claimed_player_id = None;

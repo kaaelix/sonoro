@@ -1284,7 +1284,17 @@ pub fn ensure_plot_main_role<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>
     let Some(role_comp) = ctx.role_comp.as_deref_mut() else {
         return;
     };
-    if role::current_formation_main_role_id(ctx.assets, scene, gender).is_some() {
+    let has_main_or_trial_rover = usize::try_from(scene.formation_info.cur_formation)
+        .ok()
+        .and_then(|idx| scene.formation_info.formations.get(idx))
+        .is_some_and(|f| {
+            role::is_main_role_or_trial_for_gender(ctx.assets, gender, f.cur_role)
+                || f.roles
+                    .iter()
+                    .flatten()
+                    .any(|r| role::is_main_role_or_trial_for_gender(ctx.assets, gender, r.role_id))
+        });
+    if has_main_or_trial_rover {
         return;
     }
     let Some(main_role_id) = role::selected_main_role_id(ctx.assets, role_comp, gender, 0)

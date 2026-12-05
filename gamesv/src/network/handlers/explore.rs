@@ -82,7 +82,12 @@ fn sync_active_explore_skill_on_roles(
     let target_ids: Vec<i64> = scene
         .entities
         .iter()
-        .filter_map(|s| s.vision_skills.as_ref().map(|_| s.net_id))
+        .filter_map(|s| {
+            (s.config.entity_type == EntityType::Player
+                && s.config.config_type == ConfigType::Character
+                && s.vision_skills.is_some())
+            .then_some(s.net_id)
+        })
         .collect();
 
     for net_id in target_ids {

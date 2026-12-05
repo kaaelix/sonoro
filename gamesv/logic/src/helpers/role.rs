@@ -126,6 +126,18 @@ pub fn is_main_role_for_gender(assets: &Assets, gender: i32, role_id: i32) -> bo
         .is_some_and(|c| c.Gender == gender)
 }
 
+pub fn is_main_role_or_trial_for_gender(assets: &Assets, gender: i32, role_id: i32) -> bool {
+    if is_main_role_for_gender(assets, gender, role_id) {
+        return true;
+    }
+    assets
+        .tables
+        .trial_role_info
+        .get_data_by_id(&role_id)
+        .filter(|t| t.ParentId > 0)
+        .is_some_and(|t| is_main_role_for_gender(assets, gender, t.ParentId))
+}
+
 pub fn current_formation_main_role_id(
     assets: &Assets,
     scene: &Scene,

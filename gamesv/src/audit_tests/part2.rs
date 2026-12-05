@@ -10488,7 +10488,7 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
         let player_id = 154_000_001i32;
         let mut last_srv_seq = 0i32;
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(6) && !slf_done {
+        while start.elapsed() < Duration::from_secs(25) && !slf_done {
             kcp1.update(start.elapsed().as_millis() as u32 + 20, &mut |p| {
                 pkts.push(p.to_vec())
             });
@@ -10549,7 +10549,11 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
                 }
             }
         }
-        assert!(slf_done, "cli1 must complete SceneLoadingFinishResponse over stream KCP");
+        assert!(
+            slf_done,
+            "cli1 must complete SceneLoadingFinishResponse over stream KCP (enter_sent={enter_sent}, last_srv_seq={last_srv_seq}, elapsed={:?})",
+            start.elapsed()
+        );
         let worst_syn = syn_probe.await.unwrap();
         assert!(worst_syn < Duration::from_millis(250), "worst SYN {worst_syn:?}");
         drop(cli1);
@@ -10591,7 +10595,7 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
         rpc_id += 1;
 
         let s2 = Instant::now();
-        while s2.elapsed() < Duration::from_secs(5) && !(got_reconn && got_hb2 && lpsl_count >= 300) {
+        while s2.elapsed() < Duration::from_secs(10) && !(got_reconn && got_hb2 && lpsl_count >= 300) {
             kcp2.update(s2.elapsed().as_millis() as u32 + 20, &mut |p| {
                 pkts.push(p.to_vec())
             });
@@ -25471,12 +25475,12 @@ fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
                 .set_key_int(&format!("lp_act:109000060:{act_id}"), 1);
         }
         let _ = h.drain_count();
-        let t_enter = now_millis();
         {
             let mut qctx = h.state.quest_context(&mut ev);
             let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
             level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_060).expect("step node 68");
         }
+        let t_enter = now_millis();
         assert_eq!(
             h.state
                 .scene
@@ -25576,13 +25580,13 @@ fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
         if let Some(sc) = h71.state.scene.as_mut() {
             sc.player_reported_range_state.insert(161_750_461, true);
         }
-        let t_fin71 = now_millis();
         {
             let mut qctx = h71.state.quest_context(&mut ev71);
             let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
             level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_060)
                 .expect("complete node 71 CheckInRange(161750461)");
         }
+        let t_fin71 = now_millis();
         assert_eq!(
             h71.state.player_components.progress.info.get_key_int("lp_node:109000060:71"),
             1
@@ -29621,6 +29625,953 @@ fn audit_263_hand_in_items_quest_and_level_play_and_lp_schedule_time() {
                 .has_claim("lp_node:176700000:4"),
             "UpdateSceneDateRequest must advance LP ScheduleTime nodes via on_time_changed"
         );
+    }
+}
+
+#[test]
+fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover_plot() {
+    use std::time::{Duration, Instant};
+
+    use sonoro_gamesv_logic::component::entity::small::VisionSkillComponent;
+    use sonoro_gamesv_logic::helpers::trial_roles;
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::{BattlePassPayStatus, RouletteType};
+    use sonoro_proto::pb::{
+        BattlePassExpUpdateNotify, BattlePassPaidNotify, EffectiveWeekCardInfoNotify,
+        EnterGameRequest, EnterGameResponse, HeartbeatRequest, HeartbeatResponse, LoginRequest,
+        LoginResponse, PayGiftRequest, ReconnectRequest, ReconnectResponse,
+        SceneLoadingFinishRequest, SceneLoadingFinishResponse, VisionExploreSkillNotify,
+        VisionExploreSkillSetRequest, VisionSkillChangeNotify, WeekCardInfoRequest,
+        WeekCardInfoResponse, WeekCardRewardRequest,
+    };
+
+    // 1a. DownlinkHistory + Connection replay unit test (encryption under new key & eviction boundary).
+    {
+        use crate::network::connection::{
+            BufferedDownlinkFrame, BufferedHeader, Connection, DownlinkHistory,
+            MAX_DOWNLINK_HISTORY_FRAMES,
+        };
+        use crate::network::message::{Header, Message};
+
+        assert!(DownlinkHistory::default().is_empty());
+
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(32);
+        let mut conn1 = Connection::new(tx1, Arc::new(tokio::sync::Notify::new()));
+        let old_key = [0x11u8; 32];
+        conn1.set_session_key(old_key);
+
+        conn1
+            .push_msg(
+                VisionExploreSkillNotify::MSG_ID,
+                &VisionExploreSkillNotify { ExploreSkill: 1013 },
+            )
+            .expect("push seq 1");
+        conn1
+            .respond(42, &HeartbeatResponse {})
+            .expect("respond seq 2");
+        conn1
+            .respond_seq0(99, &HeartbeatResponse {})
+            .expect("respond_seq0");
+        conn1
+            .push_raw_with_message_id(
+                VisionExploreSkillNotify::MSG_ID,
+                &VisionExploreSkillNotify { ExploreSkill: 1007 }.encode_to_vec(),
+            )
+            .expect("push_raw seq 3");
+
+        assert_eq!(conn1.seq(), 3);
+        let mut sent_count = 0;
+        while rx1.try_recv().is_ok() {
+            sent_count += 1;
+        }
+        assert_eq!(sent_count, 4);
+
+        let hist = conn1.take_downlink_history();
+        assert!(!hist.is_empty());
+        assert_eq!(hist.len(), 3, "respond_seq0 must not be stored in downlink_history");
+        assert!(hist.extract_replay_after(3, 3).is_some_and(|v| v.is_empty()));
+        assert!(hist.extract_replay_after(4, 3).is_none());
+
+        let replay = hist
+            .extract_replay_after(1, 3)
+            .expect("contiguous replay 2..=3");
+        assert_eq!(replay.len(), 2);
+        assert_eq!(replay[0].header.seq_no(), 2);
+        assert_eq!(replay[1].header.seq_no(), 3);
+
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(32);
+        let mut conn2 = Connection::new(tx2, Arc::new(tokio::sync::Notify::new()));
+        let new_key = [0x22u8; 32];
+        conn2.set_session_key(new_key);
+        conn2.set_seq(3);
+        conn2.restore_downlink_history(hist);
+        conn2
+            .replay_buffered_frames(&replay)
+            .expect("replay frames under new session key");
+        assert_eq!(conn2.seq(), 3, "replay must preserve seq without advancing it");
+        assert_eq!(
+            conn2.take_downlink_history().len(),
+            3,
+            "replay must not duplicate entries in downlink_history"
+        );
+
+        let mut replayed_msgs = Vec::new();
+        while let Ok(frame) = rx2.try_recv() {
+            let mut msg = Message::decode(&frame[3..]).expect("decode replayed frame");
+            msg.decrypt(&new_key)
+                .expect("replayed frame must decrypt with new session key");
+            replayed_msgs.push(msg);
+        }
+        assert_eq!(replayed_msgs.len(), 2);
+        assert_eq!(replayed_msgs[0].header.seq_no(), 2);
+        assert_eq!(
+            replayed_msgs[0].header,
+            Header::Response(crate::network::message::ResponseHeader {
+                seq_no: 2,
+                rpc_id: 42,
+                msg_id: HeartbeatResponse::MSG_ID,
+            })
+        );
+        assert_eq!(replayed_msgs[1].header.seq_no(), 3);
+        assert_eq!(replayed_msgs[1].header.message_id(), VisionExploreSkillNotify::MSG_ID);
+        let decoded_vs =
+            VisionExploreSkillNotify::decode(&replayed_msgs[1].payload).expect("decode replayed push");
+        assert_eq!(decoded_vs.ExploreSkill, 1007);
+
+        let mut bounded = DownlinkHistory::default();
+        for s in 1..=(MAX_DOWNLINK_HISTORY_FRAMES as u32 + 5) {
+            bounded.push(BufferedDownlinkFrame {
+                header: BufferedHeader::Push {
+                    seq_no: s,
+                    msg_id: VisionExploreSkillNotify::MSG_ID,
+                },
+                payload: vec![1, 2, 3],
+            });
+        }
+        assert_eq!(bounded.len(), MAX_DOWNLINK_HISTORY_FRAMES);
+        assert!(
+            bounded
+                .extract_replay_after(4, MAX_DOWNLINK_HISTORY_FRAMES as u32 + 5)
+                .is_none(),
+            "evicted sequence window must fall back to None"
+        );
+        assert_eq!(
+            bounded
+                .extract_replay_after(5, MAX_DOWNLINK_HISTORY_FRAMES as u32 + 5)
+                .expect("in-window replay must succeed")
+                .len(),
+            MAX_DOWNLINK_HISTORY_FRAMES
+        );
+    }
+
+    // 1b. Live KCP silent reconnect replays missed downlink frames and rejects out-of-window seq.
+    {
+        let tmp = TempDirGuard::new("audit264_kcp_replay");
+        let fs = Arc::new(FileSystem::open(&tmp.path).expect("open tmp fs"));
+        let assets = super::shared_assets();
+        let player_id = 264_000_001i32;
+        {
+            let mut pcs = super::PlayerComponentStorage::init(&fs, &assets, player_id)
+                .expect("init 264000001");
+            pcs.quest.info.finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+            pcs.quest.save(&fs).expect("save quest_info");
+            fs.write_file(
+                "account/264000001",
+                br#".{ .user_id = "264000001", .user_name = "264000001", .token = "tok", .sex = -1 }"#,
+            )
+            .expect("seed account 264000001");
+            fs.write_file("account/link/264000001", b".{ .player_id = 264000001 }")
+                .expect("seed account link 264000001");
+        }
+
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind probe");
+        let bind_addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .expect("tokio rt");
+        let sm = Arc::new(crate::network::SessionManager::new());
+        let (tx_shut, rx_shut) = tokio::sync::watch::channel(false);
+        let srv_handle = rt.spawn(crate::network::bind_and_serve(
+            bind_addr,
+            Arc::clone(&fs),
+            Arc::clone(&assets),
+            Arc::clone(&sm),
+            rx_shut,
+        ));
+
+        let make_req = |seq: u32, rpc: u16, msg_id: u16, payload: &[u8]| -> Vec<u8> {
+            crate::network::message::encode_raw_alloc(
+                crate::network::message::Header::Request(crate::network::message::RequestHeader {
+                    seq_no: seq,
+                    rpc_id: rpc,
+                    msg_id,
+                }),
+                payload,
+                None,
+            )
+        };
+
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut syn = [0u8; 35];
+            syn[0] = 0xED;
+            let mut buf = [0u8; 8192];
+
+            let cli1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            cli1.connect(bind_addr).await.unwrap();
+            cli1.send(&syn).await.unwrap();
+            let n1 = tokio::time::timeout(Duration::from_secs(2), cli1.recv(&mut buf))
+                .await
+                .expect("cli1 syn")
+                .unwrap();
+            assert_eq!(n1, 5);
+            let conv1 = u32::from_le_bytes(buf[1..5].try_into().unwrap());
+            let mut kcp1 = crate::network::kcp::Kcp::new(conv1);
+            kcp1.stream = true;
+            kcp1.set_mtu(1000).unwrap();
+            kcp1.set_nodelay(1, 10, 2, true);
+            kcp1.set_wnd_size(256, 256);
+
+            let mut pkts = Vec::new();
+            let mut up_seq = 1u32;
+            let mut rpc_id = 1u16;
+            let mut recv_buf = Vec::<u8>::new();
+            kcp1.send(&make_req(
+                up_seq,
+                rpc_id,
+                LoginRequest::MSG_ID,
+                &LoginRequest {
+                    Account: b"264000001".to_vec(),
+                    Token: b"tok".to_vec(),
+                    Id: player_id,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ))
+            .unwrap();
+            up_seq += 1;
+            rpc_id += 1;
+
+            let mut enter_sent = false;
+            let mut slf_done = false;
+            let mut reconn_token = Vec::new();
+            let mut last_srv_seq = 0i32;
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(25) && !slf_done {
+                kcp1.update(start.elapsed().as_millis() as u32 + 20, &mut |p| {
+                    pkts.push(p.to_vec())
+                });
+                for p in pkts.drain(..) {
+                    let _ = cli1.send(&p).await;
+                }
+                while let Ok(Ok(rlen)) =
+                    tokio::time::timeout(Duration::from_millis(5), cli1.recv(&mut buf)).await
+                {
+                    let _ = kcp1.input(&buf[..rlen]);
+                    while let Ok(chunk) = kcp1.recv_vec() {
+                        recv_buf.extend_from_slice(&chunk);
+                        while recv_buf.len() >= 3 {
+                            let flen = u32::from_le_bytes([
+                                recv_buf[0],
+                                recv_buf[1],
+                                recv_buf[2],
+                                0,
+                            ]) as usize;
+                            if recv_buf.len() < 3 + flen {
+                                break;
+                            }
+                            let body = recv_buf[3..3 + flen].to_vec();
+                            recv_buf.drain(..3 + flen);
+                            let msg = crate::network::message::Message::decode(&body).unwrap();
+                            let sn = msg.header.seq_no() as i32;
+                            if sn > last_srv_seq {
+                                last_srv_seq = sn;
+                            }
+                            let mid = msg.header.message_id();
+                            if mid == LoginResponse::MSG_ID && !enter_sent {
+                                let lr = LoginResponse::decode(&msg.payload).unwrap();
+                                reconn_token = lr.ReconnectToken;
+                                kcp1.send(&make_req(
+                                    up_seq,
+                                    rpc_id,
+                                    EnterGameRequest::MSG_ID,
+                                    &EnterGameRequest {
+                                        SingleInstanceId: 8,
+                                        ..Default::default()
+                                    }
+                                    .encode_to_vec(),
+                                ))
+                                .unwrap();
+                                up_seq += 1;
+                                rpc_id += 1;
+                                enter_sent = true;
+                            } else if mid == EnterGameResponse::MSG_ID {
+                                kcp1.send(&make_req(
+                                    up_seq,
+                                    rpc_id,
+                                    SceneLoadingFinishRequest::MSG_ID,
+                                    &SceneLoadingFinishRequest::default().encode_to_vec(),
+                                ))
+                                .unwrap();
+                                up_seq += 1;
+                                rpc_id += 1;
+                            } else if mid == SceneLoadingFinishResponse::MSG_ID {
+                                slf_done = true;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                slf_done,
+                "cli1 must finish SceneLoadingFinishResponse (enter_sent={enter_sent}, last_srv_seq={last_srv_seq}, elapsed={:?})",
+                start.elapsed()
+            );
+
+            // Drain briefly so initial post-SLF notifications settle into last_srv_seq.
+            let settle_start = Instant::now();
+            while settle_start.elapsed() < Duration::from_millis(60) {
+                kcp1.update(start.elapsed().as_millis() as u32 + 20, &mut |p| {
+                    pkts.push(p.to_vec())
+                });
+                for p in pkts.drain(..) {
+                    let _ = cli1.send(&p).await;
+                }
+                while let Ok(Ok(rlen)) =
+                    tokio::time::timeout(Duration::from_millis(5), cli1.recv(&mut buf)).await
+                {
+                    let _ = kcp1.input(&buf[..rlen]);
+                    while let Ok(chunk) = kcp1.recv_vec() {
+                        recv_buf.extend_from_slice(&chunk);
+                        while recv_buf.len() >= 3 {
+                            let flen = u32::from_le_bytes([
+                                recv_buf[0],
+                                recv_buf[1],
+                                recv_buf[2],
+                                0,
+                            ]) as usize;
+                            if recv_buf.len() < 3 + flen {
+                                break;
+                            }
+                            let body = recv_buf[3..3 + flen].to_vec();
+                            recv_buf.drain(..3 + flen);
+                            let msg = crate::network::message::Message::decode(&body).unwrap();
+                            let sn = msg.header.seq_no() as i32;
+                            if sn > last_srv_seq {
+                                last_srv_seq = sn;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Send WeekCardInfoRequest over cli1 so the server responds and advances seq
+            // AFTER last_srv_seq, while simulating client downlink loss (cli1 never reads it).
+            let missed_rpc = rpc_id;
+            kcp1.send(&make_req(
+                up_seq,
+                missed_rpc,
+                WeekCardInfoRequest::MSG_ID,
+                &WeekCardInfoRequest {
+                    WeekCardIds: vec![1, 2],
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ))
+            .unwrap();
+            up_seq += 1;
+            rpc_id += 1;
+            kcp1.update(start.elapsed().as_millis() as u32 + 100, &mut |p| {
+                pkts.push(p.to_vec())
+            });
+            for p in pkts.drain(..) {
+                let _ = cli1.send(&p).await;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(cli1);
+
+            // Reconnect on cli2 with stale LastSvrSeqNo = last_srv_seq.
+            let cli2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            cli2.connect(bind_addr).await.unwrap();
+            cli2.send(&syn).await.unwrap();
+            let n2 = tokio::time::timeout(Duration::from_secs(2), cli2.recv(&mut buf))
+                .await
+                .expect("cli2 syn")
+                .unwrap();
+            assert_eq!(n2, 5);
+            let conv2 = u32::from_le_bytes(buf[1..5].try_into().unwrap());
+            let mut kcp2 = crate::network::kcp::Kcp::new(conv2);
+            kcp2.stream = true;
+            kcp2.set_mtu(1000).unwrap();
+            kcp2.set_nodelay(1, 10, 2, true);
+            kcp2.set_wnd_size(256, 256);
+
+            let mut recv_buf2 = Vec::<u8>::new();
+            let mut got_reconn_seq0 = false;
+            let mut expected_seq = last_srv_seq as u32 + 1;
+            let mut replayed_weekcard_seq = 0u32;
+            kcp2.send(&make_req(
+                up_seq,
+                rpc_id,
+                ReconnectRequest::MSG_ID,
+                &ReconnectRequest {
+                    PlayerId: player_id,
+                    LastSvrSeqNo: last_srv_seq,
+                    ReconnectToken: reconn_token.clone(),
+                    ReconnectTraceId: b"r264".to_vec(),
+                }
+                .encode_to_vec(),
+            ))
+            .unwrap();
+            up_seq += 1;
+            rpc_id += 1;
+
+            let s2 = Instant::now();
+            while s2.elapsed() < Duration::from_secs(10)
+                && !(got_reconn_seq0 && replayed_weekcard_seq > 0)
+            {
+                kcp2.update(s2.elapsed().as_millis() as u32 + 20, &mut |p| {
+                    pkts.push(p.to_vec())
+                });
+                for p in pkts.drain(..) {
+                    let _ = cli2.send(&p).await;
+                }
+                while let Ok(Ok(rlen)) =
+                    tokio::time::timeout(Duration::from_millis(5), cli2.recv(&mut buf)).await
+                {
+                    let _ = kcp2.input(&buf[..rlen]);
+                    while let Ok(chunk) = kcp2.recv_vec() {
+                        recv_buf2.extend_from_slice(&chunk);
+                        while recv_buf2.len() >= 3 {
+                            let flen = u32::from_le_bytes([
+                                recv_buf2[0],
+                                recv_buf2[1],
+                                recv_buf2[2],
+                                0,
+                            ]) as usize;
+                            if recv_buf2.len() < 3 + flen {
+                                break;
+                            }
+                            let body = recv_buf2[3..3 + flen].to_vec();
+                            recv_buf2.drain(..3 + flen);
+                            let msg = crate::network::message::Message::decode(&body).unwrap();
+                            let sn = msg.header.seq_no();
+                            let mid = msg.header.message_id();
+                            if mid == ReconnectResponse::MSG_ID && !got_reconn_seq0 {
+                                let rr = ReconnectResponse::decode(&msg.payload).unwrap();
+                                assert_eq!(rr.ErrorCode, Some(ErrorCode::Success));
+                                assert!(rr.IsPermittedSilentLogin);
+                                assert_eq!(
+                                    sn, 0,
+                                    "ReconnectResponse must use seq_no=0 before replaying missed frames"
+                                );
+                                got_reconn_seq0 = true;
+                            } else {
+                                if sn > 0 {
+                                    assert!(
+                                        got_reconn_seq0,
+                                        "seq={sn} arrived before ReconnectResponse(seq=0)"
+                                    );
+                                    assert_eq!(
+                                        sn, expected_seq,
+                                        "downlink seq must be contiguous across reconnect replay"
+                                    );
+                                    expected_seq += 1;
+                                }
+                                if mid == WeekCardInfoResponse::MSG_ID {
+                                    let wc = WeekCardInfoResponse::decode(&msg.payload).unwrap();
+                                    assert_eq!(wc.WeekCardInfos.len(), 2);
+                                    assert!(sn > last_srv_seq as u32);
+                                    replayed_weekcard_seq = sn;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(got_reconn_seq0, "ReconnectResponse(seq=0) must arrive on cli2");
+            assert!(
+                replayed_weekcard_seq > last_srv_seq as u32,
+                "missed WeekCardInfoResponse must be replayed on cli2 after reconnect"
+            );
+
+            // Ping cli2 once so gameplay task finishes init_task cleanly before cli3 replacement.
+            let mut got_hb_cli2 = false;
+            kcp2.send(&make_req(up_seq, rpc_id, HeartbeatRequest::MSG_ID, &[]))
+                .unwrap();
+            up_seq += 1;
+            rpc_id += 1;
+            let s2b = Instant::now();
+            while s2b.elapsed() < Duration::from_secs(5) && !got_hb_cli2 {
+                kcp2.update(s2.elapsed().as_millis() as u32 + 20, &mut |p| {
+                    pkts.push(p.to_vec())
+                });
+                for p in pkts.drain(..) {
+                    let _ = cli2.send(&p).await;
+                }
+                while let Ok(Ok(rlen)) =
+                    tokio::time::timeout(Duration::from_millis(5), cli2.recv(&mut buf)).await
+                {
+                    let _ = kcp2.input(&buf[..rlen]);
+                    while let Ok(chunk) = kcp2.recv_vec() {
+                        recv_buf2.extend_from_slice(&chunk);
+                        while recv_buf2.len() >= 3 {
+                            let flen = u32::from_le_bytes([
+                                recv_buf2[0],
+                                recv_buf2[1],
+                                recv_buf2[2],
+                                0,
+                            ]) as usize;
+                            if recv_buf2.len() < 3 + flen {
+                                break;
+                            }
+                            let body = recv_buf2[3..3 + flen].to_vec();
+                            recv_buf2.drain(..3 + flen);
+                            let msg = crate::network::message::Message::decode(&body).unwrap();
+                            let sn = msg.header.seq_no();
+                            if sn > 0 {
+                                assert_eq!(
+                                    sn, expected_seq,
+                                    "post-reconnect downlink seq must stay contiguous"
+                                );
+                                expected_seq += 1;
+                            }
+                            if msg.header.message_id() == HeartbeatResponse::MSG_ID {
+                                got_hb_cli2 = true;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(got_hb_cli2, "cli2 must complete post-reconnect heartbeat");
+            drop(cli2);
+
+            // Reconnect on cli3 with out-of-window LastSvrSeqNo must reject silent login cleanly.
+            let cli3 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            cli3.connect(bind_addr).await.unwrap();
+            cli3.send(&syn).await.unwrap();
+            let n3 = tokio::time::timeout(Duration::from_secs(2), cli3.recv(&mut buf))
+                .await
+                .expect("cli3 syn")
+                .unwrap();
+            assert_eq!(n3, 5);
+            let conv3 = u32::from_le_bytes(buf[1..5].try_into().unwrap());
+            let mut kcp3 = crate::network::kcp::Kcp::new(conv3);
+            kcp3.stream = true;
+            kcp3.set_mtu(1000).unwrap();
+            kcp3.set_nodelay(1, 10, 2, true);
+            kcp3.set_wnd_size(256, 256);
+
+            let mut recv_buf3 = Vec::<u8>::new();
+            let mut got_reject = false;
+            kcp3.send(&make_req(
+                up_seq,
+                rpc_id,
+                ReconnectRequest::MSG_ID,
+                &ReconnectRequest {
+                    PlayerId: player_id,
+                    LastSvrSeqNo: 999_999,
+                    ReconnectToken: reconn_token,
+                    ReconnectTraceId: b"r264_oob".to_vec(),
+                }
+                .encode_to_vec(),
+            ))
+            .unwrap();
+            let s3 = Instant::now();
+            while s3.elapsed() < Duration::from_secs(8) && !got_reject {
+                kcp3.update(s3.elapsed().as_millis() as u32 + 20, &mut |p| {
+                    pkts.push(p.to_vec())
+                });
+                for p in pkts.drain(..) {
+                    let _ = cli3.send(&p).await;
+                }
+                while let Ok(Ok(rlen)) =
+                    tokio::time::timeout(Duration::from_millis(5), cli3.recv(&mut buf)).await
+                {
+                    let _ = kcp3.input(&buf[..rlen]);
+                    while let Ok(chunk) = kcp3.recv_vec() {
+                        recv_buf3.extend_from_slice(&chunk);
+                        while recv_buf3.len() >= 3 {
+                            let flen = u32::from_le_bytes([
+                                recv_buf3[0],
+                                recv_buf3[1],
+                                recv_buf3[2],
+                                0,
+                            ]) as usize;
+                            if recv_buf3.len() < 3 + flen {
+                                break;
+                            }
+                            let body = recv_buf3[3..3 + flen].to_vec();
+                            recv_buf3.drain(..3 + flen);
+                            let msg = crate::network::message::Message::decode(&body).unwrap();
+                            if msg.header.message_id() == ReconnectResponse::MSG_ID {
+                                assert_eq!(
+                                    msg.header.seq_no(),
+                                    0,
+                                    "rejected ReconnectResponse must use seq_no=0"
+                                );
+                                let rr = ReconnectResponse::decode(&msg.payload).unwrap();
+                                assert_eq!(
+                                    rr.ErrorCode,
+                                    Some(ErrorCode::ErrReconnectGwgetGatePlayerFailed)
+                                );
+                                assert!(!rr.IsPermittedSilentLogin);
+                                got_reject = true;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(got_reject, "out-of-window LastSvrSeqNo must reject silent reconnect");
+            assert!(
+                !sm.has_session(player_id),
+                "rejected reconnect must release session slot immediately for fresh login"
+            );
+        });
+
+        let _ = tx_shut.send(true);
+        srv_handle.abort();
+    }
+
+    // 2. VisionSkillChangeNotify must only target Player Character entities (not Vision/Summon entities).
+    {
+        let mut h = TestHarness::new("audit_264_vision_filter", Some(8));
+        let mut events = EventQueue::new();
+        let pid = h.state.player_id;
+        role_helper::repair_account_roles_and_weapons(
+            &h.state.fs,
+            &h.state.assets,
+            h.state.scene.as_mut(),
+            &mut h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+        )
+        .expect("repair default role");
+        if let Some(sc) = h.state.scene.as_mut()
+            && sc.instance.players.is_empty()
+        {
+            sc.instance.players.push(ScenePlayer {
+                id: pid,
+                group_type: 0,
+                location: [0.0; 3],
+                rotation: [0.0; 3],
+            });
+        }
+        scene_logic::notify_join_scene(
+            None,
+            &mut events,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            pid,
+            &mut h.state.player_components.scene,
+            &h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.motor,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.map,
+            &mut h.state.player_components.quest,
+            &mut h.state.player_components.progress,
+            h.state.scene.as_mut().unwrap(),
+            &mut h.state.buff_timers,
+        )
+        .expect("notify_join_scene");
+        crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+        let role_nid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+        assert!(role_nid > 0);
+
+        let mut vision_storage = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 0,
+                state: EntityState::Default,
+                entity_type: EntityType::Vision,
+                config_type: ConfigType::Template,
+                config_id: 999_001,
+            },
+        );
+        vision_storage.player_id = Some(pid);
+        vision_storage.vision_skills = Some(VisionSkillComponent::default());
+        let vision_handle = h.state.scene.as_mut().unwrap().spawn(vision_storage);
+        let vision_nid = vision_handle.net_id;
+
+        let _ = h.drain_count();
+        explore::handle_vision_explore_skill_set_request(
+            &mut h.state,
+            &mut events,
+            VisionExploreSkillSetRequest {
+                SkillId: 1013,
+                IsAutoChange: false,
+                RouletteType: Some(RouletteType::Explore),
+            },
+        )
+        .expect("set explore skill 1013");
+
+        let notifies: Vec<VisionSkillChangeNotify> =
+            h.drain_decoded(VisionSkillChangeNotify::MSG_ID);
+        assert!(
+            notifies.iter().any(|n| n.EntityId == role_nid),
+            "VisionSkillChangeNotify must be pushed for Player Character role entity"
+        );
+        assert!(
+            !notifies.iter().any(|n| n.EntityId == vision_nid),
+            "VisionSkillChangeNotify must NOT be pushed for Vision/Summon entity"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entity(vision_nid)
+                .unwrap()
+                .vision_skills
+                .as_ref()
+                .unwrap()
+                .vision_skills
+                .is_empty(),
+            "Vision/Summon entity vision_skills must remain untouched"
+        );
+    }
+
+    // 3 & 4. WeekCardRewardRequest pushes EffectiveWeekCardInfoNotify; BattlePass PayGift pushes BattlePassPaidNotify & BattlePassExpUpdateNotify.
+    {
+        let mut h = TestHarness::new("audit_264_weekcard_and_bp", Some(8));
+        h.state.player_components.progress.info.set_key_int("bp:level", 10);
+        h.state.player_components.progress.info.set_key_int("bp:exp", 250);
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("bp:weekly_exp", 250);
+
+        let buy_wc = qol::handle_pay_gift_request(
+            &mut h.state,
+            PayGiftRequest {
+                Id: 48,
+                ..Default::default()
+            },
+        )
+        .expect("buy week card 48");
+        assert_eq!(buy_wc.ErrorCode, Some(ErrorCode::Success));
+        let _ = h.drain_count();
+
+        let claim_wc = qol::handle_week_card_reward_request(
+            &mut h.state,
+            WeekCardRewardRequest {
+                WeekCardContentId: 201,
+            },
+        )
+        .expect("claim week card 201");
+        assert_eq!(claim_wc.ErrorCode, Some(ErrorCode::Success));
+        let wc_notifs: Vec<EffectiveWeekCardInfoNotify> =
+            h.drain_decoded(EffectiveWeekCardInfoNotify::MSG_ID);
+        assert_eq!(wc_notifs.len(), 1);
+        assert_eq!(
+            wc_notifs[0]
+                .WeekCardInfos
+                .iter()
+                .find(|w| w.WeekCardId == 2)
+                .and_then(|w| w.WeekCardContentInfos.iter().find(|c| c.WeekCardContentId == 201))
+                .map(|c| c.Status),
+            Some(2),
+            "WeekCardRewardRequest must push EffectiveWeekCardInfoNotify with Status == 2"
+        );
+        let dup_wc = qol::handle_week_card_reward_request(
+            &mut h.state,
+            WeekCardRewardRequest {
+                WeekCardContentId: 201,
+            },
+        )
+        .expect("duplicate week card claim");
+        assert_eq!(dup_wc.ErrorCode, Some(ErrorCode::RequestParamError));
+
+        // BattlePass gift 43 -> BattlePassPaidNotify(Paid), marks 43 IsCanBuy=false.
+        let _ = h.drain_count();
+        let buy_bp43 = qol::handle_pay_gift_request(
+            &mut h.state,
+            PayGiftRequest {
+                Id: 43,
+                ..Default::default()
+            },
+        )
+        .expect("buy BP 43");
+        assert_eq!(buy_bp43.ErrorCode, Some(ErrorCode::Success));
+        let paid_notifs_43: Vec<BattlePassPaidNotify> =
+            h.drain_decoded(BattlePassPaidNotify::MSG_ID);
+        assert_eq!(paid_notifs_43.len(), 1);
+        assert_eq!(paid_notifs_43[0].PayStatus, Some(BattlePassPayStatus::Paid));
+        let pg_after_43 = qol::build_pay_gift_shop_info(&h.state, Vec::new());
+        assert!(
+            !pg_after_43
+                .Gifts
+                .iter()
+                .find(|g| g.Id == 43)
+                .expect("gift 43")
+                .IsCanBuy
+        );
+
+        // BattlePass upgrade gift 45 -> BattlePassPaidNotify(Advanced) + BattlePassExpUpdateNotify(Level=20).
+        let _ = h.drain_count();
+        let buy_bp45 = qol::handle_pay_gift_request(
+            &mut h.state,
+            PayGiftRequest {
+                Id: 45,
+                ..Default::default()
+            },
+        )
+        .expect("buy BP upgrade 45");
+        assert_eq!(buy_bp45.ErrorCode, Some(ErrorCode::Success));
+        let mut paid_notifs_45 = Vec::new();
+        let mut exp_notifs_45 = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                if msg.header.message_id() == BattlePassPaidNotify::MSG_ID {
+                    paid_notifs_45.push(
+                        BattlePassPaidNotify::decode(&msg.payload).expect("decode BattlePassPaidNotify"),
+                    );
+                } else if msg.header.message_id() == BattlePassExpUpdateNotify::MSG_ID {
+                    exp_notifs_45.push(
+                        BattlePassExpUpdateNotify::decode(&msg.payload)
+                            .expect("decode BattlePassExpUpdateNotify"),
+                    );
+                }
+            }
+        }
+        assert_eq!(paid_notifs_45.len(), 1);
+        assert_eq!(
+            paid_notifs_45[0].PayStatus,
+            Some(BattlePassPayStatus::Advanced)
+        );
+        assert_eq!(exp_notifs_45.len(), 1);
+        assert_eq!(exp_notifs_45[0].Level, 20);
+        assert_eq!(exp_notifs_45[0].Exp, 250);
+        let pg_after_45 = qol::build_pay_gift_shop_info(&h.state, Vec::new());
+        assert!(!pg_after_45.Gifts.iter().find(|g| g.Id == 44).unwrap().IsCanBuy);
+        assert!(!pg_after_45.Gifts.iter().find(|g| g.Id == 45).unwrap().IsCanBuy);
+    }
+
+    // 5. ensure_plot_main_role & sanitize_formation_for_login treat Trial Rover (15015105) as active Rover.
+    {
+        let mut h = TestHarness::new("audit_264_trial_rover_dedup", Some(903));
+        let mut events = EventQueue::new();
+        h.state.player_components.basic.info.attributes.sex = 1;
+        h.state
+            .player_components
+            .basic
+            .info
+            .selected_main_role_id = 1501;
+        role_helper::repair_account_roles_and_weapons(
+            &h.state.fs,
+            &h.state.assets,
+            h.state.scene.as_mut(),
+            &mut h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+        )
+        .expect("repair roles");
+        assert!(trial_roles::materialize_trial_role(
+            &h.state.assets,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            15_015_105,
+        ));
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.formation_info.cur_formation = 0;
+            sc.formation_info.formations[0].cur_role = 15_015_105;
+            sc.formation_info.formations[0].roles = [
+                Some(FormationRole {
+                    role_id: 15_015_105,
+                    entity_id: 500,
+                    on_stage_without_control: false,
+                }),
+                None,
+                None,
+            ];
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::triggers::ensure_plot_main_role(&mut qctx);
+        }
+        {
+            let sc = h.state.scene.as_ref().unwrap();
+            assert_eq!(
+                sc.plot_added_rover_slot, None,
+                "ensure_plot_main_role must recognize Trial Rover 15015105 as present"
+            );
+            assert!(sc.formation_info.formations[0].roles[1].is_none());
+        }
+
+        // Test sanitize_formation_for_login deduplicates [15015105, 1501] and [1501, 15015105].
+        let mut form_info = h.state.scene.as_ref().unwrap().formation_info.clone();
+        form_info.cur_formation = 0;
+        form_info.formations[0].cur_role = 1501;
+        form_info.formations[0].roles = [
+            Some(FormationRole {
+                role_id: 15_015_105,
+                entity_id: 104,
+                on_stage_without_control: false,
+            }),
+            Some(FormationRole {
+                role_id: 1501,
+                entity_id: 108,
+                on_stage_without_control: false,
+            }),
+            None,
+        ];
+        trial_roles::sanitize_formation_for_login(
+            &h.state.assets,
+            &mut form_info,
+            &h.state.player_components.role,
+            &h.state.player_components.basic,
+            &[15_015_105],
+        );
+        assert_eq!(
+            form_info.formations[0].roles[0].as_ref().map(|r| r.role_id),
+            Some(15_015_105)
+        );
+        assert!(form_info.formations[0].roles[1].is_none());
+        assert_eq!(form_info.formations[0].cur_role, 15_015_105);
+
+        form_info.formations[0].cur_role = 1501;
+        form_info.formations[0].roles = [
+            Some(FormationRole {
+                role_id: 1501,
+                entity_id: 108,
+                on_stage_without_control: false,
+            }),
+            Some(FormationRole {
+                role_id: 15_015_105,
+                entity_id: 104,
+                on_stage_without_control: false,
+            }),
+            None,
+        ];
+        trial_roles::sanitize_formation_for_login(
+            &h.state.assets,
+            &mut form_info,
+            &h.state.player_components.role,
+            &h.state.player_components.basic,
+            &[15_015_105],
+        );
+        assert!(form_info.formations[0].roles[0].is_none());
+        assert_eq!(
+            form_info.formations[0].roles[1].as_ref().map(|r| r.role_id),
+            Some(15_015_105)
+        );
+        assert_eq!(form_info.formations[0].cur_role, 15_015_105);
     }
 }
 

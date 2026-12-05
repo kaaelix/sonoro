@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,110 @@ use super::state::{PlayerComponentStorage, State};
 const GAMEPLAY_EVENT_LIMIT: usize = 512;
 const GAMEPLAY_TIME_LIMIT: Duration = Duration::from_millis(16);
 const INBOUND_BATCH_LIMIT: usize = 256;
+pub const MAX_DOWNLINK_HISTORY_FRAMES: usize = 2048;
+pub const MAX_DOWNLINK_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufferedHeader {
+    Push { seq_no: u32, msg_id: u16 },
+    Response { seq_no: u32, rpc_id: u16, msg_id: u16 },
+}
+
+impl BufferedHeader {
+    pub fn seq_no(&self) -> u32 {
+        match *self {
+            Self::Push { seq_no, .. } | Self::Response { seq_no, .. } => seq_no,
+        }
+    }
+
+    fn to_wire_header(&self) -> Header {
+        match *self {
+            Self::Push { seq_no, msg_id } => Header::Push(PushHeader { seq_no, msg_id }),
+            Self::Response {
+                seq_no,
+                rpc_id,
+                msg_id,
+            } => Header::Response(ResponseHeader {
+                seq_no,
+                rpc_id,
+                msg_id,
+            }),
+        }
+    }
+}
+
+/// Unencrypted downlink frame stored in sequence order for lossless reconnect replay.
+#[derive(Debug, Clone)]
+pub struct BufferedDownlinkFrame {
+    pub header: BufferedHeader,
+    pub payload: Vec<u8>,
+}
+
+/// Bounded ring buffer of sent downlink frames indexed by server sequence number.
+#[derive(Debug, Default)]
+pub struct DownlinkHistory {
+    frames: VecDeque<BufferedDownlinkFrame>,
+    total_bytes: usize,
+}
+
+impl DownlinkHistory {
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub fn push(&mut self, frame: BufferedDownlinkFrame) {
+        self.total_bytes = self.total_bytes.saturating_add(frame.payload.len());
+        self.frames.push_back(frame);
+        while self.frames.len() > MAX_DOWNLINK_HISTORY_FRAMES
+            || self.total_bytes > MAX_DOWNLINK_HISTORY_BYTES
+        {
+            let Some(evicted) = self.frames.pop_front() else {
+                self.total_bytes = 0;
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.payload.len());
+        }
+    }
+
+    /// Returns the exact contiguous slice `(last_client_seen_seq + 1)..=current_seq`,
+    /// or `None` if any sequence number in that range was evicted or never buffered.
+    pub fn extract_replay_after(
+        &self,
+        last_client_seen_seq: u32,
+        current_seq: u32,
+    ) -> Option<Vec<BufferedDownlinkFrame>> {
+        if last_client_seen_seq == current_seq {
+            return Some(Vec::new());
+        }
+        if last_client_seen_seq > current_seq {
+            return None;
+        }
+        let expected_len = (current_seq - last_client_seen_seq) as usize;
+        if expected_len > self.frames.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(expected_len);
+        for frame in &self.frames {
+            let seq = frame.header.seq_no();
+            if seq > last_client_seen_seq && seq <= current_seq {
+                out.push(frame.clone());
+            }
+        }
+        if out.len() != expected_len {
+            return None;
+        }
+        for (idx, frame) in out.iter().enumerate() {
+            if frame.header.seq_no() != last_client_seen_seq + 1 + idx as u32 {
+                return None;
+            }
+        }
+        Some(out)
+    }
+}
 
 #[derive(Clone)]
 pub struct Connection {
@@ -45,6 +150,7 @@ pub struct Connection {
     seq: Arc<AtomicU32>,
     last_client_seq_no: Arc<AtomicU32>,
     last_scene_transition_seq: Arc<AtomicU32>,
+    downlink_history: Arc<Mutex<DownlinkHistory>>,
 }
 
 impl Connection {
@@ -57,6 +163,7 @@ impl Connection {
             seq: Arc::new(AtomicU32::new(0)),
             last_client_seq_no: Arc::new(AtomicU32::new(0)),
             last_scene_transition_seq: Arc::new(AtomicU32::new(0)),
+            downlink_history: Arc::new(Mutex::new(DownlinkHistory::default())),
         }
     }
 
@@ -116,6 +223,49 @@ impl Connection {
         }
     }
 
+    fn record_downlink_frame(&self, header: BufferedHeader, payload: Vec<u8>) {
+        let mut history = self
+            .downlink_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        history.push(BufferedDownlinkFrame { header, payload });
+    }
+
+    pub fn take_downlink_history(&self) -> DownlinkHistory {
+        let mut history = self
+            .downlink_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *history)
+    }
+
+    pub fn restore_downlink_history(&self, restored: DownlinkHistory) {
+        let mut history = self
+            .downlink_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *history = restored;
+    }
+
+    /// Re-encrypts and queues previously assigned downlink frames under the current session key
+    /// without advancing `seq` or duplicating entries in `downlink_history`.
+    pub fn replay_buffered_frames(&self, frames: &[BufferedDownlinkFrame]) -> Result<(), &'static str> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.send_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
+        for frame in frames {
+            let bytes = encode_raw_alloc(
+                frame.header.to_wire_header(),
+                &frame.payload,
+                key.as_ref(),
+            );
+            self.send_frame(bytes)?;
+        }
+        Ok(())
+    }
+
     fn send_frame(&self, bytes: Vec<u8>) -> Result<(), &'static str> {
         self.outbound
             .try_send(bytes)
@@ -133,11 +283,13 @@ impl Connection {
                 .store(seq_no, Ordering::Release);
         }
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = encode_alloc(
+        let payload = message.encode_to_vec();
+        let bytes = encode_raw_alloc(
             Header::Push(PushHeader { seq_no, msg_id }),
-            message,
+            &payload,
             key.as_ref(),
         );
+        self.record_downlink_frame(BufferedHeader::Push { seq_no, msg_id }, payload);
         self.send_frame(bytes)
     }
 
@@ -150,14 +302,23 @@ impl Connection {
         let _guard = self.send_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let seq_no = self.next_seq_no();
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = encode_alloc(
+        let payload = response.encode_to_vec();
+        let bytes = encode_raw_alloc(
             Header::Response(ResponseHeader {
                 seq_no,
                 rpc_id,
                 msg_id: message_id,
             }),
-            response,
+            &payload,
             key.as_ref(),
+        );
+        self.record_downlink_frame(
+            BufferedHeader::Response {
+                seq_no,
+                rpc_id,
+                msg_id: message_id,
+            },
+            payload,
         );
         self.send_frame(bytes)
     }
@@ -202,6 +363,13 @@ impl Connection {
             raw_payload,
             key.as_ref(),
         );
+        self.record_downlink_frame(
+            BufferedHeader::Push {
+                seq_no,
+                msg_id: message_id,
+            },
+            raw_payload.to_vec(),
+        );
         self.send_frame(bytes)
     }
 
@@ -222,6 +390,14 @@ impl Connection {
             }),
             raw_payload,
             key.as_ref(),
+        );
+        self.record_downlink_frame(
+            BufferedHeader::Response {
+                seq_no,
+                rpc_id,
+                msg_id: message_id,
+            },
+            raw_payload.to_vec(),
         );
         self.send_frame(bytes)
     }
@@ -930,10 +1106,10 @@ async fn process_auth_inbound_message(
             return false;
         }
         gameplay.claimed_player_id = Some(id);
-        handle.mark_authenticated();
 
         let is_reconnect = auth.pending_reconnect.is_some();
         let mut maybe_handoff = session_manager.take_handoff(id);
+        let mut replay_frames = Vec::new();
         if let Some(reconnect) = auth.pending_reconnect.take() {
             let last_seq = reconnect.last_server_seq_no.max(0) as u32;
             if let Some(handoff) = maybe_handoff.as_mut()
@@ -947,6 +1123,26 @@ async fn process_auth_inbound_message(
                 );
                 handoff.state.cleanup();
                 maybe_handoff = None;
+            }
+            if let Some(handoff) = maybe_handoff.as_mut() {
+                match handoff
+                    .downlink_history
+                    .extract_replay_after(last_seq, handoff.seq)
+                {
+                    Some(frames) => {
+                        replay_frames = frames;
+                    }
+                    None => {
+                        tracing::info!(
+                            "player({}) reconnect seq={} outside downlink replay window (handoff seq={}); forcing fresh login",
+                            id,
+                            last_seq,
+                            handoff.seq
+                        );
+                        handoff.state.cleanup();
+                        maybe_handoff = None;
+                    }
+                }
             }
             let permit_silent_login = maybe_handoff.is_some();
             let restored_client_seq_no = maybe_handoff
@@ -964,10 +1160,17 @@ async fn process_auth_inbound_message(
                     .as_ref()
                     .map_or(0, |h| h.last_scene_transition_seq),
             );
+            if let Some(handoff) = maybe_handoff.as_mut() {
+                gameplay
+                    .connection
+                    .restore_downlink_history(std::mem::take(&mut handoff.downlink_history));
+            }
 
+            // Send ReconnectResponse with seq_no=0 so client DownStreamSeqNo stays at last_seq
+            // before replaying any missed downlink frames (last_seq+1..=handoff.seq).
             if gameplay
                 .connection
-                .respond(
+                .respond_seq0(
                     reconnect.rpc_id,
                     &ReconnectResponse {
                         ErrorCode: Some(if permit_silent_login {
@@ -991,14 +1194,42 @@ async fn process_auth_inbound_message(
                 return false;
             }
             if !permit_silent_login {
+                // Release the claimed session slot immediately so a follow-up fresh login is
+                // unblocked, then allow KCP to drain and transmit ReconnectResponse before closing.
+                session_manager.release(handle, id);
+                gameplay.claimed_player_id = None;
                 tracing::info!(
                     "player({}) reconnect requires fresh login (no compatible live session to hand off)",
                     id
                 );
+                tokio::select! {
+                    _ = handle.closed_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                }
                 return false;
+            }
+            if !replay_frames.is_empty() {
+                tracing::info!(
+                    "player({}) replaying {} missed downlink frame(s) ({}..={}) on silent reconnect",
+                    id,
+                    replay_frames.len(),
+                    replay_frames.first().map_or(0, |f| f.header.seq_no()),
+                    replay_frames.last().map_or(0, |f| f.header.seq_no()),
+                );
+                if gameplay
+                    .connection
+                    .replay_buffered_frames(&replay_frames)
+                    .is_err()
+                {
+                    if let Some(mut h) = maybe_handoff {
+                        h.state.cleanup();
+                    }
+                    return false;
+                }
             }
         }
 
+        handle.mark_authenticated();
         let conn_clone = gameplay.connection.clone();
         let sm_clone = Arc::clone(session_manager);
         let fs_clone = Arc::clone(fs);
