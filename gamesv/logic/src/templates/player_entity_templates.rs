@@ -1,5 +1,8 @@
+use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::tables::buff::buff_list_from_ids;
+use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
+use sonoro_gamesv_data::tables::summon_cfg::SummonCfg;
 use sonoro_gamesv_data::tables::template_config::TemplateConfig;
 use sonoro_proto::enums::{ESummonType, FollowerType};
 use sonoro_proto::pb::CombatReceiveData;
@@ -551,4 +554,235 @@ pub fn create_scene_battle_entity(
     let _unused: Option<&CombatReceiveData> = None;
     let _ = _unused;
     scene.spawn(storage)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ExploreAuxiliarySyncResult {
+    pub removed_net_id: Option<i64>,
+    pub added_net_id: Option<i64>,
+    pub player_entity: Option<EntityHandle>,
+}
+
+fn template_has_follow_shooter(template_config: &TemplateConfig) -> bool {
+    template_config
+        .ComponentsData
+        .extra
+        .iter()
+        .any(|entry| matches!(entry, ExtraEntry::FollowShooterComponent(_)))
+}
+
+/// Resolves summon attributes, prioritizing `TemplateConfig.AttributeComponent.PropertyId` when `AttributeType == 2`.
+pub fn resolve_summon_attribute_component(
+    assets: &Assets,
+    summon_cfg: &SummonCfg,
+    template_config: Option<&TemplateConfig>,
+    summoner_attr: Option<&AttributeComponent>,
+) -> AttributeComponent {
+    if summon_cfg.AttributeType == 2
+        && let Some(prop_id) = template_config
+            .and_then(|tc| tc.ComponentsData.AttributeComponent.as_ref())
+            .and_then(|a| a.PropertyId)
+            .filter(|&id| id > 0)
+    {
+        return AttributeComponent::create(&assets.tables.get_props(prop_id));
+    }
+    summoner_attr.cloned().unwrap_or_default()
+}
+
+/// Populates `FollowShooterComponent` and preloaded `PassiveGaSkillComponent` for summon entities.
+pub fn populate_summon_follow_shooter_and_skills(
+    assets: &Assets,
+    scene: &Scene,
+    player_id: i32,
+    storage: &mut EntityComponentStorage,
+    summon_cfg: &SummonCfg,
+    template_config: Option<&TemplateConfig>,
+) {
+    if let Some(tc) = template_config
+        && template_has_follow_shooter(tc)
+    {
+        let player_entity_id = find_player_scene_entity(scene, player_id).map_or(0, |e| e.net_id);
+        storage.follow_shooter = Some(FollowShooterComponent {
+            player_entity_id,
+            summon_config_id: summon_cfg.Id,
+        });
+    }
+    let mut passive_skills = Vec::new();
+    crate::templates::role_entity_templates::append_vision_entity_passive_skills(
+        assets,
+        &mut passive_skills,
+        summon_cfg.Id,
+    );
+    if !passive_skills.is_empty() {
+        storage.passive_ga_skill = Some(crate::component::entity::small::PassiveGaSkillComponent {
+            skill_component_pb: passive_skills,
+        });
+    }
+}
+
+fn desired_explore_auxiliary_summon(
+    assets: &Assets,
+    explore_skill_id: i32,
+) -> Option<(SummonCfg, TemplateConfig)> {
+    if explore_skill_id <= 0 {
+        return None;
+    }
+    let tool = assets.tables.explore_tools.get_data_by_id(&explore_skill_id)?;
+    if tool.SummonConfigId <= 0 {
+        return None;
+    }
+    let summon_cfg = assets
+        .tables
+        .summon_cfg
+        .get_data_by_id(&tool.SummonConfigId)?
+        .into_owned();
+    if !summon_cfg.BlueprintType.starts_with("Floater_")
+        && !summon_cfg.BlueprintType.contains("Auxiliary")
+    {
+        return None;
+    }
+    let template_config = assets
+        .find_template_config(&summon_cfg.BlueprintType)?
+        .into_owned();
+    if !template_has_follow_shooter(&template_config) {
+        return None;
+    }
+    Some((summon_cfg, template_config))
+}
+
+fn set_auxiliary_follower_slot(
+    scene: &mut Scene,
+    player_entity: EntityHandle,
+    entity_id: i64,
+) {
+    let aux_kind = FollowerType::EPlayerFollowerAuxiliary.to_i32();
+    let Some(follower) = scene.entities[player_entity.index].follower.as_mut() else {
+        return;
+    };
+    if let Some(entry) = follower.list.iter_mut().find(|e| e.kind == aux_kind) {
+        entry.entity_id = entity_id;
+    } else {
+        follower.list.push(FollowerEntry {
+            kind: aux_kind,
+            entity_id,
+        });
+    }
+}
+
+/// Ensures the active `ExploreTools` auxiliary follower (e.g. `1013` Hoverdroid Shooter)
+/// is spawned and bound to `FollowerType::EPlayerFollowerAuxiliary`, or removed when unequipped.
+pub fn sync_explore_auxiliary_follower(
+    scene: &mut Scene,
+    fs: &FileSystem,
+    player_id: i32,
+    assets: &Assets,
+    explore_skill_id: i32,
+) -> Result<ExploreAuxiliarySyncResult, String> {
+    let mut result = ExploreAuxiliarySyncResult::default();
+    let Some(player_entity) = find_player_scene_entity(scene, player_id) else {
+        return Ok(result);
+    };
+    let desired = desired_explore_auxiliary_summon(assets, explore_skill_id);
+    let aux_kind = FollowerType::EPlayerFollowerAuxiliary.to_i32();
+    let current_aux_id = scene.entities[player_entity.index]
+        .follower
+        .as_ref()
+        .and_then(|f| f.list.iter().find(|e| e.kind == aux_kind))
+        .map_or(0, |e| e.entity_id);
+
+    if current_aux_id > 0
+        && let Some((ref sc, _)) = desired
+        && scene
+            .entity(current_aux_id)
+            .and_then(|s| s.summoner)
+            .is_some_and(|sum| sum.summon_cfg_id == sc.Id)
+    {
+        return Ok(result);
+    }
+
+    if current_aux_id > 0 {
+        set_auxiliary_follower_slot(scene, player_entity, 0);
+        if scene.entity(current_aux_id).is_some() {
+            scene.remove(fs, current_aux_id).map_err(|e| e.to_string())?;
+            result.removed_net_id = Some(current_aux_id);
+        }
+        result.player_entity = Some(player_entity);
+    }
+
+    let Some((summon_cfg, template_config)) = desired else {
+        return Ok(result);
+    };
+
+    let (location, rotation) = if let Some(first) = scene.instance.players.first() {
+        (first.location, first.rotation)
+    } else {
+        ([-10000.0, -10000.0, -10000.0], [0.0, 0.0, 0.0])
+    };
+    let mut storage = EntityComponentStorage::new(
+        0,
+        ConfigComponent {
+            camp: 0,
+            state: EntityState::Default,
+            entity_type: EntityType::Monster,
+            config_type: ConfigType::Template,
+            config_id: template_config.Id,
+        },
+    );
+    storage.player_id = Some(player_id);
+    storage.position = Some(PositionComponent { location, rotation });
+    storage.visible = true;
+    storage.actor_visible = summon_cfg.InitVisiable;
+    storage.buffs = Some(FightBuffComponent::default());
+    storage.attribute = Some(resolve_summon_attribute_component(
+        assets,
+        &summon_cfg,
+        Some(&template_config),
+        None,
+    ));
+    storage.summoner = Some(SummonerComponent {
+        player_id,
+        summon_cfg_id: summon_cfg.Id,
+        summon_skill_id: explore_skill_id,
+        summon_type: ESummonType::ConcomitantCustom,
+        summoner_id: player_entity.net_id,
+    });
+    storage.logic_state = Some(LogicStateComponent::default());
+    storage.monster_ai = Some(MonsterAiComponent {
+        ai_team_init_id: 0,
+        combat_message_id: 1,
+        hatred_group_id: 0,
+        weapon_id: 0,
+        ..Default::default()
+    });
+    storage.equip = Some(EquipComponent::default());
+    storage.character_attach = Some(CharacterAttachComponent::default());
+    populate_summon_follow_shooter_and_skills(
+        assets,
+        scene,
+        player_id,
+        &mut storage,
+        &summon_cfg,
+        Some(&template_config),
+    );
+
+    let born_buffs: Vec<BuffAdditionEntry> = buff_list_from_ids(&summon_cfg.BornBuffId)
+        .into_iter()
+        .map(|b| BuffAdditionEntry {
+            id: b.id,
+            stack_count: b.stack_count,
+            is_active: b.is_active,
+            ..Default::default()
+        })
+        .collect();
+    let entity = scene.spawn(storage);
+    if !born_buffs.is_empty() {
+        let infos = scene.build_fight_buff_infos(&born_buffs, entity.net_id);
+        if let Some(buffs) = scene.entities[entity.index].buffs.as_mut() {
+            buffs.buffs = infos;
+        }
+    }
+    set_auxiliary_follower_slot(scene, player_entity, entity.net_id);
+    result.added_net_id = Some(entity.net_id);
+    result.player_entity = Some(player_entity);
+    Ok(result)
 }

@@ -1440,6 +1440,14 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
         player_scene_entity,
     )
     .map_err(io::Error::other)?;
+    let _ = player_entity_templates::sync_explore_auxiliary_follower(
+        scene,
+        fs,
+        player_id,
+        assets,
+        scene.explore_tools_info.active_explore_skill,
+    )
+    .map_err(io::Error::other)?;
     let scene_battle_entity =
         player_entity_templates::create_scene_battle_entity(scene, player_id, assets);
     scene_info.SceneBulletOwnerId = scene_battle_entity.net_id;

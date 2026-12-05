@@ -135,6 +135,42 @@ fn sync_active_explore_skill_on_roles(
         }
     }
 
+    let aux_sync = player_entity_templates::sync_explore_auxiliary_follower(
+        scene,
+        fs,
+        scene.player_id,
+        assets,
+        new_skill,
+    )?;
+    if let Some(removed_net_id) = aux_sync.removed_net_id {
+        conn.push(
+            EntityRemoveNotify::MSG_ID,
+            &EntityRemoveNotify {
+                IsRemove: true,
+                RemoveInfos: vec![EntityRemoveInfo {
+                    EntityId: removed_net_id,
+                    Type: None,
+                }],
+            },
+        );
+    }
+    if let Some(added_net_id) = aux_sync.added_net_id {
+        buff_timers.ensure_entity_registered(scene, assets, added_net_id, now_ms);
+        buff_timers.sync_entity_left_durations(scene, added_net_id, now_ms);
+        let pb = entity_proto::build(assets, scene, buff_timers, added_net_id, now_ms)
+            .map_err(|e| e.to_string())?;
+        conn.push(
+            EntityAddNotify::MSG_ID,
+            &EntityAddNotify {
+                RemoveTagIds: false,
+                EntityPbs: vec![pb],
+            },
+        );
+    }
+    if let Some(player_ent) = aux_sync.player_entity {
+        push_player_follower_notify(conn, scene, player_ent);
+    }
+
     conn.push(
         VisionExploreSkillNotify::MSG_ID,
         &VisionExploreSkillNotify {
@@ -417,10 +453,14 @@ pub(crate) fn spawn_custom_summon_entity(
         EntityType::Monster
     };
 
-    let attr_comp = scene
-        .entity(summoner_id)
-        .and_then(|s| s.attribute.clone())
-        .unwrap_or_default();
+    let attr_comp = player_entity_templates::resolve_summon_attribute_component(
+        assets,
+        &summon_cfg,
+        template_config.as_deref(),
+        scene
+            .entity(summoner_id)
+            .and_then(|s| s.attribute.as_ref()),
+    );
     let pos = info.Pos.unwrap_or_default();
     let rot = info.Rot.unwrap_or_default();
 
@@ -464,6 +504,14 @@ pub(crate) fn spawn_custom_summon_entity(
     });
     storage.equip = Some(EquipComponent::default());
     storage.character_attach = Some(CharacterAttachComponent::default());
+    player_entity_templates::populate_summon_follow_shooter_and_skills(
+        assets,
+        scene,
+        scene.player_id,
+        &mut storage,
+        &summon_cfg,
+        template_config.as_deref(),
+    );
 
     let born_buffs: Vec<sonoro_gamesv_logic::events::BuffAdditionEntry> =
         buff_list_from_ids(&summon_cfg.BornBuffId)

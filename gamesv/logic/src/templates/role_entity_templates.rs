@@ -97,7 +97,7 @@ fn append_vision_passive_skills(
     }
 }
 
-fn append_vision_entity_passive_skills(
+pub fn append_vision_entity_passive_skills(
     assets: &Assets,
     skills: &mut Vec<SkillComponentPb>,
     summon_id: i32,

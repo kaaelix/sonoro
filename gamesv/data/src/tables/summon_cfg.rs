@@ -8,6 +8,10 @@ pub struct SummonCfg {
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub BlueprintType: String,
     #[serde(default, deserialize_with = "super::de_null_default")]
+    pub AttributeType: i32,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub InitVisiable: bool,
+    #[serde(default, deserialize_with = "super::de_null_default")]
     pub BornBuffId: Vec<i64>,
 }
 

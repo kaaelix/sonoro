@@ -28687,6 +28687,468 @@ fn audit_131_lp_109000065_cartethyia_wait_slicing() {
     );
 }
 
+#[test]
+fn audit_242_hoverdroid_shooter_1013_floater_follower_and_join_scene() {
+    use sonoro_gamesv_fs::scene_instance::ScenePlayer;
+    use sonoro_gamesv_logic::event_queue::EventQueue;
+    use sonoro_gamesv_logic::handlers::scene as scene_logic;
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::{EEntityType, EPlayerFollower, FollowerType, RouletteType};
+    use sonoro_proto::pb::{
+        EntityAddNotify, EntityComponentPbComponentPbOneof, EntityRemoveNotify, ExploreSkillRoulette,
+        ExploreSkillRouletteSetRequest, JoinSceneNotify, PlayerFollowerNotify,
+        VisionExploreSkillNotify, VisionExploreSkillSetRequest,
+    };
+
+    let mut h = TestHarness::new("audit242", Some(903));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+
+    role_helper::repair_account_roles_and_weapons(
+        &h.state.fs,
+        &h.state.assets,
+        h.state.scene.as_mut(),
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+    )
+    .expect("repair default role");
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.instance.players.push(ScenePlayer {
+            id: pid,
+            group_type: 0,
+            location: [-44_749.1, -30_928.0, 52_316.9],
+            rotation: [0.0; 3],
+        });
+    }
+
+    let _ = h.drain_count();
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("initial join scene");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let _ = h.drain_count();
+
+    // 1. Selecting ExploreTools 1013 (Hoverdroid Shooter) via roulette spawns Floater_1.2 (24000022),
+    //    attaches FollowShooterComponentPb + preloaded PassiveGaSkillComponentPb + buff 5016001003,
+    //    and binds FollowerType::EPlayerFollowerAuxiliary + PlayerFollowerNotify.
+    crate::network::handlers::explore::handle_explore_skill_roulette_set_request(
+        &mut h.state,
+        ExploreSkillRouletteSetRequest {
+            RouletteType: Some(RouletteType::Explore),
+            SkillRoulette: Some(ExploreSkillRoulette {
+                SkillIds: vec![1001, 1003, 1004, 1007, 1009, 1013, 1015, 0],
+                ExtraItemId: 0,
+                ExploreSkill: 1013,
+            }),
+            SkillRoulettes: Vec::new(),
+        },
+    )
+    .expect("roulette set 1013");
+
+    let mut added: Vec<EntityAddNotify> = Vec::new();
+    let mut followers: Vec<PlayerFollowerNotify> = Vec::new();
+    let mut explore_notifies: Vec<VisionExploreSkillNotify> = Vec::new();
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() < 3 {
+            continue;
+        }
+        if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+            match msg.header.message_id() {
+                id if id == EntityAddNotify::MSG_ID => {
+                    if let Ok(decoded) = EntityAddNotify::decode(&msg.payload) {
+                        added.push(decoded);
+                    }
+                }
+                id if id == PlayerFollowerNotify::MSG_ID => {
+                    if let Ok(decoded) = PlayerFollowerNotify::decode(&msg.payload) {
+                        followers.push(decoded);
+                    }
+                }
+                id if id == VisionExploreSkillNotify::MSG_ID => {
+                    if let Ok(decoded) = VisionExploreSkillNotify::decode(&msg.payload) {
+                        explore_notifies.push(decoded);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(
+        explore_notifies.iter().any(|n| n.ExploreSkill == 1013),
+        "expected VisionExploreSkillNotify(1013): {explore_notifies:?}"
+    );
+    let floater_pb = added
+        .iter()
+        .flat_map(|n| n.EntityPbs.iter())
+        .find(|e| e.ConfigId == 658_700_001)
+        .expect("switching to 1013 must emit EntityAddNotify for Floater_1.2 (658700001)");
+    assert_eq!(floater_pb.EntityType, Some(EEntityType::Monster));
+    let floater_nid = floater_pb.Id;
+
+    let mut saw_follow_shooter = false;
+    let mut saw_passive_skills = false;
+    let mut saw_shoot_buff = false;
+    for comp in &floater_pb.ComponentPbs {
+        match comp.ComponentPb.as_ref() {
+            Some(EntityComponentPbComponentPbOneof::FollowShooterComponentPb(fs_pb)) => {
+                saw_follow_shooter =
+                    fs_pb.PlayerEntityId != 0 && fs_pb.SummonConfigId == 24_000_022;
+            }
+            Some(EntityComponentPbComponentPbOneof::PassiveGaSkillComponentPb(ps_pb)) => {
+                saw_passive_skills = ps_pb
+                    .SkillComponentPb
+                    .iter()
+                    .any(|s| s.SkillId == 5_001_001)
+                    && ps_pb
+                        .SkillComponentPb
+                        .iter()
+                        .any(|s| s.SkillId == 5_002_001);
+            }
+            Some(EntityComponentPbComponentPbOneof::FightBuffComponent(fb_pb)) => {
+                saw_shoot_buff = fb_pb
+                    .FightBuffInfos
+                    .iter()
+                    .any(|b| b.BuffId == 5_016_001_003);
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_follow_shooter, "Floater_1.2 must have FollowShooterComponentPb");
+    assert!(saw_passive_skills, "Floater_1.2 must preload BP_NM013_Floater skills");
+    assert!(saw_shoot_buff, "Floater_1.2 must carry BornBuffId 5016001003");
+    assert!(
+        followers.iter().any(|n| n.ListPlayerFollowerPb.iter().any(|f| {
+            f.Type == Some(EPlayerFollower::Auxiliary) && f.EntityId == floater_nid
+        })),
+        "PlayerFollowerNotify must bind EPlayerFollowerAuxiliary to Floater {floater_nid}: {followers:?}"
+    );
+
+    // 2. Switching away to 1004 removes Floater_1.2 & clears EPlayerFollowerAuxiliary.
+    crate::network::handlers::explore::handle_vision_explore_skill_set_request(
+        &mut h.state,
+        &mut events,
+        VisionExploreSkillSetRequest {
+            SkillId: 1004,
+            IsAutoChange: false,
+            RouletteType: Some(RouletteType::Explore),
+        },
+    )
+    .expect("switch back to 1004");
+    let mut removed: Vec<EntityRemoveNotify> = Vec::new();
+    let mut followers_cleared: Vec<PlayerFollowerNotify> = Vec::new();
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() < 3 {
+            continue;
+        }
+        if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+            match msg.header.message_id() {
+                id if id == EntityRemoveNotify::MSG_ID => {
+                    if let Ok(decoded) = EntityRemoveNotify::decode(&msg.payload) {
+                        removed.push(decoded);
+                    }
+                }
+                id if id == PlayerFollowerNotify::MSG_ID => {
+                    if let Ok(decoded) = PlayerFollowerNotify::decode(&msg.payload) {
+                        followers_cleared.push(decoded);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        removed
+            .iter()
+            .flat_map(|n| n.RemoveInfos.iter())
+            .any(|i| i.EntityId == floater_nid),
+        "switching away from 1013 must emit EntityRemoveNotify for Floater {floater_nid}"
+    );
+    assert!(
+        h.state.scene.as_ref().unwrap().entity(floater_nid).is_none(),
+        "Floater entity must be removed from scene"
+    );
+    assert!(
+        followers_cleared.iter().any(|n| n.ListPlayerFollowerPb.iter().any(|f| {
+            f.Type == Some(EPlayerFollower::Auxiliary) && f.EntityId == 0
+        })),
+        "PlayerFollowerNotify must clear EPlayerFollowerAuxiliary to 0"
+    );
+
+    // 3. Equipping 1013 and re-joining scene populates Floater_1.2 + EPlayerFollowerAuxiliary inside JoinSceneNotify.
+    crate::network::handlers::explore::handle_vision_explore_skill_set_request(
+        &mut h.state,
+        &mut events,
+        VisionExploreSkillSetRequest {
+            SkillId: 1013,
+            IsAutoChange: false,
+            RouletteType: Some(RouletteType::Explore),
+        },
+    )
+    .expect("re-equip 1013");
+    let _ = h.drain_count();
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("rejoin scene with active 1013");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let joins: Vec<JoinSceneNotify> = h.drain_decoded(JoinSceneNotify::MSG_ID);
+    let aoi_entities: Vec<_> = joins
+        .iter()
+        .filter_map(|j| j.SceneInfo.as_ref())
+        .filter_map(|si| si.AoiData.as_ref())
+        .flat_map(|aoi| aoi.Entities.iter())
+        .collect();
+    let rejoin_floater = aoi_entities
+        .iter()
+        .find(|e| e.ConfigId == 658_700_001)
+        .expect("JoinScene with active_explore_skill=1013 must include Floater_1.2");
+    let rejoin_player = aoi_entities
+        .iter()
+        .find(|e| e.EntityType == Some(EEntityType::PlayerEntity))
+        .expect("JoinScene must include PlayerEntity");
+    let aux_bound = rejoin_player.ComponentPbs.iter().any(|c| {
+        matches!(
+            c.ComponentPb.as_ref(),
+            Some(EntityComponentPbComponentPbOneof::FollowerComponentPb(fc))
+                if fc.FollowerList.iter().any(|f| {
+                    f.Type == Some(FollowerType::EPlayerFollowerAuxiliary)
+                        && f.EntityId == rejoin_floater.Id
+                })
+        )
+    });
+    assert!(
+        aux_bound,
+        "JoinScene PlayerEntity FollowerComponentPb must bind EPlayerFollowerAuxiliary={}",
+        rejoin_floater.Id
+    );
+}
+
+#[test]
+fn audit_243_lp_109750001_sword_altar_lock_and_upper_portal_146750006() {
+    use sonoro_gamesv_fs::scene_instance::ScenePlayer;
+    use sonoro_gamesv_logic::event_queue::EventQueue;
+    use sonoro_gamesv_logic::handlers::scene as scene_logic;
+    use sonoro_gamesv_logic::helpers::{level_play, quest_engine};
+    use sonoro_proto::enums::{AccessRangeType, ErrorCode};
+    use sonoro_proto::pb::{
+        EntityInteractRequest, OperationRestrictionNotify, PlayerAccessRangeRequest,
+    };
+
+    let mut h = TestHarness::new("audit243", Some(903));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+
+    role_helper::repair_account_roles_and_weapons(
+        &h.state.fs,
+        &h.state.assets,
+        h.state.scene.as_mut(),
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.echo,
+    )
+    .expect("repair default role");
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.instance.players.push(ScenePlayer {
+            id: pid,
+            group_type: 0,
+            location: [-44_749.1, -30_928.0, 52_316.9],
+            rotation: [0.0; 3],
+        });
+    }
+
+    h.state
+        .player_components
+        .quest
+        .info
+        .progress
+        .entered_level_plays
+        .push(109_750_001);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_state:109750001", 2);
+    h.state
+        .player_components
+        .progress
+        .info
+        .mark_claim("lp_bt:109750001");
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.sent_lp_bt_trees.insert(109_750_001);
+    }
+    let _ = h.drain_count();
+    scene_logic::notify_join_scene(
+        None,
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.conn,
+        pid,
+        &mut h.state.player_components.scene,
+        &h.state.player_components.basic,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+        &mut h.state.player_components.motor,
+        &mut h.state.player_components.echo,
+        &mut h.state.player_components.inventory,
+        &mut h.state.player_components.map,
+        &mut h.state.player_components.quest,
+        &mut h.state.player_components.progress,
+        h.state.scene.as_mut().unwrap(),
+        &mut h.state.buff_timers,
+    )
+    .expect("join scene near sword altar");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+
+    // Step through LP 109750001 Node 1 -> Node 17 -> Node 13 (sword altar interact option), then interact with 145000271.
+    for done_id in [17i32] {
+        let key = format!("lp_node:109750001:{done_id}");
+        h.state.player_components.progress.info.mark_claim(&key);
+        h.state.player_components.progress.info.set_key_int(&key, 1);
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::step_entered_tree_by_id(&mut lp_ctx, 109_750_001).expect("enter node 13");
+    }
+    let altar_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(145_000_271)
+        .expect("sword altar 145000271 must spawn");
+    let res = crate::network::handlers::scene::handle_entity_interact_request(
+        &mut h.state,
+        &mut events,
+        EntityInteractRequest {
+            EntityId: altar_nid,
+            OptionIndex: 0,
+            ..Default::default()
+        },
+    )
+    .expect("interact 145000271");
+    assert_eq!(res.ErrorCode, Some(ErrorCode::Success));
+
+    // Flush Wait(1), Wait(2), Wait(3) slices in Node 32 so LockEntity(145000271) and AwakeEntity(146750006) execute.
+    for step_ms in [1_100i64, 2_100, 3_100] {
+        let now = sonoro_gamesv_logic::scene::now_millis();
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::on_timers_due(&mut qctx, now + step_ms).expect("advance LP 109750001 Wait");
+    }
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_locked_in_map(903, 145_000_271, false),
+        "LP 109750001 Node 32 intentionally locks sword altar 145000271 until upper portal step completes"
+    );
+
+    // Move near upper portal 146750006 ([-45112.31, -31425.22, 56434.47]) and verify TriggerComponent + InteractComponent!
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.instance.players[0].location = [-45_112.3, -31_425.2, 56_434.5];
+    }
+    let portal_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(146_750_006)
+        .expect("Node 32 must spawn upper portal 146750006");
+    let _ = h.drain_count();
+
+    crate::network::handlers::map::handle_player_access_range_request(
+        &mut h.state,
+        &mut events,
+        PlayerAccessRangeRequest {
+            RangeEntityId: portal_nid,
+            AccessRangeType: Some(AccessRangeType::RangeEnter),
+        },
+    )
+    .expect("enter range of portal 146750006");
+    let active_tag_id = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "关卡.Common.状态.激活",
+    )
+    .expect("active tag id");
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(portal_nid)
+            .and_then(|e| e.state_tag)
+            .map(|s| s.state_tag_id),
+        Some(active_tag_id),
+        "entering portal 146750006 Range must trigger live ChangeSelfEntityState(激活)"
+    );
+
+    let portal_res = crate::network::handlers::scene::handle_entity_interact_request(
+        &mut h.state,
+        &mut events,
+        EntityInteractRequest {
+            EntityId: portal_nid,
+            OptionIndex: 0,
+            ..Default::default()
+        },
+    )
+    .expect("interact with upper portal 146750006");
+    assert_eq!(portal_res.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h.state.player_components.quest.info.get_entity_state_in_map(903, 109_750_702, false),
+        Some("关卡.Common.状态.激活"),
+        "portal 146750006 interact must activate 109750702 (completing LP 109750001 Node 8)"
+    );
+    let op_restrs: Vec<OperationRestrictionNotify> =
+        h.drain_decoded(OperationRestrictionNotify::MSG_ID);
+    assert_eq!(
+        op_restrs.last().map(|n| n.IsNull),
+        Some(true),
+        "portal 146750006 Wait(3)->EnableAll must leave client unrestricted: {op_restrs:?}"
+    );
+}
+
+
 
 
 

@@ -2037,6 +2037,24 @@ fn eval_entity_state_compare(ctx: &EvalContext<'_>, eid: i32, obj: &Map<String, 
         return false;
     };
     let cmp = obj.get("Compare").and_then(Value::as_str).unwrap_or("Eq");
+    let has_saved = get_saved_entity_state_in_ctx(ctx, i64::from(eid)).is_some();
+    if let Some(assets) = ctx.assets
+        && let Some(scene) = ctx.scene
+        && (!has_saved
+            || crate::helpers::quest_actions::is_reversible_proximity_trigger_entity(
+                assets,
+                scene.instance_id,
+                i64::from(eid),
+            ))
+        && let Some(ent) = scene.entities.iter().find(|s| s.config.config_id == eid)
+        && let Some(st) = ent.state_tag
+        && st.state_tag_id != 0
+        && let Some(want_tag_id) =
+            crate::helpers::gameplay_tags::id_from_name(&assets.tables.gameplay_tag_remap, want_state)
+    {
+        let eq = st.state_tag_id == want_tag_id;
+        return if is_neg_compare(cmp) { !eq } else { eq };
+    }
     let cur = resolve_current_entity_state_cow(ctx, eid);
     let eq = cur.as_ref() == want_state;
     if is_neg_compare(cmp) { !eq } else { eq }
