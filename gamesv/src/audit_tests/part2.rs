@@ -27140,14 +27140,31 @@ fn audit_124_water_rise_gondola_vehicle_and_awake_summon() {
         }),
         "ConditionListener on 14750002 must push LevelEventNotify span (StartIndex=1..=1) for VehicleWaterfallClimbing, got: {lvl_events:?}"
     );
+    let wf_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(14_750_002)
+        .expect("14750002 spawned");
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(wf_nid)
+            .map(|e| e.config.state),
+        Some(EntityState::Other),
+        "14750002 live scene state must transition to 完成 (EntityState::Other)"
+    );
     assert_eq!(
         h.state
             .player_components
             .quest
             .info
             .get_entity_state_in_map(903, 14_750_002, false),
-        Some("关卡.Common.状态.完成"),
-        "14750002 must transition to 完成"
+        None,
+        "14750002 companion-reset state must not persist into quest.info across reloads"
     );
     assert!(
         !h.state
@@ -27453,6 +27470,223 @@ fn audit_125_save_block_login_dismounts_gondola_at_respawn() {
         "sync_world_state_on_join must not auto-board rolled back Gondola: {updates:?}"
     );
 }
+
+#[test]
+fn audit_126_water_rise_transient_reset_and_gravity_protection() {
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_proto::pb::{EntitySendEventRequest, VehicleRequest};
+
+    let mut h = TestHarness::new("audit_126_water_rise_transient_reset", Some(903));
+    let mut events = EventQueue::new();
+    let pid = h.state.player_id;
+
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        let mut role_storage = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 1,
+                config_id: 1102,
+                entity_type: EntityType::Player,
+                config_type: ConfigType::Character,
+                state: EntityState::Default,
+            },
+        );
+        role_storage.attribute = Some(AttributeComponent::default());
+        role_storage.player_id = Some(pid);
+        let role_ent = sc.spawn_with_net_id(110_201, role_storage).unwrap();
+        sc.formation_info.cur_formation = 0;
+        sc.formation_info.formations[0].cur_role = 1102;
+        sc.formation_info.formations[0].roles[0] = Some(FormationRole {
+            role_id: 1102,
+            entity_id: role_ent.net_id,
+            ..Default::default()
+        });
+    }
+
+    // All 4 WaterRise checkpoints (both template-inherited and CL-override) are indexed as companion ExitConfig targets,
+    // while Ne-completed gated puzzles like 150751027 on Map 8 are preserved.
+    for eid in [109_750_118i64, 109_750_116, 14_750_002, 109_750_605] {
+        assert!(
+            h.state.assets.is_exit_reset_to_default_target(903, eid),
+            "Map 903 waterfall QTE {eid} must be indexed as companion ExitConfig reset target"
+        );
+        assert!(
+            quest_actions::is_reversible_proximity_trigger_entity(&h.state.assets, 903, eid),
+            "Map 903 waterfall QTE {eid} must be treated as reversible"
+        );
+    }
+    assert!(
+        !h.state.assets.is_exit_reset_to_default_target(8, 150_751_027),
+        "Completion-guarded ExitConfig entity 150751027 must keep persisted 完成 state"
+    );
+
+    // Even if a pre-existing save stored 109750118 / 109750116 as 完成, login/initial spawn must resolve them to default 常态.
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_state_in_map(903, 109_750_118, "关卡.Common.状态.完成", true);
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_state_in_map(903, 109_750_116, "关卡.Common.状态.完成", true);
+    assert_eq!(
+        scene_logic::saved_spawn_state(
+            &h.state.assets,
+            &h.state.player_components.quest,
+            &h.state.player_components.map,
+            903,
+            109_750_118,
+        ),
+        None,
+        "Stale 完成 save on 109750118 must reset to default 常态 on spawn"
+    );
+    assert_eq!(
+        scene_logic::saved_spawn_state(
+            &h.state.assets,
+            &h.state.player_components.quest,
+            &h.state.player_components.map,
+            903,
+            109_750_116,
+        ),
+        None,
+        "Stale 完成 save on 109750116 must reset to default 常态 on spawn"
+    );
+
+    // Spawn Gondola 145750028, board it, and trigger 109750118 -> transitions both 109750118 and 109750116 live without persisting 完成.
+    h.state
+        .player_components
+        .quest
+        .info
+        .world
+        .entity_states
+        .retain(|es| !matches!(es.entity_id, 109_750_118 | 109_750_116));
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 145_750_028);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_118);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_116);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 14_750_002);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 14_750_004);
+    }
+    let veh_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(145_750_028)
+        .unwrap();
+    let wf_top_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(109_750_118)
+        .unwrap();
+    let wf_bot_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(109_750_116)
+        .unwrap();
+    scene::handle_vehicle_request(
+        &mut h.state,
+        &mut events,
+        VehicleRequest {
+            EntityId: veh_nid,
+            IsGetOn: true,
+            SeatId: 0,
+            ExitType: None,
+            ClientPredicted: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    world_puzzle::handle_entity_send_event_request(
+        &mut h.state,
+        EntitySendEventRequest {
+            EntityId: wf_top_nid,
+            EventKey: b"LevelQteSuccess".to_vec(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        h.state.scene.as_ref().unwrap().entity(wf_top_nid).unwrap().config.state,
+        EntityState::Other,
+        "109750118 must enter live 完成 state"
+    );
+    assert_eq!(
+        h.state.scene.as_ref().unwrap().entity(wf_bot_nid).unwrap().config.state,
+        EntityState::Other,
+        "109750118 EntityStateComponent must switch paired 109750116 to live 完成 state"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(903, 109_750_118, true),
+        None
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(903, 109_750_116, true),
+        None
+    );
+
+    // Exiting triggers 14750002 / 14750004 during VehicleWaterfallClimbing must NOT wipe PositiveZ role gravity!
+    world_puzzle::handle_entity_send_event_request(
+        &mut h.state,
+        EntitySendEventRequest {
+            EntityId: 14_750_002,
+            EventKey: b"LevelQteSuccess".to_vec(),
+        },
+    )
+    .unwrap();
+    let role_nid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+    let wf2_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(14_750_002)
+        .unwrap();
+    let trig_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(14_750_004)
+        .unwrap();
+    for leave_id in [wf2_nid, trig_nid] {
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: leave_id,
+                AccessRangeType: Some(AccessRangeType::RangeLeave),
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(role_nid)
+            .and_then(|e| e.world_item.gravity.map(|g| g.location)),
+        Some([0.0, 0.0, 1.0]),
+        "Leaving non-gravity-volume QTE/trigger entities 14750002/14750004 must preserve PositiveZ gravity"
+    );
+}
+
 
 
 

@@ -3472,7 +3472,7 @@ fn is_blocked_world_entity_config_with_tpl(
     false
 }
 
-fn saved_spawn_state<'a>(
+pub fn saved_spawn_state<'a>(
     assets: &Assets,
     quest_comp: &'a PlayerQuestComponent,
     map_comp: &PlayerMapComponent,
@@ -3488,12 +3488,14 @@ fn saved_spawn_state<'a>(
             // Do not respawn an elevator stuck in a transient movement state from an interrupted run.
             return Some("关卡.电梯.停靠");
         }
-        if saved == "关卡.Common.状态.激活"
+        if (saved == "关卡.Common.状态.激活"
             && quest_actions::is_reversible_proximity_trigger_entity(
                 assets,
                 map_id,
                 entity_config_id,
-            )
+            ))
+            || (matches!(saved, "关卡.Common.状态.完成" | "关卡.Common.状态.失败")
+                && assets.is_exit_reset_to_default_target(map_id, entity_config_id))
         {
             return None;
         }

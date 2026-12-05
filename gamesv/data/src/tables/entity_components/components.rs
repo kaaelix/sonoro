@@ -409,6 +409,9 @@ impl MergeFields for super::trigger::TriggerComponent {
 impl MergeFields for super::condition_listener::ConditionListenerComponent {
     fn merge_fields_from(&mut self, template: &Self) {
         if self.Disabled.is_none() { self.Disabled = template.Disabled.clone(); }
+        if !self.Disabled.unwrap_or(false) && self.Listeners.is_null() && !template.Listeners.is_null() {
+            self.Listeners = template.Listeners.clone();
+        }
     }
 }
 

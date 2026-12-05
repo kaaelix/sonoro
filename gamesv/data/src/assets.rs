@@ -790,6 +790,23 @@ impl Assets {
         self.get_level_entity_by_idx(idx)
     }
 
+    pub fn is_exit_reset_to_default_target(&self, map_id: i32, entity_id: i64) -> bool {
+        if entity_id <= 0 {
+            return false;
+        }
+        if self
+            .indexes
+            .is_exit_reset_to_default_target(map_id, entity_id)
+        {
+            return true;
+        }
+        let resolved = self.resolve_map_config_id(map_id);
+        resolved != map_id
+            && self
+                .indexes
+                .is_exit_reset_to_default_target(resolved, entity_id)
+    }
+
     pub fn get_level_entity_by_idx(&self, idx: u32) -> Option<TableRef<'_, LevelEntityConfig>> {
         if let Some(db) = self.tables.assets_db() {
             return db.get_level_entity_by_idx(idx).map(TableRef::Owned);

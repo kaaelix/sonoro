@@ -2710,6 +2710,9 @@ pub fn is_reversible_proximity_trigger_entity(assets: &Assets, map_id: i32, cfg_
     if cfg_id <= 0 {
         return false;
     }
+    if assets.is_exit_reset_to_default_target(map_id, cfg_id) {
+        return true;
+    }
     let Some(lcfg) = assets.find_level_entity(map_id, cfg_id) else {
         return false;
     };
@@ -2831,13 +2834,32 @@ fn restore_hidden_group_entities<S: PushSink + ?Sized>(
     Ok(())
 }
 
+pub fn should_persist_entity_state(
+    assets: &Assets,
+    map_id: i32,
+    cfg_id: i64,
+    state_str: &str,
+) -> bool {
+    if assets.is_exit_reset_to_default_target(map_id, cfg_id) {
+        return false;
+    }
+    if state_str == "关卡.Common.状态.激活"
+        && is_reversible_proximity_trigger_entity(assets, map_id, cfg_id)
+    {
+        return false;
+    }
+    true
+}
+
 pub fn apply_entity_state_change<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     callbacks: &ActionCallbacks<'_, S>,
     entity_cfg_id: i32,
     state_str: &str,
 ) -> io::Result<()> {
-    apply_entity_state_change_with_persist(ctx, callbacks, entity_cfg_id, state_str, true)
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let persist = should_persist_entity_state(ctx.assets, map_id, i64::from(entity_cfg_id), state_str);
+    apply_entity_state_change_with_persist(ctx, callbacks, entity_cfg_id, state_str, persist)
 }
 
 pub fn apply_entity_state_change_transient<S: PushSink + ?Sized>(
@@ -3665,7 +3687,7 @@ fn apply_change_self_entity_state<S: PushSink + ?Sized>(
         return Ok(());
     };
     let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
-    let persist = !is_reversible_proximity_trigger_entity(ctx.assets, map_id, i64::from(cfg_id));
+    let persist = should_persist_entity_state(ctx.assets, map_id, i64::from(cfg_id), state_str);
     apply_entity_state_change_with_persist(ctx, callbacks, cfg_id, state_str, persist)
 }
 

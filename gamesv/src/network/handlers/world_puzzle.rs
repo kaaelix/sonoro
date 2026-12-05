@@ -508,15 +508,13 @@ pub fn handle_change_entity_state_request(
         }
     }
     let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
-    let is_reversible_door = quest_actions::is_reversible_proximity_trigger_entity(
-        &state.assets,
-        map_id,
-        resolved_cfg_id,
-    );
+    let persist_state = state_name_opt.as_deref().is_some_and(|sname| {
+        quest_actions::should_persist_entity_state(&state.assets, map_id, resolved_cfg_id, sname)
+    });
     if resolved_cfg_id != 0
         && let Some(sname) = &state_name_opt
     {
-        if !is_reversible_door {
+        if persist_state {
             state.player_components.quest.info.set_entity_state_in_map(
                 map_id,
                 resolved_cfg_id,
@@ -536,7 +534,7 @@ pub fn handle_change_entity_state_request(
             {
                 let mut qctx = state.quest_context(&mut events);
                 let cbs = quest_engine::action_callbacks();
-                if is_reversible_door {
+                if !persist_state {
                     let _ = quest_actions::apply_entity_state_change_transient(
                         &mut qctx,
                         &cbs,
@@ -551,7 +549,7 @@ pub fn handle_change_entity_state_request(
             drain_event_queue_best_effort(&mut events, state);
         }
     }
-    if !is_reversible_door {
+    if persist_state || state_name_opt.is_none() {
         sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
             &mut state.player_components.progress.info,
             Some(&state.assets),

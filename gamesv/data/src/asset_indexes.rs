@@ -138,6 +138,7 @@ pub struct AssetIndexes {
     pub template_by_type: HashMap<String, u32>,
     pub entity_groups_by_member: HashMap<MapEntityKey, Vec<EntityGroupSpec>>,
     pub target_gear_groups_by_member: HashMap<MapEntityKey, Vec<TargetGearGroupSpec>>,
+    pub exit_reset_targets: HashSet<MapEntityKey>,
     pub action_opened_functions: HashSet<i32>,
 }
 
@@ -207,6 +208,11 @@ impl AssetIndexes {
         self.level_entity_idx(map_id, entity_id)
             .and_then(|idx| self.quick_entity_meta(idx))
             .is_some_and(|meta| meta.spawnable)
+    }
+
+    pub fn is_exit_reset_to_default_target(&self, map_id: i32, entity_id: i64) -> bool {
+        self.exit_reset_targets
+            .contains(&MapEntityKey { map_id, entity_id })
     }
 
     pub fn find_level_entity<'a>(
@@ -656,7 +662,119 @@ fn build_level_entity_indexes_from_db(
             }
         }
     }
+    if let Ok(exit_rows) = db.query_exit_config_rows() {
+        for (map_id, trig_entity_id, raw) in exit_rows {
+            if let Ok(cfg) = serde_json::from_str::<LevelEntityConfig>(&raw) {
+                let tpl_opt = out
+                    .template_by_type
+                    .get(&cfg.BlueprintType)
+                    .and_then(|&ti| tables.template_config.as_slice().get(ti as usize));
+                register_exit_reset_targets(
+                    map_id,
+                    trig_entity_id,
+                    &cfg,
+                    tpl_opt,
+                    &mut out.exit_reset_targets,
+                );
+            }
+        }
+    }
     Ok(())
+}
+
+fn exit_cfg_has_completion_or_quest_guard(exit_cfg: &serde_json::Value) -> bool {
+    let Some(cond) = exit_cfg.get("Condition") else {
+        return false;
+    };
+    fn scan(v: &serde_json::Value) -> bool {
+        let Some(obj) = v.as_object() else {
+            return false;
+        };
+        if let Some(ty) = obj.get("Type").and_then(|v| v.as_str()) {
+            if ty.contains("Quest") {
+                return true;
+            }
+            if matches!(ty, "CompareEntitySelfState" | "CompareEntityState")
+                && obj.get("Compare").and_then(|v| v.as_str()) == Some("Ne")
+                && obj.get("State").and_then(|v| v.as_str()) == Some("关卡.Common.状态.完成")
+            {
+                return true;
+            }
+        }
+        obj.get("Conditions")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().any(scan))
+    }
+    scan(cond)
+}
+
+fn register_exit_reset_targets(
+    map_id: i32,
+    trig_entity_id: i64,
+    cfg: &LevelEntityConfig,
+    tpl: Option<&TemplateConfig>,
+    out: &mut HashSet<MapEntityKey>,
+) {
+    let self_trig = cfg.ComponentsData.TriggerComponent.as_ref();
+    let tpl_trig = tpl.and_then(|t| t.ComponentsData.TriggerComponent.as_ref());
+    let disabled = self_trig
+        .and_then(|t| t.Disabled)
+        .or_else(|| tpl_trig.and_then(|t| t.Disabled))
+        .unwrap_or(false);
+    if disabled {
+        return;
+    }
+    let exit_cfg = self_trig
+        .map(|t| &t.ExitConfig)
+        .filter(|v| !v.is_null())
+        .or_else(|| tpl_trig.map(|t| &t.ExitConfig).filter(|v| !v.is_null()));
+    let Some(exit_cfg_val) = exit_cfg else {
+        return;
+    };
+    if exit_cfg_has_completion_or_quest_guard(exit_cfg_val) {
+        return;
+    }
+    let Some(actions) = exit_cfg_val
+        .get("Actions")
+        .and_then(|v| v.as_array())
+    else {
+        return;
+    };
+    const DEFAULT_STATE: &str = "关卡.Common.状态.常态";
+    for act in actions {
+        let Some(name) = act.get("Name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(params) = act.get("Params").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        if name == "ChangeEntityState"
+            && params.get("State").and_then(|v| v.as_str()) == Some(DEFAULT_STATE)
+        {
+            if params.get("Type").and_then(|v| v.as_str()) == Some("BatchDirectly") {
+                if let Some(arr) = params.get("EntityIds").and_then(|v| v.as_array()) {
+                    for id in arr
+                        .iter()
+                        .filter_map(|v| v.as_i64())
+                        .filter(|&id| id > 0 && id != trig_entity_id)
+                    {
+                        out.insert(MapEntityKey {
+                            map_id,
+                            entity_id: id,
+                        });
+                    }
+                }
+            } else if let Some(tid) = params.get("EntityId").and_then(|v| v.as_i64())
+                && tid > 0
+                && tid != trig_entity_id
+            {
+                out.insert(MapEntityKey {
+                    map_id,
+                    entity_id: tid,
+                });
+            }
+        }
+    }
 }
 
 fn merge_target_gear_group(
@@ -850,6 +968,13 @@ fn build_level_entity_indexes(
                 &mut out.target_gear_groups_by_member,
             );
         }
+        register_exit_reset_targets(
+            cfg.MapId,
+            cfg.EntityId,
+            cfg,
+            tpl_opt,
+            &mut out.exit_reset_targets,
+        );
         if let Some(cell) = spawnable_cell {
             cell_pairs.push((cell, idx_u32));
             map_pairs.push((cfg.MapId, idx_u32));

@@ -878,7 +878,15 @@ fn track_range_area(
             if let Some(gf) = components.GravityFlipComponent.as_ref() {
                 has_gravity_flip = !gf.Disabled.unwrap_or(false);
             }
-            if components.BaseInfoComponent.is_some() {
+            let trig_enabled = components
+                .TriggerComponent
+                .as_ref()
+                .is_some_and(|tc| !tc.Disabled.unwrap_or(false));
+            let is_gravity_volume_candidate = !trig_enabled
+                && !components.has_extra(sonoro_gamesv_data::tables::entity_components::extra::ExtraKind::ClientTriggerComponent)
+                && !components.has_extra(sonoro_gamesv_data::tables::entity_components::extra::ExtraKind::LevelQteComponent)
+                && !components.has_extra(sonoro_gamesv_data::tables::entity_components::extra::ExtraKind::HookLockPoint);
+            if is_gravity_volume_candidate && components.BaseInfoComponent.is_some() {
                 let gres = gravity_helper::resolve_components_gravity(
                     &components,
                     entity_world_rot(&lcfg),
