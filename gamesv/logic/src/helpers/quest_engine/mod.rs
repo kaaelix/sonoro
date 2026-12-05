@@ -89,6 +89,7 @@ pub fn action_callbacks<S: PushSink + ?Sized>() -> ActionCallbacks<'static, S> {
         on_alert_changed: Some(tree::on_alert_state_changed),
         self_entity_config_id: 0,
         force_destroy_entities: false,
+        bt_level_event: None,
     }
 }
 

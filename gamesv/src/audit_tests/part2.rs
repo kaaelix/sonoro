@@ -28519,6 +28519,175 @@ fn audit_130_explore_tool_common_ga_preload_and_roulette_sync() {
     );
 }
 
+#[test]
+fn audit_131_lp_109000065_cartethyia_wait_slicing() {
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_proto::pb::LevelEventNotify;
+
+    let mut h = TestHarness::new("audit_131_cartethyia_wait", Some(903));
+    let mut events = EventQueue::new();
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        for cfg_id in [
+            109_008_289,
+            109_750_044,
+            161_750_500,
+            109_008_286,
+            161_750_513,
+            161_750_986,
+            109_008_284,
+            109_008_292,
+            109_008_204,
+        ] {
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, cfg_id);
+        }
+    }
+
+    h.state
+        .player_components
+        .quest
+        .info
+        .progress
+        .entered_level_plays
+        .push(109_000_065);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_state:109000065", 2);
+    h.state
+        .player_components
+        .progress
+        .info
+        .mark_claim("lp_bt:109000065");
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.sent_lp_bt_trees.insert(109_000_065);
+        sc.instance.players.push(ScenePlayer {
+            id: h.state.player_id,
+            group_type: 0,
+            location: [-74_000.0, 10_000.0, 60_000.0],
+            rotation: [0.0; 3],
+        });
+    }
+    for done_id in [
+        135, 14, 145, 142, 143, 140, 139, 151, 12, 302, 313, 312, 308, 74, 150, 321, 320, 319,
+        137, 31, 138, 326, 325, 324, 136, 148, 144, 318, 69,
+    ] {
+        let key = format!("lp_node:109000065:{done_id}");
+        h.state.player_components.progress.info.mark_claim(&key);
+        h.state.player_components.progress.info.set_key_int(&key, 1);
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_065).expect("enter node 32");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_act:109000065:32"),
+        1,
+        "ChildQuest 32 must be active"
+    );
+
+    let _ = h.drain_count();
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.instance.players[0].location = [-74_017.2, 13_762.3, 63_124.3];
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_065).expect("complete node 32");
+    }
+
+    // t=0: initial slice is only Wait(1) at idx=0 -> Cartethyia not yet spawned/destroyed, no LevelEventNotify>=1 yet.
+    let ev_t0: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+    assert!(
+        !ev_t0.iter().any(|e| e.IncId == 109_000_065 && e.StartIndex >= 1),
+        "ChildQuest 32 must NOT send actions 1..=22 before Wait(1): {ev_t0:?}"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_750_066)
+            .is_none(),
+        "Cartethyia 109750066 must wait 1s before spawning"
+    );
+    assert_ne!(
+        h.state.player_components.quest.info.get_entity_state(109_008_284),
+        Some("关卡.Common.状态.激活"),
+        "fireball base 109008284 must NOT activate before 14s cutscene completes"
+    );
+
+    // t+1.1s: Wait(1) finishes -> spawns Cartethyia 109750066 + emits CameraLookAt#1 (1..=2) & PlayMontage (4..=4), then pauses at Wait(2).
+    {
+        let now = sonoro_gamesv_logic::scene::now_millis();
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::on_timers_due(&mut qctx, now + 1_100).expect("flush Wait(1)");
+    }
+    let ev_t1: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_750_066)
+            .is_some(),
+        "Cartethyia 109750066 must be spawned & alive while PlayMontage runs"
+    );
+    assert!(
+        ev_t1.iter().any(|e| e.IncId == 109_000_065 && e.StartIndex <= 4 && e.EndIndex >= 4)
+            && !ev_t1.iter().any(|e| e.IncId == 109_000_065 && e.EndIndex >= 6),
+        "t+1s must emit PlayMontage(4) without jumping ahead to actions >=6: {ev_t1:?}"
+    );
+    assert_ne!(
+        h.state.player_components.quest.info.get_entity_state(161_750_513),
+        Some("关卡.Common.状态.激活"),
+        "statue 161750513 must wait for Wait(2) after PlayMontage starts"
+    );
+
+    // Advance the remaining Wait slices: Wait(2), Wait(3), Wait(1), Wait(1), Wait(1), Wait(5).
+    for (step_ms, should_still_live) in [
+        (2_100i64, true),
+        (3_100, true),
+        (1_100, true),
+        (1_100, true),
+        (1_100, true),
+        (5_100, false),
+    ] {
+        let now = sonoro_gamesv_logic::scene::now_millis();
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::on_timers_due(&mut qctx, now + step_ms).expect("advance cutscene step");
+        let alive = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_750_066)
+            .is_some();
+        assert_eq!(
+            alive, should_still_live,
+            "Cartethyia 109750066 liveness mismatch after step_ms={step_ms}"
+        );
+    }
+    let ev_final: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+    assert!(
+        ev_final.iter().any(|e| e.IncId == 109_000_065 && e.StartIndex >= 19 && e.EndIndex <= 22),
+        "final slice after Wait(5) must emit CameraLookAt#2 & GuestOperateUiAnimation(Stop): {ev_final:?}"
+    );
+    assert_eq!(
+        h.state.player_components.quest.info.get_entity_state(109_008_284),
+        Some("关卡.Common.状态.激活"),
+        "fireball base 109008284 must activate only after Cartethyia cutscene finishes"
+    );
+}
+
+
 
 
 

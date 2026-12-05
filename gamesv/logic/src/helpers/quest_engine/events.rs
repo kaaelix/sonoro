@@ -3913,6 +3913,9 @@ fn finish_ended_flow_and_advance_inner<S: PushSink + ?Sized>(
         let mut cbs = super::action_callbacks();
         cbs.bt_type = entry.bt_type;
         cbs.self_entity_config_id = entry.self_entity_config_id;
+        let meta_opt = entry.level_event_meta.clone();
+        cbs.bt_level_event = meta_opt.clone();
+        let slice_end_rel = super::triggers::first_bt_action_slice_end(&entry.actions);
         quest_actions::execute_action_list(
             ctx,
             &mut cbs,
@@ -3920,6 +3923,20 @@ fn finish_ended_flow_and_advance_inner<S: PushSink + ?Sized>(
             entry.node_id,
             &entry.actions,
         )?;
+        if let Some(meta) = meta_opt
+            && !entry.actions.is_empty()
+        {
+            super::triggers::push_bt_level_events_for_slice(
+                ctx,
+                entry.bt_type,
+                entry.quest_id,
+                entry.node_id,
+                meta.ctx_type,
+                &meta.full_actions,
+                meta.start_offset,
+                meta.start_offset + slice_end_rel,
+            )?;
+        }
     }
 
     let interact_blocked_cancel =

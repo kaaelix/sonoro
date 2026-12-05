@@ -149,6 +149,23 @@ pub struct ScenePendingFlow {
 }
 
 #[derive(Debug, Clone)]
+pub struct PendingBtLevelEventMeta {
+    pub ctx_type: sonoro_proto::enums::GameCtxType,
+    pub full_actions: Vec<serde_json::Value>,
+    pub start_offset: usize,
+}
+
+impl PendingBtLevelEventMeta {
+    pub fn shifted(&self, advance: usize) -> Self {
+        Self {
+            ctx_type: self.ctx_type,
+            full_actions: self.full_actions.clone(),
+            start_offset: self.start_offset.saturating_add(advance),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct PendingDeferredAction {
     pub flow_inc_id: Option<i64>,
     pub wait_due_ms: Option<i64>,
@@ -157,6 +174,7 @@ pub struct PendingDeferredAction {
     pub node_id: i32,
     pub self_entity_config_id: i32,
     pub actions: Vec<serde_json::Value>,
+    pub level_event_meta: Option<PendingBtLevelEventMeta>,
 }
 
 #[derive(Debug, Clone)]
@@ -906,6 +924,28 @@ impl Scene {
         self_entity_config_id: i32,
         actions: Vec<serde_json::Value>,
     ) {
+        self.enqueue_post_flow_actions_with_meta(
+            flow_inc_id,
+            bt_type,
+            quest_id,
+            node_id,
+            self_entity_config_id,
+            actions,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_post_flow_actions_with_meta(
+        &mut self,
+        flow_inc_id: Option<i64>,
+        bt_type: BtType,
+        quest_id: i32,
+        node_id: i32,
+        self_entity_config_id: i32,
+        actions: Vec<serde_json::Value>,
+        level_event_meta: Option<PendingBtLevelEventMeta>,
+    ) {
         if actions.is_empty() {
             return;
         }
@@ -917,6 +957,7 @@ impl Scene {
             node_id,
             self_entity_config_id,
             actions,
+            level_event_meta,
         });
     }
 
@@ -929,6 +970,28 @@ impl Scene {
         self_entity_config_id: i32,
         actions: Vec<serde_json::Value>,
     ) {
+        self.enqueue_wait_actions_with_meta(
+            due_ms,
+            bt_type,
+            quest_id,
+            node_id,
+            self_entity_config_id,
+            actions,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_wait_actions_with_meta(
+        &mut self,
+        due_ms: i64,
+        bt_type: BtType,
+        quest_id: i32,
+        node_id: i32,
+        self_entity_config_id: i32,
+        actions: Vec<serde_json::Value>,
+        level_event_meta: Option<PendingBtLevelEventMeta>,
+    ) {
         if actions.is_empty() {
             return;
         }
@@ -940,6 +1003,7 @@ impl Scene {
             node_id,
             self_entity_config_id,
             actions,
+            level_event_meta,
         });
     }
 
@@ -958,6 +1022,7 @@ impl Scene {
             node_id,
             self_entity_config_id: 0,
             actions: Vec::new(),
+            level_event_meta: None,
         });
     }
 

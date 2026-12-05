@@ -2584,6 +2584,20 @@ fn build_bt_game_ctx(
     })
 }
 
+pub fn first_bt_action_slice_end(actions: &[Value]) -> usize {
+    if actions.len() <= 1 {
+        return actions.len().saturating_sub(1);
+    }
+    for (idx, act) in actions[..actions.len() - 1].iter().enumerate() {
+        if crate::helpers::quest_types::wait_action_delay_ms(act) > 0
+            || is_sync_play_flow_action(act)
+        {
+            return idx;
+        }
+    }
+    actions.len() - 1
+}
+
 pub fn push_bt_level_events_for_type<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     bt_type: BtType,
@@ -2775,6 +2789,30 @@ fn push_level_event_ranges_with<S: PushSink + ?Sized>(
 ) {
     let spans = collect_client_action_spans(ctx, actions, is_forwarded);
     emit_level_event_spans(ctx, inc_id, game_ctx, actions.len() as i32, &spans);
+}
+
+pub fn push_bt_level_events_first_slice<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    bt_type: BtType,
+    owner_id: i32,
+    node_id: i32,
+    ctx_type: GameCtxType,
+    actions: &[Value],
+) -> io::Result<()> {
+    if actions.is_empty() {
+        return Ok(());
+    }
+    let slice_end = first_bt_action_slice_end(actions);
+    push_bt_level_events_for_slice(
+        ctx,
+        bt_type,
+        owner_id,
+        node_id,
+        ctx_type,
+        actions,
+        0,
+        slice_end,
+    )
 }
 
 pub fn push_bt_level_events<S: PushSink + ?Sized>(
@@ -3344,7 +3382,7 @@ pub fn push_bt_child_node_status<S: PushSink + ?Sized>(
                 },
             );
         }
-        push_bt_level_events_for_type(
+        push_bt_level_events_first_slice(
             ctx,
             bt_type,
             owner_id,
@@ -3362,7 +3400,7 @@ pub fn push_bt_child_node_status<S: PushSink + ?Sized>(
             },
         );
     } else if child_status == ChildQuestNodeStatus::Finished {
-        push_bt_level_events_for_type(
+        push_bt_level_events_first_slice(
             ctx,
             bt_type,
             owner_id,
@@ -3446,8 +3484,9 @@ pub fn push_node_status<S: PushSink + ?Sized>(
                 },
             );
         }
-        push_bt_level_events(
+        push_bt_level_events_first_slice(
             ctx,
+            BtType::BtTypeQuest,
             quest_id,
             node_id,
             GameCtxType::ChildQuestNodeEnterAction,
@@ -3468,8 +3507,9 @@ pub fn push_node_status<S: PushSink + ?Sized>(
             },
         );
     } else if child_status == ChildQuestNodeStatus::Finished {
-        push_bt_level_events(
+        push_bt_level_events_first_slice(
             ctx,
+            BtType::BtTypeQuest,
             quest_id,
             node_id,
             GameCtxType::ChildQuestNodeFinishAction,

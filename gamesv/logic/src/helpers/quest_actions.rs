@@ -247,13 +247,14 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
         let can_defer = !callbacks.defer_flow_transition && ctx.scene.is_some();
         if can_defer && let Some(WeatherDeferTarget::Flow(flow_inc)) = weather_defer {
             if let Some(scene) = ctx.scene.as_deref_mut() {
-                scene.enqueue_post_flow_actions(
+                scene.enqueue_post_flow_actions_with_meta(
                     flow_inc,
                     callbacks.bt_type,
                     quest_id,
                     node_id,
                     callbacks.self_entity_config_id,
                     actions[idx..].to_vec(),
+                    callbacks.bt_level_event.as_ref().map(|m| m.shifted(idx)),
                 );
             }
             break;
@@ -266,6 +267,25 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
         } else {
             0
         };
+        if explicit_wait_ms > 0 && idx + 1 < actions.len() {
+            let total_delay_ms = cumulative_wait_ms.saturating_add(explicit_wait_ms);
+            let due_ms = now_millis().saturating_add(total_delay_ms);
+            if let Some(scene) = ctx.scene.as_deref_mut() {
+                scene.enqueue_wait_actions_with_meta(
+                    due_ms,
+                    callbacks.bt_type,
+                    quest_id,
+                    node_id,
+                    callbacks.self_entity_config_id,
+                    actions[idx + 1..].to_vec(),
+                    callbacks
+                        .bt_level_event
+                        .as_ref()
+                        .map(|m| m.shifted(idx + 1)),
+                );
+            }
+            break;
+        }
         let step_delay_ms = if explicit_wait_ms > 0 {
             explicit_wait_ms
         } else if can_defer && !is_sync_flow {
@@ -288,13 +308,14 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
             }
             if is_sync_flow {
                 if let Some(scene) = ctx.scene.as_deref_mut() {
-                    scene.enqueue_wait_actions(
+                    scene.enqueue_wait_actions_with_meta(
                         due_ms,
                         callbacks.bt_type,
                         quest_id,
                         node_id,
                         callbacks.self_entity_config_id,
                         actions[idx..].to_vec(),
+                        callbacks.bt_level_event.as_ref().map(|m| m.shifted(idx)),
                     );
                 }
                 break;
@@ -9212,6 +9233,7 @@ pub fn execute_state_actions_with_wait<S: PushSink + ?Sized>(
                 callbacks.self_entity_config_id
             },
             force_destroy_entities: callbacks.force_destroy_entities,
+            bt_level_event: None,
         };
         execute_action(ctx, &mut child_cbs, owner_id, node_id, item)?;
     }

@@ -1243,7 +1243,7 @@ fn step_node_inner<S: PushSink + ?Sized>(
                     );
                 }
             }
-            run_node_finish_effects(ctx, quest_id, node)?;
+            run_node_finish_effects_with_updates(ctx, quest_id, node, push_updates)?;
             succeed_quest(ctx, quest_id)?;
             Ok(StepResult::QuestEnded)
         }
@@ -1660,7 +1660,15 @@ fn step_child_quest<S: PushSink + ?Sized>(
         let mut defer_same_tick_reach = false;
         if let Some(Value::Array(acts)) = node.data.get("EnterActions") {
             defer_same_tick_reach = actions_have_transition_or_teleport(node.data.get("EnterActions"));
-            execute_actions(ctx, quest_id, node.id, acts)?;
+            let mut cbs = super::action_callbacks::<S>();
+            if push_updates {
+                cbs.bt_level_event = Some(crate::scene::PendingBtLevelEventMeta {
+                    ctx_type: GameCtxType::ChildQuestNodeEnterAction,
+                    full_actions: acts.clone(),
+                    start_offset: 0,
+                });
+            }
+            quest_actions::execute_action_list(ctx, &mut cbs, quest_id, node.id, acts)?;
         }
         on_enter_child_quest_special(ctx, quest_id, node, push_updates)?;
         let is_reach_area = super::triggers::get_child_condition(&node.data)
@@ -1932,11 +1940,14 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
         let mut cbs = super::action_callbacks::<S>();
         cbs.bt_type = entry.bt_type;
         cbs.self_entity_config_id = entry.self_entity_config_id;
+        let meta_opt = entry.level_event_meta.clone();
+        cbs.bt_level_event = meta_opt.clone();
         if entry.bt_type == BtType::BtTypeLevelPlay && entry.quest_id > 0 {
             lp_wait_recheck_ids.push(entry.quest_id);
         } else if entry.bt_type == BtType::BtTypeQuest && entry.quest_id > 0 {
             append_unique_int(&mut quest_wait_recheck_ids, entry.quest_id);
         }
+        let slice_end_rel = super::triggers::first_bt_action_slice_end(&entry.actions);
         quest_actions::execute_action_list(
             ctx,
             &mut cbs,
@@ -1944,6 +1955,20 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
             entry.node_id,
             &entry.actions,
         )?;
+        if let Some(meta) = meta_opt
+            && !entry.actions.is_empty()
+        {
+            super::triggers::push_bt_level_events_for_slice(
+                ctx,
+                entry.bt_type,
+                entry.quest_id,
+                entry.node_id,
+                meta.ctx_type,
+                &meta.full_actions,
+                meta.start_offset,
+                meta.start_offset + slice_end_rel,
+            )?;
+        }
         progressed = true;
     }
     for qid in quest_wait_recheck_ids {
@@ -2182,7 +2207,7 @@ pub fn complete_child_quest_without_advance<S: PushSink + ?Sized>(
             ChildQuestNodeStatus::Finished,
         )?;
     }
-    run_node_finish_effects(ctx, quest_id, node)?;
+    run_node_finish_effects_with_updates(ctx, quest_id, node, push_updates)?;
     crate::helpers::level_ai::evaluate_spawned_level_ai_entities(ctx)
 }
 
@@ -2220,7 +2245,7 @@ pub fn finish_non_child_node<S: PushSink + ?Sized>(
     {
         execute_actions(ctx, quest_id, node.id, exit_acts)?;
     }
-    run_node_finish_effects(ctx, quest_id, node)?;
+    run_node_finish_effects_with_updates(ctx, quest_id, node, push_updates)?;
     crate::helpers::level_ai::evaluate_spawned_level_ai_entities(ctx)
 }
 
@@ -2229,8 +2254,25 @@ pub fn run_node_finish_effects<S: PushSink + ?Sized>(
     quest_id: i32,
     node: &NodeEntry,
 ) -> io::Result<()> {
+    run_node_finish_effects_with_updates(ctx, quest_id, node, true)
+}
+
+fn run_node_finish_effects_with_updates<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    quest_id: i32,
+    node: &NodeEntry,
+    push_updates: bool,
+) -> io::Result<()> {
     if let Some(Value::Array(acts)) = node.data.get("FinishActions") {
-        execute_actions(ctx, quest_id, node.id, acts)?;
+        let mut cbs = super::action_callbacks::<S>();
+        if push_updates && node.node_type == "ChildQuest" {
+            cbs.bt_level_event = Some(crate::scene::PendingBtLevelEventMeta {
+                ctx_type: GameCtxType::ChildQuestNodeFinishAction,
+                full_actions: acts.clone(),
+                start_offset: 0,
+            });
+        }
+        quest_actions::execute_action_list(ctx, &mut cbs, quest_id, node.id, acts)?;
     }
     cleanup_finished_do_interact_temp_entities(ctx, node)?;
     Ok(())

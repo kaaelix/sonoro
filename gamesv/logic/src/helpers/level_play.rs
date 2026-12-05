@@ -1565,7 +1565,14 @@ fn complete_lp_child_quest<S: PushSink + ?Sized>(
     }
 
     if let Value::Object(obj) = &node.data {
-        run_level_play_actions(ctx, lp_id, node.id, obj.get("FinishActions"), deferred_bt_vars);
+        run_level_play_actions_with_level_event_ctx(
+            ctx,
+            lp_id,
+            node.id,
+            obj.get("FinishActions"),
+            deferred_bt_vars,
+            push_updates.then_some(GameCtxType::ChildQuestNodeFinishAction),
+        );
     }
     Ok(())
 }
@@ -2641,12 +2648,13 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                             )
                         });
                     }
-                    run_level_play_actions(
+                    run_level_play_actions_with_level_event_ctx(
                         ctx,
                         lp_id,
                         node.id,
                         Some(ea),
                         deferred_bt_vars.as_deref_mut(),
+                        push_updates.then_some(GameCtxType::ChildQuestNodeEnterAction),
                     );
                 }
                 if let Some(cond) = quest_engine::get_child_condition_pub(&node.data)
@@ -3232,12 +3240,13 @@ fn lp_action_node_signaled_failure<S: PushSink + ?Sized>(
     })
 }
 
-fn run_level_play_actions_res<S: PushSink + ?Sized>(
+fn run_level_play_actions_res_with_ctx<S: PushSink + ?Sized>(
     ctx: &mut LevelPlayContext<'_, S>,
     owner_id: i32,
     node_id: i32,
     actions_opt: Option<&Value>,
     deferred_bt_vars: Option<&mut Vec<DeferredBtVar>>,
+    bt_level_event_ctx: Option<GameCtxType>,
 ) -> io::Result<()> {
     let Some(Value::Array(items)) = actions_opt else {
         return Ok(());
@@ -3248,8 +3257,41 @@ fn run_level_play_actions_res<S: PushSink + ?Sized>(
     let mut cbs = quest_engine::action_callbacks::<S>();
     cbs.bt_type = BtType::BtTypeLevelPlay;
     cbs.deferred_bt_vars = deferred_bt_vars;
+    cbs.bt_level_event = bt_level_event_ctx.map(|ctx_type| crate::scene::PendingBtLevelEventMeta {
+        ctx_type,
+        full_actions: items.clone(),
+        start_offset: 0,
+    });
     let mut qctx = ctx.as_quest_ctx();
     quest_actions::execute_action_list(&mut qctx, &mut cbs, owner_id, node_id, items)
+}
+
+fn run_level_play_actions_res<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    owner_id: i32,
+    node_id: i32,
+    actions_opt: Option<&Value>,
+    deferred_bt_vars: Option<&mut Vec<DeferredBtVar>>,
+) -> io::Result<()> {
+    run_level_play_actions_res_with_ctx(ctx, owner_id, node_id, actions_opt, deferred_bt_vars, None)
+}
+
+fn run_level_play_actions_with_level_event_ctx<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    owner_id: i32,
+    node_id: i32,
+    actions_opt: Option<&Value>,
+    deferred_bt_vars: Option<&mut Vec<DeferredBtVar>>,
+    bt_level_event_ctx: Option<GameCtxType>,
+) {
+    let _ = run_level_play_actions_res_with_ctx(
+        ctx,
+        owner_id,
+        node_id,
+        actions_opt,
+        deferred_bt_vars,
+        bt_level_event_ctx,
+    );
 }
 
 fn run_level_play_actions<S: PushSink + ?Sized>(

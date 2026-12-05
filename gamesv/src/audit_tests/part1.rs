@@ -850,6 +850,20 @@ fn audit_92b_level_play_145750001_and_quest_145000005_chain() {
             .completed_level_plays
             .contains(&145_750_001)
     );
+    assert_ne!(
+        h.state.player_components.quest.info.get_entity_state(145_750_138),
+        Some("关卡.Common.状态.激活"),
+        "145750138 must wait for Node 2 Wait(0.5) before activating"
+    );
+
+    // Complete 145750001 Node 2's Wait(0.5) + FadeInScreen(0.5) deferred actions before Node 299 activates.
+    let t_after_interact = quest_engine::tree::now_ms_pub();
+    quest_engine::tree::on_timers_due(
+        &mut h.state.quest_context(&mut events),
+        t_after_interact + 2_000,
+    )
+    .expect("complete node 2 deferred wait");
+    h.drain_count();
     assert_eq!(
         h.state.player_components.quest.info.get_entity_state(145_750_138),
         Some("关卡.Common.状态.激活")
@@ -865,15 +879,6 @@ fn audit_92b_level_play_145750001_and_quest_145000005_chain() {
         assert!(aq.is_node_finished(299));
         assert!(aq.is_node_active(441));
     }
-
-    // Complete 145750001 Node 2's Wait(0.5) + FadeInScreen(0.5) deferred actions before Node 299 activates.
-    let t_after_interact = quest_engine::tree::now_ms_pub();
-    quest_engine::tree::on_timers_due(
-        &mut h.state.quest_context(&mut events),
-        t_after_interact + 2_000,
-    )
-    .expect("complete node 2 deferred wait");
-    h.drain_count();
 
     quest_engine::events::on_player_move(
         &mut h.state.quest_context(&mut events),
