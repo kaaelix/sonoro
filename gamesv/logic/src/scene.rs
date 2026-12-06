@@ -1724,6 +1724,15 @@ impl Scene {
         Some(self.entities[idx].config.config_id)
     }
 
+    pub fn is_hide_exempt_entity(e: &EntityComponentStorage) -> bool {
+        matches!(
+            e.config.entity_type,
+            EntityType::Player | EntityType::PlayerEntity | EntityType::Vision
+        ) || e.player_id.is_some()
+            || (e.config.entity_type == EntityType::Vehicle
+                && e.vehicle.as_ref().is_some_and(|v| v.occupied))
+    }
+
     pub fn collect_entities_in_radius(
         &self,
         center: [f32; 3],
@@ -1733,7 +1742,7 @@ impl Scene {
     ) {
         let r2 = radius * radius;
         for e in &self.entities {
-            if e.config.entity_type == EntityType::Player {
+            if Self::is_hide_exempt_entity(e) {
                 continue;
             }
             if only_monsters_and_chests

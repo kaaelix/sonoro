@@ -2684,6 +2684,39 @@ pub fn leave_current_dungeon<S: PushSink + ?Sized>(
     transition_to_scene(ctx, target_map_id, opt_pos, None)
 }
 
+fn is_non_level_role_id(assets: &Assets, cfg_id: i32) -> bool {
+    if cfg_id <= 0 {
+        return false;
+    }
+    let is_role_cfg = assets.tables.role_info.get_data_by_id(&cfg_id).is_some()
+        || assets
+            .tables
+            .trial_role_info
+            .get_data_by_id(&cfg_id)
+            .is_some();
+    is_role_cfg
+        && assets
+            .indexes
+            .level_entity_indices_by_id(i64::from(cfg_id))
+            .is_empty()
+}
+
+fn is_quest_hide_exempt_entity(
+    assets: &Assets,
+    scene_opt: Option<&Scene>,
+    cfg_id: i32,
+) -> bool {
+    if is_non_level_role_id(assets, cfg_id) {
+        return true;
+    }
+    scene_opt.is_some_and(|scene| {
+        scene
+            .entities
+            .iter()
+            .any(|s| s.config.config_id == cfg_id && Scene::is_hide_exempt_entity(s))
+    })
+}
+
 pub fn push_quest_entity_visibility_updates<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     entity_ids: &[i32],
@@ -2698,10 +2731,21 @@ pub fn push_quest_entity_visibility_updates<S: PushSink + ?Sized>(
     let mut combat_pack = Vec::new();
     let mut flow_ids = Vec::with_capacity(entity_ids.len());
     for &target_cfg in entity_ids {
+        if !visible
+            && (is_non_level_role_id(ctx.assets, target_cfg)
+                || scene
+                    .entities
+                    .iter()
+                    .any(|s| s.config.config_id == target_cfg && Scene::is_hide_exempt_entity(s)))
+        {
+            continue;
+        }
         let matched_nids: Vec<i64> = scene
             .entities
             .iter()
-            .filter(|s| s.config.config_id == target_cfg)
+            .filter(|s| {
+                s.config.config_id == target_cfg && (visible || !Scene::is_hide_exempt_entity(s))
+            })
             .map(|s| s.net_id)
             .collect();
         for nid in matched_nids {
@@ -2795,7 +2839,7 @@ pub fn send_quest_entity_visibility<S: PushSink + ?Sized>(
         }
     } else {
         for &eid in entity_ids {
-            if eid <= 0 {
+            if eid <= 0 || is_quest_hide_exempt_entity(ctx.assets, ctx.scene.as_deref(), eid) {
                 continue;
             }
             let multi_map = is_multi_map_entity(ctx.assets, i64::from(eid));
@@ -3344,6 +3388,36 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
         );
     }
 
+    let mut pruned_stale_hidden_roles = false;
+    {
+        let world = &mut ctx.quest_comp.info.world;
+        let before_hidden = world.hidden_entities.len();
+        world
+            .hidden_entities
+            .retain(|&id| !is_non_level_role_id(ctx.assets, id));
+        if world.hidden_entities.len() != before_hidden {
+            pruned_stale_hidden_roles = true;
+        }
+        let before_scoped = world.scoped_hidden_entities.len();
+        world
+            .scoped_hidden_entities
+            .retain(|rec| !is_non_level_role_id(ctx.assets, rec.entity_id));
+        if world.scoped_hidden_entities.len() != before_scoped {
+            pruned_stale_hidden_roles = true;
+        }
+        for grp in &mut world.hidden_groups {
+            let before_grp = grp.entity_ids.len();
+            grp.entity_ids
+                .retain(|&id| !is_non_level_role_id(ctx.assets, id));
+            if grp.entity_ids.len() != before_grp {
+                pruned_stale_hidden_roles = true;
+            }
+        }
+    }
+    if pruned_stale_hidden_roles {
+        ctx.quest_comp.save(ctx.fs)?;
+    }
+
     if ctx.scene.is_some() {
         let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
         let mut combat_pack = Vec::new();
@@ -3357,12 +3431,18 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
             let hidden_groups = ctx.quest_comp.info.world.hidden_groups.clone();
             let scene = ctx.scene.as_deref_mut().expect("checked");
             for hid_cfg in hidden_entities {
+                if is_quest_hide_exempt_entity(ctx.assets, Some(&*scene), hid_cfg) {
+                    continue;
+                }
                 if let Some(nid) = scene.find_entity_net_id_by_config_id(hid_cfg) {
                     let _ = scene.set_entity_visibility(nid, false, &mut combat_pack);
                 }
             }
             for grp in &hidden_groups {
                 for &eid in &grp.entity_ids {
+                    if is_quest_hide_exempt_entity(ctx.assets, Some(&*scene), eid) {
+                        continue;
+                    }
                     if let Some(nid) = scene.find_entity_net_id_by_config_id(eid) {
                         let _ = scene.set_entity_visibility(nid, false, &mut combat_pack);
                     }
@@ -3799,6 +3879,8 @@ fn apply_hide_group<S: PushSink + ?Sized>(
         _ => {}
     }
 
+    entities_to_hide
+        .retain(|&id| id > 0 && !is_quest_hide_exempt_entity(ctx.assets, ctx.scene.as_deref(), id));
     if !group_key.is_empty() {
         ctx.quest_comp.info.set_hidden_group(
             group_key,
@@ -3856,6 +3938,7 @@ fn apply_hide_target_range<S: PushSink + ?Sized>(
         }
     }
     filter_excluded_hide_targets(ctx, hide_cfg, &mut ids);
+    ids.retain(|&id| id > 0 && !is_quest_hide_exempt_entity(ctx.assets, ctx.scene.as_deref(), id));
     ctx.quest_comp
         .info
         .set_hidden_group(&format!("__range_{rid}"), &ids, &[], &[]);
@@ -3892,13 +3975,20 @@ fn apply_hide_by_range_in_flow<S: PushSink + ?Sized>(
         scene.collect_entities_in_radius(center, radius, false, &mut net_ids);
         for &nid in &net_ids {
             if let Some(storage) = scene.entity(nid) {
+                if Scene::is_hide_exempt_entity(storage) {
+                    continue;
+                }
                 let cfg_id = storage.config.config_id;
-                if cfg_id > 0 && !ids.contains(&cfg_id) {
+                if cfg_id > 0
+                    && !is_non_level_role_id(ctx.assets, cfg_id)
+                    && !ids.contains(&cfg_id)
+                {
                     ids.push(cfg_id);
                 }
             }
         }
     }
+    ids.retain(|&id| id > 0 && !is_quest_hide_exempt_entity(ctx.assets, ctx.scene.as_deref(), id));
     ctx.quest_comp
         .info
         .set_hidden_group("__flow_range", &ids, &[], &[]);
@@ -4002,8 +4092,11 @@ fn collect_config_ids_in_range_entity<S: PushSink + ?Sized>(
     let hide_passerby_npc = json_bool(params.get("IsHidePasserByNpc")).unwrap_or(true);
     let hide_simple_npc = json_bool(params.get("IsHideSimpleNpc")).unwrap_or(true);
     for storage in &scene.entities {
+        if Scene::is_hide_exempt_entity(storage) {
+            continue;
+        }
         let cid = storage.config.config_id;
-        if cid <= 0 {
+        if cid <= 0 || is_non_level_role_id(ctx.assets, cid) {
             continue;
         }
         if storage.config.entity_type == EntityType::Npc {

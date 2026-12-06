@@ -30575,3 +30575,310 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
     }
 }
 
+#[test]
+fn audit_265_hide_group_and_flow_range_never_hide_player_character_or_vision() {
+    use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+    use sonoro_gamesv_fs::quest_info::ScopedEntityRecord;
+    use sonoro_gamesv_logic::component::entity::small::VehicleComponent;
+    use sonoro_gamesv_logic::helpers::quest_actions::{
+        is_multi_map_entity, sync_world_state_on_join,
+    };
+
+    let mut h = TestHarness::new("audit_265_hide_exempt", Some(903));
+    let mut events = EventQueue::new();
+
+    let target_pos = h
+        .state
+        .assets
+        .find_level_entity(903, 169_750_929)
+        .as_deref()
+        .and_then(entity_world_pos)
+        .or_else(|| {
+            h.state
+                .assets
+                .find_level_entity(903, 109_750_695)
+                .as_deref()
+                .and_then(entity_world_pos)
+        })
+        .expect("range/entity world pos on Map 903");
+
+    let (player_nid, player_ent_nid, vision_nid, vehicle_nid, npc_nid, flow_monster_nid) = {
+        let scene = h.state.scene.as_mut().unwrap();
+        let pid = scene.player_id;
+
+        let make_ent = |cfg_id: i32,
+                        cfg_type: ConfigType,
+                        ent_type: EntityType,
+                        owner: Option<i32>,
+                        vehicle: Option<VehicleComponent>| {
+            let mut st = EntityComponentStorage::new(
+                0,
+                ConfigComponent {
+                    camp: if owner.is_some() { 0 } else { 2 },
+                    state: EntityState::Default,
+                    entity_type: ent_type,
+                    config_type: cfg_type,
+                    config_id: cfg_id,
+                },
+            );
+            st.player_id = owner;
+            st.vehicle = vehicle;
+            st.position = Some(PositionComponent {
+                location: target_pos,
+                rotation: [0.0, 0.0, 0.0],
+            });
+            st.visible = true;
+            st.actor_visible = true;
+            st
+        };
+
+        let player_nid = scene
+            .spawn(make_ent(
+                15_015_105,
+                ConfigType::Character,
+                EntityType::Player,
+                Some(pid),
+                None,
+            ))
+            .net_id;
+        let player_ent_nid = scene
+            .spawn(make_ent(
+                99_000_001,
+                ConfigType::OldEntity,
+                EntityType::PlayerEntity,
+                Some(pid),
+                None,
+            ))
+            .net_id;
+        let vision_nid = scene
+            .spawn(make_ent(
+                99_000_002,
+                ConfigType::OldEntity,
+                EntityType::Vision,
+                Some(pid),
+                None,
+            ))
+            .net_id;
+        let vehicle_nid = scene
+            .spawn(make_ent(
+                99_000_003,
+                ConfigType::Level,
+                EntityType::Vehicle,
+                None,
+                Some(VehicleComponent {
+                    source: None,
+                    occupied: true,
+                }),
+            ))
+            .net_id;
+        let npc_nid = scene
+            .spawn(make_ent(
+                169_750_929,
+                ConfigType::Level,
+                EntityType::Npc,
+                None,
+                None,
+            ))
+            .net_id;
+        let flow_monster_nid = scene
+            .spawn(make_ent(
+                99_000_004,
+                ConfigType::Level,
+                EntityType::Monster,
+                None,
+                None,
+            ))
+            .net_id;
+        (
+            player_nid,
+            player_ent_nid,
+            vision_nid,
+            vehicle_nid,
+            npc_nid,
+            flow_monster_nid,
+        )
+    };
+
+    // 1. HideGroup covering 109750695 (LP 109000062) + explicit AppendEntities must never hide
+    // player avatar (15015105), PlayerEntity, Vision, or occupied Vehicle, while hiding normal NPCs.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let hide_group = vec![serde_json::json!({
+            "Name": "HideGroup",
+            "Params": {
+                "GroupKey": "l_109000062_花园专用",
+                "HideConfig": {
+                    "Type": "WorldEntityAndLevelPlay",
+                    "HideRangeEntities": [109_750_695],
+                    "AppendEntities": [15_015_105]
+                }
+            }
+        })];
+        execute_action_list(&mut qctx, &mut cbs, 109_000_062, 1, &hide_group).expect("HideGroup");
+    }
+
+    {
+        let scene = h.state.scene.as_ref().unwrap();
+        for (label, nid) in [
+            ("Player", player_nid),
+            ("PlayerEntity", player_ent_nid),
+            ("Vision", vision_nid),
+            ("OccupiedVehicle", vehicle_nid),
+        ] {
+            let ent = scene.entity(nid).expect("exempt entity present");
+            assert!(ent.visible && ent.actor_visible, "{label} must stay visible after HideGroup");
+        }
+        let npc = scene.entity(npc_nid).expect("npc present");
+        assert!(!npc.visible && !npc.actor_visible, "normal NPC in range should be hidden");
+    }
+
+    for exempt_cfg in [15_015_105, 99_000_001, 99_000_002, 99_000_003] {
+        assert!(
+            !h.state.player_components.quest.info.is_entity_hidden_in_map(
+                903,
+                exempt_cfg,
+                is_multi_map_entity(&h.state.assets, i64::from(exempt_cfg)),
+            ),
+            "exempt config {exempt_cfg} must not be persisted as hidden"
+        );
+    }
+    let grp_ids = &h
+        .state
+        .player_components
+        .quest
+        .info
+        .world
+        .hidden_groups
+        .iter()
+        .find(|g| g.group_key == "l_109000062_花园专用")
+        .expect("hidden group recorded")
+        .entity_ids;
+    assert!(
+        grp_ids.contains(&169_750_929),
+        "normal NPC 169750929 should be recorded in hidden_group: {grp_ids:?}"
+    );
+    for exempt_cfg in [15_015_105, 99_000_001, 99_000_002, 99_000_003] {
+        assert!(
+            !grp_ids.contains(&exempt_cfg),
+            "exempt config {exempt_cfg} must not enter hidden_group: {grp_ids:?}"
+        );
+    }
+
+    // 2. HideByRangeInFlow + SetEntityVisible(false) must also spare exempt entities while hiding
+    // normal entities in radius.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        let actions = vec![
+            serde_json::json!({
+                "Name": "HideByRangeInFlow",
+                "Params": {
+                    "Center": {
+                        "X": target_pos[0],
+                        "Y": target_pos[1],
+                        "Z": target_pos[2]
+                    },
+                    "Radius": 5000.0,
+                    "EntityIds": [15_015_105]
+                }
+            }),
+            serde_json::json!({
+                "Name": "SetEntityVisible",
+                "Params": {
+                    "Visible": false,
+                    "EntityIds": [15_015_105, 99_000_001, 99_000_002, 99_000_003]
+                }
+            }),
+        ];
+        execute_action_list(&mut qctx, &mut cbs, 109_000_062, 2, &actions)
+            .expect("HideByRangeInFlow + SetEntityVisible");
+    }
+
+    {
+        let scene = h.state.scene.as_ref().unwrap();
+        for (label, nid) in [
+            ("Player", player_nid),
+            ("PlayerEntity", player_ent_nid),
+            ("Vision", vision_nid),
+            ("OccupiedVehicle", vehicle_nid),
+        ] {
+            let ent = scene.entity(nid).expect("exempt entity present");
+            assert!(
+                ent.visible && ent.actor_visible,
+                "{label} must stay visible after HideByRangeInFlow/SetEntityVisible"
+            );
+        }
+        let monster = scene.entity(flow_monster_nid).expect("flow monster present");
+        assert!(
+            !monster.visible && !monster.actor_visible,
+            "normal Monster in flow radius should be hidden"
+        );
+    }
+
+    let flow_grp_ids = &h
+        .state
+        .player_components
+        .quest
+        .info
+        .world
+        .hidden_groups
+        .iter()
+        .find(|g| g.group_key == "__flow_range")
+        .expect("__flow_range group recorded")
+        .entity_ids;
+    assert!(flow_grp_ids.contains(&99_000_004));
+    for exempt_cfg in [15_015_105, 99_000_001, 99_000_002, 99_000_003] {
+        assert!(
+            !flow_grp_ids.contains(&exempt_cfg),
+            "exempt config {exempt_cfg} must not enter __flow_range: {flow_grp_ids:?}"
+        );
+    }
+
+    // 3. Stale persisted role/trial IDs in quest_info are self-healed on sync_world_state_on_join.
+    {
+        let world = &mut h.state.player_components.quest.info.world;
+        append_unique_int(&mut world.hidden_entities, 15_015_105);
+        append_unique_int(&mut world.hidden_entities, 1501);
+        world.scoped_hidden_entities.push(ScopedEntityRecord {
+            map_id: 903,
+            entity_id: 15_015_105,
+        });
+        if let Some(grp) = world
+            .hidden_groups
+            .iter_mut()
+            .find(|g| g.group_key == "l_109000062_花园专用")
+        {
+            append_unique_int(&mut grp.entity_ids, 15_015_105);
+        }
+    }
+    sync_world_state_on_join(&mut h.state.quest_context(&mut events))
+        .expect("sync_world_state_on_join");
+
+    let world = &h.state.player_components.quest.info.world;
+    assert!(!world.hidden_entities.contains(&15_015_105));
+    assert!(!world.hidden_entities.contains(&1501));
+    assert!(
+        !world
+            .scoped_hidden_entities
+            .iter()
+            .any(|r| r.entity_id == 15_015_105)
+    );
+    let healed_grp_ids = &world
+        .hidden_groups
+        .iter()
+        .find(|g| g.group_key == "l_109000062_花园专用")
+        .unwrap()
+        .entity_ids;
+    assert!(!healed_grp_ids.contains(&15_015_105));
+    assert!(healed_grp_ids.contains(&169_750_929));
+
+    let scene = h.state.scene.as_ref().unwrap();
+    let player_ent = scene.entity(player_nid).unwrap();
+    assert!(
+        player_ent.visible && player_ent.actor_visible,
+        "player entity must remain visible after sync_world_state_on_join"
+    );
+}
+
+
