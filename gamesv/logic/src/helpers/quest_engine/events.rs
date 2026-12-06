@@ -4046,6 +4046,9 @@ fn finish_ended_flow_and_advance<S: PushSink + ?Sized>(
     matched_qid: i32,
     matched_nid: i32,
     owner_entity_id: i64,
+    flow_list_name: &str,
+    flow_id: i32,
+    state_id: i32,
     is_async: bool,
     is_skip: bool,
     replay: &FlowEndReplayOutcome,
@@ -4064,6 +4067,9 @@ fn finish_ended_flow_and_advance<S: PushSink + ?Sized>(
         matched_qid,
         matched_nid,
         owner_entity_id,
+        flow_list_name,
+        flow_id,
+        state_id,
         is_async,
         is_skip,
         replay,
@@ -4082,6 +4088,9 @@ fn finish_ended_flow_and_advance_inner<S: PushSink + ?Sized>(
     matched_qid: i32,
     matched_nid: i32,
     owner_entity_id: i64,
+    flow_list_name: &str,
+    flow_id: i32,
+    state_id: i32,
     is_async: bool,
     is_skip: bool,
     replay: &FlowEndReplayOutcome,
@@ -4261,7 +4270,15 @@ fn finish_ended_flow_and_advance_inner<S: PushSink + ?Sized>(
                             })
                     });
             if !skip_async_multi_interact {
-                level_play::on_flow_end(&mut lp_ctx, matched_qid, matched_nid)?;
+                level_play::on_flow_end_with_meta(
+                    &mut lp_ctx,
+                    matched_qid,
+                    matched_nid,
+                    owner_entity_id,
+                    flow_list_name,
+                    flow_id,
+                    state_id,
+                )?;
             }
         }
     }
@@ -4382,6 +4399,9 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
             matched_qid,
             matched_nid,
             owner_entity_id,
+            &prev_flow_name,
+            prev_flow_id,
+            prev_state_id,
             false,
             is_skip,
             &replay,
@@ -4485,6 +4505,9 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
             af.quest_id,
             af.node_id,
             af.owner_entity_id,
+            &af.flow_list_name,
+            af.flow_id,
+            af.state_id,
             true,
             is_skip,
             &replay,

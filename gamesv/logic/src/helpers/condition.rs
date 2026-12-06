@@ -4798,7 +4798,7 @@ fn eval_check_in_range(ctx: &EvalContext<'_>, obj: &Map<String, Value>) -> bool 
         let mut ent_rot = [0.0f32; 3];
         let mut hidden_entity = false;
         if let Some(ent) = scene.entities.iter().find(|e| e.config.config_id == eid) {
-            if !ent.actor_visible {
+            if !ent.visible || !ent.actor_visible {
                 hidden_entity = true;
             } else if let Some(p) = ent.position {
                 ent_pos = Some(p.location);

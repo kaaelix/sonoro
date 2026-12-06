@@ -191,7 +191,9 @@ pub fn spawn_quest_entity_hidden<S: PushSink + ?Sized>(
     };
     if let Some(storage) = scene.entity_mut(handle.net_id) {
         storage.visible = false;
-        storage.actor_visible = false;
+        // EntityPb.IsVisible=false hides via SetEntityEnable(ActorHandleForEntityDisable); keeping
+        // actor_visible=true avoids locking ActorHandleForCommon, which FlowActionAwakeEntity never unlocks.
+        storage.actor_visible = true;
     }
     let _ = scene.save_entity(fs, handle);
     let published = entity_cmd::publish_world_spawn_batch(

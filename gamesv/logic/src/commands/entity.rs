@@ -1513,7 +1513,7 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
         },
     );
     storage.visible = !initially_hidden;
-    storage.actor_visible = !initially_hidden;
+    storage.actor_visible = true;
     storage.position = Some(PositionComponent { location, rotation });
     storage.buffs = Some(FightBuffComponent::default());
     storage.attribute = attribute_component;

@@ -16905,7 +16905,9 @@ fn audit_247_quest_camera_phaom_rollback_trial_stashing_and_log_fixes() {
             .iter()
             .find(|e| e.config.config_id == 145_750_026)
             .expect("145750026 pre-spawned hidden");
-        assert!(!boat.visible && !boat.actor_visible);
+        // Pre-spawned flow entities hide via IsVisible=false (SetEntityEnable) while keeping IsActorVisible=true
+        // so client FlowActionAwakeEntity can reveal them locally without calling RequestServerAction.
+        assert!(!boat.visible && boat.actor_visible);
         assert!(
             !h.state
                 .player_components
@@ -32408,5 +32410,423 @@ fn audit_270_lp_109000062_trigger_109750459_awakens_hook_109750360_despite_stale
         );
     }
 }
+
+#[test]
+fn audit_271_lp_109000062_node528_flow_3_19_barrier_and_node529_kill_chain() {
+    use crate::network::handlers::flow;
+    use sonoro_gamesv_logic::component::entity::small::GravityComponent;
+    use sonoro_proto::pb::{FlowEndRequest, TeleportNotify};
+
+    let mut h = TestHarness::new("audit_271_lp_109000062", Some(903));
+    let mut events = EventQueue::new();
+    let far_pos = [-5500.0f32, -52088.0, 53772.0];
+    let node528_pos = [-6702.0f32, -52088.0, 53772.0];
+
+    let role_nid = {
+        let scene = h.state.scene.as_mut().unwrap();
+        scene.teleport_fall_immune_until_ms = 0;
+        let pid = scene.player_id;
+        let mut role_attr = AttributeComponent::default();
+        role_attr.set_prop(EAttributeType::LifeMax, 10_000);
+        role_attr.set_prop(EAttributeType::Life, 10_000);
+        let mut st = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 1,
+                config_id: 1102,
+                config_type: ConfigType::Character,
+                entity_type: EntityType::Player,
+                state: EntityState::Default,
+            },
+        );
+        st.player_id = Some(pid);
+        st.direct_control = true;
+        st.attribute = Some(role_attr);
+        st.position = Some(PositionComponent {
+            location: far_pos,
+            rotation: [0.0, 0.0, 0.0],
+        });
+        st.world_item.gravity = Some(GravityComponent {
+            location: [0.0, -1.0, 0.0],
+        });
+        st.visible = true;
+        st.actor_visible = true;
+        let ent = scene.spawn(st);
+        scene.formation_info.cur_formation = 0;
+        scene.formation_info.formations[0].cur_role = 1102;
+        scene.formation_info.formations[0].roles[0] = Some(FormationRole {
+            role_id: 1102,
+            entity_id: ent.net_id,
+            ..Default::default()
+        });
+        if let Some(p) = scene.instance.players.iter_mut().find(|p| p.id == pid) {
+            p.location = far_pos;
+        } else {
+            scene.instance.players.push(ScenePlayer {
+                id: pid,
+                location: far_pos,
+                ..Default::default()
+            });
+        }
+        ent.net_id
+    };
+
+    // Seed LP 109000062 right before Node 528 (ReachArea + EnterActions async Flow(3,10) + FinishActions Flow(3,19)).
+    {
+        let pc_info = &mut h.state.player_components.progress.info;
+        pc_info.set_key_int("lp_state:109000062", 2);
+        pc_info.mark_claim("lp_bt:109000062");
+        pc_info.mark_claim("lp_save_entered:109000062:256");
+        for done_id in [
+            87, 490, 507, 508, 210, 205, 509, 504, 506, 510, 511, 502, 492, 491, 512, 2, 524, 12,
+            570, 569, 568, 513, 604, 134, 216, 514, 357, 214, 521, 37, 621, 517, 515, 136, 135,
+            215, 218, 523, 522, 217, 525, 152,
+        ] {
+            let key = format!("lp_node:109000062:{done_id}");
+            pc_info.mark_claim(&key);
+            pc_info.set_key_int(&key, 1);
+        }
+        for act_id in [143, 255, 256, 144] {
+            pc_info.set_key_int(&format!("lp_act:109000062:{act_id}"), 1);
+        }
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(109_000_062);
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.sent_lp_bt_trees.insert(109_000_062);
+        sc.active_flow_inc_id = 0;
+    }
+
+    // 1. Step outside ReachArea: Node 528 activates and starts async Flow(3, 10).
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_062)
+            .expect("step LP 109000062 to Node 528");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_act:109000062:528"),
+        1,
+        "Node 528 must activate first"
+    );
+    let inc_3_10 = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .async_flows
+        .iter()
+        .find(|af| {
+            af.bt_type == BtType::BtTypeLevelPlay
+                && af.quest_id == 109_000_062
+                && af.node_id == 528
+                && af.flow_id == 3
+                && af.state_id == 10
+        })
+        .map(|af| af.inc_id)
+        .expect("async Flow(3, 10) must start on Node 528 entry");
+
+    // 2. Ending async Flow(3, 10) while still far away must NOT prematurely complete ReachArea Node 528.
+    flow::handle_flow_end_request(
+        &mut h.state,
+        &mut events,
+        FlowEndRequest {
+            FlowIncId: inc_3_10,
+            ..Default::default()
+        },
+    )
+    .expect("end async Flow(3, 10)");
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_node:109000062:528"),
+        0,
+        "ending EnterActions Flow(3, 10) must not finish ReachArea Node 528"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_act:109000062:529"),
+        0,
+        "Node 529 must not activate prematurely"
+    );
+    assert_eq!(
+        h.state.scene.as_ref().unwrap().active_flow_inc_id,
+        0,
+        "Flow(3, 19) must not start before reaching Node 528"
+    );
+
+    // 3. Move player into Node 528 ReachArea: completes Node 528 and starts blocking Flow(3, 19).
+    let _ = h.drain_push_msg_ids();
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        if let Some(st) = sc.entity_mut(role_nid)
+            && let Some(pos) = st.position.as_mut()
+        {
+            pos.location = node528_pos;
+        }
+        if let Some(p) = sc.instance.players.iter_mut().find(|p| p.id == sc.player_id) {
+            p.location = node528_pos;
+        }
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_player_move(
+            &mut lp_ctx,
+            node528_pos[0],
+            node528_pos[1],
+            node528_pos[2],
+        )
+        .expect("enter Node 528 ReachArea");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_node:109000062:528"),
+        1
+    );
+    let inc_3_19 = {
+        let sc = h.state.scene.as_ref().unwrap();
+        assert_ne!(sc.active_flow_inc_id, 0, "Flow(3, 19) must be active");
+        assert_eq!(sc.active_flow_bt_type, BtType::BtTypeLevelPlay);
+        assert_eq!(sc.active_flow_quest_id, 109_000_062);
+        assert_eq!(sc.active_flow_node_id, 528);
+        assert_eq!(sc.active_flow_id, 3);
+        assert_eq!(sc.active_flow_state_id, 19);
+        for eid in [109_750_076, 109_750_075] {
+            assert!(
+                sc.flow_deferred_awake_ids.contains(&eid),
+                "post-boundary monster {eid} must be tracked in flow_deferred_awake_ids"
+            );
+            let ent = sc
+                .entities
+                .iter()
+                .find(|e| e.config.config_id == eid)
+                .unwrap_or_else(|| panic!("monster {eid} must be pre-spawned hidden"));
+            assert!(
+                !ent.visible && ent.actor_visible,
+                "pre-spawned monster {eid} must have visible=false and actor_visible=true"
+            );
+        }
+        assert!(
+            sc.find_entity_net_id_by_config_id(109_750_647).is_none(),
+            "Node 529 air wall 109750647 must not spawn while Flow(3, 19) is playing"
+        );
+        sc.active_flow_inc_id
+    };
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_node:109000062:612"),
+        0,
+        "Sequence 144 must wait at Node 528 while blocking Flow(3, 19) is active"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_act:109000062:529"),
+        0
+    );
+    let mid_flow_tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert!(
+        mid_flow_tps.is_empty(),
+        "must not teleport during Flow(3, 19) before Node 612 runs"
+    );
+
+    // Extra position tick during Flow(3, 19) must keep Sequence 144 paused at Node 528.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_player_move(
+            &mut lp_ctx,
+            node528_pos[0],
+            node528_pos[1],
+            node528_pos[2],
+        )
+        .expect("position tick during Flow(3, 19)");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_act:109000062:529"),
+        0,
+        "Sequence 144 must still wait until Flow(3, 19) ends"
+    );
+
+    // 4. End blocking Flow(3, 19): awakens 109750076 & 109750075, runs Node 612 (in-range), enters Node 529.
+    flow::handle_flow_end_request(
+        &mut h.state,
+        &mut events,
+        FlowEndRequest {
+            FlowIncId: inc_3_19,
+            ..Default::default()
+        },
+    )
+    .expect("end blocking Flow(3, 19)");
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_node:109000062:612"),
+        1,
+        "Node 612 must complete after Flow(3, 19) ends"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_node:109000062:616"),
+        0,
+        "player inside 109750380 must take in-range branch rather than Node 616 teleport"
+    );
+    let end_flow_tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert!(
+        end_flow_tps.is_empty(),
+        "in-range player must not receive SetPlayerPos teleport from Node 616"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_act:109000062:529"),
+        1,
+        "Node 529 (Kill) must activate after Flow(3, 19) ends"
+    );
+    let (nid_074, nid_075, nid_076, nid_647) = {
+        let sc = h.state.scene.as_ref().unwrap();
+        for eid in [109_750_076, 109_750_075] {
+            assert!(
+                !sc.flow_deferred_awake_ids.contains(&eid),
+                "awakened monster {eid} must be cleared from flow_deferred_awake_ids"
+            );
+        }
+        let get_visible_nid = |eid: i32| -> i64 {
+            let e = sc
+                .entities
+                .iter()
+                .find(|e| e.config.config_id == eid)
+                .unwrap_or_else(|| panic!("entity {eid} must be present in scene"));
+            assert!(
+                e.visible && e.actor_visible,
+                "entity {eid} must have visible=true and actor_visible=true in Node 529"
+            );
+            e.net_id
+        };
+        (
+            get_visible_nid(109_750_074),
+            get_visible_nid(109_750_075),
+            get_visible_nid(109_750_076),
+            get_visible_nid(109_750_647),
+        )
+    };
+    let inc_3_11 = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .async_flows
+        .iter()
+        .find(|af| {
+            af.bt_type == BtType::BtTypeLevelPlay
+                && af.quest_id == 109_000_062
+                && af.node_id == 529
+                && af.flow_id == 3
+                && af.state_id == 11
+        })
+        .map(|af| af.inc_id)
+        .expect("async Flow(3, 11) must start on Node 529 entry");
+
+    // 5. Ending async Flow(3, 11) while monsters are alive must NOT prematurely complete Kill Node 529.
+    flow::handle_flow_end_request(
+        &mut h.state,
+        &mut events,
+        FlowEndRequest {
+            FlowIncId: inc_3_11,
+            ..Default::default()
+        },
+    )
+    .expect("end async Flow(3, 11)");
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_act:109000062:529"),
+        1,
+        "Kill Node 529 must remain active until targets are killed"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_node:109000062:529"),
+        0
+    );
+
+    // 6. Kill all 3 monsters -> Node 529 finishes, destroys air wall 109750647, and activates Node 443.
+    for (nid, cfg_id) in [
+        (nid_074, 109_750_074),
+        (nid_075, 109_750_075),
+        (nid_076, 109_750_076),
+    ] {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_entity_killed(&mut lp_ctx, nid, Some(cfg_id))
+            .expect("kill wyvern in Node 529");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_node:109000062:529"),
+        1,
+        "Node 529 must complete once 109750074/075/076 are all killed"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(nid_647)
+            .is_none(),
+        "air wall 109750647 must be destroyed by Node 529 FinishActions"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_act:109000062:443"),
+        1,
+        "Node 443 ReachArea must activate after Node 529 completes"
+    );
+}
+
 
 
