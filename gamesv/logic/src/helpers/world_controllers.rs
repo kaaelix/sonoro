@@ -414,6 +414,18 @@ fn tick_refresh_groups<S: crate::sink::PushSink + ?Sized>(
                     let _ = try_spawn_level_entity_near_player(qctx, eid, None);
                 }
             }
+        } else if ctrl.InSleep && ctrl_in_scene {
+            for &eid in &child_ids {
+                if let Ok(cid) = i32::try_from(eid)
+                    && !is_entity_destroyed_or_dead(qctx, cid)
+                    && qctx
+                        .scene
+                        .as_deref()
+                        .is_some_and(|s| s.find_entity_net_id_by_config_id(cid).is_none())
+                {
+                    let _ = try_spawn_level_entity_near_player(qctx, eid, None);
+                }
+            }
         }
 
         let any_destroyed = child_ids.iter().any(|&eid| {

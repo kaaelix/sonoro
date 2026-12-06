@@ -3965,10 +3965,16 @@ fn resolve_and_grant_entity_collect_or_capture(
                 sonoro_proto::enums::ERemoveEntityType::RemoveTypeCapture,
             );
         } else {
+            let eff_type = quest_actions::effective_remove_entity_type(
+                &state.assets,
+                scene,
+                net_id,
+                sonoro_proto::enums::ERemoveEntityType::RemoveTypeNormal,
+            );
             scene.remove(&state.fs, net_id).map_err(|e| e.to_string())?;
             out_removes.push(EntityRemoveInfo {
                 EntityId: net_id,
-                Type: Some(sonoro_proto::enums::ERemoveEntityType::RemoveTypeNormal),
+                Type: Some(eff_type),
             });
         }
     }

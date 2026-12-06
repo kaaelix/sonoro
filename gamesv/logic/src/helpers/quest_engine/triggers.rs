@@ -1939,13 +1939,13 @@ fn is_cross_map_finished_child_node<S: PushSink + ?Sized>(
     })
 }
 
-pub(super) fn child_quest_timer_type(cond: &Map<String, Value>) -> &str {
+pub(crate) fn child_quest_timer_type(cond: &Map<String, Value>) -> &str {
     json_str(cond.get("TimerType"))
         .filter(|s| !s.is_empty())
         .unwrap_or("WaitTime")
 }
 
-pub(super) fn quest_failed_timer_type(node_data: &Value) -> &str {
+pub(crate) fn quest_failed_timer_type(node_data: &Value) -> &str {
     node_data
         .get("FailedCondition")
         .and_then(|fc| fc.get("Timer"))
@@ -1953,6 +1953,25 @@ pub(super) fn quest_failed_timer_type(node_data: &Value) -> &str {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("CountDownChallenge")
+}
+
+pub(crate) fn child_quest_timer_type_opt(node: &NodeEntry) -> Option<&str> {
+    if node.node_type != "ChildQuest" {
+        return None;
+    }
+    let cond = get_child_condition(&node.data)?;
+    matches!(json_str(cond.get("Type")), Some("Timer" | "WaitTime"))
+        .then(|| child_quest_timer_type(cond))
+}
+
+pub(crate) fn quest_failed_timer_type_opt(node: &NodeEntry) -> Option<&str> {
+    if node.node_type != "QuestFailed" {
+        return None;
+    }
+    node.data
+        .get("FailedCondition")
+        .and_then(|fc| fc.get("Timer"))
+        .map(|_| quest_failed_timer_type(&node.data))
 }
 
 pub(super) fn push_bt_node_activate<S: PushSink + ?Sized>(
@@ -1993,6 +2012,16 @@ pub(super) fn push_bt_timer_info<S: PushSink + ?Sized>(
             }),
         },
     );
+}
+
+pub(crate) fn push_bt_timer_cancel<S: PushSink + ?Sized>(
+    sink: &mut S,
+    bt_type: BtType,
+    owner_id: i32,
+    node_id: i32,
+    timer_type: &str,
+) {
+    push_bt_timer_info(sink, bt_type, owner_id, node_id, timer_type, 0);
 }
 
 fn node_disables_online(node: &NodeEntry) -> bool {

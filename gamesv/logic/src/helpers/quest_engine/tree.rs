@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::io;
 
 use serde_json::{Map, Value};
@@ -33,18 +34,19 @@ use crate::helpers::quest_types::{
 };
 use crate::helpers::reward;
 use crate::helpers::role;
-use crate::scene::now_millis;
+use crate::scene::{Scene, now_millis};
 use crate::schedulers::quest_timer_queue::{QuestTimerEntry, QuestTimerQueue};
 use crate::sink::PushSink;
 
 use super::triggers::{
-    build_pre_show_quest_list, build_tree_info, child_quest_timer_type, entity_hp_percent,
-    ensure_tracked_focus_valid, execute_actions, extract_node_action_items, find_node_by_id,
-    find_root_node, get_child_condition, init_tree_info, is_sync_play_flow_action,
-    next_action_slice_end, push_ancestor_activations, push_bt_level_events,
-    push_bt_level_events_for_slice, push_bt_node_activate, push_bt_timer_info,
-    push_daily_and_branch_notifies, push_do_interact_options_for_node, push_node_status,
-    push_ready_quest_list, quest_failed_timer_type, remove_do_interact_options_for_node,
+    build_pre_show_quest_list, build_tree_info, child_quest_timer_type, child_quest_timer_type_opt,
+    entity_hp_percent, ensure_tracked_focus_valid, execute_actions, extract_node_action_items,
+    find_node_by_id, find_root_node, get_child_condition, init_tree_info,
+    is_sync_play_flow_action, next_action_slice_end, push_ancestor_activations,
+    push_bt_level_events, push_bt_level_events_for_slice, push_bt_node_activate,
+    push_bt_timer_cancel, push_bt_timer_info, push_daily_and_branch_notifies,
+    push_do_interact_options_for_node, push_node_status, push_ready_quest_list,
+    quest_failed_timer_type, quest_failed_timer_type_opt, remove_do_interact_options_for_node,
     should_auto_complete_child_quest, snapshot_active_quest_ids, start_flow_from_obj,
     sync_scene_current_node,
 };
@@ -2392,18 +2394,154 @@ pub fn complete_child_quest<S: PushSink + ?Sized>(
     advance_quest_tree(ctx, quest_id, true)
 }
 
+fn has_other_active_quest_timer_of_type(
+    scene: &Scene,
+    nodes: &[NodeEntry],
+    quest_id: i32,
+    exclude_node_id: i32,
+    timer_type: &str,
+) -> bool {
+    scene.quest_timers.entries().iter().any(|e| {
+        e.quest_id == quest_id
+            && e.node_id != exclude_node_id
+            && find_node_by_id(nodes, e.node_id).and_then(child_quest_timer_type_opt)
+                == Some(timer_type)
+    }) || scene.fail_timers.entries().iter().any(|e| {
+        e.quest_id == quest_id
+            && e.node_id != exclude_node_id
+            && find_node_by_id(nodes, e.node_id)
+                .is_some_and(|n| quest_failed_timer_type(&n.data) == timer_type)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn notify_quest_node_timer_stopped<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    quest_id: i32,
+    nodes: &[NodeEntry],
+    node: &NodeEntry,
+    child_cancelled: bool,
+    fail_cancelled: bool,
+    was_active: bool,
+    push_updates: bool,
+) {
+    let tree_inc_id = i64::from(quest_id);
+    if (child_cancelled || was_active)
+        && let Some(tt) = child_quest_timer_type_opt(node)
+    {
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene.remove_bt_timer(quest_id, tree_inc_id, tt);
+        }
+        let still_running = ctx.scene.as_deref().is_some_and(|s| {
+            has_other_active_quest_timer_of_type(s, nodes, quest_id, node.id, tt)
+        });
+        if push_updates && !still_running {
+            push_bt_timer_cancel(ctx.sink, BtType::BtTypeQuest, quest_id, node.id, tt);
+        }
+    }
+    let fail_tt = if fail_cancelled {
+        Some(quest_failed_timer_type(&node.data))
+    } else if was_active {
+        quest_failed_timer_type_opt(node)
+    } else {
+        None
+    };
+    if let Some(tt) = fail_tt {
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene.remove_bt_timer(quest_id, tree_inc_id, tt);
+        }
+        let still_running = ctx.scene.as_deref().is_some_and(|s| {
+            has_other_active_quest_timer_of_type(s, nodes, quest_id, node.id, tt)
+        });
+        if push_updates && !still_running {
+            push_bt_timer_cancel(ctx.sink, BtType::BtTypeQuest, quest_id, node.id, tt);
+        }
+    }
+}
+
+fn cancel_and_notify_all_quest_timers<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    quest_id: i32,
+    push_updates: bool,
+) {
+    let Some(scene) = ctx.scene.as_deref_mut() else {
+        return;
+    };
+    let tree_inc_id = i64::from(quest_id);
+    let cancelled_child = scene.quest_timers.cancel_quest_returning(quest_id);
+    let cancelled_fail = scene.fail_timers.cancel_quest_returning(quest_id);
+    let mut cancelled_bt: Vec<(String, i32)> = Vec::new();
+    scene.bt_timers.retain(|t| {
+        if t.owner_id == quest_id && t.inc_id == tree_inc_id {
+            cancelled_bt.push((t.timer_type.clone(), t.node_id));
+            false
+        } else {
+            true
+        }
+    });
+    if !push_updates
+        || (cancelled_child.is_empty() && cancelled_fail.is_empty() && cancelled_bt.is_empty())
+    {
+        return;
+    }
+    let nodes = ctx
+        .assets
+        .quest_nodes
+        .get_owner_nodes(quest_id)
+        .unwrap_or_default();
+    let mut seen_types: HashSet<String> = HashSet::new();
+    for entry in cancelled_child {
+        if let Some(tt) =
+            find_node_by_id(&nodes, entry.node_id).and_then(child_quest_timer_type_opt)
+            && seen_types.insert(tt.to_string())
+        {
+            push_bt_timer_cancel(ctx.sink, BtType::BtTypeQuest, quest_id, entry.node_id, tt);
+        }
+    }
+    for entry in cancelled_fail {
+        let tt = find_node_by_id(&nodes, entry.node_id)
+            .map_or("CountDownChallenge", |n| quest_failed_timer_type(&n.data));
+        if seen_types.insert(tt.to_string()) {
+            push_bt_timer_cancel(ctx.sink, BtType::BtTypeQuest, quest_id, entry.node_id, tt);
+        }
+    }
+    for (tt, node_id) in cancelled_bt {
+        if seen_types.insert(tt.clone()) {
+            push_bt_timer_cancel(ctx.sink, BtType::BtTypeQuest, quest_id, node_id, &tt);
+        }
+    }
+}
+
 pub fn complete_child_quest_without_advance<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     quest_id: i32,
     node: &NodeEntry,
     push_updates: bool,
 ) -> io::Result<()> {
-    if let Some(scene) = ctx.scene.as_deref_mut() {
-        scene.quest_timers.cancel(quest_id, node.id);
-    }
+    let cancelled = ctx
+        .scene
+        .as_deref_mut()
+        .is_some_and(|scene| scene.quest_timers.cancel(quest_id, node.id));
     remove_do_interact_options_for_node(ctx, quest_id, node.id);
     if !ctx.quest_comp.info.mark_node_finished(quest_id, node.id) {
         return Ok(());
+    }
+    if cancelled || child_quest_timer_type_opt(node).is_some() {
+        let nodes = ctx
+            .assets
+            .quest_nodes
+            .get_owner_nodes(quest_id)
+            .unwrap_or_default();
+        notify_quest_node_timer_stopped(
+            ctx,
+            quest_id,
+            &nodes,
+            node,
+            cancelled,
+            false,
+            true,
+            push_updates,
+        );
     }
     if push_updates {
         push_node_status(
@@ -4063,14 +4201,12 @@ pub fn succeed_quest<S: PushSink + ?Sized>(
         return Ok(());
     }
     crate::helpers::alert::auto_disable_for_quest(ctx, quest_id)?;
+    cancel_and_notify_all_quest_timers(ctx, quest_id, true);
     if let Some(scene) = ctx.scene.as_deref_mut() {
-        scene.quest_timers.cancel_quest(quest_id);
-        scene.fail_timers.cancel_quest(quest_id);
         scene.release_occupations_for_tree_bt(BtType::BtTypeQuest, quest_id, i64::from(quest_id));
         scene.clear_save_nodes_for_bt(BtType::BtTypeQuest, quest_id);
         scene.clear_action_node_progress_for_bt(BtType::BtTypeQuest, quest_id);
         scene.clear_deferred_actions_for_bt(BtType::BtTypeQuest, quest_id);
-        scene.remove_bt_timers_for_bt(BtType::BtTypeQuest, quest_id);
         scene.clear_repeater_state_for_bt(BtType::BtTypeQuest, quest_id);
     }
 
@@ -4199,18 +4335,33 @@ fn deactivate_other_selector_slots<S: PushSink + ?Sized>(
     }
     for cid in to_deactivate {
         deactivate_subtree(ctx, quest_id, nodes, cid, push_updates)?;
-        if let Some(scene) = ctx.scene.as_deref_mut() {
-            scene.quest_timers.cancel(quest_id, cid);
-            scene.fail_timers.cancel(quest_id, cid);
+        let (cancelled_child, cancelled_fail) = if let Some(scene) = ctx.scene.as_deref_mut() {
+            let cc = scene.quest_timers.cancel(quest_id, cid);
+            let cf = scene.fail_timers.cancel(quest_id, cid);
             scene.release_occupations_for_node_bt(BtType::BtTypeQuest, quest_id, cid);
             scene.remove_action_node_next_idx(BtType::BtTypeQuest, quest_id, cid);
-        }
+            (cc, cf)
+        } else {
+            (false, false)
+        };
         remove_do_interact_options_for_node(ctx, quest_id, cid);
         let was_active = ctx
             .quest_comp
             .info
             .find_active_quest_mut(quest_id)
             .is_some_and(|aq| aq.mark_node_inactive(cid));
+        if let Some(cnode) = find_node_by_id(nodes, cid) {
+            notify_quest_node_timer_stopped(
+                ctx,
+                quest_id,
+                nodes,
+                cnode,
+                cancelled_child,
+                cancelled_fail,
+                was_active,
+                push_updates,
+            );
+        }
         if push_updates && was_active {
             push_node_status(
                 ctx,
@@ -4292,18 +4443,31 @@ pub fn deactivate_subtree<S: PushSink + ?Sized>(
         if n.parent_id != parent_id {
             continue;
         }
-        if let Some(scene) = ctx.scene.as_deref_mut() {
-            scene.quest_timers.cancel(quest_id, n.id);
-            scene.fail_timers.cancel(quest_id, n.id);
+        let (cancelled_child, cancelled_fail) = if let Some(scene) = ctx.scene.as_deref_mut() {
+            let cc = scene.quest_timers.cancel(quest_id, n.id);
+            let cf = scene.fail_timers.cancel(quest_id, n.id);
             scene.release_occupations_for_node_bt(BtType::BtTypeQuest, quest_id, n.id);
             scene.remove_action_node_next_idx(BtType::BtTypeQuest, quest_id, n.id);
-        }
+            (cc, cf)
+        } else {
+            (false, false)
+        };
         remove_do_interact_options_for_node(ctx, quest_id, n.id);
         let was_active = ctx
             .quest_comp
             .info
             .find_active_quest_mut(quest_id)
             .is_some_and(|aq| aq.mark_node_inactive(n.id));
+        notify_quest_node_timer_stopped(
+            ctx,
+            quest_id,
+            nodes,
+            n,
+            cancelled_child,
+            cancelled_fail,
+            was_active,
+            push_updates,
+        );
         let is_child_quest = n.node_type == "ChildQuest";
         if push_updates {
             if was_active && is_child_quest {

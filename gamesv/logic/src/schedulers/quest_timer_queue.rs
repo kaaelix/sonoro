@@ -59,21 +59,30 @@ impl QuestTimerQueue {
         &self.heap
     }
 
-    pub fn cancel(&mut self, quest_id: i32, node_id: i32) {
+    pub fn cancel(&mut self, quest_id: i32, node_id: i32) -> bool {
         if let Some(&index) = self.positions.get(&key(quest_id, node_id)) {
             let _ = self.remove_at(index);
+            true
+        } else {
+            false
         }
     }
 
-    pub fn cancel_quest(&mut self, quest_id: i32) {
+    pub fn cancel_quest_returning(&mut self, quest_id: i32) -> Vec<QuestTimerEntry> {
+        let mut removed = Vec::new();
         let mut index = 0;
         while index < self.heap.len() {
             if self.heap[index].quest_id == quest_id {
-                let _ = self.remove_at(index);
+                removed.push(self.remove_at(index));
             } else {
                 index += 1;
             }
         }
+        removed
+    }
+
+    pub fn cancel_quest(&mut self, quest_id: i32) {
+        let _ = self.cancel_quest_returning(quest_id);
     }
 
     pub fn pop_due(&mut self, now_ms: i64) -> Option<QuestTimerEntry> {

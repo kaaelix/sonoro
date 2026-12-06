@@ -2381,7 +2381,7 @@ fn evict_distant_ambient_entities<S: PushSink + ?Sized>(
         }
         victim_ids.push(s.net_id);
     }
-    remove_evicted_entities(scene, fs, sink, victim_ids);
+    remove_evicted_entities(scene, assets, fs, sink, victim_ids);
 }
 
 fn is_large_aoi_barrier_or_scene_ref(assets: &Assets, cfg: &LevelEntityConfig) -> bool {
@@ -2506,16 +2506,23 @@ fn is_kept_world_entity(
 
 fn remove_evicted_entities<S: PushSink + ?Sized>(
     scene: &mut Scene,
+    assets: &Assets,
     fs: &FileSystem,
     sink: &mut S,
     net_ids: Vec<i64>,
 ) {
     let mut remove_infos = Vec::new();
     for net_id in net_ids {
+        let eff_type = quest_actions::effective_remove_entity_type(
+            assets,
+            scene,
+            net_id,
+            ERemoveEntityType::RemoveTypeNormal,
+        );
         if scene.remove(fs, net_id).is_ok() {
             remove_infos.push(EntityRemoveInfo {
                 EntityId: net_id,
-                Type: Some(ERemoveEntityType::RemoveTypeNormal),
+                Type: Some(eff_type),
             });
         }
     }
@@ -2670,7 +2677,7 @@ fn make_room_for_candidates<S: PushSink + ?Sized>(
         excess = 0;
         true
     });
-    remove_evicted_entities(scene, fs, sink, evicted);
+    remove_evicted_entities(scene, assets, fs, sink, evicted);
 }
 
 #[derive(Clone, Copy)]

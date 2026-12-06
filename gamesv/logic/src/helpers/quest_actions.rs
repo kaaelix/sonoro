@@ -1754,9 +1754,15 @@ pub fn apply_data_layer_change_with_notify<S: PushSink + ?Sized>(
         if !remove_ids.is_empty() {
             let mut remove_infos = Vec::with_capacity(remove_ids.len());
             for net_id in remove_ids {
+                let eff_type = effective_remove_entity_type(
+                    ctx.assets,
+                    scene,
+                    net_id,
+                    ERemoveEntityType::RemoveTypeNormal,
+                );
                 remove_infos.push(EntityRemoveInfo {
                     EntityId: net_id,
-                    Type: Some(ERemoveEntityType::RemoveTypeNormal),
+                    Type: Some(eff_type),
                 });
                 let _ = scene.remove(ctx.fs, net_id);
             }
@@ -6632,13 +6638,19 @@ pub(crate) fn apply_destroy_self<S: PushSink + ?Sized>(
         return destroy_config_ids(ctx, &[cfg_id]);
     }
     let scene = ctx.scene.as_deref_mut().expect("checked");
+    let eff_type = effective_remove_entity_type(
+        ctx.assets,
+        scene,
+        owner_nid,
+        ERemoveEntityType::RemoveTypeNormal,
+    );
     let _ = scene.remove(ctx.fs, owner_nid);
     ctx.sink.push(
         EntityRemoveNotify::MSG_ID,
         &EntityRemoveNotify {
             RemoveInfos: vec![EntityRemoveInfo {
                 EntityId: owner_nid,
-                Type: Some(ERemoveEntityType::RemoveTypeNormal),
+                Type: Some(eff_type),
             }],
             IsRemove: true,
         },
@@ -6938,10 +6950,16 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
             if !to_remove.is_empty() {
                 let mut remove_infos = Vec::with_capacity(to_remove.len());
                 for net_id in to_remove {
+                    let eff_type = effective_remove_entity_type(
+                        ctx.assets,
+                        scene,
+                        net_id,
+                        ERemoveEntityType::RemoveTypeNormal,
+                    );
                     scene.remove(ctx.fs, net_id)?;
                     remove_infos.push(EntityRemoveInfo {
                         EntityId: net_id,
-                        Type: Some(ERemoveEntityType::RemoveTypeNormal),
+                        Type: Some(eff_type),
                     });
                 }
                 ctx.sink.push(
@@ -7206,10 +7224,16 @@ fn despawn_tracked_net_ids<S: PushSink + ?Sized>(
     };
     let mut infos = Vec::new();
     for nid in net_ids {
+        let eff_type = effective_remove_entity_type(
+            ctx.assets,
+            scene,
+            nid,
+            ERemoveEntityType::RemoveTypeNormal,
+        );
         if scene.remove(ctx.fs, nid).is_ok() {
             infos.push(EntityRemoveInfo {
                 EntityId: nid,
-                Type: Some(ERemoveEntityType::RemoveTypeNormal),
+                Type: Some(eff_type),
             });
         }
     }
@@ -7454,6 +7478,58 @@ pub(crate) fn detach_npc_passengers_from_vehicles<S: PushSink + ?Sized>(
     }
 }
 
+/// Resolves the wire `ERemoveEntityType` for an entity before `scene.remove`.
+///
+/// Client `SceneItemStateComponent.HandleDestroyState` only invokes
+/// `DelayRemoveEntityFinished` under `RemoveTypeNormal` when the item is in
+/// `关卡.Common.状态.销毁` with an enabled `SceneItemLifeCycleComponent` (or has a
+/// `SceneItemReferenceComponent` with a matching init-state `ActorRefGroup`).
+/// All other `SceneItem`s silently leak forever in `DelayRemoveContainer` (leaving
+/// invisible UE collision boxes in the world, e.g. burned thorn door `109750426`),
+/// whereas `RemoveTypeForce` destroys the actor/collider cleanly while still
+/// honoring `ModelComponent.AoiFadeOut` (`CreatureController.cs:2193-2212`).
+pub fn effective_remove_entity_type(
+    assets: &Assets,
+    scene: &Scene,
+    net_id: i64,
+    requested: ERemoveEntityType,
+) -> ERemoveEntityType {
+    if requested != ERemoveEntityType::RemoveTypeNormal {
+        return requested;
+    }
+    let Some(storage) = scene.entity(net_id) else {
+        return requested;
+    };
+    if storage.config.entity_type != EntityType::SceneItem {
+        return requested;
+    }
+    let destroy_tag_id =
+        gameplay_tags::id_from_name(&assets.tables.gameplay_tag_remap, "关卡.Common.状态.销毁")
+            .unwrap_or(0);
+    let in_destroy_state = destroy_tag_id != 0
+        && storage
+            .state_tag
+            .is_some_and(|st| st.state_tag_id == destroy_tag_id);
+    if in_destroy_state
+        && storage.config.config_id > 0
+        && let Some(lcfg) =
+            assets.find_level_entity(scene.instance_id, i64::from(storage.config.config_id))
+    {
+        let mut merged = lcfg.ComponentsData.clone();
+        if let Some(tpl) = assets.find_template_config(&lcfg.BlueprintType) {
+            tpl.ComponentsData.merge_into(&mut merged);
+        }
+        if merged
+            .SceneItemLifeCycleComponent
+            .as_ref()
+            .is_some_and(|lc| !lc.Disabled.unwrap_or(false))
+        {
+            return ERemoveEntityType::RemoveTypeNormal;
+        }
+    }
+    ERemoveEntityType::RemoveTypeForce
+}
+
 pub(crate) fn remove_entities_by_config_ids<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     ids: &[i32],
@@ -7517,10 +7593,11 @@ pub(crate) fn remove_entities_by_config_ids_with_type<S: PushSink + ?Sized>(
     };
     let mut remove_infos = Vec::with_capacity(to_remove.len());
     for net_id in to_remove {
+        let eff_type = effective_remove_entity_type(ctx.assets, scene, net_id, remove_type);
         scene.remove(ctx.fs, net_id)?;
         remove_infos.push(EntityRemoveInfo {
             EntityId: net_id,
-            Type: Some(remove_type),
+            Type: Some(eff_type),
         });
     }
     ctx.sink.push(
