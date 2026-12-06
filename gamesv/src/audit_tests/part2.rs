@@ -34296,6 +34296,258 @@ fn audit_275_map903_kept_td_eviction_air_passage_stamina_buff_and_range_gravity_
     }
 }
 
+#[test]
+fn audit_276_avinoleum_waterfall_qte_passive_quest_level_play_monitor() {
+    use sonoro_proto::pb::{EntitySendEventRequest, VehicleRequest};
+
+    let setup_map903_waterfall = |prefix: &str, role_net_id: i64| -> TestHarness {
+        let top_pos = [6524.7, -58856.46, 55875.0];
+        let mut h = TestHarness::new(prefix, Some(903));
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = true;
+            sc.join_scene_pushed = true;
+            if let Some(p) = sc.instance.players.first_mut() {
+                p.location = top_pos;
+            } else {
+                sc.instance.players.push(ScenePlayer {
+                    id: h.state.player_id,
+                    group_type: 0,
+                    location: top_pos,
+                    rotation: [0.0, 0.0, 0.0],
+                });
+            }
+            let mut role_storage = EntityComponentStorage::new(
+                role_net_id,
+                ConfigComponent {
+                    camp: 1,
+                    config_id: 1102,
+                    entity_type: EntityType::Player,
+                    config_type: ConfigType::Character,
+                    state: EntityState::Default,
+                },
+            );
+            role_storage.position = Some(PositionComponent {
+                location: top_pos,
+                rotation: [0.0, 0.0, 0.0],
+            });
+            role_storage.direct_control = true;
+            role_storage.player_id = Some(h.state.player_id);
+            let r_ent = sc.spawn_with_net_id(role_net_id, role_storage).unwrap();
+            let r_nid = r_ent.net_id;
+            sc.formation_info.cur_formation = 0;
+            sc.formation_info.formations[0].cur_role = 1102;
+            sc.formation_info.formations[0].roles[0] = Some(FormationRole {
+                role_id: 1102,
+                entity_id: r_nid,
+                ..Default::default()
+            });
+        }
+        h.state
+            .player_components
+            .quest
+            .info
+            .finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+        h
+    };
+
+    let awakened_entities = [
+        109_750_156,
+        109_750_153,
+        109_750_155,
+        109_750_158,
+        166_750_130,
+        166_750_131,
+        166_750_133,
+        166_750_134,
+    ];
+    let top_pos = [6524.7, -58856.46, 55875.0];
+
+    // 1) Before LP 109000062 completes, LP 109750009 (ActiveType == 0, PreLevelPlay(109000062))
+    //    and story LPs (ActiveType == 1) must remain closed, and 109750156 must NOT spawn.
+    {
+        let mut h = setup_map903_waterfall("audit276_pre_109000062", 110_401);
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::sync_on_login(&mut lp_ctx).expect("sync_on_login before 109000062");
+            level_play::on_player_move(&mut lp_ctx, top_pos[0], top_pos[1], top_pos[2])
+                .expect("on_player_move before 109000062");
+        }
+        let qinfo = &h.state.player_components.quest.info;
+        assert!(
+            !qinfo.completed_level_plays.contains(&109_750_009)
+                && !qinfo.progress.entered_level_plays.contains(&109_750_009),
+            "LP 109750009 must NOT enter before LP 109000062 completes"
+        );
+        for story_lp in [109_000_062, 109_000_063, 109_000_065] {
+            assert!(
+                !qinfo.progress.entered_level_plays.contains(&story_lp),
+                "ActiveType==1 story LP {story_lp} must NOT auto-enter on proximity"
+            );
+        }
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(109_750_156)
+                .is_none(),
+            "waterfall QTE 109750156 must NOT spawn before LP 109750009 completes"
+        );
+        let mm_156 = quest_actions::is_multi_map_entity(&h.state.assets, 109_750_156);
+        assert!(
+            !qinfo.is_entity_shown_in_map(903, 109_750_156, mm_156),
+            "waterfall QTE 109750156 must NOT be marked shown before LP 109750009 completes"
+        );
+
+        // 2) Completing LP 109000062 must immediately trigger LP 109750009 completion and awaken all 8 entities.
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::complete_level_play(&mut lp_ctx, 109_000_062)
+                .expect("complete LP 109000062");
+        }
+        crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+
+        let qinfo = &h.state.player_components.quest.info;
+        assert!(
+            qinfo.completed_level_plays.contains(&109_750_009),
+            "LP 109750009 must auto-enter and complete immediately when LP 109000062 finishes"
+        );
+        for eid in awakened_entities {
+            let mm = quest_actions::is_multi_map_entity(&h.state.assets, i64::from(eid));
+            assert!(
+                qinfo.is_entity_shown_in_map(903, eid, mm),
+                "LP 109750009 must mark waterfall QTE/trigger entity {eid} shown in Map 903"
+            );
+        }
+        let qte_nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_750_156)
+            .expect("waterfall QTE 109750156 must spawn in live scene");
+        assert_eq!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entity(qte_nid)
+                .map(|e| e.config.state),
+            Some(EntityState::Default),
+            "newly awakened waterfall QTE 109750156 must spawn in default state"
+        );
+    }
+
+    // 3) Existing save recovery on login (LP 109000062 already completed, LP 109750009 not yet run)
+    //    must immediately enter/complete LP 109750009 and spawn 109750156, and Gondola waterfall QTE must work.
+    {
+        let mut h = setup_map903_waterfall("audit276_login_recovery_and_qte", 110_402);
+        let mut events = EventQueue::new();
+        h.state
+            .player_components
+            .quest
+            .info
+            .mark_level_play_completed(109_000_062);
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::sync_on_login(&mut lp_ctx).expect("sync_on_login recovery");
+        }
+        crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .completed_level_plays
+                .contains(&109_750_009),
+            "sync_on_login must recover and complete LP 109750009 when LP 109000062 is already completed"
+        );
+        let qte_nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_750_156)
+            .expect("sync_on_login must spawn waterfall QTE 109750156");
+        assert_eq!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entity(qte_nid)
+                .map(|e| e.config.state),
+            Some(EntityState::Default)
+        );
+
+        // Spawn & board Gondola 145750043, then trigger LevelQteSuccess on 109750156.
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_actions::ensure_quest_entity_awakened(&mut qctx, 145_750_043);
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, 145_750_043);
+        }
+        let gondola_nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(145_750_043)
+            .expect("Gondola 145750043 spawned");
+        let ride_resp = scene::handle_vehicle_request(
+            &mut h.state,
+            &mut events,
+            VehicleRequest {
+                EntityId: gondola_nid,
+                IsGetOn: true,
+                SeatId: 0,
+                ExitType: None,
+                ClientPredicted: true,
+                ..Default::default()
+            },
+        )
+        .expect("board Gondola 145750043");
+        assert_eq!(ride_resp.ErrorCode, Some(ErrorCode::Success));
+
+        let qte_resp = world_puzzle::handle_entity_send_event_request(
+            &mut h.state,
+            EntitySendEventRequest {
+                EntityId: qte_nid,
+                EventKey: b"LevelQteSuccess".to_vec(),
+            },
+        )
+        .expect("109750156 LevelQteSuccess");
+        assert_eq!(qte_resp.ErrorCode, Some(ErrorCode::Success));
+
+        assert_eq!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entity(qte_nid)
+                .map(|e| e.config.state),
+            Some(EntityState::Other),
+            "109750156 live state must transition to 完成 (EntityState::Other) after LevelQteSuccess"
+        );
+        let mm_156 = quest_actions::is_multi_map_entity(&h.state.assets, 109_750_156);
+        assert_eq!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .get_entity_state_in_map(903, 109_750_156, mm_156),
+            None,
+            "109750156 companion-reset state must not persist into quest.info across reloads"
+        );
+    }
+}
+
+
 
 
 

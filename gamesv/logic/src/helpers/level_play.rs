@@ -63,6 +63,7 @@ thread_local! {
     static LP_PENDING_READVANCE: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static LP_ROLLBACK_ACTIVE: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     static LP_REPEATER_TRANSIENT_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static LP_PASSIVE_QUEST_SYNC_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 struct RepeaterTransientGuard;
@@ -75,6 +76,25 @@ impl RepeaterTransientGuard {
 impl Drop for RepeaterTransientGuard {
     fn drop(&mut self) {
         LP_REPEATER_TRANSIENT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+struct PassiveQuestLpSyncGuard;
+impl PassiveQuestLpSyncGuard {
+    fn try_enter() -> Option<Self> {
+        LP_PASSIVE_QUEST_SYNC_ACTIVE.with(|active| {
+            if active.get() {
+                None
+            } else {
+                active.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+impl Drop for PassiveQuestLpSyncGuard {
+    fn drop(&mut self) {
+        LP_PASSIVE_QUEST_SYNC_ACTIVE.with(|active| active.set(false));
     }
 }
 
@@ -1310,7 +1330,12 @@ fn can_enter_level_play<S: PushSink + ?Sized>(
         || is_quest_checking_level_play(ctx, lp_id);
 
     if lp.Data.Type == "Quest" {
-        return explicitly_activated;
+        if explicitly_activated {
+            return true;
+        }
+        if !sonoro_gamesv_data::asset_indexes::is_condition_gated_passive_quest_lp(lp) {
+            return false;
+        }
     }
     if !explicitly_activated && ctx.scene.suppressed_auto_enter_lps.contains(&lp_id) {
         return false;
@@ -3924,6 +3949,7 @@ fn complete_level_play_inner<S: PushSink + ?Sized>(
     if inst_id != 8 {
         quest_engine::events::on_dungeon_event(&mut qctx, inst_id, true)?;
     }
+    sync_passive_quest_level_plays_at_pos(ctx, current_player_pos(ctx))?;
     Ok(())
 }
 
@@ -4954,6 +4980,97 @@ fn dungeon_level_play_matches_instance(
         })
 }
 
+fn try_enter_non_spawnable_lp_at_pos<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp: &LevelPlayData,
+    player_pos: [f32; 3],
+    pre_4_0: bool,
+    dirty_entered: &mut bool,
+) -> io::Result<bool> {
+    if pre_4_0 && crate::helpers::client_compat::is_v4_only_level_play(lp.LevelPlayId) {
+        return Ok(false);
+    }
+    if !can_enter_level_play(ctx, lp, Some(player_pos)) {
+        return Ok(false);
+    }
+    if ctx
+        .quest_comp
+        .info
+        .progress
+        .entered_level_plays
+        .contains(&lp.LevelPlayId)
+    {
+        return Ok(false);
+    }
+    let Some(lcfg) = ctx
+        .assets
+        .find_level_entity(ctx.scene.instance_id, i64::from(lp.Data.LevelPlayEntityId))
+    else {
+        return Ok(false);
+    };
+    let Some(anchor) = entity_world_pos(&lcfg) else {
+        return Ok(false);
+    };
+    let enter_r = lp.Data.EnterRadius as f32;
+    let dx = player_pos[0] - anchor[0];
+    let dy = player_pos[1] - anchor[1];
+    let dz = player_pos[2] - anchor[2];
+    if (dx * dx + dy * dy + dz * dz) <= (enter_r * enter_r) {
+        enter_and_start_level_play(ctx, lp, Some(player_pos), dirty_entered)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn sync_passive_quest_level_plays_at_pos<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    player_pos_opt: Option<[f32; 3]>,
+) -> io::Result<()> {
+    let Some(_guard) = PassiveQuestLpSyncGuard::try_enter() else {
+        return Ok(());
+    };
+    let Some(player_pos) = player_pos_opt.or_else(|| current_player_pos(ctx)) else {
+        return Ok(());
+    };
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
+    for _ in 0..8 {
+        let indices: Vec<usize> = ctx
+            .assets
+            .indexes
+            .non_spawnable_enter_lps
+            .iter()
+            .filter_map(|&idx| {
+                let idx = idx as usize;
+                let lp = &ctx.assets.tables.level_play_data.items[idx];
+                (sonoro_gamesv_data::asset_indexes::is_condition_gated_passive_quest_lp(lp)
+                    && matches_scene_instance(ctx.assets, lp, ctx.scene.instance_id))
+                .then_some(idx)
+            })
+            .collect();
+        let mut entered_any = false;
+        let mut dirty_entered = false;
+        for lp_idx in indices {
+            let lp = ctx.assets.tables.level_play_data.items[lp_idx].clone();
+            if try_enter_non_spawnable_lp_at_pos(
+                ctx,
+                &lp,
+                player_pos,
+                pre_4_0,
+                &mut dirty_entered,
+            )? {
+                entered_any = true;
+            }
+        }
+        if dirty_entered {
+            ctx.quest_comp.save(ctx.fs)?;
+        }
+        if !entered_any {
+            break;
+        }
+    }
+    Ok(())
+}
+
 pub fn sync_dungeon_level_plays<S: PushSink + ?Sized>(
     ctx: &mut LevelPlayContext<'_, S>,
 ) -> io::Result<()> {
@@ -5629,6 +5746,7 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
         ctx.quest_comp.save(ctx.fs)?;
     }
     sync_dungeon_level_plays(ctx)?;
+    sync_passive_quest_level_plays_at_pos(ctx, pos)?;
     Ok(())
 }
 
@@ -5876,37 +5994,13 @@ pub fn on_player_move<S: PushSink + ?Sized>(
         .collect();
     for lp_idx in non_spawnable_indices {
         let lp = ctx.assets.tables.level_play_data.items[lp_idx].clone();
-        if pre_4_0 && crate::helpers::client_compat::is_v4_only_level_play(lp.LevelPlayId) {
-            continue;
-        }
-        if !can_enter_level_play(ctx, &lp, Some(player_pos)) {
-            continue;
-        }
-        if ctx
-            .quest_comp
-            .info
-            .progress
-            .entered_level_plays
-            .contains(&lp.LevelPlayId)
-        {
-            continue;
-        }
-        let Some(lcfg) = ctx
-            .assets
-            .find_level_entity(ctx.scene.instance_id, i64::from(lp.Data.LevelPlayEntityId))
-        else {
-            continue;
-        };
-        let Some(anchor) = entity_world_pos(&lcfg) else {
-            continue;
-        };
-        let enter_r = lp.Data.EnterRadius as f32;
-        let dx = x - anchor[0];
-        let dy = y - anchor[1];
-        let dz = z - anchor[2];
-        if (dx * dx + dy * dy + dz * dz) <= (enter_r * enter_r) {
-            enter_and_start_level_play(ctx, &lp, Some(player_pos), &mut dirty_entered)?;
-        }
+        let _ = try_enter_non_spawnable_lp_at_pos(
+            ctx,
+            &lp,
+            player_pos,
+            pre_4_0,
+            &mut dirty_entered,
+        )?;
     }
 
     let active_lp_snap = ctx.quest_comp.info.progress.entered_level_plays.clone();

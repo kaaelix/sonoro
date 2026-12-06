@@ -7,7 +7,7 @@
   "sha256": "5847d72c8a035211c6fe0ddf8e5d6e2e9caefb637241cb39dc087ebeeb4f8116",
   "url": "https://github.com/kaaelix/sonoroserver/releases/download/assets-db/assets.db",
   "server": {
-    "version": "4.0.0-20261207-2",
+    "version": "4.0.0-20261207-3",
     "exclude": [
       "assets/BinData/",
       "assets/assets.db"
@@ -57,7 +57,7 @@
       "envrc": "d736a4d306fe631a4b5bb78c3181bb61d7cf70fb1cbe8c9c15809553907c7d2d",
       "gamesv/Cargo.toml": "63d0a11e3b6020af1716bb292a4b1717397cf1e803ce4fca8c3c4d6cfad07161",
       "gamesv/data/Cargo.toml": "d765565c94add712213d614c9e670eae897113858b38095537d27ffbfc054ba6",
-      "gamesv/data/src/asset_indexes.rs": "9d6ac06f95ebb18d2071110e97b5c2fa325a4de245c1a89b7ef90e366801f605",
+      "gamesv/data/src/asset_indexes.rs": "32b096f2c17950b9b38776a355da3d04eb4ae7863badbcaab4d99e3e9486607b",
       "gamesv/data/src/assets.rs": "8060442a3f40ddcf8d37d8032227578578ecfbd1a8db627e0f9ef39466892e6b",
       "gamesv/data/src/assets_db.rs": "6ec3b85326989656b79c0c7f89d944650415e06c00706e0f18c5ba215144856b",
       "gamesv/data/src/data_tables.rs": "3d2d81f07958248ec21652cc404d00ea81f54fbdcf88398b7f89ad7bc296770f",
@@ -361,7 +361,7 @@
       "gamesv/logic/src/helpers/gravity.rs": "87e1185f6a22e87be95b3b8c892c0cdba3a9453dc3149ae8f222bebc439312d5",
       "gamesv/logic/src/helpers/inventory.rs": "16ef8b4325ba8232d7df7f88c22db023885adafc7f2e8ee76b3164c44763a6ad",
       "gamesv/logic/src/helpers/level_ai.rs": "30de34c4154ae080ae4bd1b42eb945106adcc2957e8dd238ad4aa789ffdccd49",
-      "gamesv/logic/src/helpers/level_play.rs": "19870ac1a968a07ec8445bd9433a8e8f6cd4d1889236bb2824aeb8016df5630f",
+      "gamesv/logic/src/helpers/level_play.rs": "2b2ce393f9b54b3a7349494a5eef3416f8ea3e4140b35b6b603796b1c2449c43",
       "gamesv/logic/src/helpers/map.rs": "8c305c49cc756b162e7712107db695f94037053f80142e383d6f5561f50a2742",
       "gamesv/logic/src/helpers/mod.rs": "b72b1f1fa684f217455ffde96fba7ae5e55dfd357bedc054c84514a1abcaec87",
       "gamesv/logic/src/helpers/morale.rs": "f7857a2b4bacfe6e4954cf9d3cadbb65feb86776e439ceedecb5205d083b6a20",
@@ -400,7 +400,7 @@
       "gamesv/logic/src/templates/role_entity_templates.rs": "03231754dbf8885cfd1d37443db840135b00e3f4e2e1fc011068f6231f0395c7",
       "gamesv/src/audit_tests/mod.rs": "dd80ebd1916073f69f57c5dc729286be632c050e7e767d1681d11375b878aeef",
       "gamesv/src/audit_tests/part1.rs": "654ce0578c5241b81f6b6c560c6476aa6de8e56b0ec2e0746a60f19d4d17c62c",
-      "gamesv/src/audit_tests/part2.rs": "621ae71aed1c20f6185bb404f2c4e3816ec4354b6ea2ade48c4e3834f92d3c7f",
+      "gamesv/src/audit_tests/part2.rs": "64ee0fb7eee0372206d4decc5acd648958fda64ac9683d7523be7c2abba813e9",
       "gamesv/src/data/zon/concerto_exceptions.zon": "23a9e3d5beedaa97952cfd36f3fdc854ea2d3c3998723a4261d1ada312c0e38c",
       "gamesv/src/data/zon/config.zon": "43635da6894c286350818d8fb26487a5825380fd3577689ef8b2564204718771",
       "gamesv/src/main.rs": "3a0221a934c40bf4af293cd160de5a9ff4ed3a0cfb7969770b6874fbf5949299",

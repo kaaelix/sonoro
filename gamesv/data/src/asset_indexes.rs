@@ -1071,6 +1071,28 @@ fn collect_level_play_ref_ids(lp: &LevelPlayData, refs: &mut Vec<i32>) {
     }
 }
 
+/// Returns true for passive `Type == "Quest"` monitors (`ActiveType == 0` with a
+/// non-empty `LevelPlayOpenCondition`) that auto-enter by proximity once unlocked.
+pub fn is_condition_gated_passive_quest_lp(lp: &LevelPlayData) -> bool {
+    if lp.Data.Type != "Quest" {
+        return false;
+    }
+    let active_type = lp
+        .Data
+        .LevelPlayActive
+        .as_ref()
+        .map_or(0, |act| act.ActiveType);
+    if active_type != 0 {
+        return false;
+    }
+    lp.Data
+        .LevelPlayOpenCondition
+        .as_ref()
+        .and_then(|v| v.get("Conditions"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|conds| !conds.is_empty())
+}
+
 fn build_level_play_indexes(items: &[LevelPlayData], out: &mut AssetIndexes) {
     let mut entity_pairs = Vec::new();
     let mut ref_pairs = Vec::new();
@@ -1093,9 +1115,9 @@ fn build_level_play_indexes(items: &[LevelPlayData], out: &mut AssetIndexes) {
         }
         if lp.Data.EnterRadius > 0
             && lp.Data.LevelPlayEntityId > 0
-            && lp.Data.Type != "Quest"
             && lp.Data.Type != "Dungeon"
             && lp.Data.Type != "LordGym"
+            && (lp.Data.Type != "Quest" || is_condition_gated_passive_quest_lp(lp))
         {
             non_spawnable_enter.push(idx_u32);
         }
@@ -1308,5 +1330,88 @@ mod tests {
         assert!((pos[1] - 82418.05).abs() < 0.01);
         assert!((pos[2] - 3837.88).abs() < 0.01);
         assert!((rot[2] - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn non_spawnable_enter_lps_includes_only_condition_gated_passive_quest_lps() {
+        use crate::tables::level_play_data::LevelPlayActiveConfig;
+
+        let cond_json = Some(serde_json::json!({
+            "Conditions": [{"Type": "PreLevelPlay", "PreLevelPlay": 109000062}]
+        }));
+        let lps = vec![
+            // Passive Quest LP with non-empty OpenCondition -> included
+            LevelPlayData {
+                LevelPlayId: 109750009,
+                Data: DataEntry {
+                    Id: 109750009,
+                    Type: "Quest".into(),
+                    LevelPlayEntityId: 36700001,
+                    EnterRadius: 150000,
+                    LevelPlayActive: Some(LevelPlayActiveConfig {
+                        ActiveType: 0,
+                        ..Default::default()
+                    }),
+                    LevelPlayOpenCondition: cond_json.clone(),
+                    ..Default::default()
+                },
+            },
+            // Explicit Action Quest LP (ActiveType 1) even with OpenCondition -> excluded
+            LevelPlayData {
+                LevelPlayId: 109750010,
+                Data: DataEntry {
+                    Id: 109750010,
+                    Type: "Quest".into(),
+                    LevelPlayEntityId: 36700001,
+                    EnterRadius: 150000,
+                    LevelPlayActive: Some(LevelPlayActiveConfig {
+                        ActiveType: 1,
+                        ..Default::default()
+                    }),
+                    LevelPlayOpenCondition: cond_json,
+                    ..Default::default()
+                },
+            },
+            // Passive Quest LP with empty Conditions -> excluded
+            LevelPlayData {
+                LevelPlayId: 109750011,
+                Data: DataEntry {
+                    Id: 109750011,
+                    Type: "Quest".into(),
+                    LevelPlayEntityId: 36700001,
+                    EnterRadius: 150000,
+                    LevelPlayActive: Some(LevelPlayActiveConfig {
+                        ActiveType: 0,
+                        ..Default::default()
+                    }),
+                    LevelPlayOpenCondition: Some(serde_json::json!({ "Conditions": [] })),
+                    ..Default::default()
+                },
+            },
+            // Passive Quest LP with missing OpenCondition -> excluded
+            LevelPlayData {
+                LevelPlayId: 109750012,
+                Data: DataEntry {
+                    Id: 109750012,
+                    Type: "Quest".into(),
+                    LevelPlayEntityId: 36700001,
+                    EnterRadius: 150000,
+                    LevelPlayActive: Some(LevelPlayActiveConfig {
+                        ActiveType: 0,
+                        ..Default::default()
+                    }),
+                    LevelPlayOpenCondition: None,
+                    ..Default::default()
+                },
+            },
+        ];
+        let indexes = AssetIndexes::from_slices(Inputs {
+            level_entity_configs: &[],
+            blueprint_configs: &[],
+            template_configs: &[],
+            teleporters: &[],
+            level_play_data: &lps,
+        });
+        assert_eq!(indexes.non_spawnable_enter_lps, vec![0]);
     }
 }
