@@ -46,7 +46,7 @@ use crate::helpers::condition;
 use crate::helpers::entity_proto;
 use crate::helpers::quest_actions;
 use crate::helpers::quest_types::{
-    QuestContext, json_bool, json_float, json_int, json_str,
+    QuestContext, json_bool, json_float, json_int, json_str, parse_int_list,
 };
 use crate::helpers::role;
 use crate::scene::{DynamicInteractKind, Scene, now_millis};
@@ -130,6 +130,75 @@ pub fn execute_entity_actions<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn trigger_actions_have_unawakened_sleep_entity<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    actions_val: &Value,
+) -> bool {
+    let Some(scene) = ctx.scene.as_deref() else {
+        return false;
+    };
+    let Value::Array(items) = actions_val else {
+        return false;
+    };
+    for act in items {
+        let Value::Object(obj) = act else {
+            continue;
+        };
+        let Some(params) = obj.get("Params").and_then(Value::as_object) else {
+            continue;
+        };
+        match json_str(obj.get("Name")) {
+            Some("AwakeEntity") => {
+                let mut eids = Vec::new();
+                if let Some(eid) = json_int(params.get("EntityId"))
+                    && eid > 0
+                {
+                    eids.push(eid);
+                }
+                for eid in parse_int_list(params.get("EntityIds")) {
+                    if eid > 0 && !eids.contains(&eid) {
+                        eids.push(eid);
+                    }
+                }
+                for eid in eids {
+                    if let Some(lcfg) = ctx.assets.find_level_entity(scene.instance_id, i64::from(eid))
+                        && lcfg.InSleep
+                    {
+                        let multi_map =
+                            quest_actions::is_multi_map_entity(ctx.assets, i64::from(eid));
+                        let shown = ctx.quest_comp.info.is_entity_shown_in_map(
+                            scene.instance_id,
+                            eid,
+                            multi_map,
+                        );
+                        let hidden = ctx.quest_comp.info.is_entity_hidden_in_map(
+                            scene.instance_id,
+                            eid,
+                            multi_map,
+                        );
+                        let live_visible = scene
+                            .entities
+                            .iter()
+                            .any(|e| e.config.config_id == eid && e.visible);
+                        if !shown && !hidden && !live_visible {
+                            return true;
+                        }
+                    }
+                }
+            }
+            Some("RunActions") => {
+                if let Some(sub) = params.get("ActionList")
+                    && trigger_actions_have_unawakened_sleep_entity(ctx, sub)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn handle_entity_range_trigger<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     entity_id: i64,
@@ -181,7 +250,12 @@ pub fn handle_entity_range_trigger<S: PushSink + ?Sized>(
                 cnt_key = format!("trig:cnt:{cfg_id}");
                 cur_cnt = pc.info.get_key_int(&cnt_key);
                 if cur_cnt >= i64::from(max_times) {
-                    can_fire = false;
+                    if trigger_actions_have_unawakened_sleep_entity(ctx, &trig.Actions) {
+                        // Self-heal stale trigger counts from pre-rollback runs whose InSleep targets remain unawakened.
+                        cur_cnt = 0;
+                    } else {
+                        can_fire = false;
+                    }
                 }
             }
             if can_fire {

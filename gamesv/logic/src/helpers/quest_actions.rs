@@ -6153,6 +6153,39 @@ pub fn ensure_quest_entity_awakened<S: PushSink + ?Sized>(
     ensure_quest_entity_spawned(ctx, entity_config_id);
 }
 
+fn reset_trigger_counts_for_config_ids<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    ids: &[i32],
+) -> io::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        for &eid in ids {
+            if let Some(nid) = scene.find_entity_net_id_by_config_id(eid) {
+                scene.player_range_states.remove(&nid);
+            }
+        }
+    }
+    let mut dirty = false;
+    if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        for &eid in ids {
+            if eid <= 0 {
+                continue;
+            }
+            let key = format!("trig:cnt:{eid}");
+            if pc.info.get_key_int(&key) != 0 {
+                pc.info.set_key_int(&key, 0);
+                dirty = true;
+            }
+        }
+        if dirty {
+            pc.save(ctx.fs)?;
+        }
+    }
+    Ok(())
+}
+
 fn apply_awake_entity<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     params: &Map<String, Value>,
@@ -6176,6 +6209,7 @@ fn apply_awake_entity<S: PushSink + ?Sized>(
         }
         let _ = scene.save_instance(ctx.fs);
     }
+    reset_trigger_counts_for_config_ids(ctx, &ids)?;
     for &eid in &ids {
         ensure_quest_entity_awakened(ctx, eid);
     }
@@ -7500,6 +7534,7 @@ fn destroy_config_ids_with_remove_type<S: PushSink + ?Sized>(
     if ids.is_empty() {
         return Ok(());
     }
+    reset_trigger_counts_for_config_ids(ctx, ids)?;
     let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     for &target_cfg in ids {
         let multi_map = is_multi_map_entity(ctx.assets, i64::from(target_cfg));

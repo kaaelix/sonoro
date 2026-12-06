@@ -32126,4 +32126,287 @@ fn audit_269_lp_109000062_partial_range_shape_reach_area_and_single_fall_telepor
     }
 }
 
+#[test]
+fn audit_270_lp_109000062_trigger_109750459_awakens_hook_109750360_despite_stale_count() {
+    use sonoro_gamesv_logic::component::entity::small::GravityComponent;
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_proto::pb::{InitRangeRequest, LevelEventNotify};
+
+    let spawn_role = |h: &mut TestHarness, start_pos: [f32; 3]| {
+        let scene = h.state.scene.as_mut().unwrap();
+        scene.teleport_fall_immune_until_ms = 0;
+        let pid = scene.player_id;
+        let mut role_attr = AttributeComponent::default();
+        role_attr.set_prop(EAttributeType::LifeMax, 10_000);
+        role_attr.set_prop(EAttributeType::Life, 10_000);
+        let mut st = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 1,
+                config_id: 1102,
+                config_type: ConfigType::Character,
+                entity_type: EntityType::Player,
+                state: EntityState::Default,
+            },
+        );
+        st.player_id = Some(pid);
+        st.direct_control = true;
+        st.attribute = Some(role_attr);
+        st.position = Some(PositionComponent {
+            location: start_pos,
+            rotation: [0.0, 0.0, 0.0],
+        });
+        st.world_item.gravity = Some(GravityComponent {
+            location: [0.0, -1.0, 0.0],
+        });
+        st.visible = true;
+        st.actor_visible = true;
+        let ent = scene.spawn(st);
+        scene.formation_info.cur_formation = 0;
+        scene.formation_info.formations[0].cur_role = 1102;
+        scene.formation_info.formations[0].roles[0] = Some(FormationRole {
+            role_id: 1102,
+            entity_id: ent.net_id,
+            ..Default::default()
+        });
+        if let Some(p) = scene.instance.players.iter_mut().find(|p| p.id == pid) {
+            p.location = start_pos;
+        } else {
+            scene.instance.players.push(ScenePlayer {
+                id: pid,
+                location: start_pos,
+                ..Default::default()
+            });
+        }
+    };
+
+    // 1) AwakeEntity & DestroyEntity reset trig:cnt:* and MaxTriggerTimes=1 still holds once 109750360 is shown
+    {
+        let mut h = TestHarness::new("audit_270_awake_destroy_reset", Some(903));
+        let mut events = EventQueue::new();
+        spawn_role(&mut h, [-2585.0, -29783.0, 53731.0]);
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("trig:cnt:109750459", 1);
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = quest_engine::action_callbacks();
+            execute_action(
+                &mut qctx,
+                &mut cbs,
+                0,
+                0,
+                &serde_json::json!({"Name": "AwakeEntity", "Params": {"EntityIds": [109_750_459, 109_750_706]}}),
+            )
+            .expect("AwakeEntity 109750459 & 109750706");
+        }
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("trig:cnt:109750459"),
+            0,
+            "AwakeEntity must reset trig:cnt:109750459"
+        );
+        let nid_459 = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_750_459)
+            .expect("109750459 net_id");
+        let _ = h.drain_push_msg_ids();
+
+        map::handle_init_range_request(
+            &mut h.state,
+            &mut events,
+            InitRangeRequest {
+                EntityId: nid_459,
+                EntitiesToRequest: Vec::new(),
+                IsPlayerInRange: true,
+            },
+        )
+        .expect("InitRangeRequest 109750459 enter");
+
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .is_entity_shown_in_map(903, 109_750_360, false),
+            "109750360 hook point must be marked shown in quest_info"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entities
+                .iter()
+                .any(|e| e.config.config_id == 109_750_360 && e.visible),
+            "109750360 hook point must be spawned and visible"
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("trig:cnt:109750459"),
+            1
+        );
+
+        let _ = h.drain_push_msg_ids();
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: nid_459,
+                AccessRangeType: Some(AccessRangeType::RangeLeave),
+            },
+        )
+        .expect("RangeLeave 109750459");
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: nid_459,
+                AccessRangeType: Some(AccessRangeType::RangeEnter),
+            },
+        )
+        .expect("re-enter 109750459 once 109750360 is shown");
+        let dup_evts: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+        assert!(
+            dup_evts.is_empty(),
+            "MaxTriggerTimes=1 must prevent re-firing once 109750360 is shown: {dup_evts:?}"
+        );
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = quest_engine::action_callbacks();
+            execute_action(
+                &mut qctx,
+                &mut cbs,
+                0,
+                0,
+                &serde_json::json!({"Name": "DestroyEntity", "Params": {"EntityIds": [109_750_459]}}),
+            )
+            .expect("DestroyEntity 109750459");
+        }
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("trig:cnt:109750459"),
+            0,
+            "DestroyEntity must clear trig:cnt:109750459"
+        );
+    }
+
+    // 2) Legacy stale save self-healing: trig:cnt:109750459=1 with InSleep target 109750360 unawakened
+    {
+        let mut h = TestHarness::new("audit_270_stale_cnt_self_heal", Some(903));
+        let mut events = EventQueue::new();
+        spawn_role(&mut h, [-5853.8, -30331.6, 51621.1]);
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_actions::ensure_quest_entity_awakened(&mut qctx, 109_750_459);
+            quest_actions::ensure_quest_entity_awakened(&mut qctx, 109_750_706);
+        }
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("trig:cnt:109750459", 1);
+        let nid_459 = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(109_750_459)
+            .expect("109750459 net_id");
+        let _ = h.drain_push_msg_ids();
+
+        map::handle_init_range_request(
+            &mut h.state,
+            &mut events,
+            InitRangeRequest {
+                EntityId: nid_459,
+                EntitiesToRequest: Vec::new(),
+                IsPlayerInRange: true,
+            },
+        )
+        .expect("InitRangeRequest 109750459 with stale trig:cnt");
+
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .is_entity_shown_in_map(903, 109_750_360, false),
+            "stale trig:cnt:109750459=1 must self-heal and mark 109750360 shown"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entities
+                .iter()
+                .any(|e| e.config.config_id == 109_750_360 && e.visible),
+            "stale trig:cnt:109750459=1 must self-heal and spawn visible hook 109750360"
+        );
+        let evts: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+        assert!(
+            !evts.is_empty(),
+            "self-healed 109750459 must emit LevelEventNotify for CameraLookAt + OpenQte"
+        );
+
+        // If 109750360 is later explicitly destroyed/hidden while trig:cnt=1, re-entering must NOT resurrect it
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = quest_engine::action_callbacks();
+            execute_action(
+                &mut qctx,
+                &mut cbs,
+                0,
+                0,
+                &serde_json::json!({"Name": "DestroyEntity", "Params": {"EntityIds": [109_750_360]}}),
+            )
+            .expect("DestroyEntity 109750360");
+        }
+        let _ = h.drain_push_msg_ids();
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: nid_459,
+                AccessRangeType: Some(AccessRangeType::RangeLeave),
+            },
+        )
+        .expect("RangeLeave after destroy 109750360");
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: nid_459,
+                AccessRangeType: Some(AccessRangeType::RangeEnter),
+            },
+        )
+        .expect("RangeEnter after destroy 109750360");
+        assert!(
+            !h.state
+                .player_components
+                .quest
+                .info
+                .is_entity_shown_in_map(903, 109_750_360, false),
+            "destroyed 109750360 must stay hidden and not be resurrected by 109750459"
+        );
+    }
+}
+
 
