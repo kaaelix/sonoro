@@ -30881,4 +30881,302 @@ fn audit_265_hide_group_and_flow_range_never_hide_player_character_or_vision() {
     );
 }
 
+#[test]
+fn audit_266_avinoleum_fall_triggers_safepos_and_resurrection_component() {
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_proto::pb::{PlayerReviveNotify, ReviveRequest, TeleportNotify};
+
+    let mut h = TestHarness::new("audit_266_avinoleum_fall", Some(903));
+    let mut events = EventQueue::new();
+    let start_pos = [-8113.0_f32, -32171.0, 54147.0];
+
+    let role_nid = {
+        let scene = h.state.scene.as_mut().unwrap();
+        let pid = scene.player_id;
+        let mut role_attr = AttributeComponent::default();
+        role_attr.set_prop(EAttributeType::LifeMax, 10_000);
+        role_attr.set_prop(EAttributeType::Life, 5_000);
+        let mut st = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 1,
+                config_id: 1102,
+                config_type: ConfigType::Character,
+                entity_type: EntityType::Player,
+                state: EntityState::Default,
+            },
+        );
+        st.player_id = Some(pid);
+        st.direct_control = true;
+        st.attribute = Some(role_attr);
+        st.position = Some(PositionComponent {
+            location: start_pos,
+            rotation: [0.0, 0.0, 0.0],
+        });
+        st.visible = true;
+        st.actor_visible = true;
+        let ent = scene.spawn(st);
+        scene.formation_info.cur_formation = 0;
+        scene.formation_info.formations[0].cur_role = 1102;
+        scene.formation_info.formations[0].roles[0] = Some(FormationRole {
+            role_id: 1102,
+            entity_id: ent.net_id,
+            ..Default::default()
+        });
+        if let Some(p) = scene.instance.players.iter_mut().find(|p| p.id == pid) {
+            p.location = start_pos;
+        } else {
+            scene.instance.players.push(ScenePlayer {
+                id: pid,
+                location: start_pos,
+                ..Default::default()
+            });
+        }
+        ent.net_id
+    };
+
+    // Spawn LP 109000062 fall-zone Gameplay331 (109750637) and ResurrectionComponent (109750641).
+    let nid_637 = {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_637);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_641);
+        qctx.scene
+            .as_deref()
+            .and_then(|s| s.find_entity_net_id_by_config_id(109_750_637))
+            .expect("109750637 spawned")
+    };
+
+    // 1) Passive enter during teleport immunity, then exit after immunity -> SetPlayerPos(Type: 2, 109750780).
+    let _ = h.drain_push_msg_ids();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        if let Some(sc) = qctx.scene.as_deref_mut() {
+            sc.teleport_fall_immune_until_ms = i64::MAX;
+        }
+        quest_engine::triggers::evaluate_preload_range_triggers(&mut qctx, start_pos)
+            .expect("passive enter inside 109750637");
+        assert!(
+            qctx.scene
+                .as_deref()
+                .and_then(|s| s.player_range_states.get(&nid_637))
+                .is_some_and(|st| st.in_range),
+            "player inside 109750637 during immunity must record in_range passively"
+        );
+        if let Some(sc) = qctx.scene.as_deref_mut() {
+            sc.teleport_fall_immune_until_ms = 0;
+        }
+        quest_engine::triggers::evaluate_preload_range_triggers(
+            &mut qctx,
+            [-8113.0, -32171.0, 35000.0],
+        )
+        .expect("exit 109750637 after immunity");
+    }
+    let tp_exit: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert_eq!(
+        tp_exit.len(),
+        1,
+        "leaving visible 109750637 must fire ExitConfig SetPlayerPos"
+    );
+    let tp_exit_pos = tp_exit[0].Pos.as_ref().expect("TeleportNotify Pos");
+    assert!(
+        (tp_exit_pos.X - (-12302.0)).abs() < 200.0 && (tp_exit_pos.Y - (-33334.0)).abs() < 200.0,
+        "109750637 exit should teleport to 109750780, got {:?}",
+        tp_exit_pos
+    );
+
+    // 2) Despawning/hiding 109750637 must NOT fire ExitConfig (DisableExecuteActionsWhenDestroy: true).
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        if let Some(sc) = qctx.scene.as_deref_mut() {
+            sc.teleport_fall_immune_until_ms = 0;
+        }
+        quest_engine::triggers::evaluate_preload_range_triggers(&mut qctx, start_pos)
+            .expect("re-enter 109750637");
+        if let Some(sc) = qctx.scene.as_deref_mut()
+            && let Some(ent) = sc.entity_mut(nid_637)
+        {
+            ent.visible = false;
+        }
+        quest_engine::triggers::evaluate_preload_range_triggers(
+            &mut qctx,
+            [-8113.0, -32171.0, 35000.0],
+        )
+        .expect("evaluate hidden 109750637");
+        assert!(
+            !qctx
+                .scene
+                .as_deref()
+                .is_some_and(|s| s.player_range_states.contains_key(&nid_637)),
+            "hidden teleport trigger must clear player_range_states"
+        );
+    }
+    let tp_hidden: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert!(
+        tp_hidden.is_empty(),
+        "hiding 109750637 must never fire ExitConfig SetPlayerPos"
+    );
+
+    // Destroy 109750637 completely via DestroyEntity and verify remove_entity_state clears state.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        execute_action_list(
+            &mut qctx,
+            &mut cbs,
+            109_000_062,
+            2,
+            &[serde_json::json!({
+                "Name": "DestroyEntity",
+                "Params": { "EntityIds": [109_750_637] }
+            })],
+        )
+        .expect("DestroyEntity 109750637");
+        assert!(
+            !qctx
+                .scene
+                .as_deref()
+                .is_some_and(|s| s.player_range_states.contains_key(&nid_637)),
+            "DestroyEntity/remove_entity_state must clear player_range_states"
+        );
+    }
+
+    // 3) SetPlayerPos Type: 3 (SafePos): prefers in-shape active ResurrectionComponent (109750641),
+    //    and falls back to FinalSafePosEntityId (171750032) when outside TriggerShape.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        update_player_scene_state(&mut qctx, start_pos, Some([0.0; 3])).expect("pos inside 641");
+        let safe_pos_act = serde_json::json!({
+            "Name": "SetPlayerPos",
+            "Params": {
+                "TelePortConfig": {
+                    "Type": 3,
+                    "FinalSafePosEntityId": 171_750_032
+                }
+            }
+        });
+        execute_action(&mut qctx, &mut cbs, 109_000_062, 1, &safe_pos_act)
+            .expect("SafePos inside 109750641");
+    }
+    let tp_res: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert_eq!(tp_res.len(), 1);
+    let tp_res_pos = tp_res[0].Pos.as_ref().expect("SafePos TeleportNotify Pos");
+    assert!(
+        (tp_res_pos.X - (-12303.0)).abs() < 200.0 && (tp_res_pos.Y - (-32194.0)).abs() < 200.0,
+        "SafePos inside 109750641 shape must resolve 109750641 TeleportPos, got {:?}",
+        tp_res_pos
+    );
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        update_player_scene_state(&mut qctx, [0.0, 60_000.0, 54_000.0], Some([0.0; 3]))
+            .expect("pos outside 641");
+        let safe_pos_act = serde_json::json!({
+            "Name": "SetPlayerPos",
+            "Params": {
+                "TelePortConfig": {
+                    "Type": 3,
+                    "FinalSafePosEntityId": 171_750_032
+                }
+            }
+        });
+        execute_action(&mut qctx, &mut cbs, 109_000_062, 1, &safe_pos_act)
+            .expect("SafePos fallback FinalSafePosEntityId");
+    }
+    let tp_fallback: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert_eq!(tp_fallback.len(), 1);
+    let tp_fb_pos = tp_fallback[0].Pos.as_ref().expect("fallback Pos");
+    assert!(
+        tp_fb_pos.X.abs() < 200.0 && (tp_fb_pos.Y - 66380.0).abs() < 200.0,
+        "SafePos outside 109750641 shape must fall back to FinalSafePosEntityId 171750032, got {:?}",
+        tp_fb_pos
+    );
+
+    // 4) ReviveRequest on Map 903 uses active ResurrectionComponent (109750641), not 109000000.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        update_player_scene_state(&mut qctx, start_pos, Some([0.0; 3])).expect("reset near 641");
+        if let Some(sc) = qctx.scene.as_deref_mut()
+            && let Some(ent) = sc.entity_mut(role_nid)
+        {
+            if let Some(attr) = ent.attribute.as_mut() {
+                attr.set_prop(EAttributeType::Life, 0);
+            }
+            ent.dead_notified = true;
+        }
+    }
+    let _ = h.drain_push_msg_ids();
+    let rev_resp = world_puzzle::handle_revive_request(&mut h.state, ReviveRequest::default())
+        .expect("ReviveRequest on Map 903");
+    assert_eq!(rev_resp.ErrorCode, Some(ErrorCode::Success));
+    let rev_notifies: Vec<PlayerReviveNotify> = h.drain_decoded(PlayerReviveNotify::MSG_ID);
+    assert_eq!(rev_notifies.len(), 1);
+    let rev_loc = rev_notifies[0]
+        .Location
+        .as_ref()
+        .expect("PlayerReviveNotify Location");
+    assert!(
+        (rev_loc.X - (-12303.0)).abs() < 200.0 && (rev_loc.Y - (-32194.0)).abs() < 200.0,
+        "Map 903 revive must use 109750641 ResurrectionComponent, got {:?}",
+        rev_loc
+    );
+
+    // 5) Avinoleum relative >150m void fall resolves entered LP 109000062 SaveConfig checkpoint (109750780).
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        execute_action_list(
+            &mut qctx,
+            &mut cbs,
+            109_000_062,
+            2,
+            &[serde_json::json!({
+                "Name": "DestroyEntity",
+                "Params": { "EntityIds": [109_750_641] }
+            })],
+        )
+        .expect("DestroyEntity 109750641");
+        append_unique_int(
+            &mut qctx.quest_comp.info.progress.entered_level_plays,
+            109_000_062,
+        );
+        if let Some(pc) = qctx.progress_comp.as_deref_mut() {
+            pc.info.set_key_int("lp_act:109000062:216", 1);
+        }
+        if let Some(sc) = qctx.scene.as_deref_mut() {
+            sc.teleport_fall_immune_until_ms = 0;
+            sc.last_void_respawn_ms = 0;
+        }
+    }
+    let _ = h.drain_push_msg_ids();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::events::on_player_move(&mut qctx, start_pos[0], start_pos[1], start_pos[2])
+            .expect("move inside LP rollback range");
+    }
+    assert!(
+        h.drain_decoded::<TeleportNotify>(TeleportNotify::MSG_ID)
+            .is_empty(),
+        "standing on platform inside 109750637 must not void-respawn"
+    );
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::events::on_player_move(&mut qctx, -8113.0, -32171.0, 38_000.0)
+            .expect("void fall 161m below LP 109000062 checkpoint");
+    }
+    let tp_void: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert_eq!(
+        tp_void.len(),
+        1,
+        "falling >150m below entered LP 109000062 SaveConfig checkpoint must trigger void respawn"
+    );
+    let tp_void_pos = tp_void[0].Pos.as_ref().expect("void respawn Pos");
+    assert!(
+        (tp_void_pos.X - (-12302.0)).abs() < 200.0 && (tp_void_pos.Y - (-33334.0)).abs() < 200.0,
+        "void respawn must recover to LP 216 PosRollbackCfg entity 109750780, got {:?}",
+        tp_void_pos
+    );
+}
+
 

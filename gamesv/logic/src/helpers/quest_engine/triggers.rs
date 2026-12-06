@@ -140,6 +140,8 @@ pub fn handle_entity_range_trigger<S: PushSink + ?Sized>(
     let Some(scene) = ctx.scene.as_deref_mut() else {
         return Ok(false);
     };
+    let had_state = scene.player_range_states.contains_key(&entity_id);
+    let ent_visible = scene.entity(entity_id).is_some_and(|e| e.visible);
     let state = scene.player_range_states.entry(entity_id).or_default();
 
     let mut progress_dirty = false;
@@ -206,7 +208,15 @@ pub fn handle_entity_range_trigger<S: PushSink + ?Sized>(
         let was_in_range = state.in_range;
         state.in_range = false;
         state.enter_fired = false;
-        if was_in_range && let Value::Object(exit_obj) = &trig.ExitConfig {
+        let should_fire_exit = was_in_range || (!had_state && trigger_has_teleport_action(trig));
+        if should_fire_exit && let Value::Object(exit_obj) = &trig.ExitConfig {
+            let disable_on_destroy = exit_obj
+                .get("DisableExecuteActionsWhenDestroy")
+                .and_then(Value::as_bool)
+                == Some(true);
+            if disable_on_destroy && !ent_visible {
+                return Ok(progress_dirty);
+            }
             let exit_cond = exit_obj.get("Condition").unwrap_or(&Value::Null);
             let exit_acts = exit_obj.get("Actions").unwrap_or(&Value::Null);
             if let Value::Array(items) = exit_acts
@@ -743,10 +753,39 @@ pub fn trigger_has_preload_action(trig: &TriggerComponent) -> bool {
     false
 }
 
-/// Evaluates `TriggerComponent` + `RangeComponent` entities whose actions handle `Preload` or
-/// `RemovePreloadResource`. Clients skip `PlayerAccessRangeRequest` when `bReqServer` is false
-/// (e.g. `Gameplay104` `PreloadPhantomCharacterForSkill`), so the server drives enter/leave notifies
-/// from player position.
+fn action_list_has_teleport(val: &Value) -> bool {
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    arr.iter().any(|act| {
+        act.as_object()
+            .and_then(|o| o.get("Name"))
+            .and_then(Value::as_str)
+            .is_some_and(|n| {
+                matches!(
+                    n,
+                    "SetPlayerPos" | "ServerSetPlayerPos" | "TeleportToLatestResetPoint"
+                )
+            })
+    })
+}
+
+pub fn trigger_has_teleport_action(trig: &TriggerComponent) -> bool {
+    if action_list_has_teleport(&trig.Actions) {
+        return true;
+    }
+    if let Value::Object(exit_obj) = &trig.ExitConfig
+        && let Some(exit_acts) = exit_obj.get("Actions")
+    {
+        return action_list_has_teleport(exit_acts);
+    }
+    false
+}
+
+/// Evaluates `TriggerComponent` + `RangeComponent` entities whose actions handle `Preload`,
+/// `RemovePreloadResource`, or teleport recovery (`SetPlayerPos`/`ServerSetPlayerPos`/
+/// `TeleportToLatestResetPoint`). Clients skip `PlayerAccessRangeRequest` when `bReqServer` is false,
+/// so the server drives enter/leave transitions from player position.
 pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     pos: [f32; 3],
@@ -754,34 +793,43 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
     let Some(_guard) = BoolResetGuard::acquire(&EVALUATING_PRELOAD_RANGE_TRIGGERS) else {
         return Ok(());
     };
-    let (instance_id, snaps): (i32, Vec<(i64, i32, [f32; 3], [f32; 3], bool)>) =
-        match ctx.scene.as_deref() {
-            Some(scene) if !scene.entities.is_empty() => (
-                scene.instance_id,
-                scene
-                    .entities
-                    .iter()
-                    .filter_map(|s| {
-                        if s.config.config_id <= 0
-                            || !s.world_item.trigger_present
-                            || !s.world_item.range_present
-                        {
-                            return None;
-                        }
-                        s.position.map(|p| {
-                            (
-                                s.net_id,
-                                s.config.config_id,
-                                p.location,
-                                p.rotation,
-                                s.visible,
-                            )
-                        })
+    let now_ms = crate::scene::now_millis();
+    let (instance_id, immune_until, active_flow, loading, snaps): (
+        i32,
+        i64,
+        i64,
+        bool,
+        Vec<(i64, i32, [f32; 3], [f32; 3], bool)>,
+    ) = match ctx.scene.as_deref() {
+        Some(scene) if !scene.entities.is_empty() => (
+            scene.instance_id,
+            scene.teleport_fall_immune_until_ms,
+            scene.active_flow_inc_id,
+            scene.is_scene_loading_or_transitioning(),
+            scene
+                .entities
+                .iter()
+                .filter_map(|s| {
+                    if s.config.config_id <= 0
+                        || !s.world_item.trigger_present
+                        || !s.world_item.range_present
+                    {
+                        return None;
+                    }
+                    s.position.map(|p| {
+                        (
+                            s.net_id,
+                            s.config.config_id,
+                            p.location,
+                            p.rotation,
+                            s.visible,
+                        )
                     })
-                    .collect(),
-            ),
-            _ => return Ok(()),
-        };
+                })
+                .collect(),
+        ),
+        _ => return Ok(()),
+    };
 
     let mut dirty = false;
     for (net_id, cfg_id, ent_pos, ent_rot, visible) in snaps {
@@ -795,8 +843,27 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
         let Some(trig) = components.TriggerComponent.as_ref() else {
             continue;
         };
-        if trig.Disabled.unwrap_or(false) || !trigger_has_preload_action(trig) {
+        let is_preload = trigger_has_preload_action(trig);
+        let is_teleport = trigger_has_teleport_action(trig);
+        if trig.Disabled.unwrap_or(false) || (!is_preload && !is_teleport) {
             continue;
+        }
+        if is_teleport && !is_preload {
+            let is_volume = components
+                .RangeComponent
+                .as_ref()
+                .and_then(|rc| rc.Shape.as_ref())
+                .and_then(|sh| sh.Type.as_deref())
+                == Some("Volume");
+            if is_volume {
+                continue;
+            }
+            if !visible {
+                if let Some(sc) = ctx.scene.as_deref_mut() {
+                    sc.player_range_states.remove(&net_id);
+                }
+                continue;
+            }
         }
         let inside = visible
             && components
@@ -811,6 +878,19 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
             .as_deref()
             .and_then(|sc| sc.player_range_states.get(&net_id))
             .is_some_and(|st| st.in_range);
+        if is_teleport
+            && !is_preload
+            && (loading || active_flow != 0 || now_ms < immune_until)
+        {
+            if inside
+                && !was_in_range
+                && trig.Actions.as_array().is_none_or(|a| a.is_empty())
+                && let Some(sc) = ctx.scene.as_deref_mut()
+            {
+                sc.player_range_states.entry(net_id).or_default().in_range = true;
+            }
+            continue;
+        }
         if inside != was_in_range && handle_entity_range_trigger(ctx, net_id, cfg_id, trig, inside)?
         {
             dirty = true;

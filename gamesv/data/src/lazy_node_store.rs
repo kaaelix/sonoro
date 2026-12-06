@@ -731,7 +731,10 @@ struct SlotSemantics {
     cmp_var_keys: Vec<VarKey>,
     cmp_num_vars: Vec<(VarKey, f64)>,
     unlock_entities: Vec<i32>,
+    lock_entities: Vec<i32>,
     interact_entities: Vec<i32>,
+    add_scene_tags: Vec<(i32, i32)>,
+    rem_scene_tags: Vec<(i32, i32)>,
     add_items: Vec<i32>,
     handin_items: Vec<i32>,
     destroy_items: Vec<i32>,
@@ -870,7 +873,10 @@ impl SlotSemantics {
         merge_unique_vec(&mut self.cmp_var_keys, &other.cmp_var_keys);
         merge_unique_vec(&mut self.cmp_num_vars, &other.cmp_num_vars);
         merge_unique_i32(&mut self.unlock_entities, &other.unlock_entities);
+        merge_unique_i32(&mut self.lock_entities, &other.lock_entities);
         merge_unique_i32(&mut self.interact_entities, &other.interact_entities);
+        merge_unique_vec(&mut self.add_scene_tags, &other.add_scene_tags);
+        merge_unique_vec(&mut self.rem_scene_tags, &other.rem_scene_tags);
         merge_unique_i32(&mut self.add_items, &other.add_items);
         merge_unique_i32(&mut self.handin_items, &other.handin_items);
         merge_unique_i32(&mut self.destroy_items, &other.destroy_items);
@@ -1111,7 +1117,14 @@ impl SlotSemantics {
                     }
                 }
                 "UnlockEntity" if !ctx.is_fail => {
-                    collect_param_entity_ids(p, &mut self.unlock_entities)
+                    collect_param_entity_ids(p, &mut self.unlock_entities);
+                    if !ctx.indirect_producer_only {
+                        collect_param_entity_ids(p, &mut self.live_entities);
+                    }
+                }
+                "LockEntity" if !ctx.is_fail && !ctx.indirect_producer_only => {
+                    collect_param_entity_ids(p, &mut self.lock_entities);
+                    collect_param_entity_ids(p, &mut self.live_entities);
                 }
                 "AddItem" | "GetItem" if !ctx.is_fail => {
                     if let Some(items) = p.get("Items").and_then(Value::as_array) {
@@ -1557,6 +1570,39 @@ impl SlotSemantics {
                         )
                     {
                         self.add_flow_ref(cache, fname, fid, sid, ctx, visited);
+                    }
+                }
+                "ModifySceneItemAttributeTag" if !ctx.is_fail && !ctx.indirect_producer_only => {
+                    let mut eids = Vec::new();
+                    collect_param_entity_ids(p, &mut eids);
+                    let mut tags = Vec::new();
+                    if let Some(arr) = p.get("PerformanceTag").and_then(Value::as_array) {
+                        for v in arr {
+                            if let Some(t) = v.as_i64().and_then(|x| i32::try_from(x).ok()) {
+                                push_unique_i32(&mut tags, t);
+                            }
+                        }
+                    } else if let Some(t) = p
+                        .get("PerformanceTag")
+                        .and_then(Value::as_i64)
+                        .and_then(|x| i32::try_from(x).ok())
+                    {
+                        push_unique_i32(&mut tags, t);
+                    }
+                    let is_add = p.get("IsAddTag").and_then(Value::as_bool).unwrap_or(true);
+                    for eid in eids {
+                        push_unique_i32(&mut self.live_entities, eid);
+                        let dst = if is_add {
+                            &mut self.add_scene_tags
+                        } else {
+                            &mut self.rem_scene_tags
+                        };
+                        for &t in &tags {
+                            let pair = (eid, t);
+                            if !dst.contains(&pair) {
+                                dst.push(pair);
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -2451,6 +2497,92 @@ fn collect_always_false_lseq_marks(
     visiting.remove(&nid);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn collect_always_false_flow_refs(
+    nid: i32,
+    nodes_by_id: &HashMap<i32, usize>,
+    nodes: &[NodeEntry],
+    children_by_pid: &HashMap<i32, Vec<i32>>,
+    cache: &mut LookupCache<'_>,
+    owner_id: i32,
+    out: &mut Vec<(String, i32, Option<usize>)>,
+    visiting: &mut HashSet<i32>,
+) {
+    if !visiting.insert(nid) {
+        return;
+    }
+    let Some(&idx) = nodes_by_id.get(&nid) else {
+        visiting.remove(&nid);
+        return;
+    };
+    let n = &nodes[idx];
+    if n.node_type == "QuestFailed" {
+        visiting.remove(&nid);
+        return;
+    }
+    if let Some(obj) = n.data.as_object() {
+        let mut tmp = SlotSemantics::default();
+        let mut act_vis = HashSet::new();
+        let base_ctx = CollectCtx {
+            owner_id,
+            is_finish: false,
+            is_fail: false,
+            is_enter: false,
+            indirect_producer_only: false,
+            in_interact_opt: false,
+        };
+        tmp.collect_actions(
+            obj.get("EnterActions"),
+            cache,
+            CollectCtx {
+                is_enter: true,
+                ..base_ctx
+            },
+            None,
+            &mut act_vis,
+        );
+        tmp.collect_actions(obj.get("Actions"), cache, base_ctx, None, &mut act_vis);
+        tmp.collect_actions(
+            obj.get("FinishActions"),
+            cache,
+            CollectCtx {
+                is_finish: true,
+                ..base_ctx
+            },
+            None,
+            &mut act_vis,
+        );
+        if let Some(sc) = obj.get("SaveConfig").and_then(Value::as_object) {
+            tmp.collect_actions(
+                sc.get("EnterActions"),
+                cache,
+                CollectCtx {
+                    is_enter: true,
+                    ..base_ctx
+                },
+                None,
+                &mut act_vis,
+            );
+        }
+        merge_unique_vec(out, &tmp.flow_states);
+    }
+    if let Some(cids) = children_by_pid.get(&nid) {
+        for &cid in cids {
+            collect_always_false_flow_refs(
+                cid,
+                nodes_by_id,
+                nodes,
+                children_by_pid,
+                cache,
+                owner_id,
+                out,
+                visiting,
+            );
+        }
+    }
+    visiting.remove(&nid);
+}
+
 fn collect_json_entity_ids(val: &Value, out: &mut Vec<i64>) {
     const SINGLE_KEYS: &[&str] = &[
         "EntityId",
@@ -2634,7 +2766,25 @@ fn get_or_build_subtree_sem(
         .or_else(|| children_by_pid.get(&nid))
         .cloned()
         .unwrap_or_default();
+    let mut af_flows: Vec<(String, i32, Option<usize>)> = Vec::new();
+    let mut af_flow_vis = HashSet::new();
     for cid in child_ids {
+        if nodes_by_id
+            .get(&cid)
+            .is_some_and(|&cidx| nodes[cidx].node_type == "AlwaysFalse")
+        {
+            af_flow_vis.clear();
+            collect_always_false_flow_refs(
+                cid,
+                nodes_by_id,
+                nodes,
+                children_by_pid,
+                cache,
+                owner_id,
+                &mut af_flows,
+                &mut af_flow_vis,
+            );
+        }
         let child_sem = get_or_build_subtree_sem(
             cid,
             nodes_by_id,
@@ -2649,6 +2799,9 @@ fn get_or_build_subtree_sem(
             visiting,
         );
         sem.merge_from(&child_sem);
+    }
+    if sem.flow_states.is_empty() && !af_flows.is_empty() {
+        merge_unique_vec(&mut sem.flow_states, &af_flows);
     }
     visiting.remove(&nid);
     subtree_sems.insert(nid, sem.clone());
@@ -2724,6 +2877,7 @@ fn slot_exit_pos(s: &SlotSemantics) -> Option<[f32; 3]> {
 #[allow(clippy::too_many_arguments)]
 fn build_sequence_causal_edges(
     sems: &[SlotSemantics],
+    slot_node_types: &[&str],
     sibling_fail_ranges: &[([f32; 3], f32)],
     sibling_has_transfer_fail: bool,
     in_nonhub_dungeon: bool,
@@ -2896,6 +3050,12 @@ fn build_sequence_causal_edges(
             // P5: Entity & Item lifecycle
             if any_overlap_i32(&su.unlock_entities, &sv.interact_entities)
                 && !any_overlap_i32(&su.unlock_entities, &sv.unlock_entities)
+            {
+                candidates.push((5, raw_tie, u, v));
+            }
+            if any_overlap_i32(&su.unlock_entities, &sv.lock_entities)
+                && !any_overlap_i32(&su.unlock_entities, &sv.unlock_entities)
+                && !any_overlap_i32(&su.lock_entities, &sv.lock_entities)
             {
                 candidates.push((5, raw_tie, u, v));
             }
@@ -3086,6 +3246,11 @@ fn build_sequence_causal_edges(
                     !su.unload_sls.contains(s)
                         && sv.unload_sls.contains(s)
                         && !sv.load_sls.contains(s)
+                })
+                || su.add_scene_tags.iter().any(|p| {
+                    !su.rem_scene_tags.contains(p)
+                        && sv.rem_scene_tags.contains(p)
+                        && !sv.add_scene_tags.contains(p)
                 });
             if paired_scope {
                 candidates.push((8, raw_tie, u, v));
@@ -3165,6 +3330,66 @@ fn build_sequence_causal_edges(
             let u = truthy_only[0];
             let v = falsy_only[0];
             candidates.push((8, usize::from(u > v), u, v));
+        }
+    }
+
+    // P7c: Unreferenced (AwakeEntity, DestroyEntity) scope brackets (e.g. level-play fall zones
+    // whose entities are never referenced by intermediate gameplay/trigger nodes).
+    for u in 0..n_cnt {
+        if slot_node_types.get(u).copied() != Some("Action") {
+            continue;
+        }
+        let su = &sems[u];
+        if su.awake_entities.is_empty()
+            || !su.destroy_entities.is_empty()
+            || !su.destroy_finish_entities.is_empty()
+            || !su.flow_states.is_empty()
+            || has_cross_map_transition(su)
+        {
+            continue;
+        }
+        for v in 0..n_cnt {
+            if u == v || slot_node_types.get(v).copied() != Some("Action") {
+                continue;
+            }
+            let sv = &sems[v];
+            if sv.destroy_entities.is_empty()
+                || !sv.awake_entities.is_empty()
+                || !sv.awake_finish_entities.is_empty()
+                || !sv.flow_states.is_empty()
+                || has_cross_map_transition(sv)
+            {
+                continue;
+            }
+            let same_set = su.awake_entities.iter().all(|e| sv.destroy_entities.contains(e))
+                && sv.destroy_entities.iter().all(|e| su.awake_entities.contains(e));
+            if !same_set {
+                continue;
+            }
+            let unreferenced = su.awake_entities.iter().all(|e| {
+                (0..n_cnt).all(|k| {
+                    k == u
+                        || k == v
+                        || (!sems[k].awake_entities.contains(e)
+                            && !sems[k].awake_finish_entities.contains(e)
+                            && !sems[k].destroy_entities.contains(e)
+                            && !sems[k].destroy_finish_entities.contains(e)
+                            && !sems[k].live_entities.contains(e)
+                            && !sems[k].unlock_entities.contains(e)
+                            && !sems[k].lock_entities.contains(e)
+                            && !sems[k].interact_entities.contains(e))
+                })
+            });
+            if !unreferenced {
+                continue;
+            }
+            candidates.push((8, usize::from(u > v), u, v));
+            for m in 0..n_cnt {
+                if m != u && m != v && slot_node_types.get(m).copied() != Some("Action") {
+                    candidates.push((10, usize::from(u > m), u, m));
+                    candidates.push((10, usize::from(m > v), m, v));
+                }
+            }
         }
     }
 
@@ -4144,8 +4369,11 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                 .is_some_and(|gp| transfer_fail_parents.contains(gp));
 
             let in_nonhub_dungeon = parent_in_nonhub_dungeon(parent_id, nodes, &nodes_by_id);
+            let slot_node_types: Vec<&str> =
+                non_term.iter().map(|s| s.entry.node_type.as_str()).collect();
             let mut edges = build_sequence_causal_edges(
                 &sems,
+                &slot_node_types,
                 sibling_fail_ranges,
                 sibling_has_transfer_fail,
                 in_nonhub_dungeon,
@@ -4370,8 +4598,11 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                     .get(&parent_id)
                     .is_some_and(|gp| transfer_fail_parents.contains(gp));
                 let in_nonhub_dungeon = parent_in_nonhub_dungeon(parent_id, nodes, &nodes_by_id);
+                let slot_node_types: Vec<&str> =
+                    non_term.iter().map(|c| c.node_type.as_str()).collect();
                 let mut causal_edges = build_sequence_causal_edges(
                     &sems,
+                    &slot_node_types,
                     sibling_fail_ranges,
                     sibling_has_transfer_fail,
                     in_nonhub_dungeon,
@@ -4905,6 +5136,22 @@ mod tests {
         check_before(&lps, 109000062, 64, 458, 469);
         check_before(&lps, 109000062, 64, 469, 478);
         check_before(&lps, 109000062, 64, 478, 196);
+        check_before(&lps, 109000062, 31, 205, 491);
+        check_before(&lps, 109000062, 31, 491, 218);
+        check_before(&lps, 109000062, 31, 218, 523);
+        check_before(&lps, 109000062, 31, 523, 217);
+        check_before(&lps, 109000062, 31, 217, 143);
+        check_before(&lps, 109000062, 31, 143, 207);
+        check_before(&lps, 109000062, 31, 218, 522);
+        check_before(&lps, 109000062, 511, 509, 506);
+        check_before(&lps, 109000062, 511, 506, 510);
+        check_before(&lps, 109000062, 511, 504, 510);
+        check_before(&lps, 109000062, 134, 512, 2);
+        check_before(&lps, 109000062, 134, 512, 524);
+        check_before(&lps, 109000062, 134, 524, 568);
+        check_before(&lps, 109000062, 134, 568, 513);
+        check_before(&lps, 109000062, 210, 507, 87);
+        check_before(&lps, 109000062, 210, 87, 508);
         check_before(&lps, 170000000, 93, 383, 29);
         check_before(&lps, 170000000, 97, 416, 50);
         {

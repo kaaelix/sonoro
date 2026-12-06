@@ -4,6 +4,9 @@ use std::io;
 use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::asset_indexes::{entity_world_pos, entity_world_rot};
+use sonoro_gamesv_data::tables::entity_components::base_info::GravityConfigData;
+use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind};
+use sonoro_gamesv_data::tables::entity_components::range::ShapeConfig;
 use sonoro_gamesv_data::tables::skill_tree::SkillTree;
 use sonoro_gamesv_fs::formation_info::Formation;
 use sonoro_gamesv_fs::map_info::MapInfo;
@@ -1546,6 +1549,135 @@ fn resolve_teleporter_revive_point(
     Some((pos, [base_rot[0], base_rot[1], yaw], grav_opt))
 }
 
+/// Resolves an active, visible world-revive checkpoint (`ResurrectionComponent`) on the scene,
+/// preferring checkpoints whose `TriggerShape` currently contains `cur_pos`.
+pub fn find_active_resurrection_point(
+    scene: &Scene,
+    assets: &Assets,
+    cur_pos: [f32; 3],
+    only_in_trigger_shape: bool,
+) -> Option<([f32; 3], [f32; 3], Option<[f32; 3]>)> {
+    let mut best: Option<(bool, f32, [f32; 3], [f32; 3], Option<[f32; 3]>)> = None;
+    for ent in &scene.entities {
+        if !ent.visible || ent.config.config_id <= 0 {
+            continue;
+        }
+        let Some(lcfg) = assets.find_level_entity(scene.instance_id, i64::from(ent.config.config_id))
+        else {
+            continue;
+        };
+        let extra = lcfg
+            .ComponentsData
+            .find_extra_entry(ExtraKind::ResurrectionComponent)
+            .cloned()
+            .or_else(|| {
+                assets
+                    .find_template_config(&lcfg.BlueprintType)
+                    .and_then(|tpl| {
+                        tpl.ComponentsData
+                            .find_extra_entry(ExtraKind::ResurrectionComponent)
+                            .cloned()
+                    })
+            });
+        let Some(ExtraEntry::ResurrectionComponent(rc)) = extra else {
+            continue;
+        };
+        let Some(ent_pos) = ent
+            .position
+            .map(|p| p.location)
+            .or_else(|| entity_world_pos(&lcfg))
+        else {
+            continue;
+        };
+        let ent_rot = ent
+            .position
+            .map(|p| p.rotation)
+            .unwrap_or_else(|| entity_world_rot(&lcfg));
+
+        let in_shape = match rc
+            .TriggerShape
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<ShapeConfig>(v.clone()).ok())
+        {
+            Some(shape) => {
+                let has_bounds = shape.Radius.is_some_and(|r| r > 0.0)
+                    || shape.Size.as_ref().is_some_and(|sz| {
+                        sz.X.unwrap_or(0.0) > 0.0
+                            || sz.Y.unwrap_or(0.0) > 0.0
+                            || sz.Z.unwrap_or(0.0) > 0.0
+                    })
+                    || shape.CombinationShapes.is_some();
+                if !has_bounds {
+                    true
+                } else {
+                    crate::helpers::condition::is_pos_inside_range_shape(
+                        cur_pos, ent_pos, ent_rot, &shape, 0.0, 0.0,
+                    )
+                }
+            }
+            None => true,
+        };
+        if only_in_trigger_shape && !in_shape {
+            continue;
+        }
+
+        let mut ox = 0.0f32;
+        let mut oy = 0.0f32;
+        let mut oz = 0.0f32;
+        let mut yaw_off = 0.0f32;
+        if let Some(tp_obj) = rc.TeleportPos.as_ref().and_then(|v| v.as_object()) {
+            ox = tp_obj.get("X").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            oy = tp_obj.get("Y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            oz = tp_obj.get("Z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            yaw_off = tp_obj.get("A").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        }
+
+        let grav_opt = rc
+            .GravityConfig
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<GravityConfigData>(v.clone()).ok())
+            .and_then(|gc| gc.GravityDirection)
+            .map(|gd| gravity::resolve_direction(&gd, ent_rot))
+            .filter(|gr| gr.configured)
+            .map(|gr| gr.dir)
+            .or_else(|| {
+                let gr = gravity::resolve_entity_gravity(&lcfg, ent_rot);
+                gr.configured.then_some(gr.dir)
+            });
+
+        let rotated = gravity::rotate_local_offset_ue([ox, oy, oz], ent_rot);
+        let shifted = [
+            ent_pos[0] + rotated[0],
+            ent_pos[1] + rotated[1],
+            ent_pos[2] + rotated[2],
+        ];
+        let pos = gravity::offset_along_up(
+            shifted,
+            ent_rot,
+            grav_opt,
+            gravity::PLAYER_CAPSULE_HALF_HEIGHT,
+        );
+        let rot = [ent_rot[0], ent_rot[1], ent_rot[2] + yaw_off];
+
+        let d2 = if cur_pos == [0.0, 0.0, 0.0] {
+            0.0
+        } else {
+            let dx = pos[0] - cur_pos[0];
+            let dy = pos[1] - cur_pos[1];
+            let dz = pos[2] - cur_pos[2];
+            dx * dx + dy * dy + dz * dz
+        };
+        let replace = match best {
+            None => true,
+            Some((b_in, b_d2, _, _, _)) => (in_shape && !b_in) || (in_shape == b_in && d2 < b_d2),
+        };
+        if replace {
+            best = Some((in_shape, d2, pos, rot, grav_opt));
+        }
+    }
+    best.map(|(_, _, pos, rot, grav)| (pos, rot, grav))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn push_revive_notify_and_heal<S: PushSink + ?Sized>(
     sink: &mut S,
@@ -1592,69 +1724,81 @@ pub fn push_revive_notify_and_heal<S: PushSink + ?Sized>(
         grav_opt = ex_grav;
     } else {
         let cur_map_id = assets.resolve_map_config_id(scene.instance_id);
-        let mut best_tp: Option<(f32, i32, [f32; 3], [f32; 3], Option<[f32; 3]>)> = None;
-        let pick_nearest_tp = |only_unlocked: bool,
-                               best: &mut Option<(f32, i32, [f32; 3], [f32; 3], Option<[f32; 3]>)>| {
-            for tp in &assets.tables.teleporter.items {
-                if tp.MapId != cur_map_id {
-                    continue;
+        if let Some((rpos, rrot, rgrav)) = find_active_resurrection_point(
+            scene,
+            assets,
+            cur_pos,
+            cur_map_id == 8 && revive_type == 1,
+        ) {
+            loc = rpos;
+            rot = rrot;
+            grav_opt = rgrav;
+        } else {
+            let mut best_tp: Option<(f32, i32, [f32; 3], [f32; 3], Option<[f32; 3]>)> = None;
+            let pick_nearest_tp = |only_unlocked: bool,
+                                   best: &mut Option<(f32, i32, [f32; 3], [f32; 3], Option<[f32; 3]>)>| {
+                for tp in &assets.tables.teleporter.items {
+                    if tp.MapId != cur_map_id {
+                        continue;
+                    }
+                    let unlocked = tp.Type == 3
+                        || map_info.is_some_and(|m| m.unlocked_teleporters.contains(&tp.Id));
+                    if only_unlocked && !unlocked {
+                        continue;
+                    }
+                    let Some(cfg) = assets.find_level_entity(tp.MapId, tp.TeleportEntityConfigId)
+                    else {
+                        continue;
+                    };
+                    let is_nexus = is_resonance_nexus_config(assets, tp.TeleportEntityConfigId);
+                    let Some((tp_pos, tp_rot, tp_grav)) =
+                        resolve_teleporter_revive_point(is_nexus, &cfg)
+                    else {
+                        continue;
+                    };
+                    if tp_pos == [0.0, 0.0, 0.0] {
+                        continue;
+                    }
+                    let d2 = if cur_pos == [0.0, 0.0, 0.0] {
+                        0.0
+                    } else {
+                        let dx = tp_pos[0] - cur_pos[0];
+                        let dy = tp_pos[1] - cur_pos[1];
+                        let dz = tp_pos[2] - cur_pos[2];
+                        dx * dx + dy * dy + dz * dz
+                    };
+                    if best.is_none_or(|b| d2 < b.0) {
+                        *best = Some((d2, tp.Id, tp_pos, tp_rot, tp_grav));
+                    }
                 }
-                let unlocked = tp.Type == 3
-                    || map_info.is_some_and(|m| m.unlocked_teleporters.contains(&tp.Id));
-                if only_unlocked && !unlocked {
-                    continue;
-                }
-                let Some(cfg) = assets.find_level_entity(tp.MapId, tp.TeleportEntityConfigId)
-                else {
-                    continue;
-                };
-                let is_nexus = is_resonance_nexus_config(assets, tp.TeleportEntityConfigId);
-                let Some((tp_pos, tp_rot, tp_grav)) =
-                    resolve_teleporter_revive_point(is_nexus, &cfg)
-                else {
-                    continue;
-                };
-                if tp_pos == [0.0, 0.0, 0.0] {
-                    continue;
-                }
-                let d2 = if cur_pos == [0.0, 0.0, 0.0] {
-                    0.0
-                } else {
-                    let dx = tp_pos[0] - cur_pos[0];
-                    let dy = tp_pos[1] - cur_pos[1];
-                    let dz = tp_pos[2] - cur_pos[2];
-                    dx * dx + dy * dy + dz * dz
-                };
-                if best.is_none_or(|b| d2 < b.0) {
-                    *best = Some((d2, tp.Id, tp_pos, tp_rot, tp_grav));
-                }
-            }
-        };
+            };
 
-        if cur_map_id == 8 || revive_type == 1 {
-            pick_nearest_tp(true, &mut best_tp);
-        }
-        if let Some((_, tp_id, tp_pos, tp_rot, tp_grav)) = best_tp {
-            teleport_id = tp_id;
-            loc = tp_pos;
-            rot = tp_rot;
-            grav_opt = tp_grav;
-        } else if loc == [0.0, 0.0, 0.0] {
-            if let Some(inst_cfg) = assets.tables.instance_dungeon.get_data_by_id(&scene.instance_id)
-                && inst_cfg.BornPosition != [0, 0, 0]
-            {
-                loc = [
-                    inst_cfg.BornPosition[0] as f32,
-                    inst_cfg.BornPosition[1] as f32,
-                    inst_cfg.BornPosition[2] as f32,
-                ];
-            } else {
-                pick_nearest_tp(false, &mut best_tp);
-                if let Some((_, tp_id, tp_pos, tp_rot, tp_grav)) = best_tp {
-                    teleport_id = tp_id;
-                    loc = tp_pos;
-                    rot = tp_rot;
-                    grav_opt = tp_grav;
+            if cur_map_id == 8 || revive_type == 1 {
+                pick_nearest_tp(true, &mut best_tp);
+            }
+            if let Some((_, tp_id, tp_pos, tp_rot, tp_grav)) = best_tp {
+                teleport_id = tp_id;
+                loc = tp_pos;
+                rot = tp_rot;
+                grav_opt = tp_grav;
+            } else if loc == [0.0, 0.0, 0.0] {
+                if let Some(inst_cfg) =
+                    assets.tables.instance_dungeon.get_data_by_id(&scene.instance_id)
+                    && inst_cfg.BornPosition != [0, 0, 0]
+                {
+                    loc = [
+                        inst_cfg.BornPosition[0] as f32,
+                        inst_cfg.BornPosition[1] as f32,
+                        inst_cfg.BornPosition[2] as f32,
+                    ];
+                } else {
+                    pick_nearest_tp(false, &mut best_tp);
+                    if let Some((_, tp_id, tp_pos, tp_rot, tp_grav)) = best_tp {
+                        teleport_id = tp_id;
+                        loc = tp_pos;
+                        rot = tp_rot;
+                        grav_opt = tp_grav;
+                    }
                 }
             }
         }

@@ -5369,6 +5369,54 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
                     }
                 }
             }
+        } else if tp_type == 3 {
+            let cur_pos = ctx
+                .scene
+                .as_deref()
+                .and_then(|s| s.entity(s.current_role_entity_id()).and_then(|e| e.position))
+                .map(|p| p.location)
+                .unwrap_or([0.0; 3]);
+            let resolved = ctx
+                .scene
+                .as_deref()
+                .and_then(|s| {
+                    crate::helpers::role::find_active_resurrection_point(s, ctx.assets, cur_pos, true)
+                })
+                .or_else(|| {
+                    tp_obj
+                        .get("FinalSafePosEntityId")
+                        .or_else(|| tp_obj.get("SafePositionEntityId"))
+                        .and_then(|v| json_i64(Some(v)))
+                        .and_then(|eid| ctx.assets.find_level_entity(inst_id, eid))
+                        .and_then(|cfg| lifted_entity_marker_pose(&cfg))
+                        .map(|(p, r, g)| (p, r, g.configured.then_some(g.dir)))
+                })
+                .or_else(|| {
+                    ctx.scene.as_deref().and_then(|s| {
+                        crate::helpers::role::find_active_resurrection_point(
+                            s,
+                            ctx.assets,
+                            cur_pos,
+                            false,
+                        )
+                    })
+                });
+            if let Some((lifted_pos, entity_rot, grav_opt)) = resolved {
+                pos_xyz = Some(lifted_pos);
+                rot_xyz = entity_rot;
+                if let Some(g) = grav_opt {
+                    resolved_gravity = Some(g);
+                    if let Some(scene) = ctx.scene.as_deref_mut() {
+                        let role_nid = scene.current_role_entity_id();
+                        if let Some(storage) = scene.entity_mut(role_nid) {
+                            storage.world_item.gravity =
+                                Some(crate::component::entity::small::GravityComponent {
+                                    location: g,
+                                });
+                        }
+                    }
+                }
+            }
         }
     } else if let Some(pos_val) = params.get("Pos") {
         if let Some(pos_map) = pos_val.as_object()
@@ -6879,6 +6927,8 @@ fn apply_reset_point_action<S: PushSink + ?Sized>(
     }
 
     let mut target_pos = None;
+    let mut target_rot = None;
+    let mut target_grav = None;
     if let Some(pc) = ctx.progress_comp.as_deref() {
         let cfg_id = i32::try_from(pc.info.get_key_int("reset_point:cfg")).unwrap_or(0);
         let xb = pc.info.get_key_int("reset_point:x");
@@ -6892,26 +6942,48 @@ fn apply_reset_point_action<S: PushSink + ?Sized>(
             ]);
         } else if cfg_id > 0
             && let Some(lcfg) = ctx.assets.find_level_entity(inst_id, i64::from(cfg_id))
-            && let Some((lifted, _, _)) = lifted_entity_marker_pose(&lcfg)
+            && let Some((lifted, rot, gres)) = lifted_entity_marker_pose(&lcfg)
         {
             target_pos = Some(lifted);
+            target_rot = Some(rot);
+            target_grav = gres.configured.then_some(gres.dir);
+        }
+    }
+    if target_pos.is_none()
+        && let Some(scene) = ctx.scene.as_deref()
+    {
+        let cur_pos = scene
+            .entity(scene.current_role_entity_id())
+            .and_then(|e| e.position)
+            .map(|p| p.location)
+            .unwrap_or([0.0; 3]);
+        if let Some((pos, rot, grav)) =
+            crate::helpers::role::find_active_resurrection_point(scene, ctx.assets, cur_pos, false)
+        {
+            target_pos = Some(pos);
+            target_rot = Some(rot);
+            target_grav = grav;
         }
     }
     if let Some(pos) = target_pos {
-        update_player_scene_state(ctx, pos, None)?;
-        push_teleport_notify(
-            ctx,
-            &TeleportNotify {
-                MapId: inst_id,
-                Pos: Some(Vector {
-                    X: pos[0],
-                    Y: pos[1],
-                    Z: pos[2],
-                }),
-                Reason: Some(TeleportReason::Action),
-                ..Default::default()
-            },
-        );
+        if target_rot.is_some() || target_grav.is_some() {
+            apply_quest_rollback_teleport(ctx, pos, target_rot, target_grav)?;
+        } else {
+            update_player_scene_state(ctx, pos, None)?;
+            push_teleport_notify(
+                ctx,
+                &TeleportNotify {
+                    MapId: inst_id,
+                    Pos: Some(Vector {
+                        X: pos[0],
+                        Y: pos[1],
+                        Z: pos[2],
+                    }),
+                    Reason: Some(TeleportReason::Action),
+                    ..Default::default()
+                },
+            );
+        }
     }
     Ok(())
 }

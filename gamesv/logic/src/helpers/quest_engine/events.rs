@@ -827,35 +827,155 @@ fn check_avinoleum_void_respawn<S: PushSink + ?Sized>(
     {
         return Ok(false);
     }
-    if (-8_500.0..=130_000.0).contains(&pos[2]) {
-        return Ok(false);
-    }
+
+    let cur_grav = ctx
+        .scene
+        .as_deref()
+        .and_then(|s| s.entity(s.current_role_entity_id()))
+        .and_then(|e| e.world_item.gravity.as_ref())
+        .map(|g| g.location)
+        .filter(|g| g[0] * g[0] + g[1] * g[1] + g[2] * g[2] > 1.0e-4)
+        .unwrap_or([0.0, 0.0, -1.0]);
+    let g_len =
+        (cur_grav[0] * cur_grav[0] + cur_grav[1] * cur_grav[1] + cur_grav[2] * cur_grav[2]).sqrt();
+    let grav_unit = [
+        cur_grav[0] / g_len,
+        cur_grav[1] / g_len,
+        cur_grav[2] / g_len,
+    ];
+
+    let is_inside_rollback_range = |range_eid: i32| -> bool {
+        if range_eid <= 0 {
+            return false;
+        }
+        let Some(rcfg) = ctx.assets.find_level_entity(inst_id, i64::from(range_eid)) else {
+            return false;
+        };
+        let shape_opt = rcfg
+            .ComponentsData
+            .RangeComponent
+            .as_ref()
+            .and_then(|r| r.Shape.as_ref())
+            .cloned()
+            .or_else(|| {
+                ctx.assets.find_template_config(&rcfg.BlueprintType).and_then(|t| {
+                    t.ComponentsData
+                        .RangeComponent
+                        .as_ref()
+                        .and_then(|r| r.Shape.clone())
+                })
+            });
+        let Some(shape) = shape_opt else {
+            return false;
+        };
+        let (rpos, rrot) = ctx
+            .scene
+            .as_deref()
+            .and_then(|s| s.find_entity_net_id_by_config_id(range_eid).and_then(|nid| s.entity(nid)))
+            .and_then(|e| e.position.map(|p| (p.location, p.rotation)))
+            .or_else(|| {
+                sonoro_gamesv_data::asset_indexes::entity_world_pos(&rcfg)
+                    .map(|p| (p, sonoro_gamesv_data::asset_indexes::entity_world_rot(&rcfg)))
+            })
+            .unwrap_or(([0.0; 3], [0.0; 3]));
+        condition::is_pos_inside_range_shape(pos, rpos, rrot, &shape, 0.0, 0.0)
+    };
 
     let mut target: Option<([f32; 3], Option<[f32; 3]>, Option<[f32; 3]>)> = None;
-    for qid in snapshot_active_quest_ids(ctx) {
-        let Some(aq) = ctx.quest_comp.info.find_active_quest(qid) else {
-            continue;
-        };
-        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
-            continue;
-        };
-        for &nid in &aq.active_nodes {
-            if let Some(block_id) = crate::helpers::save_block::find_enclosing_save_node(&nodes, nid)
-                && let Some(rb) = crate::helpers::save_block::pos_rollback_of(&nodes, block_id)
-                && let Some(cfg) = ctx
-                    .assets
-                    .find_level_entity(inst_id, i64::from(rb.position_entity_id))
-                && let Some(tpos) = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg)
-            {
-                let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
-                let tgrav = crate::helpers::gravity::resolve_rollback_gravity(&cfg, trot, rb.gravity_flip)
+    let mut is_checkpoint = false;
+    let mut in_rollback_range = false;
+
+    if let Some((rpos, rrot, rgrav)) = ctx
+        .scene
+        .as_deref()
+        .and_then(|s| crate::helpers::role::find_active_resurrection_point(s, ctx.assets, pos, false))
+    {
+        target = Some((rpos, Some(rrot), rgrav));
+        is_checkpoint = true;
+    }
+
+    if target.is_none() {
+        let entered_lps = ctx.quest_comp.info.progress.entered_level_plays.clone();
+        for lp_id in entered_lps {
+            let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id) else {
+                continue;
+            };
+            let active_nids: Vec<i32> = ctx
+                .progress_comp
+                .as_deref()
+                .map(|pc| {
+                    nodes
+                        .iter()
+                        .filter(|n| pc.info.get_key_int(&format!("lp_act:{lp_id}:{}", n.id)) != 0)
+                        .map(|n| n.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for nid in active_nids {
+                if let Some(block_id) =
+                    crate::helpers::save_block::find_enclosing_save_node(&nodes, nid)
+                    && let Some(rb) = crate::helpers::save_block::pos_rollback_of(&nodes, block_id)
+                    && let Some(cfg) = ctx
+                        .assets
+                        .find_level_entity(inst_id, i64::from(rb.position_entity_id))
+                    && let Some(tpos) = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg)
+                {
+                    if is_inside_rollback_range(rb.range_entity_id) {
+                        in_rollback_range = true;
+                    }
+                    let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
+                    let tgrav = crate::helpers::gravity::resolve_rollback_gravity(
+                        &cfg,
+                        trot,
+                        rb.gravity_flip,
+                    )
                     .or(Some([0.0, 0.0, -1.0]));
-                target = Some((tpos, Some(trot), tgrav));
+                    target = Some((tpos, Some(trot), tgrav));
+                    is_checkpoint = true;
+                    break;
+                }
+            }
+            if target.is_some() {
                 break;
             }
         }
-        if target.is_some() {
-            break;
+    }
+
+    if target.is_none() {
+        for qid in snapshot_active_quest_ids(ctx) {
+            let Some(aq) = ctx.quest_comp.info.find_active_quest(qid) else {
+                continue;
+            };
+            let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
+                continue;
+            };
+            for &nid in &aq.active_nodes {
+                if let Some(block_id) =
+                    crate::helpers::save_block::find_enclosing_save_node(&nodes, nid)
+                    && let Some(rb) = crate::helpers::save_block::pos_rollback_of(&nodes, block_id)
+                    && let Some(cfg) = ctx
+                        .assets
+                        .find_level_entity(inst_id, i64::from(rb.position_entity_id))
+                    && let Some(tpos) = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg)
+                {
+                    if is_inside_rollback_range(rb.range_entity_id) {
+                        in_rollback_range = true;
+                    }
+                    let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
+                    let tgrav = crate::helpers::gravity::resolve_rollback_gravity(
+                        &cfg,
+                        trot,
+                        rb.gravity_flip,
+                    )
+                    .or(Some([0.0, 0.0, -1.0]));
+                    target = Some((tpos, Some(trot), tgrav));
+                    is_checkpoint = true;
+                    break;
+                }
+            }
+            if target.is_some() {
+                break;
+            }
         }
     }
 
@@ -873,6 +993,14 @@ fn check_avinoleum_void_respawn<S: PushSink + ?Sized>(
     let Some((tpos, trot, tgrav)) = target else {
         return Ok(false);
     };
+    let hard_oob = !(-8_500.0..=130_000.0).contains(&pos[2]);
+    let delta = [pos[0] - tpos[0], pos[1] - tpos[1], pos[2] - tpos[2]];
+    let drop_along_grav =
+        delta[0] * grav_unit[0] + delta[1] * grav_unit[1] + delta[2] * grav_unit[2];
+    let rel_fall = is_checkpoint && !in_rollback_range && drop_along_grav > 15_000.0;
+    if !hard_oob && !rel_fall {
+        return Ok(false);
+    }
     if let Some(scene) = ctx.scene.as_deref_mut() {
         scene.last_void_respawn_ms = now_ms;
     }

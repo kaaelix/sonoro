@@ -2690,6 +2690,7 @@ impl Scene {
         self.entities.swap_remove(index);
         self.net_id_map.remove(&net_id);
         self.fsm_hate_states.remove(&net_id);
+        self.player_range_states.remove(&net_id);
         if index < self.entities.len() {
             let swapped_id = self.entities[index].net_id;
             self.net_id_map.insert(swapped_id, index);
