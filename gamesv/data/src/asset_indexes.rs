@@ -1035,6 +1035,10 @@ fn build_teleporter_area_index(
 }
 
 pub fn parse_ref_suffix_id(r: &str) -> Option<i32> {
+    let r = r.trim();
+    if !r.starts_with("e_") {
+        return None;
+    }
     let idx = r.rfind('_')?;
     let digits = &r[idx + 1..];
     if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit())
@@ -1131,7 +1135,12 @@ mod tests {
                 Data: DataEntry {
                     LevelPlayEntityId: 1001,
                     Children: vec!["e_8_1001".into(), "e_8_1003".into(), "e_8_1001".into()],
-                    Reference: vec!["e_8_1003".into(), "prefix_0100".into(), "bad_ref".into()],
+                    Reference: vec![
+                        "e_8_1003".into(),
+                        "f_109000012_10".into(),
+                        "prefix_0100".into(),
+                        "bad_ref".into(),
+                    ],
                     LevelPlayRewardConfig: Some(RewardConfig {
                         RewardEntityId: 777,
                         RewardId: 88,
@@ -1206,6 +1215,7 @@ mod tests {
         assert_eq!(indexes.level_play_indices_for_entity(1001), &[0]);
         assert_eq!(indexes.level_play_indices_for_ref_entity(1001), &[0]);
         assert_eq!(indexes.level_play_indices_for_ref_entity(1003), &[0]);
+        assert!(indexes.level_play_indices_for_ref_entity(10).is_empty());
         assert!(indexes.level_play_indices_for_ref_entity(100).is_empty());
         assert_eq!(indexes.level_play_indices_for_reward_entity(777), &[0]);
         assert_eq!(indexes.blueprint_by_type.get("Monster_01"), Some(&0));

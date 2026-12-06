@@ -32828,5 +32828,422 @@ fn audit_271_lp_109000062_node528_flow_3_19_barrier_and_node529_kill_chain() {
     );
 }
 
+#[test]
+fn audit_272_lp_109000062_no_reference_leak_login_sanitize_and_post_teleport_range_sync() {
+    use sonoro_gamesv_logic::component::entity::small::GravityComponent;
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_proto::pb::TeleportNotify;
+
+    let spawn_role = |h: &mut TestHarness, start_pos: [f32; 3]| -> i64 {
+        let scene = h.state.scene.as_mut().unwrap();
+        scene.teleport_fall_immune_until_ms = 0;
+        let pid = scene.player_id;
+        let mut role_attr = AttributeComponent::default();
+        role_attr.set_prop(EAttributeType::LifeMax, 10_000);
+        role_attr.set_prop(EAttributeType::Life, 10_000);
+        let mut st = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 1,
+                config_id: 1102,
+                config_type: ConfigType::Character,
+                entity_type: EntityType::Player,
+                state: EntityState::Default,
+            },
+        );
+        st.player_id = Some(pid);
+        st.direct_control = true;
+        st.attribute = Some(role_attr);
+        st.position = Some(PositionComponent {
+            location: start_pos,
+            rotation: [0.0, 0.0, 0.0],
+        });
+        st.world_item.gravity = Some(GravityComponent {
+            location: [0.0, 0.0, -1.0],
+        });
+        st.visible = true;
+        st.actor_visible = true;
+        let ent = scene.spawn(st);
+        scene.formation_info.cur_formation = 0;
+        scene.formation_info.formations[0].cur_role = 1102;
+        scene.formation_info.formations[0].roles[0] = Some(FormationRole {
+            role_id: 1102,
+            entity_id: ent.net_id,
+            ..Default::default()
+        });
+        if let Some(p) = scene.instance.players.iter_mut().find(|p| p.id == pid) {
+            p.location = start_pos;
+        } else {
+            scene.instance.players.push(ScenePlayer {
+                id: pid,
+                location: start_pos,
+                ..Default::default()
+            });
+        }
+        ent.net_id
+    };
+
+    // 1. Stepping Kill Node 529 (explicit TargetsToAwake + ExistTargets) must NEVER leak
+    //    past/future LP 109000062 Reference entities or bogus ID 10 into shown_entities.
+    {
+        let mut h = TestHarness::new("audit_272_step_529_no_leak", Some(903));
+        let mut events = EventQueue::new();
+        let _role_nid = spawn_role(&mut h, [-6702.0, -52088.0, 53772.0]);
+        {
+            let pc_info = &mut h.state.player_components.progress.info;
+            pc_info.set_key_int("lp_state:109000062", 2);
+            pc_info.mark_claim("lp_bt:109000062");
+            pc_info.mark_claim("lp_save_entered:109000062:256");
+            for done_id in [
+                87, 490, 507, 508, 210, 205, 509, 504, 506, 510, 511, 502, 492, 491, 512, 2, 524,
+                12, 570, 569, 568, 513, 604, 134, 216, 514, 357, 214, 521, 37, 621, 517, 515, 136,
+                135, 215, 218, 523, 522, 217, 525, 152, 528, 612, 615, 616,
+            ] {
+                let key = format!("lp_node:109000062:{done_id}");
+                pc_info.mark_claim(&key);
+                pc_info.set_key_int(&key, 1);
+            }
+            for act_id in [143, 255, 256, 144] {
+                pc_info.set_key_int(&format!("lp_act:109000062:{act_id}"), 1);
+            }
+            h.state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays
+                .push(109_000_062);
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.sent_lp_bt_trees.insert(109_000_062);
+            sc.active_flow_inc_id = 0;
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_062)
+                .expect("step LP 109000062 into Node 529");
+        }
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_act:109000062:529"),
+            1,
+            "Node 529 must activate"
+        );
+        let qinfo = &h.state.player_components.quest.info;
+        for expected in [109_750_074, 109_750_075, 109_750_076, 109_750_647] {
+            let mm = quest_actions::is_multi_map_entity(&h.state.assets, i64::from(expected));
+            assert!(
+                qinfo.is_entity_shown_in_map(903, expected, mm),
+                "Node 529 target/EnterActions entity {expected} must be shown"
+            );
+        }
+        for forbidden in [
+            10,
+            109_750_632,
+            109_750_633,
+            109_750_637,
+            109_750_638,
+            109_750_639,
+            109_750_640,
+            109_750_641,
+            109_750_642,
+            109_750_654,
+            109_750_655,
+            109_750_656,
+            109_750_657,
+            109_750_677,
+            109_750_678,
+        ] {
+            assert!(
+                !qinfo.is_entity_shown_in_map(903, forbidden, false),
+                "Node 529 must NEVER leak entity {forbidden} into shown_entities"
+            );
+        }
+    }
+
+    // 2. Polluted Stage 05 save self-heals on login: strips destroyed past + future InSleep entities + bogus 10,
+    //    preserves Stage 05 entities & grapple hook 109750360, and puppet movement/jumping causes 0 teleports.
+    let mut h = TestHarness::new("audit_272_sanitize_and_sync", Some(903));
+    let mut events = EventQueue::new();
+    let stage05_start = [-3846.32f32, -52004.48, 53982.75];
+    let role_nid = spawn_role(&mut h, stage05_start);
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.sent_lp_bt_trees.insert(109_000_062);
+    }
+    let stage05_kept = [
+        109_750_644,
+        109_750_645,
+        109_750_276,
+        109_750_446,
+        109_750_464,
+        109_750_449,
+        109_750_229,
+    ];
+    let destroyed_past = [
+        109_750_632,
+        109_750_633,
+        109_750_637,
+        109_750_638,
+        109_750_639,
+        109_750_640,
+        109_750_641,
+        109_750_642,
+    ];
+    let future_unreached = [
+        109_008_484,
+        109_750_654,
+        109_750_655,
+        109_750_656,
+        109_750_657,
+        109_750_677,
+        109_750_678,
+    ];
+    {
+        let pc_info = &mut h.state.player_components.progress.info;
+        pc_info.set_key_int("lp_state:109000062", 2);
+        pc_info.mark_claim("lp_bt:109000062");
+        pc_info.mark_claim("lp_save_entered:109000062:256");
+        for done_id in [
+            87, 490, 507, 508, 210, 205, 509, 504, 506, 510, 511, 502, 492, 491, 512, 2, 524, 12,
+            570, 569, 568, 513, 604, 134, 216, 514, 357, 214, 521, 37, 621, 517, 515, 136, 135,
+            215, 218, 523, 522, 217, 525, 152, 528, 612, 615, 616, 529, 443, 530,
+        ] {
+            let key = format!("lp_node:109000062:{done_id}");
+            pc_info.mark_claim(&key);
+            pc_info.set_key_int(&key, 1);
+        }
+        for act_id in [1, 433, 31, 143, 255, 256, 144, 151, 310, 311, 333, 335, 337, 338, 346, 347, 354, 355] {
+            pc_info.set_key_int(&format!("lp_act:109000062:{act_id}"), 1);
+        }
+        let qinfo = &mut h.state.player_components.quest.info;
+        qinfo.progress.entered_level_plays.push(109_000_062);
+        append_unique_int(&mut qinfo.world.shown_entities, 10);
+        for &eid in stage05_kept
+            .iter()
+            .chain(destroyed_past.iter())
+            .chain(future_unreached.iter())
+            .chain([109_750_360].iter())
+        {
+            qinfo.set_entity_shown_in_map(903, eid, false);
+        }
+    }
+    // Also spawn stale 109750632/633/637, future 109750654/656, and Stage 05 109750644 into Scene before sync_on_login.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        for eid in [
+            109_750_632,
+            109_750_633,
+            109_750_637,
+            109_750_654,
+            109_750_656,
+            109_750_644,
+        ] {
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, eid);
+        }
+    }
+    let _ = h.drain_push_msg_ids();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::sync_on_login(&mut lp_ctx).expect("sync_on_login sanitizes leaked LP entities");
+    }
+    {
+        let qinfo = &h.state.player_components.quest.info;
+        let sc = h.state.scene.as_ref().unwrap();
+        assert!(
+            !qinfo.is_entity_shown_in_map(903, 10, false),
+            "bogus flow suffix 10 must be stripped from shown_entities"
+        );
+        for &eid in destroyed_past.iter().chain(future_unreached.iter()) {
+            assert!(
+                !qinfo.is_entity_shown_in_map(903, eid, false),
+                "stale/future InSleep entity {eid} must be removed from shown_entities"
+            );
+            assert!(
+                sc.find_entity_net_id_by_config_id(eid).is_none(),
+                "stale/future InSleep entity {eid} must be despawned from Scene"
+            );
+        }
+        for &eid in &stage05_kept {
+            assert!(
+                qinfo.is_entity_shown_in_map(903, eid, false),
+                "active Stage 05 entity {eid} must remain shown"
+            );
+        }
+        assert!(
+            qinfo.is_entity_shown_in_map(903, 109_750_360, false),
+            "grapple hook 109750360 (not LP-BT owned) must not be stripped"
+        );
+        assert!(
+            sc.find_entity_net_id_by_config_id(109_750_644).is_some(),
+            "active Stage 05 fall zone 109750644 must remain spawned"
+        );
+    }
+
+    // Moving / jumping up on Stage 05 across despawned 109750632's 150m sphere produces 0 teleports.
+    let _ = h.drain_push_msg_ids();
+    for pos in [
+        stage05_start,
+        [-3475.0f32, -51323.0, 57500.0],
+        [-7679.0f32, -52655.0, 57962.0],
+    ] {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::events::on_player_move(&mut qctx, pos[0], pos[1], pos[2])
+            .expect("move on Stage 05 after login sanitize");
+    }
+    let tp_stage05: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert!(
+        tp_stage05.is_empty(),
+        "moving on Stage 05 after sanitizing stale/future fall zones must produce 0 teleports, got {tp_stage05:?}"
+    );
+
+    // 3a. Teleport immunity suppresses Volume 109750553 is_enter teleport.
+    let nid_553 = {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_553);
+        let sc = qctx.scene.as_deref_mut().unwrap();
+        sc.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
+        sc.find_entity_net_id_by_config_id(109_750_553)
+            .expect("109750553 spawned")
+    };
+    let trig_553 = h
+        .state
+        .assets
+        .find_level_entity(903, 109_750_553)
+        .expect("109750553 cfg")
+        .ComponentsData
+        .TriggerComponent
+        .clone()
+        .expect("109750553 TriggerComponent");
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let handled = quest_engine::triggers::handle_entity_range_trigger(
+            &mut qctx,
+            nid_553,
+            109_750_553,
+            &trig_553,
+            true,
+        )
+        .expect("109750553 enter during immunity");
+        assert!(!handled);
+    }
+    let tp_553: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert!(
+        tp_553.is_empty(),
+        "entering Volume 109750553 during teleport immunity must emit 0 TeleportNotify"
+    );
+
+    // 3b. SetPlayerPos out of 109750644 clears player_range_states[109750644] immediately
+    //     so expiring immunity at destination emits 0 delayed ExitConfig teleports.
+    let nid_644 = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(109_750_644)
+        .expect("109750644 spawned");
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        if let Some(sc) = qctx.scene.as_deref_mut() {
+            sc.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
+        }
+        quest_engine::triggers::evaluate_preload_range_triggers(&mut qctx, stage05_start)
+            .expect("passively enter 109750644");
+        assert!(
+            qctx.scene
+                .as_deref()
+                .and_then(|s| s.player_range_states.get(&nid_644))
+                .is_some_and(|st| st.in_range),
+            "109750644 in_range must be recorded passively"
+        );
+        let mut cbs = quest_engine::action_callbacks();
+        execute_action(
+            &mut qctx,
+            &mut cbs,
+            109_000_062,
+            1,
+            &serde_json::json!({
+                "Name": "SetPlayerPos",
+                "Params": {
+                    "TelePortConfig": {
+                        "Type": 2,
+                        "GravityAndPosEntityId": 109_750_780
+                    }
+                }
+            }),
+        )
+        .expect("SetPlayerPos out of 109750644 to 109750780");
+        assert!(
+            !qctx
+                .scene
+                .as_deref()
+                .and_then(|s| s.player_range_states.get(&nid_644))
+                .is_some_and(|st| st.in_range),
+            "SetPlayerPos outside 109750644 must clear in_range immediately"
+        );
+        if let Some(sc) = qctx.scene.as_deref_mut() {
+            sc.teleport_fall_immune_until_ms = 0;
+        }
+    }
+    let tp_setpos: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert_eq!(tp_setpos.len(), 1, "expected 1 SetPlayerPos TeleportNotify");
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::events::on_player_move(&mut qctx, -12302.0, -33334.0, 54152.0)
+            .expect("move at 109750780 after immunity expiry");
+    }
+    let tp_delayed: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert!(
+        tp_delayed.is_empty(),
+        "moving at teleport destination after immunity expiry must emit 0 delayed ExitConfig teleports, got {tp_delayed:?}"
+    );
+
+    // 4. Bounded ResurrectionComponent 109750657 (Radius=18000): moving 160m below its TeleportPos
+    //    while still inside its 180m sphere must emit 0 void-respawn TeleportNotify.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        execute_action_list(
+            &mut qctx,
+            &mut cbs,
+            109_000_062,
+            2,
+            &[serde_json::json!({
+                "Name": "DestroyEntity",
+                "Params": { "EntityIds": [109_750_644, 109_750_645] }
+            })],
+        )
+        .expect("DestroyEntity 109750644 & 109750645");
+        quest_actions::ensure_quest_entity_awakened(&mut qctx, 109_750_657);
+        if let Some(sc) = qctx.scene.as_deref_mut()
+            && let Some(st) = sc.entity_mut(role_nid)
+        {
+            st.world_item.gravity = Some(GravityComponent {
+                location: [0.0, 0.0, -1.0],
+            });
+        }
+    }
+    let _ = h.drain_push_msg_ids();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        if let Some(sc) = qctx.scene.as_deref_mut() {
+            sc.teleport_fall_immune_until_ms = 0;
+            sc.last_void_respawn_ms = 0;
+        }
+        quest_engine::events::on_player_move(&mut qctx, -55.88, -58644.27, 40300.0)
+            .expect("move 160m below 109750657 TeleportPos inside its 180m sphere");
+    }
+    let tp_bounded: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert!(
+        tp_bounded.is_empty(),
+        "moving >150m below TeleportPos while still inside 109750657 180m TriggerShape must emit 0 TeleportNotify, got {tp_bounded:?}"
+    );
+}
+
 
 

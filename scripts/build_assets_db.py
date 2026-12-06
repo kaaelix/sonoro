@@ -11,7 +11,7 @@ import sys
 import time
 from collections import defaultdict
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 SPATIAL_CELL_SIZE = 5000.0
 _TERMINAL_NODE_TYPES = {"QuestSucceed", "QuestFailed", "Finish", "Fail"}
 _INT6_RE = re.compile(r"\b\d{6,}\b")

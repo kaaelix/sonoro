@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 
 use serde_json::{Map, Value};
@@ -4676,16 +4676,24 @@ fn collect_lp_kill_wave_awake_ids(
     lp_id: i32,
     cond: &Map<String, Value>,
 ) -> Vec<i32> {
+    let array_has_positive_int = |key: &str| {
+        cond.get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| json_int(Some(v)).is_some_and(|id| id > 0)))
+    };
+    let has_explicit_targets = json_int(cond.get("EntityId")).is_some_and(|v| v > 0)
+        || array_has_positive_int("TargetsToAwake")
+        || array_has_positive_int("ExistTargets")
+        || array_has_positive_int("MonsterCreatorEntityIds");
+
     let mut extra_creators = Vec::new();
-    if cond
-        .get("MonsterCreatorEntityIds")
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty)
+    if !has_explicit_targets
         && let Some(lp_data) = assets.tables.level_play_data.get_data_by_id(&lp_id)
     {
         for r in &lp_data.Data.Reference {
             if let Some(rid) = parse_lp_ref_id(r)
                 && rid > 0
+                && assets.has_spawn_monster_component(map_id, i64::from(rid))
                 && !extra_creators.contains(&rid)
             {
                 extra_creators.push(rid);
@@ -4756,13 +4764,7 @@ pub fn collect_active_target_entity_ids(
 }
 
 fn parse_ref_entity_id(raw: &str) -> Option<i32> {
-    let trimmed = raw.trim();
-    if let Ok(eid) = trimmed.parse::<i32>() {
-        return (eid > 0).then_some(eid);
-    }
-    let (_, tail) = trimmed.rsplit_once('_')?;
-    let eid = tail.parse::<i32>().ok()?;
-    (eid > 0).then_some(eid)
+    parse_lp_ref_id(raw)
 }
 
 fn dungeon_level_play_matches_instance(
@@ -4883,6 +4885,380 @@ pub fn leave_off_map_level_plays<S: PushSink + ?Sized>(
     Ok(())
 }
 
+#[derive(Default)]
+struct LpEntityLifecycle {
+    has_any_awake: bool,
+    any_active_awake: bool,
+    max_reached_awake_seq: Option<usize>,
+    max_done_destroy_seq: Option<usize>,
+}
+
+fn collect_lp_action_awake_destroy(
+    val: &Value,
+    awake_out: &mut Vec<i32>,
+    destroy_out: &mut Vec<i32>,
+) {
+    match val {
+        Value::Object(obj) => {
+            if let Some(name) = obj.get("Name").and_then(Value::as_str)
+                && let Some(params) = obj.get("Params").and_then(Value::as_object)
+            {
+                let target_out = match name {
+                    "AwakeEntity" => Some(&mut *awake_out),
+                    "DestroyEntity" => Some(&mut *destroy_out),
+                    _ => None,
+                };
+                if let Some(out) = target_out {
+                    if let Some(eid) = json_int(params.get("EntityId"))
+                        && eid > 0
+                        && !out.contains(&eid)
+                    {
+                        out.push(eid);
+                    }
+                    if let Some(Value::Array(arr)) = params.get("EntityIds") {
+                        for item in arr {
+                            if let Some(eid) = json_int(Some(item))
+                                && eid > 0
+                                && !out.contains(&eid)
+                            {
+                                out.push(eid);
+                            }
+                        }
+                    }
+                }
+            }
+            for child in obj.values() {
+                collect_lp_action_awake_destroy(child, awake_out, destroy_out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_lp_action_awake_destroy(item, awake_out, destroy_out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_lp_flow_refs(val: &Value, out: &mut Vec<(String, i32, i32)>) {
+    match val {
+        Value::Object(obj) => {
+            if obj.get("Name").and_then(Value::as_str) == Some("PlayFlow")
+                && let Some(p) = obj.get("Params").and_then(Value::as_object)
+                && let (Some(fname), Some(fid), Some(sid)) = (
+                    json_str(p.get("FlowListName")),
+                    json_int(p.get("FlowId")),
+                    json_int(p.get("StateId")),
+                )
+            {
+                let key = (fname.to_string(), fid, sid);
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+            if obj.get("Type").and_then(Value::as_str) == Some("PlayFlow")
+                && let Some(f) = obj.get("Flow").and_then(Value::as_object)
+                && let (Some(fname), Some(fid), Some(sid)) = (
+                    json_str(f.get("FlowListName")),
+                    json_int(f.get("FlowId")),
+                    json_int(f.get("StateId")),
+                )
+            {
+                let key = (fname.to_string(), fid, sid);
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+            for child in obj.values() {
+                collect_lp_flow_refs(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_lp_flow_refs(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Cleans persisted `shown_entities` / `scoped_shown_entities` polluted by stale/future `InSleep`
+/// entities (or non-entity flow/quest ref suffixes) inside entered, uncompleted LevelPlays.
+pub fn sanitize_leaked_lp_shown_entities(
+    assets: &Assets,
+    quest_comp: &mut PlayerQuestComponent,
+    progress_comp: Option<&PlayerProgressComponent>,
+    scene_instance_filter: Option<i32>,
+) -> Vec<i32> {
+    let mut removed = Vec::new();
+    let entered_snap = quest_comp.info.progress.entered_level_plays.clone();
+    if entered_snap.is_empty() {
+        return removed;
+    }
+
+    let mut active_targets = HashSet::new();
+    collect_active_target_entity_ids(assets, quest_comp, progress_comp, &mut active_targets);
+    let mut checked_quest_maps = HashSet::new();
+    if let Some(inst) = scene_instance_filter {
+        checked_quest_maps.insert(inst);
+        quest_engine::collect_active_quest_targets_in_map(
+            assets,
+            quest_comp,
+            inst,
+            &mut active_targets,
+        );
+        let resolved = assets.resolve_map_config_id(inst);
+        if checked_quest_maps.insert(resolved) {
+            quest_engine::collect_active_quest_targets_in_map(
+                assets,
+                quest_comp,
+                resolved,
+                &mut active_targets,
+            );
+        }
+    }
+
+    for lp_id in entered_snap {
+        if quest_comp.info.completed_level_plays.contains(&lp_id) {
+            continue;
+        }
+        let Some(lp) = assets.tables.level_play_data.get_data_by_id(&lp_id) else {
+            continue;
+        };
+        let lp_map_id = if let Some(inst) = scene_instance_filter {
+            if !matches_scene_instance(assets, &lp, inst) {
+                continue;
+            }
+            inst
+        } else if lp.Data.InstanceId > 0 {
+            lp.Data.InstanceId
+        } else if lp.Data.LevelId > 0 {
+            lp.Data.LevelId
+        } else {
+            8
+        };
+        if checked_quest_maps.insert(lp_map_id) {
+            quest_engine::collect_active_quest_targets_in_map(
+                assets,
+                quest_comp,
+                lp_map_id,
+                &mut active_targets,
+            );
+        }
+
+        let mut lp_entity_ids = Vec::new();
+        for r in lp.Data.Reference.iter().chain(lp.Data.Children.iter()) {
+            if let Some(eid) = parse_lp_ref_id(r)
+                && eid > 0
+                && !lp_entity_ids.contains(&eid)
+            {
+                lp_entity_ids.push(eid);
+            }
+        }
+
+        // Strip bogus non-entity reference suffixes (e.g. `f_109000012_10` -> `10`) leaked into shown_entities.
+        for r in &lp.Data.Reference {
+            let rt = r.trim();
+            if rt.starts_with("e_") {
+                continue;
+            }
+            if let Some((_, tail)) = rt.rsplit_once('_')
+                && !tail.starts_with('0')
+                && let Ok(bogus_id) = tail.parse::<i32>()
+                && bogus_id > 0
+                && !lp_entity_ids.contains(&bogus_id)
+                && assets
+                    .find_level_entity(lp_map_id, i64::from(bogus_id))
+                    .is_none()
+                && quest_comp
+                    .info
+                    .unmark_entity_shown_in_map(lp_map_id, bogus_id, false)
+                && !removed.contains(&bogus_id)
+            {
+                removed.push(bogus_id);
+            }
+        }
+
+        let Ok(nodes) = assets.level_play_nodes.get_owner_nodes(lp_id) else {
+            continue;
+        };
+        if nodes.is_empty() {
+            continue;
+        }
+
+        let mut lifecycle: HashMap<i32, LpEntityLifecycle> = HashMap::new();
+        let record_awake = |map: &mut HashMap<i32, LpEntityLifecycle>,
+                            eid: i32,
+                            seq: usize,
+                            reached: bool,
+                            active_now: bool| {
+            let rec = map.entry(eid).or_default();
+            rec.has_any_awake = true;
+            if active_now {
+                rec.any_active_awake = true;
+            }
+            if reached {
+                rec.max_reached_awake_seq = Some(
+                    rec.max_reached_awake_seq
+                        .map_or(seq, |prev| prev.max(seq)),
+                );
+            }
+        };
+        let record_destroy = |map: &mut HashMap<i32, LpEntityLifecycle>, eid: i32, seq: usize| {
+            let rec = map.entry(eid).or_default();
+            rec.max_done_destroy_seq = Some(
+                rec.max_done_destroy_seq
+                    .map_or(seq, |prev| prev.max(seq)),
+            );
+        };
+
+        let mut awake_buf = Vec::new();
+        let mut destroy_buf = Vec::new();
+        let mut flow_refs = Vec::new();
+        let mut flow_awake_buf = Vec::new();
+        for (seq, node) in nodes.iter().enumerate() {
+            let done = is_level_play_node_marked(progress_comp, lp_id, node.id);
+            let active = is_lp_node_active(progress_comp, lp_id, node.id);
+            let save_entered = progress_comp.is_some_and(|pc| {
+                pc.info
+                    .has_claim(&lp_key("lp_save_entered", lp_id, node.id))
+            });
+            flow_refs.clear();
+
+            if let Some(ea) = node.data.get("EnterActions") {
+                awake_buf.clear();
+                destroy_buf.clear();
+                collect_lp_action_awake_destroy(ea, &mut awake_buf, &mut destroy_buf);
+                let reached = done || active;
+                for &eid in &awake_buf {
+                    record_awake(&mut lifecycle, eid, seq, reached, active);
+                }
+                if reached {
+                    for &eid in &destroy_buf {
+                        record_destroy(&mut lifecycle, eid, seq);
+                    }
+                    collect_lp_flow_refs(ea, &mut flow_refs);
+                }
+            }
+            if let Some(sc_ea) = node
+                .data
+                .get("SaveConfig")
+                .and_then(|sc| sc.get("EnterActions"))
+            {
+                awake_buf.clear();
+                destroy_buf.clear();
+                collect_lp_action_awake_destroy(sc_ea, &mut awake_buf, &mut destroy_buf);
+                let reached = done || active || save_entered;
+                for &eid in &awake_buf {
+                    record_awake(&mut lifecycle, eid, seq, reached, active);
+                }
+                if reached {
+                    for &eid in &destroy_buf {
+                        record_destroy(&mut lifecycle, eid, seq);
+                    }
+                    collect_lp_flow_refs(sc_ea, &mut flow_refs);
+                }
+            }
+            if let Some(acts) = node.data.get("Actions") {
+                awake_buf.clear();
+                destroy_buf.clear();
+                collect_lp_action_awake_destroy(acts, &mut awake_buf, &mut destroy_buf);
+                let reached = done || active;
+                for &eid in &awake_buf {
+                    record_awake(&mut lifecycle, eid, seq, reached, active);
+                }
+                if done {
+                    for &eid in &destroy_buf {
+                        record_destroy(&mut lifecycle, eid, seq);
+                    }
+                }
+                if reached {
+                    collect_lp_flow_refs(acts, &mut flow_refs);
+                }
+            }
+            if let Some(fa) = node.data.get("FinishActions") {
+                awake_buf.clear();
+                destroy_buf.clear();
+                collect_lp_action_awake_destroy(fa, &mut awake_buf, &mut destroy_buf);
+                for &eid in &awake_buf {
+                    record_awake(&mut lifecycle, eid, seq, done, false);
+                }
+                if done {
+                    for &eid in &destroy_buf {
+                        record_destroy(&mut lifecycle, eid, seq);
+                    }
+                    collect_lp_flow_refs(fa, &mut flow_refs);
+                }
+            }
+            if let Some(cond) = quest_engine::get_child_condition_pub(&node.data) {
+                if let Some(Value::Array(arr)) = cond.get("TargetsToAwake") {
+                    let reached = done || active;
+                    for item in arr {
+                        if let Some(eid) = json_int(Some(item))
+                            && eid > 0
+                        {
+                            record_awake(&mut lifecycle, eid, seq, reached, active);
+                        }
+                    }
+                }
+                if done || active {
+                    collect_lp_flow_refs(&Value::Object(cond.clone()), &mut flow_refs);
+                }
+            }
+            for (fname, fid, sid) in &flow_refs {
+                if let Ok(Some(state_val)) = assets.flow_states.get_flow_state(fname, *fid, *sid) {
+                    flow_awake_buf.clear();
+                    sonoro_gamesv_data::lazy_flow_store::collect_awake_entity_ids(
+                        &state_val,
+                        &mut flow_awake_buf,
+                    );
+                    for &eid in &flow_awake_buf {
+                        if eid > 0 {
+                            record_awake(&mut lifecycle, eid, seq, true, active);
+                        }
+                    }
+                }
+            }
+        }
+
+        for eid in lp_entity_ids {
+            if active_targets.contains(&eid) {
+                continue;
+            }
+            let Some(lcfg) = assets.find_level_entity(lp_map_id, i64::from(eid)) else {
+                continue;
+            };
+            if !lcfg.InSleep {
+                continue;
+            }
+            let multi_map = quest_actions::is_multi_map_entity(assets, i64::from(eid));
+            if !quest_comp
+                .info
+                .is_entity_shown_in_map(lp_map_id, eid, multi_map)
+            {
+                continue;
+            }
+            let Some(rec) = lifecycle.get(&eid) else {
+                continue;
+            };
+            let destroyed_in_past = rec.max_done_destroy_seq.is_some_and(|dseq| {
+                !rec.any_active_awake && rec.max_reached_awake_seq.is_none_or(|aseq| aseq <= dseq)
+            });
+            let unreached_future =
+                rec.has_any_awake && !rec.any_active_awake && rec.max_reached_awake_seq.is_none();
+            if (destroyed_in_past || unreached_future)
+                && quest_comp
+                    .info
+                    .unmark_entity_shown_in_map(lp_map_id, eid, multi_map)
+                && !removed.contains(&eid)
+            {
+                removed.push(eid);
+            }
+        }
+    }
+    removed
+}
+
 pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) -> io::Result<()> {
     let target_inst_id = ctx.scene.instance_id;
     leave_off_map_level_plays(
@@ -4893,6 +5269,18 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
         ctx.quest_comp,
         target_inst_id,
     )?;
+    let mut dirty_entered = false;
+    let leaked_removed = sanitize_leaked_lp_shown_entities(
+        ctx.assets,
+        ctx.quest_comp,
+        ctx.progress_comp.as_deref(),
+        Some(target_inst_id),
+    );
+    if !leaked_removed.is_empty() {
+        dirty_entered = true;
+        let mut qctx = ctx.as_quest_ctx();
+        let _ = quest_actions::remove_entities_by_config_ids(&mut qctx, &leaked_removed, false);
+    }
     ensure_active_timers_scheduled(ctx)?;
     let pos = current_player_pos(ctx);
     let entered_snap = ctx.quest_comp.info.progress.entered_level_plays.clone();
@@ -4900,7 +5288,6 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
         .quest_comp
         .info
         .has_finished_quest(crate::helpers::quest_engine::PROLOGUE_QUEST_ID);
-    let mut dirty_entered = false;
     let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
     for lp_id in entered_snap {
         if pre_4_0 && crate::helpers::client_compat::is_v4_only_level_play(lp_id) {

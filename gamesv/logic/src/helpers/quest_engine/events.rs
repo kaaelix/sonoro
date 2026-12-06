@@ -871,16 +871,22 @@ fn check_avinoleum_void_respawn<S: PushSink + ?Sized>(
     let mut is_checkpoint = false;
     let mut in_rollback_range = false;
 
-    if let Some((rpos, rrot, rgrav)) = ctx
-        .scene
-        .as_deref()
-        .and_then(|s| crate::helpers::role::find_active_resurrection_point(s, ctx.assets, pos, false))
-    {
+    if let Some((rpos, rrot, rgrav, in_bounded_shape)) = ctx.scene.as_deref().and_then(|s| {
+        crate::helpers::role::find_active_resurrection_point_with_bounds(
+            s,
+            ctx.assets,
+            pos,
+            false,
+        )
+    }) {
         target = Some((rpos, Some(rrot), rgrav));
         is_checkpoint = true;
+        if in_bounded_shape {
+            in_rollback_range = true;
+        }
     }
 
-    if target.is_none() {
+    if target.is_none() || !in_rollback_range {
         let entered_lps = ctx.quest_comp.info.progress.entered_level_plays.clone();
         for lp_id in entered_lps {
             let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id) else {
@@ -901,35 +907,40 @@ fn check_avinoleum_void_respawn<S: PushSink + ?Sized>(
                 if let Some(block_id) =
                     crate::helpers::save_block::find_enclosing_save_node(&nodes, nid)
                     && let Some(rb) = crate::helpers::save_block::pos_rollback_of(&nodes, block_id)
-                    && let Some(cfg) = ctx
-                        .assets
-                        .find_level_entity(inst_id, i64::from(rb.position_entity_id))
-                    && let Some(tpos) = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg)
                 {
                     if is_inside_rollback_range(rb.range_entity_id) {
                         in_rollback_range = true;
                     }
-                    let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
-                    let tgrav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
-                        ctx.assets,
-                        inst_id,
-                        &cfg,
-                        trot,
-                        rb.gravity_flip,
-                    )
-                    .or(Some([0.0, 0.0, -1.0]));
-                    target = Some((tpos, Some(trot), tgrav));
-                    is_checkpoint = true;
-                    break;
+                    if target.is_none()
+                        && let Some(cfg) = ctx
+                            .assets
+                            .find_level_entity(inst_id, i64::from(rb.position_entity_id))
+                        && let Some(tpos) = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg)
+                    {
+                        let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
+                        let tgrav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
+                            ctx.assets,
+                            inst_id,
+                            &cfg,
+                            trot,
+                            rb.gravity_flip,
+                        )
+                        .or(Some([0.0, 0.0, -1.0]));
+                        target = Some((tpos, Some(trot), tgrav));
+                        is_checkpoint = true;
+                    }
+                    if target.is_some() && in_rollback_range {
+                        break;
+                    }
                 }
             }
-            if target.is_some() {
+            if target.is_some() && in_rollback_range {
                 break;
             }
         }
     }
 
-    if target.is_none() {
+    if target.is_none() || !in_rollback_range {
         for qid in snapshot_active_quest_ids(ctx) {
             let Some(aq) = ctx.quest_comp.info.find_active_quest(qid) else {
                 continue;
@@ -941,29 +952,34 @@ fn check_avinoleum_void_respawn<S: PushSink + ?Sized>(
                 if let Some(block_id) =
                     crate::helpers::save_block::find_enclosing_save_node(&nodes, nid)
                     && let Some(rb) = crate::helpers::save_block::pos_rollback_of(&nodes, block_id)
-                    && let Some(cfg) = ctx
-                        .assets
-                        .find_level_entity(inst_id, i64::from(rb.position_entity_id))
-                    && let Some(tpos) = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg)
                 {
                     if is_inside_rollback_range(rb.range_entity_id) {
                         in_rollback_range = true;
                     }
-                    let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
-                    let tgrav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
-                        ctx.assets,
-                        inst_id,
-                        &cfg,
-                        trot,
-                        rb.gravity_flip,
-                    )
-                    .or(Some([0.0, 0.0, -1.0]));
-                    target = Some((tpos, Some(trot), tgrav));
-                    is_checkpoint = true;
-                    break;
+                    if target.is_none()
+                        && let Some(cfg) = ctx
+                            .assets
+                            .find_level_entity(inst_id, i64::from(rb.position_entity_id))
+                        && let Some(tpos) = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg)
+                    {
+                        let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
+                        let tgrav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
+                            ctx.assets,
+                            inst_id,
+                            &cfg,
+                            trot,
+                            rb.gravity_flip,
+                        )
+                        .or(Some([0.0, 0.0, -1.0]));
+                        target = Some((tpos, Some(trot), tgrav));
+                        is_checkpoint = true;
+                    }
+                    if target.is_some() && in_rollback_range {
+                        break;
+                    }
                 }
             }
-            if target.is_some() {
+            if target.is_some() && in_rollback_range {
                 break;
             }
         }

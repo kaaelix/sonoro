@@ -210,20 +210,21 @@ pub fn handle_entity_range_trigger<S: PushSink + ?Sized>(
         return Ok(false);
     };
     let is_preload = trigger_has_preload_action(trig);
-    if !is_enter
+    let is_teleport_exit = !is_enter
         && !is_preload
         && matches!(
             &trig.ExitConfig,
             Value::Object(exit_obj)
                 if exit_obj.get("Actions").is_some_and(action_list_has_teleport)
-        )
-    {
+        );
+    let is_teleport_enter = is_enter && !is_preload && action_list_has_teleport(&trig.Actions);
+    if is_teleport_exit || is_teleport_enter {
         let now_ms = crate::scene::now_millis();
         if scene.is_scene_loading_or_transitioning()
             || scene.active_flow_inc_id != 0
             || now_ms < scene.teleport_fall_immune_until_ms
         {
-            // Ignore stale pre-teleport RangeLeave packets arriving after MovePackagePush already teleported the player back safely.
+            // Ignore stale/overlapping range-teleport triggers while loading, in a flow, or immune after a recent teleport.
             return Ok(false);
         }
     }
@@ -979,6 +980,13 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
                 && let Some(sc) = ctx.scene.as_deref_mut()
             {
                 sc.player_range_states.entry(net_id).or_default().in_range = true;
+            } else if !inside
+                && was_in_range
+                && let Some(sc) = ctx.scene.as_deref_mut()
+                && let Some(st) = sc.player_range_states.get_mut(&net_id)
+            {
+                st.in_range = false;
+                st.enter_fired = false;
             }
             continue;
         }
@@ -991,6 +999,72 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
         pc.save(ctx.fs)?;
     }
     Ok(())
+}
+
+/// Resynchronizes server-side `player_range_states` for non-Volume teleport range triggers
+/// immediately after a server-initiated teleport moves the player to `pos`, preventing delayed
+/// `ExitConfig` loop-backs when teleport fall immunity expires.
+pub fn sync_teleport_range_states_after_teleport(
+    scene: &mut Scene,
+    assets: &Assets,
+    pos: [f32; 3],
+) {
+    let instance_id = scene.instance_id;
+    let snaps: Vec<(i64, i32, [f32; 3], [f32; 3], bool)> = scene
+        .entities
+        .iter()
+        .filter_map(|s| {
+            if s.config.config_id <= 0
+                || !s.world_item.trigger_present
+                || !s.world_item.range_present
+            {
+                return None;
+            }
+            s.position.map(|p| {
+                (
+                    s.net_id,
+                    s.config.config_id,
+                    p.location,
+                    p.rotation,
+                    s.visible,
+                )
+            })
+        })
+        .collect();
+
+    for (net_id, cfg_id, ent_pos, ent_rot, visible) in snaps {
+        let Some(lcfg) = assets.find_level_entity(instance_id, i64::from(cfg_id)) else {
+            continue;
+        };
+        let mut components = lcfg.ComponentsData.clone();
+        if let Some(tpl) = assets.find_template_config(&lcfg.BlueprintType) {
+            tpl.ComponentsData.merge_into(&mut components);
+        }
+        let Some(trig) = components.TriggerComponent.as_ref() else {
+            continue;
+        };
+        if trig.Disabled.unwrap_or(false)
+            || trigger_has_preload_action(trig)
+            || !trigger_has_teleport_action(trig)
+        {
+            continue;
+        }
+        let shape = components.RangeComponent.as_ref().and_then(|rc| rc.Shape.as_ref());
+        let is_volume = shape.and_then(|sh| sh.Type.as_deref()) == Some("Volume");
+        let inside = visible
+            && !is_volume
+            && shape.is_some_and(|sh| {
+                condition::is_pos_inside_range_shape(pos, ent_pos, ent_rot, sh, 0.0, 0.0)
+            });
+        if !inside {
+            if let Some(st) = scene.player_range_states.get_mut(&net_id) {
+                st.in_range = false;
+                st.enter_fired = false;
+            }
+        } else if trig.Actions.as_array().is_none_or(|a| a.is_empty()) {
+            scene.player_range_states.entry(net_id).or_default().in_range = true;
+        }
+    }
 }
 
 pub fn complete_guide_by_id<S: PushSink + ?Sized>(

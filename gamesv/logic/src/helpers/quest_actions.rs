@@ -5464,6 +5464,13 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
     if update_player_scene_state(ctx, pos, Some(rot_xyz)).is_err() {
         return;
     }
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        crate::helpers::quest_engine::triggers::sync_teleport_range_states_after_teleport(
+            scene,
+            ctx.assets,
+            pos,
+        );
+    }
 
     let mut notify = TeleportNotify {
         MapId: ctx.assets.resolve_map_config_id(inst_id),
@@ -5545,6 +5552,13 @@ pub fn apply_quest_rollback_teleport<S: PushSink + ?Sized>(
     };
     let rot = rot_opt.unwrap_or([0.0, 0.0, 0.0]);
     update_player_scene_state(ctx, pos, Some(rot))?;
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        crate::helpers::quest_engine::triggers::sync_teleport_range_states_after_teleport(
+            scene,
+            ctx.assets,
+            pos,
+        );
+    }
     let notify = TeleportNotify {
         MapId: ctx.assets.resolve_map_config_id(inst_id),
         Pos: Some(Vector {

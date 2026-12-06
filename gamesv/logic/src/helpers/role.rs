@@ -1559,7 +1559,19 @@ pub fn find_active_resurrection_point(
     cur_pos: [f32; 3],
     only_in_trigger_shape: bool,
 ) -> Option<([f32; 3], [f32; 3], Option<[f32; 3]>)> {
-    let mut best: Option<(bool, f32, [f32; 3], [f32; 3], Option<[f32; 3]>)> = None;
+    find_active_resurrection_point_with_bounds(scene, assets, cur_pos, only_in_trigger_shape)
+        .map(|(pos, rot, grav, _)| (pos, rot, grav))
+}
+
+/// Resolves the best active `ResurrectionComponent` checkpoint and also reports whether
+/// `cur_pos` is inside a bounded `TriggerShape` (distinct from unbounded checkpoints).
+pub fn find_active_resurrection_point_with_bounds(
+    scene: &Scene,
+    assets: &Assets,
+    cur_pos: [f32; 3],
+    only_in_trigger_shape: bool,
+) -> Option<([f32; 3], [f32; 3], Option<[f32; 3]>, bool)> {
+    let mut best: Option<(bool, f32, [f32; 3], [f32; 3], Option<[f32; 3]>, bool)> = None;
     for ent in &scene.entities {
         if !ent.visible || ent.config.config_id <= 0 {
             continue;
@@ -1596,7 +1608,7 @@ pub fn find_active_resurrection_point(
             .map(|p| p.rotation)
             .unwrap_or_else(|| entity_world_rot(&lcfg));
 
-        let in_shape = match rc
+        let (in_shape, has_bounds) = match rc
             .TriggerShape
             .as_ref()
             .and_then(|v| serde_json::from_value::<ShapeConfig>(v.clone()).ok())
@@ -1610,18 +1622,22 @@ pub fn find_active_resurrection_point(
                     })
                     || shape.CombinationShapes.is_some();
                 if !has_bounds {
-                    true
+                    (true, false)
                 } else {
-                    crate::helpers::condition::is_pos_inside_range_shape(
-                        cur_pos, ent_pos, ent_rot, &shape, 0.0, 0.0,
+                    (
+                        crate::helpers::condition::is_pos_inside_range_shape(
+                            cur_pos, ent_pos, ent_rot, &shape, 0.0, 0.0,
+                        ),
+                        true,
                     )
                 }
             }
-            None => true,
+            None => (true, false),
         };
         if only_in_trigger_shape && !in_shape {
             continue;
         }
+        let in_bounded_shape = has_bounds && in_shape;
 
         let mut ox = 0.0f32;
         let mut oy = 0.0f32;
@@ -1676,13 +1692,15 @@ pub fn find_active_resurrection_point(
         };
         let replace = match best {
             None => true,
-            Some((b_in, b_d2, _, _, _)) => (in_shape && !b_in) || (in_shape == b_in && d2 < b_d2),
+            Some((b_in, b_d2, _, _, _, _)) => {
+                (in_shape && !b_in) || (in_shape == b_in && d2 < b_d2)
+            }
         };
         if replace {
-            best = Some((in_shape, d2, pos, rot, grav_opt));
+            best = Some((in_shape, d2, pos, rot, grav_opt, in_bounded_shape));
         }
     }
-    best.map(|(_, _, pos, rot, grav)| (pos, rot, grav))
+    best.map(|(_, _, pos, rot, grav, in_bounded_shape)| (pos, rot, grav, in_bounded_shape))
 }
 
 #[allow(clippy::too_many_arguments)]

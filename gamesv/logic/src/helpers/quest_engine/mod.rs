@@ -382,6 +382,12 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io:
         let _ = tree::step_pending_control_nodes(&mut pre_ctx)?;
         let _ = reconcile_account_state(&mut pre_ctx, false)?;
         let _ = cleanup_orphaned_quest_environment(&mut pre_ctx, false)?;
+        let _ = crate::helpers::level_play::sanitize_leaked_lp_shown_entities(
+            pre_ctx.assets,
+            pre_ctx.quest_comp,
+            pre_ctx.progress_comp.as_deref(),
+            None,
+        );
 
         triggers::ensure_tracked_focus_valid(&mut pre_ctx);
         if let Some(scene) = pre_ctx.scene.as_deref_mut() {
@@ -829,23 +835,18 @@ where
             }
         }
     }
-    let mut creator_ids = Vec::new();
+    let mut explicit_creator_ids = Vec::new();
     if let Some(Value::Array(arr)) = cond.get("MonsterCreatorEntityIds") {
         for v in arr {
             if let Some(mc_id) = json_int(Some(v))
                 && mc_id > 0
-                && !creator_ids.contains(&mc_id)
+                && !explicit_creator_ids.contains(&mc_id)
             {
-                creator_ids.push(mc_id);
+                explicit_creator_ids.push(mc_id);
             }
         }
     }
-    for &mc_id in extra_creator_ids {
-        if mc_id > 0 && !creator_ids.contains(&mc_id) {
-            creator_ids.push(mc_id);
-        }
-    }
-    for mc_id in creator_ids {
+    for mc_id in explicit_creator_ids {
         let ready = ready_wave_targets_for_creator(assets, map_id, mc_id, &is_killed);
         if !ready.is_empty() {
             for tid in ready {
@@ -855,6 +856,13 @@ where
             && !is_killed(mc_id)
         {
             push_unique_target(&mut out, mc_id);
+        }
+    }
+    for &mc_id in extra_creator_ids {
+        if mc_id > 0 && assets.has_spawn_monster_component(map_id, i64::from(mc_id)) {
+            for tid in ready_wave_targets_for_creator(assets, map_id, mc_id, &is_killed) {
+                push_unique_target(&mut out, tid);
+            }
         }
     }
     out
