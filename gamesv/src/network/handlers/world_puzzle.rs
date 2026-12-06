@@ -3455,6 +3455,7 @@ pub fn handle_gravity_flip_interact_request(
                     let mut events = EventQueue::new();
                     {
                         let mut qctx = state.quest_context(&mut events);
+                        let _ = quest_actions::clear_active_air_passages(&mut qctx, None);
                         let _ = quest_actions::update_player_scene_state(&mut qctx, pos, Some(rot));
                     }
                     drain_event_queue_best_effort(&mut events, state);

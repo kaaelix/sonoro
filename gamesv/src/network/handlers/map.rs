@@ -2,16 +2,15 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use serde_json::Value;
-use sonoro_gamesv_data::asset_indexes::entity_world_rot;
 use sonoro_gamesv_data::tables::buff::FormationPolicy;
 use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
 use sonoro_gamesv_fs::map_info::MapInfo;
 use sonoro_gamesv_logic::component::comp_util;
-use sonoro_gamesv_logic::component::entity::small::{EntityType, GravityComponent};
+use sonoro_gamesv_logic::component::entity::small::EntityType;
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::events::{BuffAdditionEntry, Event};
 use sonoro_gamesv_logic::helpers::consume::{self, CostItem};
-use sonoro_gamesv_logic::helpers::{gravity as gravity_helper, quest_actions, quest_engine, reward::{self, RewardItem}};
+use sonoro_gamesv_logic::helpers::{quest_actions, quest_engine, reward::{self, RewardItem}};
 use sonoro_proto::enums::{AccessRangeType, ErrorCode, InfrStatusPb, InfrV2StatusPb};
 use sonoro_proto::pb::{
     AccessRangeResultMessage, AreaExploreInfo, CountryExploreLevel, CountryExploreScoreInfoRequest,
@@ -841,9 +840,8 @@ fn track_range_area(
     let mut has_trample = false;
     let mut has_portal = false;
     let mut has_air_passage = false;
+    let mut has_air_passage_comp = false;
     let mut has_gravity_flip = false;
-    let mut has_gravity_volume = false;
-    let mut resolved_gravity_dir: Option<[f32; 3]> = None;
     let mut has_roll_block = false;
     let mut cfg_id = i32::try_from(range_entity_id).unwrap_or(0);
     let mut trample_comp = None;
@@ -877,24 +875,6 @@ fn track_range_area(
                 || components.NoRenderPortalComponent.is_some();
             if let Some(gf) = components.GravityFlipComponent.as_ref() {
                 has_gravity_flip = !gf.Disabled.unwrap_or(false);
-            }
-            let trig_enabled = components
-                .TriggerComponent
-                .as_ref()
-                .is_some_and(|tc| !tc.Disabled.unwrap_or(false));
-            let is_gravity_volume_candidate = !trig_enabled
-                && !components.has_extra(sonoro_gamesv_data::tables::entity_components::extra::ExtraKind::ClientTriggerComponent)
-                && !components.has_extra(sonoro_gamesv_data::tables::entity_components::extra::ExtraKind::LevelQteComponent)
-                && !components.has_extra(sonoro_gamesv_data::tables::entity_components::extra::ExtraKind::HookLockPoint);
-            if is_gravity_volume_candidate && components.BaseInfoComponent.is_some() {
-                let gres = gravity_helper::resolve_components_gravity(
-                    &components,
-                    entity_world_rot(&lcfg),
-                );
-                if gres.configured {
-                    has_gravity_volume = true;
-                    resolved_gravity_dir = Some(gres.dir);
-                }
             }
             trigger_comp = components.TriggerComponent.clone();
             has_air_passage = lcfg.BlueprintType.contains("AirPassage");
@@ -940,7 +920,10 @@ fn track_range_area(
                             effect_area_comp = Some((**ea).clone());
                         }
                     }
-                    ExtraEntry::AirPassageComponent(_) => has_air_passage = true,
+                    ExtraEntry::AirPassageComponent(_) => {
+                        has_air_passage = true;
+                        has_air_passage_comp = true;
+                    }
                     ExtraEntry::RollBlockComponent(_)
                     | ExtraEntry::RollBlockFloorComponent(_)
                     | ExtraEntry::RollBlockItemComponent(_) => has_roll_block = true,
@@ -987,16 +970,6 @@ fn track_range_area(
             }
             if let Some(ent) = scene.entity_mut(range_entity_id) {
                 ent.world_item.in_range_player_id = if is_enter { pid } else { 0 };
-            }
-            if has_gravity_volume {
-                let role_nid = scene.current_role_entity_id();
-                if let Some(role_ent) = scene.entity_mut(role_nid) {
-                    role_ent.world_item.gravity = if is_enter {
-                        resolved_gravity_dir.map(|location| GravityComponent { location })
-                    } else {
-                        None
-                    };
-                }
             }
             if let Some(ref ea) = effect_area_comp
                 && let Some(cfg) = ea.Config.as_ref()
@@ -1083,6 +1056,10 @@ fn track_range_area(
                 }
             }
             let mut qctx = state.quest_context(events);
+            if has_air_passage_comp && cfg_id > 0 {
+                quest_actions::handle_air_passage_range_access(&mut qctx, cfg_id, is_enter)
+                    .map_err(|e| e.to_string())?;
+            }
             quest_engine::events::on_condition_state_changed(&mut qctx)
                 .map_err(|e| e.to_string())?;
             if is_enter && cfg_id > 0 {

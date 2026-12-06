@@ -477,6 +477,11 @@ fn audit_100_gravity_volume_access_range_monster_ai_and_push_handlers() {
             },
         );
         role_storage.attribute = Some(role_attr);
+        role_storage.world_item.gravity = Some(
+            sonoro_gamesv_logic::component::entity::small::GravityComponent {
+                location: [0.0, 1.0, 0.0],
+            },
+        );
         let role_ent = sc.spawn_with_net_id(110_201, role_storage).unwrap();
         sc.formation_info.cur_formation = 0;
         sc.formation_info.formations[0].cur_role = 1102;
@@ -525,7 +530,11 @@ fn audit_100_gravity_volume_access_range_monster_ai_and_push_handlers() {
     )
     .expect("range enter");
     assert_eq!(h.state.scene.as_ref().unwrap().entity(gv_net_id).unwrap().world_item.in_range_player_id, 1);
-    assert!(h.state.scene.as_ref().unwrap().entity(role_net_id).unwrap().world_item.gravity.is_some());
+    assert_eq!(
+        h.state.scene.as_ref().unwrap().entity(role_net_id).unwrap().world_item.gravity.map(|g| g.location),
+        Some([0.0, 1.0, 0.0]),
+        "PlayerAccessRange Enter must preserve active player gravity instead of overwriting it"
+    );
 
     let gv_pb = h
         .state
@@ -553,7 +562,11 @@ fn audit_100_gravity_volume_access_range_monster_ai_and_push_handlers() {
     )
     .expect("range leave");
     assert_eq!(h.state.scene.as_ref().unwrap().entity(gv_net_id).unwrap().world_item.in_range_player_id, 0);
-    assert!(h.state.scene.as_ref().unwrap().entity(role_net_id).unwrap().world_item.gravity.is_none());
+    assert_eq!(
+        h.state.scene.as_ref().unwrap().entity(role_net_id).unwrap().world_item.gravity.map(|g| g.location),
+        Some([0.0, 1.0, 0.0]),
+        "PlayerAccessRange Leave must preserve active player gravity instead of wiping it to None"
+    );
 
     let _ = crate::network::handlers::motor::handle_motor_summon_and_ride_push(
         &mut h.state,
@@ -33801,6 +33814,488 @@ fn audit_274_lp_109000062_fireball_refresh_leak_and_scene_item_force_remove() {
         );
     }
 }
+
+#[test]
+fn audit_275_map903_kept_td_eviction_air_passage_stamina_buff_and_range_gravity_preserve() {
+    use sonoro_gamesv_data::asset_indexes::entity_world_pos;
+    use sonoro_proto::enums::ERemoveEntityType;
+    use sonoro_proto::pb::{CombatReceivePackNotify, EntityRemoveNotify};
+
+    let mut events = EventQueue::new();
+
+    // Subcase 1: Kept quest/LP Tacet Discords on Map 903 (109750718, 109750725, 109750726)
+    // must evict when the player teleports/travels >280m away (e.g. Node 478 void-rollback to 109750543),
+    // cleanly respawn when the player returns within 200m, and self-heal on notify_join_scene if a
+    // persisted copy previously fell >150m from its level spawn position.
+    {
+        let mut h = TestHarness::new("audit275_map903_kept_td_eviction", Some(903));
+        let tds = [109_750_718_i32, 109_750_725, 109_750_726];
+        let nid_718 = {
+            let mut qctx = h.state.quest_context(&mut events);
+            qctx.quest_comp
+                .info
+                .finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+            qctx.quest_comp
+                .info
+                .progress
+                .entered_level_plays
+                .push(109_000_062);
+            if let Some(sc) = qctx.scene.as_deref_mut() {
+                sc.scene_loading_finished = true;
+                sc.join_scene_pushed = true;
+                if let Some(p) = sc.instance.players.first_mut() {
+                    p.location = [-1000.0, -94300.0, 82449.0];
+                } else {
+                    sc.instance.players.push(ScenePlayer {
+                        id: 1,
+                        group_type: 1,
+                        location: [-1000.0, -94300.0, 82449.0],
+                        rotation: [0.0; 3],
+                    });
+                }
+            }
+            for &eid in &tds {
+                qctx.quest_comp.info.set_entity_shown_in_map(903, eid, false);
+                quest_actions::ensure_quest_entity_spawned(&mut qctx, eid);
+            }
+            let sc = qctx.scene.as_deref_mut().unwrap();
+            let nid = sc
+                .find_entity_net_id_by_config_id(109_750_718)
+                .expect("109750718 spawned");
+            assert!(sc.find_entity_net_id_by_config_id(109_750_725).is_some());
+            assert!(sc.find_entity_net_id_by_config_id(109_750_726).is_some());
+            // Even if 109750718 was in active_battle_entities, a >280m rollback must evict it cleanly.
+            sc.active_battle_entities.insert(nid);
+            nid
+        };
+        let _ = h.drain_count();
+
+        let rollback_pos = [-8275.0_f32, -75058.0, 51184.0];
+        let mut sc = h.state.scene.take().unwrap();
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = rollback_pos;
+        }
+        scene_logic::handle_spatial_spawns_check(
+            rollback_pos,
+            &mut events,
+            &mut sc,
+            Some(&mut h.state.player_components.scene),
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut h.state.player_components.basic,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.map,
+            &mut h.state.player_components.quest,
+            Some(&mut h.state.player_components.guide),
+            Some(&mut h.state.player_components.mail),
+            &mut h.state.player_components.progress,
+            &mut h.state.player_components.role,
+            None,
+        )
+        .expect("handle_spatial_spawns_check at rollback 109750543");
+        for &eid in &tds {
+            assert!(
+                sc.find_entity_net_id_by_config_id(eid).is_none(),
+                "Map 903 kept TD {eid} (>280m away) must be evicted before UE unloads terrain"
+            );
+        }
+        assert!(
+            !sc.active_battle_entities.contains(&nid_718),
+            "evicted battle target 109750718 must be cleared from active_battle_entities"
+        );
+        let removes: Vec<EntityRemoveNotify> = h.drain_decoded(EntityRemoveNotify::MSG_ID);
+        assert!(
+            removes.iter().any(|r| r.RemoveInfos.iter().any(|info| {
+                info.EntityId == nid_718 && info.Type == Some(ERemoveEntityType::RemoveTypeNormal)
+            })),
+            "expected EntityRemoveNotify for evicted TD 109750718; got {removes:?}"
+        );
+
+        let arena_pos = [-1000.0_f32, -94300.0, 82449.0];
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = arena_pos;
+        }
+        scene_logic::handle_spatial_spawns_check(
+            arena_pos,
+            &mut events,
+            &mut sc,
+            Some(&mut h.state.player_components.scene),
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut h.state.player_components.basic,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.map,
+            &mut h.state.player_components.quest,
+            Some(&mut h.state.player_components.guide),
+            Some(&mut h.state.player_components.mail),
+            &mut h.state.player_components.progress,
+            &mut h.state.player_components.role,
+            None,
+        )
+        .expect("handle_spatial_spawns_check back at arena");
+        for &eid in &tds {
+            let nid = sc
+                .find_entity_net_id_by_config_id(eid)
+                .unwrap_or_else(|| panic!("Map 903 TD {eid} must respawn on returning to arena"));
+            let pos = sc.entity(nid).unwrap().position.unwrap().location;
+            let cfg_pos = entity_world_pos(&h.state.assets.find_level_entity(903, i64::from(eid)).unwrap()).unwrap();
+            assert!(
+                (pos[2] - cfg_pos[2]).abs() < 200.0,
+                "respawned TD {eid} Z={} must match spawn Z={}",
+                pos[2],
+                cfg_pos[2]
+            );
+        }
+
+        // Simulate an already-fallen persisted TD on relogin and verify notify_join_scene heals it.
+        let fallen_nid = sc.find_entity_net_id_by_config_id(109_750_718).unwrap();
+        sc.entity_mut(fallen_nid).unwrap().position.as_mut().unwrap().location[2] = 10_000.0;
+        let pcs = &mut h.state.player_components;
+        pcs.scene.last_scene_info.instance_id = 903;
+        scene_logic::notify_join_scene(
+            None,
+            &mut events,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            h.state.player_id,
+            &mut pcs.scene,
+            &pcs.basic,
+            &mut pcs.role,
+            &mut pcs.weapon,
+            &pcs.motor,
+            &mut pcs.echo,
+            &pcs.inventory,
+            &pcs.map,
+            &pcs.quest,
+            &pcs.progress,
+            &mut sc,
+            &mut h.state.buff_timers,
+        )
+        .expect("notify_join_scene heals fallen monster");
+        let healed_nid = sc
+            .find_entity_net_id_by_config_id(109_750_718)
+            .expect("healed 109750718 must respawn during notify_join_scene");
+        assert_ne!(healed_nid, fallen_nid, "fallen 109750718 copy must be replaced cleanly");
+        let healed_z = sc.entity(healed_nid).unwrap().position.unwrap().location[2];
+        assert!(
+            (healed_z - 82449.0).abs() < 200.0,
+            "healed 109750718 must spawn at Z~82449, got {healed_z}"
+        );
+        h.state.scene = Some(sc);
+    }
+
+    // Subcase 2: Gameplay5 AirPassageComponent (109750882) grants & removes unlimited flight stamina
+    // buff 640012028 + wind tunnel cue buff 640012021 via transient 激活/常态 transitions, and
+    // cleans them up on RangeLeave or DestroyEntity without persisting state or respawning destroyed tunnels.
+    {
+        let mut h = TestHarness::new("audit275_air_passage_stamina_buff", Some(903));
+        let (role_nid, tunnel_nid) = {
+            let sc = h.state.scene.as_mut().unwrap();
+            let mut role_storage = EntityComponentStorage::new(
+                110_301,
+                ConfigComponent {
+                    camp: 1,
+                    config_id: 1102,
+                    entity_type: EntityType::Player,
+                    config_type: ConfigType::Character,
+                    state: EntityState::Default,
+                },
+            );
+            role_storage.buffs = Some(FightBuffComponent::default());
+            role_storage.direct_control = true;
+            let r_ent = sc.spawn_with_net_id(110_301, role_storage).unwrap();
+            let r_nid = r_ent.net_id;
+            sc.formation_info.cur_formation = 0;
+            sc.formation_info.formations[0].cur_role = 1102;
+            sc.formation_info.formations[0].roles[0] = Some(FormationRole {
+                role_id: 1102,
+                entity_id: r_nid,
+                ..Default::default()
+            });
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_882);
+            let t_nid = qctx
+                .scene
+                .as_deref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(109_750_882)
+                .expect("109750882 spawned");
+            (r_nid, t_nid)
+        };
+        let _ = h.drain_count();
+
+        let enter_resp = map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: tunnel_nid,
+                AccessRangeType: Some(AccessRangeType::RangeEnter),
+            },
+        )
+        .expect("enter AirPassage 109750882");
+        assert_eq!(
+            enter_resp.AccessRangeResult.unwrap().AccessRangeResults.get(&4).copied(),
+            Some(ErrorCode::Success),
+            "AirPassage must return AccessRangeResultType::AirPassage(4) Success"
+        );
+        crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .get_entity_state_in_map(903, 109_750_882, false)
+                .is_none(),
+            "AirPassage enter must use transient state change without persisting 激活 to entity_states"
+        );
+        {
+            let sc = h.state.scene.as_ref().unwrap();
+            let buffs = sc.entity(role_nid).unwrap().buffs.as_ref().unwrap();
+            assert!(
+                buffs.get_by_buff_id(64_001_2028).is_some(),
+                "entering AirPassage 109750882 must grant Soar-stamina-lock buff 640012028"
+            );
+            assert!(
+                buffs.get_by_buff_id(64_001_2021).is_some(),
+                "entering AirPassage 109750882 must grant AirPassage cue buff 640012021"
+            );
+            assert_eq!(sc.active_air_passage_cfg_ids, vec![109_750_882]);
+        }
+        let packs_enter: Vec<CombatReceivePackNotify> = h.drain_decoded(CombatReceivePackNotify::MSG_ID);
+        let applied_ids: Vec<i64> = packs_enter
+            .iter()
+            .flat_map(|p| p.Data.iter())
+            .filter_map(|d| match &d.Message {
+                Some(CombatReceiveDataMessageOneof::CombatNotifyData(n)) => match &n.Message {
+                    Some(CombatNotifyDataMessageOneof::ApplyGameplayEffectNotify(ge)) => Some(ge.Id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert!(
+            applied_ids.contains(&64_001_2028) && applied_ids.contains(&64_001_2021),
+            "expected ApplyGameplayEffectNotify for 640012028 & 640012021; got {applied_ids:?}"
+        );
+
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: tunnel_nid,
+                AccessRangeType: Some(AccessRangeType::RangeLeave),
+            },
+        )
+        .expect("leave AirPassage 109750882");
+        crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+        {
+            let sc = h.state.scene.as_ref().unwrap();
+            let buffs = sc.entity(role_nid).unwrap().buffs.as_ref().unwrap();
+            assert!(
+                buffs.get_by_buff_id(64_001_2028).is_none()
+                    && buffs.get_by_buff_id(64_001_2021).is_none(),
+                "exiting AirPassage 109750882 must remove buffs 640012028 & 640012021"
+            );
+            assert!(sc.active_air_passage_cfg_ids.is_empty());
+        }
+        let packs_leave: Vec<CombatReceivePackNotify> = h.drain_decoded(CombatReceivePackNotify::MSG_ID);
+        let removed_count = packs_leave
+            .iter()
+            .flat_map(|p| p.Data.iter())
+            .filter(|d| {
+                matches!(
+                    &d.Message,
+                    Some(CombatReceiveDataMessageOneof::CombatNotifyData(n))
+                        if matches!(
+                            &n.Message,
+                            Some(CombatNotifyDataMessageOneof::RemoveGameplayEffectNotify(_))
+                        )
+                )
+            })
+            .count();
+        assert!(removed_count >= 2, "expected >=2 RemoveGameplayEffectNotify entries, got {removed_count}");
+
+        // Re-enter AirPassage and DestroyEntity([109750882]) -> must remove buffs & stay destroyed.
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: tunnel_nid,
+                AccessRangeType: Some(AccessRangeType::RangeEnter),
+            },
+        )
+        .expect("re-enter AirPassage 109750882");
+        crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = quest_engine::action_callbacks();
+            execute_action(
+                &mut qctx,
+                &mut cbs,
+                0,
+                0,
+                &serde_json::json!({
+                    "Name": "DestroyEntity",
+                    "Params": { "EntityIds": [109_750_882] }
+                }),
+            )
+            .expect("DestroyEntity 109750882");
+        }
+        crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+        let sc = h.state.scene.as_ref().unwrap();
+        assert!(sc.find_entity_net_id_by_config_id(109_750_882).is_none());
+        assert!(sc.active_air_passage_cfg_ids.is_empty());
+        let buffs = sc.entity(role_nid).unwrap().buffs.as_ref().unwrap();
+        assert!(
+            buffs.get_by_buff_id(64_001_2028).is_none()
+                && buffs.get_by_buff_id(64_001_2021).is_none(),
+            "DestroyEntity on active AirPassage must cleanly remove flight buffs without respawning it"
+        );
+    }
+
+    // Subcase 3: Gameplay121 range detectors (109750890 PositiveY, 109750506 PositiveX) must NOT
+    // wipe active player gravity on RangeLeave, so LP 109000062 ConditionSelector 591 keeps Slot 0
+    // (Node 593 with TrackTarget 109750529) instead of prematurely jumping to markerless Node 464.
+    {
+        let mut h = TestHarness::new("audit275_range_leave_gravity_and_marker", Some(903));
+        let (role_nid, nid_890, nid_506) = {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = true;
+            sc.join_scene_pushed = true;
+            sc.sent_lp_bt_trees.insert(109_000_062);
+            let mut role_storage = EntityComponentStorage::new(
+                110_302,
+                ConfigComponent {
+                    camp: 1,
+                    config_id: 1102,
+                    entity_type: EntityType::Player,
+                    config_type: ConfigType::Character,
+                    state: EntityState::Default,
+                },
+            );
+            role_storage.world_item.gravity = Some(sonoro_gamesv_logic::component::entity::small::GravityComponent {
+                location: [0.0, 1.0, 0.0],
+            });
+            let r_ent = sc.spawn_with_net_id(110_302, role_storage).unwrap();
+            let r_nid = r_ent.net_id;
+            sc.formation_info.cur_formation = 0;
+            sc.formation_info.formations[0].cur_role = 1102;
+            sc.formation_info.formations[0].roles[0] = Some(FormationRole {
+                role_id: 1102,
+                entity_id: r_nid,
+                ..Default::default()
+            });
+
+            let mut qctx = h.state.quest_context(&mut events);
+            qctx.quest_comp
+                .info
+                .finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+            qctx.quest_comp
+                .info
+                .progress
+                .entered_level_plays
+                .push(109_000_062);
+            let pc_info = &mut qctx.progress_comp.as_deref_mut().unwrap().info;
+            pc_info.set_key_int("lp_state:109000062", 2);
+            pc_info.mark_claim("lp_bt:109000062");
+            for done_id in [31, 44, 171, 196, 235, 227, 462, 463, 554, 631] {
+                let k = format!("lp_node:109000062:{done_id}");
+                pc_info.mark_claim(&k);
+                pc_info.set_key_int(&k, 1);
+            }
+            for act_id in [1, 433, 64, 458, 459] {
+                pc_info.set_key_int(&format!("lp_act:109000062:{act_id}"), 1);
+            }
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_890);
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_506);
+            let sc_r = qctx.scene.as_deref().unwrap();
+            (
+                r_nid,
+                sc_r.find_entity_net_id_by_config_id(109_750_890).expect("109750890"),
+                sc_r.find_entity_net_id_by_config_id(109_750_506).expect("109750506"),
+            )
+        };
+        let _ = h.drain_count();
+
+        // Enter & Leave Gameplay121 (109750890): PositiveY gravity must remain intact.
+        for rtype in [AccessRangeType::RangeEnter, AccessRangeType::RangeLeave] {
+            map::handle_player_access_range_request(
+                &mut h.state,
+                &mut events,
+                PlayerAccessRangeRequest {
+                    RangeEntityId: nid_890,
+                    AccessRangeType: Some(rtype),
+                },
+            )
+            .expect("109750890 range transition");
+        }
+        assert_eq!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entity(role_nid)
+                .unwrap()
+                .world_item
+                .gravity
+                .map(|g| g.location),
+            Some([0.0, 1.0, 0.0]),
+            "leaving Gameplay121 109750890 must preserve PositiveY gravity"
+        );
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::events::on_condition_state_changed(&mut qctx)
+                .expect("step LP 109000062 into ConditionSelector 591");
+        }
+        let pc_info = &h.state.player_components.progress.info;
+        assert_eq!(
+            pc_info.get_key_int("lp_act:109000062:593"),
+            1,
+            "LP 109000062 ConditionSelector 591 must activate Node 593 (with TrackTarget 109750529) under PositiveY gravity"
+        );
+        assert_eq!(
+            pc_info.get_key_int("lp_act:109000062:464"),
+            0,
+            "LP 109000062 must NOT jump to markerless Node 464 while gravity is PositiveY"
+        );
+
+        // Verify PositiveX gravity is likewise preserved across Gameplay121 109750506 Enter/Leave.
+        h.state.scene.as_mut().unwrap().set_current_role_gravity([1.0, 0.0, 0.0]);
+        for rtype in [AccessRangeType::RangeEnter, AccessRangeType::RangeLeave] {
+            map::handle_player_access_range_request(
+                &mut h.state,
+                &mut events,
+                PlayerAccessRangeRequest {
+                    RangeEntityId: nid_506,
+                    AccessRangeType: Some(rtype),
+                },
+            )
+            .expect("109750506 range transition");
+        }
+        assert_eq!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entity(role_nid)
+                .unwrap()
+                .world_item
+                .gravity
+                .map(|g| g.location),
+            Some([1.0, 0.0, 0.0]),
+            "leaving Gameplay121 109750506 must preserve PositiveX gravity"
+        );
+    }
+}
+
 
 
 

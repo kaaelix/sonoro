@@ -3105,6 +3105,141 @@ fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
     Ok(())
 }
 
+/// Resets an `AirPassageComponent` entity back to `"关卡.Common.状态.常态"` without persisting or
+/// re-spawning it if already destroyed/evicted, so exit/destroy cleanup removes its flight buffs cleanly.
+fn deactivate_air_passage_state<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    entity_cfg_id: i32,
+) -> io::Result<()> {
+    if entity_cfg_id <= 0 {
+        return Ok(());
+    }
+    const NORMAL_STATE: &str = "关卡.Common.状态.常态";
+    if ctx.scene.is_some() {
+        let mut state_updates = Vec::new();
+        let net_ids: Vec<i64> = {
+            let scene = ctx.scene.as_deref().expect("checked");
+            scene
+                .entities
+                .iter()
+                .filter(|s| s.config.config_id == entity_cfg_id)
+                .map(|s| s.net_id)
+                .collect()
+        };
+        for &nid in &net_ids {
+            let scene = ctx.scene.as_deref_mut().expect("checked");
+            if let Some(storage) = scene.entity_mut(nid) {
+                storage.config.state = EntityState::Default;
+            }
+            if let Some(upd) =
+                scene.update_entity_state_tag(&ctx.assets.tables.gameplay_tag_remap, nid, NORMAL_STATE)
+                && upd.old_tag_id != upd.new_tag_id
+            {
+                state_updates.push((nid, upd));
+            }
+        }
+        for (nid, upd) in state_updates {
+            emit_entity_state_tags(ctx, nid, upd);
+        }
+    }
+    execute_entity_state_change_behaviors(
+        ctx,
+        &ActionCallbacks::default(),
+        entity_cfg_id,
+        NORMAL_STATE,
+    )
+}
+
+/// Handles player enter/leave transitions for `AirPassageComponent` tunnels so their transient
+/// state (`激活` / `常态`) grants and removes flight stamina-lock & wind-tunnel buffs (`640012028`, `640012021`).
+pub fn handle_air_passage_range_access<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    cfg_id: i32,
+    is_enter: bool,
+) -> io::Result<()> {
+    if cfg_id <= 0 || ctx.scene.is_none() {
+        return Ok(());
+    }
+    if is_enter {
+        {
+            let scene = ctx.scene.as_deref_mut().expect("checked");
+            if scene.active_air_passage_cfg_ids.contains(&cfg_id) {
+                return Ok(());
+            }
+            scene.active_air_passage_cfg_ids.push(cfg_id);
+        }
+        apply_entity_state_change_transient(
+            ctx,
+            &ActionCallbacks::default(),
+            cfg_id,
+            "关卡.Common.状态.激活",
+        )?;
+        return Ok(());
+    }
+    let remaining_cfg = {
+        let scene = ctx.scene.as_deref_mut().expect("checked");
+        scene.active_air_passage_cfg_ids.retain(|&id| id != cfg_id);
+        scene.active_air_passage_cfg_ids.first().copied()
+    };
+    deactivate_air_passage_state(ctx, cfg_id)?;
+    if let Some(other_cfg) = remaining_cfg {
+        execute_entity_state_change_behaviors(
+            ctx,
+            &ActionCallbacks::default(),
+            other_cfg,
+            "关卡.Common.状态.激活",
+        )?;
+    }
+    Ok(())
+}
+
+/// Clears active `AirPassageComponent` tunnels (all on teleport when `only_cfg_ids` is `None`, or
+/// those being destroyed) and removes their transient buffs without re-spawning removed entities.
+pub fn clear_active_air_passages<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    only_cfg_ids: Option<&[i32]>,
+) -> io::Result<()> {
+    let Some(scene) = ctx.scene.as_deref_mut() else {
+        return Ok(());
+    };
+    if scene.active_air_passage_cfg_ids.is_empty() {
+        return Ok(());
+    }
+    let mut cleared = Vec::new();
+    match only_cfg_ids {
+        None => {
+            std::mem::swap(&mut cleared, &mut scene.active_air_passage_cfg_ids);
+        }
+        Some(filter_ids) => {
+            let mut kept = Vec::new();
+            for id in scene.active_air_passage_cfg_ids.drain(..) {
+                if filter_ids.contains(&id) {
+                    cleared.push(id);
+                } else {
+                    kept.push(id);
+                }
+            }
+            scene.active_air_passage_cfg_ids = kept;
+        }
+    }
+    if cleared.is_empty() {
+        return Ok(());
+    }
+    let remaining_cfg = scene.active_air_passage_cfg_ids.first().copied();
+    for cfg_id in cleared {
+        deactivate_air_passage_state(ctx, cfg_id)?;
+    }
+    if let Some(other_cfg) = remaining_cfg {
+        execute_entity_state_change_behaviors(
+            ctx,
+            &ActionCallbacks::default(),
+            other_cfg,
+            "关卡.Common.状态.激活",
+        )?;
+    }
+    Ok(())
+}
+
 fn sync_wuwago_movable_floor_pos<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     map_id: i32,
@@ -5467,6 +5602,7 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
         scene.arm_teleport_fall_immunity(crate::scene::now_millis(), 6_000);
         scene.flow_teleported_player = true;
     }
+    let _ = clear_active_air_passages(ctx, None);
     if update_player_scene_state(ctx, pos, Some(rot_xyz)).is_err() {
         return;
     }
@@ -5556,6 +5692,7 @@ pub fn apply_quest_rollback_teleport<S: PushSink + ?Sized>(
         }
         None => return Ok(()),
     };
+    let _ = clear_active_air_passages(ctx, None);
     let rot = rot_opt.unwrap_or([0.0, 0.0, 0.0]);
     update_player_scene_state(ctx, pos, Some(rot))?;
     if let Some(scene) = ctx.scene.as_deref_mut() {
@@ -7625,6 +7762,7 @@ fn destroy_config_ids_with_remove_type<S: PushSink + ?Sized>(
     if ids.is_empty() {
         return Ok(());
     }
+    clear_active_air_passages(ctx, Some(ids))?;
     reset_trigger_counts_for_config_ids(ctx, ids)?;
     let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     for &target_cfg in ids {

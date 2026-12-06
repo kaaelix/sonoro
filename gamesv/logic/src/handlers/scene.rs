@@ -63,8 +63,11 @@ const ROULETTE_SLOT_COUNT: usize = 8;
 const SCENE_ENTITY_CAP: usize = 320;
 /// Headroom reserved above `SCENE_ENTITY_CAP` for priority world entities (beacons, chests, NPCs, puzzles).
 const SCENE_PRIORITY_CAP: usize = 420;
-/// Distance beyond which Map 8 kept-but-respawnable level entities are evicted so they never starve the scene cap.
+/// Distance beyond which kept-but-respawnable level scene items are evicted so they never starve the scene cap.
 const OVERWORLD_KEPT_EVICT_RADIUS: f32 = 35_000.0;
+/// Distance beyond which kept-but-respawnable gravity characters (monsters/NPCs/animals) are evicted
+/// so they never fall through unloaded UE World Partition terrain after teleports or long travel.
+const KEPT_CHARACTER_EVICT_RADIUS: f32 = 28_000.0;
 
 fn ensure_valid_formation(
     formation_info: &mut sonoro_gamesv_fs::formation_info::FormationInfo,
@@ -1716,6 +1719,27 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
             if !should_remove && config_id > 0 && scene.is_any_lp_entity_killed(config_id) {
                 should_remove = true;
             }
+            if !should_remove
+                && entity_type == EntityType::Monster
+                && config_id > 0
+                && let Some(storage) = scene.entity(net_id)
+                && storage.config.config_type == ConfigType::Level
+                && let Some(pos) = storage.position
+                && (is_quest_target
+                    || assets
+                        .indexes
+                        .is_spawnable_level_entity(map_id, i64::from(config_id)))
+                && let Some(lcfg) =
+                    assets.find_level_entity(scene.instance_id, i64::from(config_id))
+                && let Some(spawn_pos) = entity_world_pos(&lcfg)
+            {
+                let dx = pos.location[0] - spawn_pos[0];
+                let dy = pos.location[1] - spawn_pos[1];
+                let dz = pos.location[2] - spawn_pos[2];
+                if dx * dx + dy * dy + dz * dz > 15_000.0 * 15_000.0 {
+                    should_remove = true;
+                }
+            }
             if !should_remove && config_id > 0 && !is_quest_target {
                 if quest_comp.info.has_opened_chest(config_id)
                     || scene.instance.is_on_respawn_cooldown(config_id, now_ms)
@@ -2327,17 +2351,18 @@ fn evict_distant_ambient_entities<S: PushSink + ?Sized>(
     let evict_r2 = evict_radius * evict_radius;
     let kept_r = evict_radius.max(OVERWORLD_KEPT_EVICT_RADIUS);
     let kept_r2 = kept_r * kept_r;
+    let kept_char_r = evict_radius.max(KEPT_CHARACTER_EVICT_RADIUS);
+    let kept_char_r2 = kept_char_r * kept_char_r;
     let map_id = assets.resolve_map_config_id(scene.instance_id);
     let mut victim_ids = Vec::new();
     for s in &scene.entities {
-        if is_permanently_pinned_world_entity(s, scene) {
+        if is_permanently_pinned_world_entity(s) {
             continue;
         }
+        let in_active_battle = scene.active_battle_entities.contains(&s.net_id);
         let kept = is_kept_world_entity(s, scene, assets, quest_info, active_quest_targets);
-        if kept && scene.instance_id != 8 {
-            continue;
-        }
         if !kept
+            && !in_active_battle
             && skip_priority
             && s.config.config_id > 0
             && let Some(raw_cfg) =
@@ -2353,6 +2378,10 @@ fn evict_distant_ambient_entities<S: PushSink + ?Sized>(
         let dx = pos.location[0] - player_loc[0];
         let dy = pos.location[1] - player_loc[1];
         let dz = pos.location[2] - player_loc[2];
+        let dist2 = dx * dx + dy * dy + dz * dz;
+        if in_active_battle && dist2 <= kept_char_r2 {
+            continue;
+        }
         if s.config.config_id > 0
             && let Some(raw_cfg) =
                 assets.find_level_entity(scene.instance_id, i64::from(s.config.config_id))
@@ -2363,7 +2392,7 @@ fn evict_distant_ambient_entities<S: PushSink + ?Sized>(
                 continue;
             }
         }
-        if kept {
+        if kept || in_active_battle {
             if s.config.config_type != ConfigType::Level || s.config.config_id <= 0 {
                 continue;
             }
@@ -2373,10 +2402,18 @@ fn evict_distant_ambient_entities<S: PushSink + ?Sized>(
             {
                 continue;
             }
-            if dx * dx + dy * dy + dz * dz <= kept_r2 {
+            let r2 = if matches!(
+                s.config.entity_type,
+                EntityType::Monster | EntityType::Npc | EntityType::Animal
+            ) {
+                kept_char_r2
+            } else {
+                kept_r2
+            };
+            if dist2 <= r2 {
                 continue;
             }
-        } else if dx * dx + dy * dy + dz * dz <= evict_r2 {
+        } else if dist2 <= evict_r2 {
             continue;
         }
         victim_ids.push(s.net_id);
@@ -2425,8 +2462,8 @@ fn has_active_saved_barrier_state(
 }
 
 /// Entities that can never be evicted in any scene regardless of distance: players, followers,
-/// summons, occupied or non-level vehicles, active battle targets, and dynamic non-level entities.
-fn is_permanently_pinned_world_entity(s: &EntityComponentStorage, scene: &Scene) -> bool {
+/// summons, occupied or non-level vehicles, and dynamic non-level entities.
+fn is_permanently_pinned_world_entity(s: &EntityComponentStorage) -> bool {
     if s.player_id.is_some()
         || s.follower.is_some()
         || s.summoner.is_some()
@@ -2446,8 +2483,7 @@ fn is_permanently_pinned_world_entity(s: &EntityComponentStorage, scene: &Scene)
     ) {
         return true;
     }
-    scene.active_battle_entities.contains(&s.net_id)
-        || (s.config.config_type != ConfigType::Level && s.world_item.npc_spawn_id == 0)
+    s.config.config_type != ConfigType::Level && s.world_item.npc_spawn_id == 0
 }
 
 /// Entities that eviction never removes within normal range: players, followers, vehicles,

@@ -206,6 +206,7 @@ pub(crate) fn teleport_player_to_spawn(
     let cur_map_id = state.assets.resolve_map_config_id(cur_inst_id);
     {
         let mut qctx = state.quest_context(events);
+        let _ = quest_actions::clear_active_air_passages(&mut qctx, None);
         if let Err(err) = quest_engine::events::on_player_transfer_or_leave_inst(
             &mut qctx,
             cur_map_id != 8 && target_map_id == 8,
@@ -486,6 +487,7 @@ pub fn handle_teleport_to_target_request(
     let tp_map_id = state.assets.resolve_map_config_id(tp.map_id);
     {
         let mut qctx = state.quest_context(events);
+        let _ = quest_actions::clear_active_air_passages(&mut qctx, None);
         if let Err(err) = quest_engine::events::on_player_transfer_or_leave_inst(
             &mut qctx,
             cur_map_id != 8 && tp_map_id == 8,
