@@ -140,12 +140,29 @@ pub fn handle_entity_range_trigger<S: PushSink + ?Sized>(
     let Some(scene) = ctx.scene.as_deref_mut() else {
         return Ok(false);
     };
+    let is_preload = trigger_has_preload_action(trig);
+    if !is_enter
+        && !is_preload
+        && matches!(
+            &trig.ExitConfig,
+            Value::Object(exit_obj)
+                if exit_obj.get("Actions").is_some_and(action_list_has_teleport)
+        )
+    {
+        let now_ms = crate::scene::now_millis();
+        if scene.is_scene_loading_or_transitioning()
+            || scene.active_flow_inc_id != 0
+            || now_ms < scene.teleport_fall_immune_until_ms
+        {
+            // Ignore stale pre-teleport RangeLeave packets arriving after MovePackagePush already teleported the player back safely.
+            return Ok(false);
+        }
+    }
     let had_state = scene.player_range_states.contains_key(&entity_id);
     let ent_visible = scene.entity(entity_id).is_some_and(|e| e.visible);
     let state = scene.player_range_states.entry(entity_id).or_default();
 
     let mut progress_dirty = false;
-    let is_preload = trigger_has_preload_action(trig);
     if is_enter {
         state.in_range = true;
         if !state.enter_fired {
@@ -4132,7 +4149,16 @@ fn check_reach_entity_range_opt<S: PushSink + ?Sized>(
     eid: i32,
     check_pos: [f32; 3],
     default_range: f32,
+    is_player_target: bool,
 ) -> Option<bool> {
+    if is_player_target
+        && ctx
+            .scene
+            .as_deref()
+            .is_some_and(|s| s.player_reported_range_state.get(&eid) == Some(&true))
+    {
+        return Some(true);
+    }
     let mut ent_pos: Option<[f32; 3]> = None;
     let mut ent_rot = [0.0f32; 3];
     if let Some(scene) = ctx.scene.as_deref() {
@@ -4154,33 +4180,24 @@ fn check_reach_entity_range_opt<S: PushSink + ?Sized>(
             ent_pos = entity_world_pos(&lcfg);
             ent_rot = entity_world_rot(&lcfg);
         }
-        if let Some(sh) = lcfg
-            .ComponentsData
-            .RangeComponent
-            .as_ref()
-            .and_then(|rc| rc.Shape.clone())
-            .or_else(|| {
-                ctx.assets
-                    .find_template_config(&lcfg.BlueprintType)
-                    .and_then(|tpl| {
-                        tpl.ComponentsData
-                            .RangeComponent
-                            .as_ref()
-                            .and_then(|rc| rc.Shape.clone())
-                    })
-            })
-        {
+        if let Some(sh) = ctx.assets.merged_entity_range_shape(&lcfg) {
             shape = sh;
         }
     }
     let base = ent_pos?;
-    Some(condition::is_pos_inside_range_shape(
+    let capsule_margin = if is_player_target {
+        crate::helpers::gravity::PLAYER_CAPSULE_HALF_HEIGHT
+    } else {
+        0.0
+    };
+    Some(condition::is_pos_inside_range_shape_with_extra(
         check_pos,
         base,
         ent_rot,
         &shape,
         default_range,
         600.0,
+        capsule_margin,
     ))
 }
 
@@ -4250,10 +4267,12 @@ pub fn matches_reach_area<S: PushSink + ?Sized>(
         return false;
     }
 
+    let mut is_player_target = true;
     let mut check_pos = pos;
     if let Some(target_eid) = json_int(cond.get("EntityId"))
         && target_eid > 0
     {
+        is_player_target = false;
         let Some(scene) = ctx.scene.as_deref() else {
             return false;
         };
@@ -4276,7 +4295,8 @@ pub fn matches_reach_area<S: PushSink + ?Sized>(
         let mut resolved_any = false;
         for ev in re {
             if let Some(eid) = json_int(Some(ev))
-                && let Some(inside) = check_reach_entity_range_opt(ctx, eid, check_pos, range)
+                && let Some(inside) =
+                    check_reach_entity_range_opt(ctx, eid, check_pos, range, is_player_target)
             {
                 resolved_any = true;
                 if inside {
@@ -4291,7 +4311,9 @@ pub fn matches_reach_area<S: PushSink + ?Sized>(
     if let Some(reid) = json_int(cond.get("RangeEntityId"))
         && reid > 0
     {
-        if let Some(inside) = check_reach_entity_range_opt(ctx, reid, check_pos, range) {
+        if let Some(inside) =
+            check_reach_entity_range_opt(ctx, reid, check_pos, range, is_player_target)
+        {
             return inside;
         }
         if !has_nonzero_explicit_reach_target(cond, node_data) {

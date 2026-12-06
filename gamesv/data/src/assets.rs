@@ -833,6 +833,26 @@ impl Assets {
         self.tables.template_config.get_data_by_id(&id)
     }
 
+    /// Resolves `RangeComponent.Shape` for a level entity with partial template fields merged.
+    pub fn merged_entity_range_shape(
+        &self,
+        cfg: &LevelEntityConfig,
+    ) -> Option<crate::tables::entity_components::range::ShapeConfig> {
+        let mut range_comp = cfg.ComponentsData.RangeComponent.clone();
+        if let Some(tpl) = self.find_template_config(&cfg.BlueprintType)
+            && let Some(tpl_rc) = tpl.ComponentsData.RangeComponent.as_ref()
+        {
+            match range_comp.as_mut() {
+                Some(rc) => {
+                    use crate::tables::entity_components::components::MergeFields;
+                    rc.merge_fields_from(tpl_rc);
+                }
+                None => range_comp = Some(tpl_rc.clone()),
+            }
+        }
+        range_comp.and_then(|rc| rc.Shape)
+    }
+
     pub fn spawn_monster_configs(
         &self,
         map_id: i32,
@@ -1116,5 +1136,22 @@ mod tests {
         assert_eq!(assets.entity_owner_quest_ids(8, 2), vec![880_000_011]);
         assert_eq!(assets.entity_owner_level_play_ids(8, 11_000_213), vec![11_000_011]);
         assert_eq!(assets.find_child_entity_parents(8, 16_000_422), vec![(8, 109_700_016)]);
+
+        let e368 = assets.find_level_entity(903, 109_750_368).expect("109750368");
+        let s368 = assets.merged_entity_range_shape(&e368).expect("shape 109750368");
+        assert_eq!(s368.Type.as_deref(), Some("Box"));
+        let sz368 = s368.Size.expect("size 109750368");
+        assert_eq!((sz368.X, sz368.Y, sz368.Z), (Some(400.0), Some(400.0), Some(100.0)));
+
+        let e536 = assets.find_level_entity(903, 109_750_536).expect("109750536");
+        let s536 = assets.merged_entity_range_shape(&e536).expect("shape 109750536");
+        let sz536 = s536.Size.expect("size 109750536");
+        assert_eq!((sz536.X, sz536.Y, sz536.Z), (Some(600.0), Some(1000.0), Some(200.0)));
+
+        let e373 = assets.find_level_entity(903, 109_750_373).expect("109750373");
+        let s373 = assets.merged_entity_range_shape(&e373).expect("shape 109750373");
+        assert_eq!(s373.Type.as_deref(), Some("Sphere"));
+        assert_eq!(s373.Radius, Some(1000.0));
+        assert!(s373.Size.is_none());
     }
 }

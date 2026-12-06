@@ -940,10 +940,12 @@ fn matches_reach_area_inner<S: PushSink + ?Sized>(
         return false;
     }
 
+    let mut is_player_target = true;
     let mut check_pos = pos;
     if let Some(target_eid) = json_int(cond.get("EntityId"))
         && target_eid > 0
     {
+        is_player_target = false;
         let found = ctx.scene.entities.iter().find_map(|s| {
             (s.config.config_id == target_eid)
                 .then(|| s.position.map(|p| p.location))
@@ -965,13 +967,13 @@ fn matches_reach_area_inner<S: PushSink + ?Sized>(
             let Some(eid) = json_int(Some(ev)) else {
                 return false;
             };
-            check_reach_entity_range(ctx, eid, check_pos, range)
+            check_reach_entity_range(ctx, eid, check_pos, range, is_player_target)
         });
     }
     if let Some(reid) = json_int(cond.get("RangeEntityId"))
         && reid > 0
     {
-        return check_reach_entity_range(ctx, reid, check_pos, range);
+        return check_reach_entity_range(ctx, reid, check_pos, range, is_player_target);
     }
     let mut has_explicit_target = false;
     if let Some(Value::Object(pt)) = cond.get("Pos") {
@@ -1010,7 +1012,11 @@ fn check_reach_entity_range<S: PushSink + ?Sized>(
     eid: i32,
     check_pos: [f32; 3],
     default_range: f32,
+    is_player_target: bool,
 ) -> bool {
+    if is_player_target && ctx.scene.player_reported_range_state.get(&eid) == Some(&true) {
+        return true;
+    }
     let mut ent_pos: Option<[f32; 3]> = None;
     let mut ent_rot = [0.0f32; 3];
     for s in &ctx.scene.entities {
@@ -1028,29 +1034,27 @@ fn check_reach_entity_range<S: PushSink + ?Sized>(
             ent_pos = entity_world_pos(&lcfg);
             ent_rot = entity_world_rot(&lcfg);
         }
-        if let Some(sh) = lcfg
-            .ComponentsData
-            .RangeComponent
-            .as_ref()
-            .and_then(|rc| rc.Shape.clone())
-            .or_else(|| {
-                ctx.assets
-                    .find_template_config(&lcfg.BlueprintType)
-                    .and_then(|tpl| {
-                        tpl.ComponentsData
-                            .RangeComponent
-                            .as_ref()
-                            .and_then(|rc| rc.Shape.clone())
-                    })
-            })
-        {
+        if let Some(sh) = ctx.assets.merged_entity_range_shape(&lcfg) {
             shape = sh;
         }
     }
     let Some(base) = ent_pos else {
         return false;
     };
-    condition::is_pos_inside_range_shape(check_pos, base, ent_rot, &shape, default_range, 600.0)
+    let capsule_margin = if is_player_target {
+        crate::helpers::gravity::PLAYER_CAPSULE_HALF_HEIGHT
+    } else {
+        0.0
+    };
+    condition::is_pos_inside_range_shape_with_extra(
+        check_pos,
+        base,
+        ent_rot,
+        &shape,
+        default_range,
+        600.0,
+        capsule_margin,
+    )
 }
 
 fn check_point_array(arr_opt: Option<&Value>, pos: [f32; 3], range: f32) -> bool {

@@ -851,21 +851,7 @@ fn check_avinoleum_void_respawn<S: PushSink + ?Sized>(
         let Some(rcfg) = ctx.assets.find_level_entity(inst_id, i64::from(range_eid)) else {
             return false;
         };
-        let shape_opt = rcfg
-            .ComponentsData
-            .RangeComponent
-            .as_ref()
-            .and_then(|r| r.Shape.as_ref())
-            .cloned()
-            .or_else(|| {
-                ctx.assets.find_template_config(&rcfg.BlueprintType).and_then(|t| {
-                    t.ComponentsData
-                        .RangeComponent
-                        .as_ref()
-                        .and_then(|r| r.Shape.clone())
-                })
-            });
-        let Some(shape) = shape_opt else {
+        let Some(shape) = ctx.assets.merged_entity_range_shape(&rcfg) else {
             return false;
         };
         let (rpos, rrot) = ctx
@@ -5202,6 +5188,68 @@ pub fn on_condition_state_changed<S: PushSink + ?Sized>(
         level_play::on_condition_state_changed(&mut lp_ctx)?;
     }
     crate::helpers::level_ai::evaluate_spawned_level_ai_entities(ctx)?;
+    Ok(())
+}
+
+/// Completes active quest `ReachArea` child nodes whose `RangeEntities`/`RangeEntityId`
+/// includes `range_cfg_id` when the client reports `PlayerAccessRangeRequest(RangeEnter)`.
+pub fn on_player_enter_range<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    range_cfg_id: i32,
+) -> io::Result<()> {
+    if range_cfg_id <= 0
+        || ctx
+            .scene
+            .as_deref()
+            .is_some_and(|s| s.is_scene_loading_or_transitioning())
+    {
+        return Ok(());
+    }
+    let player_pos = ctx
+        .scene
+        .as_deref()
+        .and_then(|s| {
+            s.entity(s.current_role_entity_id())
+                .and_then(|e| e.position.map(|p| p.location))
+                .or_else(|| s.instance.players.first().map(|p| p.location))
+        })
+        .unwrap_or([0.0; 3]);
+
+    let mut progressed = false;
+    for qid in snapshot_active_quest_ids(ctx) {
+        let Some(aq) = ctx.quest_comp.info.find_active_quest(qid).cloned() else {
+            continue;
+        };
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
+            continue;
+        };
+        for &nid in &aq.active_nodes {
+            let Some(node) = find_node_by_id(&nodes, nid).cloned() else {
+                continue;
+            };
+            let Some(cond) = get_child_condition(&node.data) else {
+                continue;
+            };
+            if json_str(cond.get("Type")) != Some("ReachArea") {
+                continue;
+            }
+            let targets_cfg = json_int(cond.get("RangeEntityId")) == Some(range_cfg_id)
+                || cond
+                    .get("RangeEntities")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|v| json_int(Some(v)) == Some(range_cfg_id))
+                    });
+            if targets_cfg && matches_reach_area(ctx, qid, &node.data, cond, player_pos) {
+                complete_child_quest(ctx, qid, &nodes, &node)?;
+                progressed = true;
+            }
+        }
+    }
+    if progressed {
+        finalize_progression(ctx)?;
+    }
     Ok(())
 }
 

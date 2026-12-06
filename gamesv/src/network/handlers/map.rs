@@ -1085,6 +1085,10 @@ fn track_range_area(
             let mut qctx = state.quest_context(events);
             quest_engine::events::on_condition_state_changed(&mut qctx)
                 .map_err(|e| e.to_string())?;
+            if is_enter && cfg_id > 0 {
+                quest_engine::events::on_player_enter_range(&mut qctx, cfg_id)
+                    .map_err(|e| e.to_string())?;
+            }
         }
     } else {
         out_results.insert(5, ErrorCode::Success);

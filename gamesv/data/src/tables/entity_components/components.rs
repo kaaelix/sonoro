@@ -324,20 +324,25 @@ fn merge_opt_vec3(dst: &mut Option<super::range::Vec3>, src: &Option<super::rang
 }
 
 fn merge_shape_config(dst: &mut super::range::ShapeConfig, src: &super::range::ShapeConfig) {
-    if dst.Type.is_none() { dst.Type = src.Type.clone(); }
-    if dst.Radius.is_none() { dst.Radius = src.Radius; }
-    if dst.Height.is_none() { dst.Height = src.Height; }
-    if dst.InnerRadius.is_none() { dst.InnerRadius = src.InnerRadius; }
-    if dst.Angle.is_none() { dst.Angle = src.Angle; }
-    if dst.HalfAngle.is_none() { dst.HalfAngle = src.HalfAngle; }
-    if dst.Yaw.is_none() { dst.Yaw = src.Yaw; }
-    if dst.Pitch.is_none() { dst.Pitch = src.Pitch; }
-    merge_opt_vec3(&mut dst.Size, &src.Size);
+    let same_shape_kind = dst.Type.is_none() || src.Type.is_none() || dst.Type == src.Type;
+    if dst.Type.is_none() {
+        dst.Type = src.Type.clone();
+    }
+    if same_shape_kind {
+        if dst.Radius.is_none() { dst.Radius = src.Radius; }
+        if dst.Height.is_none() { dst.Height = src.Height; }
+        if dst.InnerRadius.is_none() { dst.InnerRadius = src.InnerRadius; }
+        if dst.Angle.is_none() { dst.Angle = src.Angle; }
+        if dst.HalfAngle.is_none() { dst.HalfAngle = src.HalfAngle; }
+        if dst.Yaw.is_none() { dst.Yaw = src.Yaw; }
+        if dst.Pitch.is_none() { dst.Pitch = src.Pitch; }
+        merge_opt_vec3(&mut dst.Size, &src.Size);
+        if dst.CombinationShapes.is_none() {
+            dst.CombinationShapes = src.CombinationShapes.clone();
+        }
+    }
     merge_opt_vec3(&mut dst.Center, &src.Center);
     merge_opt_vec3(&mut dst.Rotator, &src.Rotator);
-    if dst.CombinationShapes.is_none() {
-        dst.CombinationShapes = src.CombinationShapes.clone();
-    }
 }
 
 impl MergeFields for super::range::RangeComponent {
@@ -532,5 +537,39 @@ mod tests {
         ).unwrap();
         tpl.merge_into(&mut omitted);
         assert!(omitted.InteractComponent.as_ref().unwrap().Disabled.unwrap_or(false));
+    }
+
+    #[test]
+    fn range_shape_merge_preserves_box_dimensions_and_avoids_cross_type_leak() {
+        let tpl: Components = serde_json::from_str(
+            r#"{"RangeComponent":{"Shape":{"Type":"Box","Center":{"X":0,"Y":0,"Z":0},"Size":{"X":400,"Y":400,"Z":200}}}}"#,
+        ).unwrap();
+
+        let mut partial_z: Components = serde_json::from_str(
+            r#"{"RangeComponent":{"Shape":{"Size":{"Z":100}}}}"#,
+        ).unwrap();
+        tpl.merge_into(&mut partial_z);
+        let sh_z = partial_z.RangeComponent.unwrap().Shape.unwrap();
+        assert_eq!(sh_z.Type.as_deref(), Some("Box"));
+        let sz_z = sh_z.Size.unwrap();
+        assert_eq!((sz_z.X, sz_z.Y, sz_z.Z), (Some(400.0), Some(400.0), Some(100.0)));
+
+        let mut partial_xy: Components = serde_json::from_str(
+            r#"{"RangeComponent":{"Shape":{"Size":{"X":600,"Y":1000}}}}"#,
+        ).unwrap();
+        tpl.merge_into(&mut partial_xy);
+        let sh_xy = partial_xy.RangeComponent.unwrap().Shape.unwrap();
+        assert_eq!(sh_xy.Type.as_deref(), Some("Box"));
+        let sz_xy = sh_xy.Size.unwrap();
+        assert_eq!((sz_xy.X, sz_xy.Y, sz_xy.Z), (Some(600.0), Some(1000.0), Some(200.0)));
+
+        let mut sphere_override: Components = serde_json::from_str(
+            r#"{"RangeComponent":{"Shape":{"Radius":1000,"Type":"Sphere","Size":null}}}"#,
+        ).unwrap();
+        tpl.merge_into(&mut sphere_override);
+        let sh_s = sphere_override.RangeComponent.unwrap().Shape.unwrap();
+        assert_eq!(sh_s.Type.as_deref(), Some("Sphere"));
+        assert_eq!(sh_s.Radius, Some(1000.0));
+        assert!(sh_s.Size.is_none());
     }
 }

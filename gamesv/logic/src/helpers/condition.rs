@@ -4816,15 +4816,8 @@ fn eval_check_in_range(ctx: &EvalContext<'_>, obj: &Map<String, Value>) -> bool 
                 ent_pos = asset_indexes::entity_world_pos(&lcfg);
                 ent_rot = asset_indexes::entity_world_rot(&lcfg);
             }
-            if let Some(rc) = &lcfg.ComponentsData.RangeComponent
-                && let Some(sh) = &rc.Shape
-            {
-                shape = sh.clone();
-            } else if let Some(tpl) = a.find_template_config(&lcfg.BlueprintType)
-                && let Some(rc) = &tpl.ComponentsData.RangeComponent
-                && let Some(sh) = &rc.Shape
-            {
-                shape = sh.clone();
+            if let Some(sh) = a.merged_entity_range_shape(&lcfg) {
+                shape = sh;
             }
         }
         let Some(pos) = ent_pos else {

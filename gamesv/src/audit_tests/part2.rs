@@ -31792,4 +31792,338 @@ fn audit_268_core_world_and_quest_tables() {
     }
 }
 
+#[test]
+fn audit_269_lp_109000062_partial_range_shape_reach_area_and_single_fall_teleport() {
+    use sonoro_gamesv_logic::component::entity::small::GravityComponent;
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_proto::pb::TeleportNotify;
+
+    let setup_lp_scene = |name: &str, start_pos: [f32; 3]| -> (TestHarness, i64, i64, i64) {
+        let mut h = TestHarness::new(name, Some(903));
+        let mut events = EventQueue::new();
+        {
+            let scene = h.state.scene.as_mut().unwrap();
+            scene.teleport_fall_immune_until_ms = 0;
+            let pid = scene.player_id;
+            let mut role_attr = AttributeComponent::default();
+            role_attr.set_prop(EAttributeType::LifeMax, 10_000);
+            role_attr.set_prop(EAttributeType::Life, 10_000);
+            let mut st = EntityComponentStorage::new(
+                0,
+                ConfigComponent {
+                    camp: 1,
+                    config_id: 1102,
+                    config_type: ConfigType::Character,
+                    entity_type: EntityType::Player,
+                    state: EntityState::Default,
+                },
+            );
+            st.player_id = Some(pid);
+            st.direct_control = true;
+            st.attribute = Some(role_attr);
+            st.position = Some(PositionComponent {
+                location: start_pos,
+                rotation: [0.0, 0.0, 0.0],
+            });
+            st.world_item.gravity = Some(GravityComponent {
+                location: [0.0, -1.0, 0.0],
+            });
+            st.visible = true;
+            st.actor_visible = true;
+            let ent = scene.spawn(st);
+            scene.formation_info.cur_formation = 0;
+            scene.formation_info.formations[0].cur_role = 1102;
+            scene.formation_info.formations[0].roles[0] = Some(FormationRole {
+                role_id: 1102,
+                entity_id: ent.net_id,
+                ..Default::default()
+            });
+            if let Some(p) = scene.instance.players.iter_mut().find(|p| p.id == pid) {
+                p.location = start_pos;
+            } else {
+                scene.instance.players.push(ScenePlayer {
+                    id: pid,
+                    location: start_pos,
+                    ..Default::default()
+                });
+            }
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_368);
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_373);
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_638);
+            quest_actions::ensure_quest_entity_awakened(&mut qctx, 109_750_638);
+        }
+        let sc = h.state.scene.as_mut().unwrap();
+        let nid_368 = sc.find_entity_net_id_by_config_id(109_750_368).unwrap();
+        let nid_373 = sc.find_entity_net_id_by_config_id(109_750_373).unwrap();
+        let nid_638 = sc.find_entity_net_id_by_config_id(109_750_638).unwrap();
+        if let Some(e638) = sc.entity_mut(nid_638) {
+            e638.visible = true;
+            e638.actor_visible = true;
+        }
+        (h, nid_368, nid_373, nid_638)
+    };
+
+    let init_lp_at_node_521 = |h: &mut TestHarness| {
+        let mut events = EventQueue::new();
+        let pc_info = &mut h.state.player_components.progress.info;
+        pc_info.set_key_int("lp_state:109000062", 2);
+        pc_info.mark_claim("lp_bt:109000062");
+        pc_info.mark_claim("lp_save_entered:109000062:216");
+        for done_id in [205, 491, 216, 134, 512, 2, 524, 568, 513, 604, 214, 357, 514] {
+            let key = format!("lp_node:109000062:{done_id}");
+            pc_info.mark_claim(&key);
+            pc_info.set_key_int(&key, 1);
+        }
+        for act_id in [135, 136, 517, 621] {
+            pc_info.set_key_int(&format!("lp_act:109000062:{act_id}"), 1);
+        }
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(109_000_062);
+        if let Some(sc) = h.state.scene.as_mut() {
+            sc.sent_lp_bt_trees.insert(109_000_062);
+            sc.active_flow_inc_id = 0;
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_062)
+                .expect("step LP 109000062 to Node 521");
+        }
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_act:109000062:521"),
+            1,
+            "Node 521 must be active in Sequence 621"
+        );
+    };
+
+    // 1) Merged RangeComponent.Shape verification (partial Box overrides vs explicit Sphere)
+    {
+        let h = TestHarness::new("audit_269_merged_shapes", Some(903));
+        let e368 = h
+            .state
+            .assets
+            .find_level_entity(903, 109_750_368)
+            .expect("109750368");
+        let s368 = h
+            .state
+            .assets
+            .merged_entity_range_shape(&e368)
+            .expect("merged 109750368 shape");
+        assert_eq!(s368.Type.as_deref(), Some("Box"));
+        let sz368 = s368.Size.expect("109750368 Size");
+        assert_eq!(
+            (sz368.X, sz368.Y, sz368.Z),
+            (Some(400.0), Some(400.0), Some(100.0))
+        );
+
+        let e536 = h
+            .state
+            .assets
+            .find_level_entity(903, 109_750_536)
+            .expect("109750536");
+        let s536 = h
+            .state
+            .assets
+            .merged_entity_range_shape(&e536)
+            .expect("merged 109750536 shape");
+        assert_eq!(s536.Type.as_deref(), Some("Box"));
+        let sz536 = s536.Size.expect("109750536 Size");
+        assert_eq!(
+            (sz536.X, sz536.Y, sz536.Z),
+            (Some(600.0), Some(1000.0), Some(200.0))
+        );
+
+        let e373 = h
+            .state
+            .assets
+            .find_level_entity(903, 109_750_373)
+            .expect("109750373");
+        let s373 = h
+            .state
+            .assets
+            .merged_entity_range_shape(&e373)
+            .expect("merged 109750373 shape");
+        assert_eq!(s373.Type.as_deref(), Some("Sphere"));
+        assert_eq!(s373.Radius, Some(1000.0));
+        assert!(s373.Size.is_none());
+    }
+
+    // 2) Move to exact Client.log L25416 coordinates completes Node 521 and activates Node 37
+    {
+        let (mut h, _, _, _) = setup_lp_scene("audit_269_move_521", [-8138.0, -35141.48, 55031.0]);
+        init_lp_at_node_521(&mut h);
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            update_player_scene_state(&mut qctx, [-5756.21, -30266.32, 52790.56], None)
+                .expect("update pos to Client.log L25416");
+            quest_engine::events::on_player_move(&mut qctx, -5756.21, -30266.32, 52790.56)
+                .expect("on_player_move into 109750368");
+        }
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_node:109000062:521"),
+            1,
+            "Node 521 must complete at Client.log L25416 coordinates via merged 400x400x100 shape + capsule margin"
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_act:109000062:37"),
+            1,
+            "Node 37 (109750373) must activate immediately after Node 521 completes"
+        );
+    }
+
+    // 3) PlayerAccessRangeRequest(109750368, RangeEnter) immediately completes Node 521 -> Node 37 -> Node 515
+    {
+        let (mut h, nid_368, _, _) =
+            setup_lp_scene("audit_269_access_range_521", [-8138.0, -35141.48, 55031.0]);
+        init_lp_at_node_521(&mut h);
+        let mut events = EventQueue::new();
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: nid_368,
+                AccessRangeType: Some(AccessRangeType::RangeEnter),
+            },
+        )
+        .expect("PlayerAccessRangeRequest(109750368, RangeEnter)");
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_node:109000062:521"),
+            1,
+            "PlayerAccessRangeRequest(109750368, RangeEnter) must immediately complete Node 521"
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_act:109000062:37"),
+            1,
+            "Node 37 must become active immediately on RangeEnter"
+        );
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            update_player_scene_state(&mut qctx, [-2585.0, -29783.0, 53731.0], None)
+                .expect("update pos to 109750373");
+            quest_engine::events::on_player_move(&mut qctx, -2585.0, -29783.0, 53731.0)
+                .expect("on_player_move into 109750373");
+        }
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_node:109000062:37"),
+            1,
+            "Node 37 must complete upon entering 109750373"
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_node:109000062:515"),
+            1,
+            "Node 515 (DestroyEntity 109750638) must finish after Sequence 621"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entities
+                .iter()
+                .all(|e| e.config.config_id != 109_750_638 || !e.visible),
+            "109750638 fall zone must be destroyed/hidden after Node 515"
+        );
+    }
+
+    // 4) Falling out of 109750638 emits exactly ONE TeleportNotify across MovePackagePush + stale RangeLeave
+    {
+        let (mut h, _, _, nid_638) =
+            setup_lp_scene("audit_269_single_fall_tp", [-6263.88, -30249.77, 53850.30]);
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::events::on_player_move(&mut qctx, -6263.88, -30249.77, 53850.30)
+                .expect("enter 109750638 naturally");
+        }
+        if let Some(sc) = h.state.scene.as_mut() {
+            sc.teleport_fall_immune_until_ms = 0;
+        }
+        let _ = h.drain_push_msg_ids();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            update_player_scene_state(&mut qctx, [-7016.14, -36422.50, 52183.05], None)
+                .expect("update pos to Client.log L23244 fall-out");
+            quest_engine::events::on_player_move(&mut qctx, -7016.14, -36422.50, 52183.05)
+                .expect("on_player_move outside 109750638");
+        }
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: nid_638,
+                AccessRangeType: Some(AccessRangeType::RangeLeave),
+            },
+        )
+        .expect("stale PlayerAccessRangeRequest(109750638, RangeLeave)");
+
+        let tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+        assert_eq!(
+            tps.len(),
+            1,
+            "falling out of 109750638 must emit exactly 1 TeleportNotify, got {tps:?}"
+        );
+        let tp_pos = tps[0].Pos.as_ref().expect("TeleportNotify Pos");
+        assert!(
+            (tp_pos.X - (-8317.94)).abs() < 200.0 && (tp_pos.Y - (-35226.50)).abs() < 200.0,
+            "TeleportNotify must point to 109750466, got {tp_pos:?}"
+        );
+        let tp_grav = tps[0].Gravity.as_ref().expect("TeleportNotify Gravity");
+        assert!(
+            tp_grav.X.abs() < 1e-4
+                && (tp_grav.Y - (-1.0)).abs() < 1e-4
+                && tp_grav.Z.abs() < 1e-4,
+            "TeleportNotify gravity must match 109750466 NegativeY, got {tp_grav:?}"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .player_range_states
+                .get(&nid_638)
+                .is_some_and(|st| st.in_range),
+            "post-teleport in_range=true state on 109750638 must not be overwritten by stale RangeLeave"
+        );
+    }
+}
+
 

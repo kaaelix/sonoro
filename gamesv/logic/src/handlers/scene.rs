@@ -994,14 +994,10 @@ fn apply_save_block_pos_rollback(
     let Some(center) = entity_world_pos(&range_cfg) else {
         return;
     };
-    let Some(shape) = range_cfg
-        .ComponentsData
-        .RangeComponent
-        .as_ref()
-        .and_then(|r| r.Shape.as_ref())
-    else {
+    let Some(shape) = assets.merged_entity_range_shape(&range_cfg) else {
         return;
     };
+    let shape = &shape;
     let inside = if shape.Type.as_deref().is_some_and(|t| !t.is_empty())
         || shape.Size.is_some()
         || shape.CombinationShapes.is_some()
