@@ -10,14 +10,16 @@ use sonoro_gamesv_data::tables::entity_components::extra::ExtraKind;
 use sonoro_gamesv_data::tables::quest_data::DataEntry as QuestDataEntry;
 use sonoro_gamesv_fs::quest_info::{ActiveQuest, append_unique_int, remove_int_value};
 use sonoro_proto::enums::{
-    BtType, ChildQuestNodeStatus, FailReason, GameCtxType, NodeStatus, QuestState, SuspendType,
+    BtType, ChildQuestNodeStatus, FailReason, GameCtxType, NodeStatus, PlayerAttrKey,
+    PlayerAttrType, QuestState, SuspendType,
 };
 use sonoro_proto::pb::{
     BehaviorTreeInfoNotify, BtRollbackInfo, BtRollbackInfoNotify, BtRollbackNotify,
     BtRollbackStartNotify, BtSuspendNotify, ElevatorMoveNotify, FailRollbackData,
-    LowMemoryChangeSceneStartNotify, OccupationPbInfo, OperationRestrictionNotify,
-    QuestFinishListNotify, QuestInfo as PbQuestInfo, QuestListNotify, QuestRollBackEndNotify,
-    QuestShowListNotify, RemoveGuestNotify, TraceQuestNotify, UpdateNodeStatusNotify,
+    LowMemoryChangeSceneStartNotify, OccupationPbInfo, OperationRestrictionNotify, PlayerAttr,
+    PlayerAttrNotify, PlayerAttrValueOneof, QuestFinishListNotify, QuestInfo as PbQuestInfo,
+    QuestListNotify, QuestRollBackEndNotify, QuestShowListNotify, RemoveGuestNotify,
+    TraceQuestNotify, UpdateNodeStatusNotify,
 };
 use sonoro_proto::wire::PbEnum;
 
@@ -3571,7 +3573,13 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
             let rot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
             tpos = Some(pos);
             trot = Some(rot);
-            tgrav = crate::helpers::gravity::resolve_rollback_gravity(&cfg, rot, flip_grav);
+            tgrav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
+                ctx.assets,
+                inst_id,
+                &cfg,
+                rot,
+                flip_grav,
+            );
         } else if let Some(pos_obj) = ft.get("Position").and_then(Value::as_object)
             && let (Some(x), Some(y), Some(z)) = (
                 crate::helpers::quest_types::json_float(pos_obj.get("X")),
@@ -3597,7 +3605,13 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
         && let Some(pos) = entity_world_pos(&cfg)
     {
         let rot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
-        let grav = crate::helpers::gravity::resolve_rollback_gravity(&cfg, rot, rb.gravity_flip);
+        let grav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
+            ctx.assets,
+            inst_id,
+            &cfg,
+            rot,
+            rb.gravity_flip,
+        );
         revive_target = Some((pos, Some(rot), grav));
         let _ = quest_actions::apply_quest_rollback_teleport(ctx, pos, Some(rot), grav);
     }
@@ -4060,6 +4074,7 @@ pub fn succeed_quest<S: PushSink + ?Sized>(
         scene.clear_repeater_state_for_bt(BtType::BtTypeQuest, quest_id);
     }
 
+    let was_tracked = ctx.quest_comp.info.tracked_quest_id == quest_id;
     let quest_opt = ctx.assets.tables.quest_data.get_data_by_id(&quest_id);
     if let Some(ref q) = quest_opt
         && q.Data.RewardId > 0
@@ -4095,6 +4110,47 @@ pub fn succeed_quest<S: PushSink + ?Sized>(
 
     let _ = refresh_available_quests(ctx, true)?;
     let _ = recheck_pending_conditions(ctx)?;
+
+    let cur_tracked = ctx.quest_comp.info.tracked_quest_id;
+    if (was_tracked || cur_tracked <= 0 || !ctx.quest_comp.info.has_active_quest(cur_tracked))
+        && let Some(next_qid) = super::triggers::resolve_successive_track_quest(ctx, quest_id)
+    {
+        ctx.quest_comp.info.tracked_quest_id = next_qid;
+    }
+
+    let target_wl = {
+        let eval_ctx = ctx.make_eval_context();
+        reward::compute_unlocked_world_level(
+            ctx.assets,
+            ctx.basic_comp.info.attributes.level,
+            Some(&eval_ctx),
+        )
+    };
+    if reward::apply_world_level_promotion(ctx.basic_comp, target_wl) {
+        let b_path = format!("player/{}/basic_info", ctx.basic_comp.player_id);
+        crate::component::comp_util::save_struct(ctx.fs, &ctx.basic_comp.info, &b_path)?;
+        ctx.sink.push(
+            PlayerAttrNotify::MSG_ID,
+            &PlayerAttrNotify {
+                Attributes: vec![
+                    PlayerAttr {
+                        Key: Some(PlayerAttrKey::OriginWorldLevel),
+                        ValueType: Some(PlayerAttrType::Int32),
+                        Value: Some(PlayerAttrValueOneof::Int32Value(
+                            ctx.basic_comp.info.attributes.origin_world_level,
+                        )),
+                    },
+                    PlayerAttr {
+                        Key: Some(PlayerAttrKey::CurWorldLevel),
+                        ValueType: Some(PlayerAttrType::Int32),
+                        Value: Some(PlayerAttrValueOneof::Int32Value(
+                            ctx.basic_comp.info.attributes.cur_world_level,
+                        )),
+                    },
+                ],
+            },
+        );
+    }
     if QUEST_TRANSITION_DEPTH.with(|d| d.get()) <= 1
         && REFRESH_LOOP_DEPTH.with(|d| d.get()) == 0
     {

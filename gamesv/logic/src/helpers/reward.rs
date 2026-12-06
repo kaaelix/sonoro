@@ -702,8 +702,14 @@ pub fn grant_items<S: PushSink + ?Sized>(
         }
     }
 
+    let mut world_level_promoted = false;
     if bonus_union_exp > 0 {
         add_union_exp(ctx.assets, ctx.basic_comp, bonus_union_exp, &mut result);
+        if result.leveled_up {
+            let target_wl =
+                compute_unlocked_world_level(ctx.assets, ctx.basic_comp.info.attributes.level, None);
+            world_level_promoted = apply_world_level_promotion(ctx.basic_comp, target_wl);
+        }
         basic_dirty = true;
     }
 
@@ -711,7 +717,7 @@ pub fn grant_items<S: PushSink + ?Sized>(
         let b_path = format!("player/{}/basic_info", ctx.basic_comp.player_id);
         comp_util::save_struct(ctx.fs, &ctx.basic_comp.info, &b_path)?;
 
-        let attrs = vec![
+        let mut attrs = vec![
             PlayerAttr {
                 Key: Some(PlayerAttrKey::Level),
                 ValueType: Some(PlayerAttrType::Int32),
@@ -748,6 +754,22 @@ pub fn grant_items<S: PushSink + ?Sized>(
                 )),
             },
         ];
+        if world_level_promoted {
+            attrs.push(PlayerAttr {
+                Key: Some(PlayerAttrKey::OriginWorldLevel),
+                ValueType: Some(PlayerAttrType::Int32),
+                Value: Some(PlayerAttrValueOneof::Int32Value(
+                    ctx.basic_comp.info.attributes.origin_world_level,
+                )),
+            });
+            attrs.push(PlayerAttr {
+                Key: Some(PlayerAttrKey::CurWorldLevel),
+                ValueType: Some(PlayerAttrType::Int32),
+                Value: Some(PlayerAttrValueOneof::Int32Value(
+                    ctx.basic_comp.info.attributes.cur_world_level,
+                )),
+            });
+        }
         ctx.sink
             .push(PlayerAttrNotify::MSG_ID, &PlayerAttrNotify { Attributes: attrs });
     }
@@ -894,6 +916,49 @@ fn apply_player_exp_level_up(assets: &Assets, level_ptr: &mut i32, exp_ptr: &mut
     if *level_ptr >= 80 {
         *exp_ptr = 0;
     }
+}
+
+pub fn compute_unlocked_world_level(
+    assets: &Assets,
+    player_level: i32,
+    eval_ctx: Option<&crate::helpers::condition::EvalContext<'_>>,
+) -> i32 {
+    let mut rows: Vec<&sonoro_gamesv_data::inline_tables::WorldLevel> =
+        assets.tables.world_level.as_slice().iter().collect();
+    if rows.is_empty() {
+        return 1;
+    }
+    rows.sort_by_key(|r| r.Id);
+    let mut wl = rows[0].Id.max(1);
+    for pair in rows.windows(2) {
+        let cur = pair[0];
+        let next = pair[1];
+        if player_level < cur.PlayerLevelMax {
+            break;
+        }
+        if cur.ConditionGroupId > 0
+            && !eval_ctx.is_some_and(|ectx| {
+                crate::helpers::condition::eval_condition_group(ectx, cur.ConditionGroupId)
+            })
+        {
+            break;
+        }
+        wl = next.Id;
+    }
+    wl
+}
+
+/// Promotes `origin_world_level` (and `cur_world_level` if tracking origin) when `target_wl` exceeds it.
+pub fn apply_world_level_promotion(basic_comp: &mut PlayerBasicComponent, target_wl: i32) -> bool {
+    let prev_origin = basic_comp.info.attributes.origin_world_level;
+    if target_wl <= prev_origin {
+        return false;
+    }
+    basic_comp.info.attributes.origin_world_level = target_wl;
+    if basic_comp.info.attributes.cur_world_level == prev_origin {
+        basic_comp.info.attributes.cur_world_level = target_wl;
+    }
+    true
 }
 
 pub fn collect_drop_items(assets: &Assets, drop_id: i32, out_items: &mut Vec<RewardItem>) {

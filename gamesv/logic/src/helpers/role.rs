@@ -1501,12 +1501,14 @@ pub fn is_cur_formation_wiped(scene: &Scene) -> bool {
 }
 
 fn resolve_teleporter_revive_point(
+    assets: &Assets,
+    map_id: i32,
     is_nexus: bool,
     entity_cfg: &sonoro_gamesv_data::tables::level_entity_config::LevelEntityConfig,
 ) -> Option<([f32; 3], [f32; 3], Option<[f32; 3]>)> {
     let base_pos = entity_world_pos(entity_cfg)?;
     let base_rot = entity_world_rot(entity_cfg);
-    let grav = gravity::resolve_entity_gravity(entity_cfg, base_rot);
+    let grav = gravity::resolve_entity_gravity_with_assets(assets, map_id, entity_cfg, base_rot);
     let is_pillar_tp = is_nexus
         || (entity_cfg.BlueprintType.contains("Teleport")
             && !entity_cfg.BlueprintType.contains("TeleportPoint"));
@@ -1641,7 +1643,12 @@ pub fn find_active_resurrection_point(
             .filter(|gr| gr.configured)
             .map(|gr| gr.dir)
             .or_else(|| {
-                let gr = gravity::resolve_entity_gravity(&lcfg, ent_rot);
+                let gr = gravity::resolve_entity_gravity_with_assets(
+                    assets,
+                    scene.instance_id,
+                    &lcfg,
+                    ent_rot,
+                );
                 gr.configured.then_some(gr.dir)
             });
 
@@ -1752,7 +1759,7 @@ pub fn push_revive_notify_and_heal<S: PushSink + ?Sized>(
                     };
                     let is_nexus = is_resonance_nexus_config(assets, tp.TeleportEntityConfigId);
                     let Some((tp_pos, tp_rot, tp_grav)) =
-                        resolve_teleporter_revive_point(is_nexus, &cfg)
+                        resolve_teleporter_revive_point(assets, tp.MapId, is_nexus, &cfg)
                     else {
                         continue;
                     };

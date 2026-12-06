@@ -31552,4 +31552,244 @@ fn audit_267_avinoleum_calibrator_568_exit_slot_and_node_217_sync_flow_fade() {
     }
 }
 
+#[test]
+fn audit_268_core_world_and_quest_tables() {
+    use sonoro_proto::pb::{RoleQuestAcceptRequest, WeatherControlInfoRequest};
+
+    // 1) EntityGravityConfig fallback for entities without BaseInfoComponent.GravityConfig
+    {
+        let h = TestHarness::new("audit_268_entity_gravity", Some(8));
+        let cfg_143 = h
+            .state
+            .assets
+            .find_level_entity(8, 187_000_143)
+            .expect("entity 187000143 in map 8");
+        assert!(
+            !gravity::resolve_entity_gravity(&cfg_143, [0.0, 0.0, 0.0]).configured,
+            "187000143 lacks BaseInfo.GravityConfig"
+        );
+        let g143 = gravity::resolve_entity_gravity_with_assets(
+            &h.state.assets,
+            8,
+            &cfg_143,
+            [0.0, 0.0, 0.0],
+        );
+        assert!(g143.configured);
+        assert!((g143.dir[0] - (-1.0)).abs() < 1e-4 && g143.dir[1].abs() < 1e-4 && g143.dir[2].abs() < 1e-4);
+
+        let cfg_144 = h
+            .state
+            .assets
+            .find_level_entity(8, 187_000_144)
+            .expect("entity 187000144 in map 8");
+        let g144 = gravity::resolve_entity_gravity_with_assets(
+            &h.state.assets,
+            8,
+            &cfg_144,
+            [0.0, 0.0, 0.0],
+        );
+        assert!(g144.configured);
+        assert!((g144.dir[2] - 1.0).abs() < 1e-4);
+    }
+
+    // 2) WeatherSwitch data-driven switch IDs & weather mappings
+    {
+        let mut h = TestHarness::new("audit_268_weather_switch", Some(8));
+        let info = crate::network::handlers::world_puzzle::handle_weather_control_info_request(
+            &mut h.state,
+            WeatherControlInfoRequest {},
+        )
+        .expect("weather control info");
+        assert_eq!(info.UnlockedSwitchIds, vec![1, 2, 3, 4, 5, 6, 7]);
+        let r7 = crate::network::handlers::world_puzzle::handle_weather_control_request(
+            &mut h.state,
+            WeatherControlRequest { WeatherSwitchId: 7 },
+        )
+        .expect("weather ctrl switch 7");
+        assert_eq!(r7.WeatherId, 30009);
+    }
+
+    // 3) QuestBranchConfig + QuestBranchPageConfig + QuestBranchComponentGroup + QuestTimePointConfig
+    {
+        let mut h = TestHarness::new("audit_268_quest_branch", Some(8));
+        let mut events = EventQueue::new();
+        {
+            let qctx = h.state.quest_context(&mut events);
+            let empty_bi = quest_engine::build_quest_branch_info(&qctx);
+            assert!(empty_bi.UnlockTimePoints.is_empty());
+        }
+        h.state
+            .player_components
+            .quest
+            .info
+            .record_child_quest_finished(192_000_006, 46);
+        h.state
+            .player_components
+            .quest
+            .info
+            .record_child_quest_finished(880_000_045, 58);
+        let qctx = h.state.quest_context(&mut events);
+        let bi = quest_engine::build_quest_branch_info(&qctx);
+        assert!(bi.UnlockTimePoints.contains(&1));
+        assert!(bi.UnlockTimePoints.contains(&2));
+        assert!(bi.UnlockBranchComponentsGroup.contains(&1000));
+        let page1000 = bi
+            .QuestBranchInfos
+            .iter()
+            .find(|p| p.id == 1000)
+            .expect("page 1000 in branch info");
+        assert!(page1000.CompleteBranches.contains(&1));
+    }
+
+    // 4) QuestTrackingConfig successive priority tracking
+    {
+        let mut h = TestHarness::new("audit_268_quest_tracking", Some(8));
+        let mut events = EventQueue::new();
+        h.state.player_components.quest.info.get_or_add_active_quest(261_000_000);
+        h.state.player_components.quest.info.get_or_add_active_quest(250_000_000);
+        h.state.player_components.quest.info.get_or_add_active_quest(923_000_000);
+        h.state.player_components.quest.info.tracked_quest_id = 261_000_000;
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::succeed_quest(&mut qctx, 261_000_000).expect("succeed 261000000");
+        }
+        assert_eq!(
+            h.state.player_components.quest.info.tracked_quest_id,
+            250_000_000,
+            "finishing 261000000 must track 250000000 via QuestTrackingConfig 850015"
+        );
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::succeed_quest(&mut qctx, 250_000_000).expect("succeed 250000000");
+        }
+        assert_eq!(
+            h.state.player_components.quest.info.tracked_quest_id,
+            923_000_000,
+            "finishing both 261000000 & 250000000 must prefer higher-priority 923000000 (200 > 100)"
+        );
+    }
+
+    // 5) RoleQuest.Id -> QuestId mapping
+    {
+        let mut h = TestHarness::new("audit_268_role_quest", Some(8));
+        let mut events = EventQueue::new();
+        h.state.player_components.basic.info.attributes.level = 10;
+        h.state
+            .player_components
+            .quest
+            .info
+            .finish_quest(139_000_030);
+        crate::network::handlers::quest::handle_role_quest_accept_request(
+            &mut h.state,
+            &mut events,
+            RoleQuestAcceptRequest { QuestId: 104 },
+        )
+        .expect("accept role quest 104");
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .has_active_quest(121_000_031),
+            "RoleQuest 104 must accept QuestId 121000031"
+        );
+    }
+
+    // 6) WorldLevel progression + InstanceEnterControl + InstanceGameplayMode + InstanceRandomPlot + CommonBtData
+    {
+        let mut h = TestHarness::new("audit_268_world_level_and_instance", Some(8));
+        let mut events = EventQueue::new();
+        assert_eq!(
+            reward::compute_unlocked_world_level(&h.state.assets, 9, None),
+            1
+        );
+        assert_eq!(
+            reward::compute_unlocked_world_level(&h.state.assets, 10, None),
+            2
+        );
+        assert_eq!(
+            reward::compute_unlocked_world_level(&h.state.assets, 20, None),
+            2
+        );
+        h.state
+            .player_components
+            .quest
+            .info
+            .finish_quest(880_000_001);
+        {
+            let eval_ctx = h.state.eval_context();
+            assert_eq!(
+                reward::compute_unlocked_world_level(&h.state.assets, 20, Some(&eval_ctx)),
+                3
+            );
+        }
+        h.state
+            .player_components
+            .quest
+            .info
+            .finish_quest(880_000_002);
+        h.state
+            .player_components
+            .quest
+            .info
+            .finish_quest(880_000_003);
+        {
+            let eval_ctx = h.state.eval_context();
+            assert_eq!(
+                reward::compute_unlocked_world_level(&h.state.assets, 70, Some(&eval_ctx)),
+                8
+            );
+        }
+
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("inst:challenged:2021", 1);
+        let notify = misc_logic::build_inst_data_notify_with_progress(
+            &h.state.assets,
+            &h.state.player_components.quest,
+            Some(&h.state.player_components.progress),
+        );
+        assert!(notify.EnterInfos.iter().any(|e| e.Id == 2021 && e.ChallengedTimes == 1));
+
+        assert!(h.state.assets.common_bt_data(176_800_000).is_some());
+        assert_eq!(
+            h.state
+                .assets
+                .instance_random_plot_for_inst(8760)
+                .map(|r| r.Id),
+            Some(1001)
+        );
+        assert_eq!(
+            h.state
+                .assets
+                .instance_enter_control(806)
+                .map(|c| c.EnterCountConsumeType),
+            Some(2)
+        );
+        assert!(h.state.assets.instance_disables_all_player_roles(9398));
+
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        execute_action(
+            &mut qctx,
+            &mut cbs,
+            0,
+            0,
+            &serde_json::json!({"Name": "TriggerSystemRandomPlot", "Params": {"Id": 1001}}),
+        )
+        .expect("trigger random plot 1001");
+        assert!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .has_claim("random_plot:1001:group:5")
+        );
+    }
+}
+
 

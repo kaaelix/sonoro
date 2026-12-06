@@ -6481,7 +6481,13 @@ fn apply_rollback_teleport_if_any<S: PushSink + ?Sized>(
             let rot = entity_world_rot(&cfg);
             target_pos = Some(pos);
             target_rot = Some(rot);
-            target_grav = crate::helpers::gravity::resolve_rollback_gravity(&cfg, rot, flip_grav);
+            target_grav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
+                ctx.assets,
+                ctx.scene.instance_id,
+                &cfg,
+                rot,
+                flip_grav,
+            );
         } else if let Some(pos_obj) = ft.get("Position").and_then(Value::as_object)
             && let (Some(x), Some(y), Some(z)) = (
                 json_float(pos_obj.get("X")),
@@ -6507,7 +6513,13 @@ fn apply_rollback_teleport_if_any<S: PushSink + ?Sized>(
         let rot = entity_world_rot(&cfg);
         target_pos = Some(pos);
         target_rot = Some(rot);
-        target_grav = crate::helpers::gravity::resolve_rollback_gravity(&cfg, rot, rb.gravity_flip);
+        target_grav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
+            ctx.assets,
+            ctx.scene.instance_id,
+            &cfg,
+            rot,
+            rb.gravity_flip,
+        );
     }
 
     let Some(pos) = target_pos else {

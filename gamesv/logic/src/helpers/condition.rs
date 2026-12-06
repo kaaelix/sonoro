@@ -5733,7 +5733,14 @@ fn eval_entity_gravity_direction(ctx: &EvalContext<'_>, obj: &Map<String, Value>
             let cfg_id = entity.config.config_id;
             assets
                 .find_level_entity(scene.instance_id, i64::from(cfg_id))
-                .map(|lcfg| gravity::resolve_entity_gravity(&lcfg, ent_rot))
+                .map(|lcfg| {
+                    gravity::resolve_entity_gravity_with_assets(
+                        assets,
+                        scene.instance_id,
+                        &lcfg,
+                        ent_rot,
+                    )
+                })
                 .filter(|gres| gres.configured)
                 .map_or([0.0, 0.0, -1.0], |gres| gres.dir)
         } else {

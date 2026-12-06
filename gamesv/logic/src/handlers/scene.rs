@@ -1035,7 +1035,9 @@ fn apply_save_block_pos_rollback(
         return;
     };
     let target_rot = entity_world_rot(&position_cfg);
-    let resolved_grav = crate::helpers::gravity::resolve_rollback_gravity(
+    let resolved_grav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
+        assets,
+        scene.instance_id,
         &position_cfg,
         target_rot,
         rollback.gravity_flip,

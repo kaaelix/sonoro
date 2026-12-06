@@ -3646,6 +3646,31 @@ pub fn push_node_status<S: PushSink + ?Sized>(
     Ok(())
 }
 
+pub fn resolve_successive_track_quest<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    finished_quest_id: i32,
+) -> Option<i32> {
+    if finished_quest_id <= 0 {
+        return None;
+    }
+    ctx.assets
+        .tables
+        .quest_tracking_config
+        .as_slice()
+        .iter()
+        .filter(|cfg| {
+            cfg.TrackQuestId > 0
+                && cfg.PreQuestIds.contains(&finished_quest_id)
+                && ctx.quest_comp.info.has_active_quest(cfg.TrackQuestId)
+                && cfg
+                    .PreQuestIds
+                    .iter()
+                    .all(|&pid| ctx.quest_comp.info.has_finished_quest(pid))
+        })
+        .max_by_key(|cfg| (cfg.Priority, std::cmp::Reverse(cfg.Id)))
+        .map(|cfg| cfg.TrackQuestId)
+}
+
 pub fn ensure_tracked_focus_valid<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) {
     let focus = ctx.quest_comp.info.focus_quest_id;
     if focus > 0 && !ctx.quest_comp.info.has_active_quest(focus) {
@@ -3658,6 +3683,11 @@ pub fn ensure_tracked_focus_valid<S: PushSink + ?Sized>(ctx: &mut QuestContext<'
         return;
     }
     if ctx.quest_comp.info.has_active_quest(cur) {
+        return;
+    }
+
+    if let Some(next_qid) = resolve_successive_track_quest(ctx, cur) {
+        ctx.quest_comp.info.tracked_quest_id = next_qid;
         return;
     }
 

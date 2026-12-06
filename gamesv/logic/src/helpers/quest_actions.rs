@@ -1208,6 +1208,17 @@ pub fn execute_action<S: PushSink + ?Sized>(
         "TriggerSystemRandomPlot" => {
             if let Some(pid) = json_int(params.get("Id")) {
                 record_progress_claim(ctx, &format!("random_plot:{pid}"))?;
+                let inst_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+                let plot_groups = ctx
+                    .assets
+                    .instance_random_plot(pid)
+                    .or_else(|| ctx.assets.instance_random_plot_for_inst(inst_id))
+                    .map(|cfg| (cfg.Id, cfg.ActiveTriggerGroupIdList.clone()));
+                if let Some((cfg_id, gids)) = plot_groups {
+                    for gid in gids {
+                        record_progress_claim(ctx, &format!("random_plot:{cfg_id}:group:{gid}"))?;
+                    }
+                }
             }
         }
         "CreatePrefab" | "DestroyPrefab" => {
@@ -2451,11 +2462,13 @@ pub fn toggle_map_mark<S: PushSink + ?Sized>(
 }
 
 fn lifted_entity_marker_pose(
+    assets: &sonoro_gamesv_data::Assets,
+    map_id: i32,
     cfg: &sonoro_gamesv_data::tables::level_entity_config::LevelEntityConfig,
 ) -> Option<([f32; 3], [f32; 3], gravity::GravityResult)> {
     let base_pos = asset_indexes::entity_world_pos(cfg)?;
     let rot = asset_indexes::entity_world_rot(cfg);
-    let gres = gravity::resolve_entity_gravity(cfg, rot);
+    let gres = gravity::resolve_entity_gravity_with_assets(assets, map_id, cfg, rot);
     let lifted = gravity::offset_along_up(
         base_pos,
         rot,
@@ -2478,7 +2491,7 @@ pub fn resolve_teleport_dungeon_action<S: PushSink + ?Sized>(
     if let Some(loc_eid) = opt_loc_eid
         && loc_eid > 0
         && let Some(cfg) = ctx.assets.find_level_entity(did, loc_eid)
-        && let Some((pos, rot, _)) = lifted_entity_marker_pose(&cfg)
+        && let Some((pos, rot, _)) = lifted_entity_marker_pose(ctx.assets, did, &cfg)
     {
         opt_pos = Some(pos);
         opt_rot = Some(rot);
@@ -4389,7 +4402,7 @@ fn apply_reset_player_pos_presentation<S: PushSink + ?Sized>(
             );
         }
     }
-    let Some((pos, rot, _)) = lifted_entity_marker_pose(&cfg) else {
+    let Some((pos, rot, _)) = lifted_entity_marker_pose(ctx.assets, inst_id, &cfg) else {
         return Ok(());
     };
     update_player_scene_state(ctx, pos, Some(rot))?;
@@ -5345,7 +5358,8 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
                 && let Some(first) = arr.first()
                 && let Some(eid) = json_i64(Some(first))
                 && let Some(cfg) = ctx.assets.find_level_entity(inst_id, eid)
-                && let Some((lifted_pos, entity_rot, _)) = lifted_entity_marker_pose(&cfg)
+                && let Some((lifted_pos, entity_rot, _)) =
+                    lifted_entity_marker_pose(ctx.assets, inst_id, &cfg)
             {
                 pos_xyz = Some(lifted_pos);
                 rot_xyz = entity_rot;
@@ -5353,7 +5367,8 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
         } else if tp_type == 2
             && let Some(eid) = json_i64(tp_obj.get("GravityAndPosEntityId"))
             && let Some(cfg) = ctx.assets.find_level_entity(inst_id, eid)
-            && let Some((lifted_pos, entity_rot, gres)) = lifted_entity_marker_pose(&cfg)
+            && let Some((lifted_pos, entity_rot, gres)) =
+                lifted_entity_marker_pose(ctx.assets, inst_id, &cfg)
         {
             pos_xyz = Some(lifted_pos);
             rot_xyz = entity_rot;
@@ -5388,7 +5403,7 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
                         .or_else(|| tp_obj.get("SafePositionEntityId"))
                         .and_then(|v| json_i64(Some(v)))
                         .and_then(|eid| ctx.assets.find_level_entity(inst_id, eid))
-                        .and_then(|cfg| lifted_entity_marker_pose(&cfg))
+                        .and_then(|cfg| lifted_entity_marker_pose(ctx.assets, inst_id, &cfg))
                         .map(|(p, r, g)| (p, r, g.configured.then_some(g.dir)))
                 })
                 .or_else(|| {
@@ -6910,7 +6925,7 @@ fn apply_reset_point_action<S: PushSink + ?Sized>(
         let mut pos_opt = None;
         if cfg_id > 0
             && let Some(lcfg) = ctx.assets.find_level_entity(inst_id, i64::from(cfg_id))
-            && let Some((lifted, _, _)) = lifted_entity_marker_pose(&lcfg)
+            && let Some((lifted, _, _)) = lifted_entity_marker_pose(ctx.assets, inst_id, &lcfg)
         {
             pos_opt = Some(lifted);
         }
@@ -6942,7 +6957,7 @@ fn apply_reset_point_action<S: PushSink + ?Sized>(
             ]);
         } else if cfg_id > 0
             && let Some(lcfg) = ctx.assets.find_level_entity(inst_id, i64::from(cfg_id))
-            && let Some((lifted, rot, gres)) = lifted_entity_marker_pose(&lcfg)
+            && let Some((lifted, rot, gres)) = lifted_entity_marker_pose(ctx.assets, inst_id, &lcfg)
         {
             target_pos = Some(lifted);
             target_rot = Some(rot);
@@ -7994,7 +8009,7 @@ fn apply_reset_entity_pos<S: PushSink + ?Sized>(
         return Ok(());
     };
     let rot = asset_indexes::entity_world_rot(&cfg);
-    let gres = gravity::resolve_entity_gravity(&cfg, rot);
+    let gres = gravity::resolve_entity_gravity_with_assets(ctx.assets, scene.instance_id, &cfg, rot);
     let half_h = ctx
         .assets
         .tables
@@ -10300,7 +10315,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                     let summon_pose = vt_obj
                         .and_then(|vt| json_i64(vt.get("SummonPositionEntityId")))
                         .and_then(|eid| ctx.assets.find_level_entity(inst_id, eid))
-                        .and_then(|cfg| lifted_entity_marker_pose(&cfg))
+                        .and_then(|cfg| lifted_entity_marker_pose(ctx.assets, inst_id, &cfg))
                         .map(|(pos, rot, _)| (pos, rot[2]));
                     let mut motor_nid_opt = None;
                     let mut moved_pose = None;

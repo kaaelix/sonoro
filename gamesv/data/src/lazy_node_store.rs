@@ -4020,6 +4020,75 @@ fn apply_twin_edges(
     }
 }
 
+fn is_strict_dfs_skeleton(skel: &[(i32, i32, &str)]) -> bool {
+    if skel.len() <= 1 {
+        return false;
+    }
+    let mut by_id: HashMap<i32, usize> = HashMap::with_capacity(skel.len());
+    for (i, &(id, _, _)) in skel.iter().enumerate() {
+        if by_id.insert(id, i).is_some() {
+            return false;
+        }
+    }
+    let mut roots: Vec<usize> = Vec::new();
+    let mut ch_idxs: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (i, &(_, pid, _)) in skel.iter().enumerate() {
+        if pid > 0 && by_id.contains_key(&pid) {
+            ch_idxs.entry(pid).or_default().push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+    let mut visited = vec![false; skel.len()];
+    let mut dfs_order = Vec::with_capacity(skel.len());
+    let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+    while let Some(idx) = stack.pop() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        dfs_order.push(idx);
+        if let Some(cids) = ch_idxs.get(&skel[idx].0) {
+            for &cidx in cids.iter().rev() {
+                if !visited[cidx] {
+                    stack.push(cidx);
+                }
+            }
+        }
+    }
+    for (i, &seen) in visited.iter().enumerate() {
+        if !seen {
+            dfs_order.push(i);
+        }
+    }
+    if !dfs_order.iter().enumerate().all(|(i, &orig)| i == orig) {
+        return false;
+    }
+    let any_parent_non_id = ch_idxs.values().any(|cids| {
+        cids.len() > 1 && !cids.windows(2).all(|w| skel[w[0]].0 < skel[w[1]].0)
+    });
+    if !any_parent_non_id {
+        return false;
+    }
+    for &(nid, _, ntype) in skel {
+        if ntype != "Sequence" {
+            continue;
+        }
+        let Some(cids) = ch_idxs.get(&nid) else {
+            continue;
+        };
+        let mut seen_t = false;
+        for &cidx in cids {
+            if is_terminal_quest_node(skel[cidx].2) {
+                seen_t = true;
+            } else if seen_t {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn is_pure_dfs_skeleton(skel: &[(i32, i32, &str)]) -> bool {
     if skel.len() <= 1 {
         return false;
@@ -4156,6 +4225,13 @@ fn walk_content_tokens(
     }
 }
 
+fn node_cond_type_str(data: &Value) -> &str {
+    data.get("Condition")
+        .and_then(|c| c.get("Type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
 fn build_subset_twin_ranks(
     kind: i32,
     owner_id: i32,
@@ -4163,15 +4239,52 @@ fn build_subset_twin_ranks(
     db: &AssetsDb,
 ) -> HashMap<(i32, i32), usize> {
     let mut order_opt: Option<Vec<(i32, i32)>> = None;
+    let node_pairs: HashSet<(i32, i32)> = nodes.iter().map(|n| (n.id, n.parent_id)).collect();
 
-    // 1) Explicit table entry (e.g. rebuild with subset twin) whose length differs from nodes.len().
-    if let Ok(Some(twin_id)) = db.query_node_tree_pure_twin(kind, owner_id)
+    // 0a) Official RecallConfig mapping (`RecallQuests` / `RecallLevels`) — works for any tree size.
+    let recall_cands = db.query_recall_twin_candidates(kind, owner_id);
+    if !recall_cands.is_empty() {
+        let min_inter = if nodes.len() >= 10 { 3 } else { 2 };
+        let mut best_score: Option<(usize, std::cmp::Reverse<i32>)> = None;
+        let mut best_order: Option<Vec<(i32, i32)>> = None;
+        for cid in recall_cands {
+            if cid == owner_id {
+                continue;
+            }
+            let Ok(skel) = db.query_node_tree_skeleton(kind, cid) else {
+                continue;
+            };
+            let skel_ref: Vec<(i32, i32, &str)> = skel
+                .iter()
+                .map(|(id, pid, nt)| (*id, *pid, nt.as_str()))
+                .collect();
+            if !is_strict_dfs_skeleton(&skel_ref) {
+                continue;
+            }
+            let inter = skel
+                .iter()
+                .filter(|(id, pid, _)| node_pairs.contains(&(*id, *pid)))
+                .count();
+            if inter < min_inter {
+                continue;
+            }
+            let score = (inter, std::cmp::Reverse(cid));
+            if best_score.is_none_or(|b| score > b) {
+                best_score = Some(score);
+                best_order = Some(skel.into_iter().map(|(id, pid, _)| (id, pid)).collect());
+            }
+        }
+        order_opt = best_order;
+    }
+
+    // 0b) Explicit table entry (e.g. rebuild with subset twin) whose length differs from nodes.len().
+    if order_opt.is_none()
+        && let Ok(Some(twin_id)) = db.query_node_tree_pure_twin(kind, owner_id)
         && twin_id != owner_id
         && let Ok(twin_order) = db.query_node_tree_twin_order(kind, twin_id)
         && twin_order.len() != nodes.len()
         && !twin_order.is_empty()
     {
-        let node_pairs: HashSet<(i32, i32)> = nodes.iter().map(|n| (n.id, n.parent_id)).collect();
         let twin_pairs: HashSet<(i32, i32)> = twin_order.iter().copied().collect();
         let inter = node_pairs.intersection(&twin_pairs).count();
         let union = node_pairs.len() + twin_pairs.len() - inter;
@@ -4180,93 +4293,142 @@ fn build_subset_twin_ranks(
         }
     }
 
-    // 2) Dynamic content-verified subset Pure-DFS match for >=15-node trees.
-    if order_opt.is_none() && nodes.len() >= 15 {
+    // 0c) Cached dynamic content-verified Pure-DFS (>=15 nodes) + LevelPlay template-clone (>=4 nodes).
+    if order_opt.is_none() && nodes.len() >= 4 {
         let best_id = if let Some(cached) = db.get_cached_subset_pure_twin(kind, owner_id) {
             cached
         } else {
-            let n = nodes.len();
-            let min_cnt = (n * 85 / 100).max(10);
-            let max_cnt = n * 100 / 85;
             let mut chosen: Option<i32> = None;
-            if let Ok(counts) = db.query_node_tree_owner_counts(kind) {
-                let cands: Vec<i32> = counts
-                    .into_iter()
-                    .filter(|&(cid, cnt)| cid != owner_id && cnt >= min_cnt && cnt <= max_cnt)
-                    .map(|(cid, _)| cid)
-                    .collect();
-                if !cands.is_empty() && cands.len() <= 1200 {
-                    let b_set: HashSet<(i32, i32, &str)> = nodes
-                        .iter()
-                        .map(|node| (node.id, node.parent_id, node.node_type.as_str()))
+            if nodes.len() >= 15 {
+                let n = nodes.len();
+                let min_cnt = (n * 85 / 100).max(10);
+                let max_cnt = n * 100 / 85;
+                if let Ok(counts) = db.query_node_tree_owner_counts(kind) {
+                    let cands: Vec<i32> = counts
+                        .into_iter()
+                        .filter(|&(cid, cnt)| cid != owner_id && cnt >= min_cnt && cnt <= max_cnt)
+                        .map(|(cid, _)| cid)
                         .collect();
-                    let mut b_tokens: Option<(HashSet<String>, HashSet<i64>)> = None;
-                    let mut best_score: Option<(usize, usize, usize, usize)> = None;
-
-                    for cid in cands {
-                        let Ok(skel) = db.query_node_tree_skeleton(kind, cid) else {
-                            continue;
-                        };
-                        if skel.len() < 10 {
-                            continue;
-                        }
-                        let mut inter = 0usize;
-                        for (id, pid, nt) in &skel {
-                            if b_set.contains(&(*id, *pid, nt.as_str())) {
-                                inter += 1;
-                            }
-                        }
-                        if inter < 10 {
-                            continue;
-                        }
-                        let union = b_set.len() + skel.len() - inter;
-                        if inter * 100 < union * 85 {
-                            continue;
-                        }
-                        let skel_ref: Vec<(i32, i32, &str)> = skel
+                    if !cands.is_empty() && cands.len() <= 1200 {
+                        let b_set: HashSet<(i32, i32, &str)> = nodes
                             .iter()
-                            .map(|(id, pid, nt)| (*id, *pid, nt.as_str()))
+                            .map(|node| (node.id, node.parent_id, node.node_type.as_str()))
                             .collect();
-                        if !is_pure_dfs_skeleton(&skel_ref) {
-                            continue;
-                        }
-                        let (b_flows, b_ints) = b_tokens.get_or_insert_with(|| {
-                            let mut flows = HashSet::new();
-                            let mut int6s = HashSet::new();
-                            for node in nodes {
-                                walk_content_tokens(
-                                    &node.data,
-                                    i64::from(owner_id),
-                                    &mut flows,
-                                    &mut int6s,
-                                );
+                        let mut b_tokens: Option<(HashSet<String>, HashSet<i64>)> = None;
+                        let mut best_score: Option<(usize, usize, usize, usize)> = None;
+
+                        for cid in cands {
+                            let Ok(skel) = db.query_node_tree_skeleton(kind, cid) else {
+                                continue;
+                            };
+                            if skel.len() < 10 {
+                                continue;
                             }
-                            (flows, int6s)
-                        });
-                        let Ok(raw_slices) = db.query_node_tree_data_slices(kind, cid) else {
-                            continue;
-                        };
-                        let mut c_flows = HashSet::new();
-                        let mut c_ints = HashSet::new();
-                        for raw in &raw_slices {
-                            if let Ok(val) = serde_json::from_str::<Value>(raw) {
-                                walk_content_tokens(
-                                    &val,
-                                    i64::from(cid),
-                                    &mut c_flows,
-                                    &mut c_ints,
-                                );
+                            let mut inter = 0usize;
+                            for (id, pid, nt) in &skel {
+                                if b_set.contains(&(*id, *pid, nt.as_str())) {
+                                    inter += 1;
+                                }
+                            }
+                            if inter < 10 {
+                                continue;
+                            }
+                            let union = b_set.len() + skel.len() - inter;
+                            if inter * 100 < union * 85 {
+                                continue;
+                            }
+                            let skel_ref: Vec<(i32, i32, &str)> = skel
+                                .iter()
+                                .map(|(id, pid, nt)| (*id, *pid, nt.as_str()))
+                                .collect();
+                            if !is_pure_dfs_skeleton(&skel_ref) {
+                                continue;
+                            }
+                            let (b_flows, b_ints) = b_tokens.get_or_insert_with(|| {
+                                let mut flows = HashSet::new();
+                                let mut int6s = HashSet::new();
+                                for node in nodes {
+                                    walk_content_tokens(
+                                        &node.data,
+                                        i64::from(owner_id),
+                                        &mut flows,
+                                        &mut int6s,
+                                    );
+                                }
+                                (flows, int6s)
+                            });
+                            let Ok(raw_slices) = db.query_node_tree_data_slices(kind, cid) else {
+                                continue;
+                            };
+                            let mut c_flows = HashSet::new();
+                            let mut c_ints = HashSet::new();
+                            for raw in &raw_slices {
+                                if let Ok(val) = serde_json::from_str::<Value>(raw) {
+                                    walk_content_tokens(
+                                        &val,
+                                        i64::from(cid),
+                                        &mut c_flows,
+                                        &mut c_ints,
+                                    );
+                                }
+                            }
+                            if !b_flows.is_empty() && !c_flows.is_empty() && b_flows.is_disjoint(&c_flows) {
+                                continue;
+                            }
+                            let shared_flows = b_flows.intersection(&c_flows).count();
+                            let shared_ints = b_ints.intersection(&c_ints).count();
+                            if shared_flows == 0 && shared_ints < 3 {
+                                continue;
+                            }
+                            let score = (inter * 1000 / union, shared_flows, shared_ints, inter);
+                            if best_score.is_none_or(|b| score > b) {
+                                best_score = Some(score);
+                                chosen = Some(cid);
                             }
                         }
-                        if !b_flows.is_empty() && !c_flows.is_empty() && b_flows.is_disjoint(&c_flows) {
-                            continue;
+                    }
+                }
+            }
+            if chosen.is_none()
+                && kind == 1
+                && let Ok(lp_idx) = db.get_or_build_lp_template_index()
+                && !lp_idx.inv.is_empty()
+            {
+                let b_sig: HashSet<(i32, i32, String, String)> = nodes
+                    .iter()
+                    .map(|n| {
+                        (
+                            n.id,
+                            n.parent_id,
+                            n.node_type.clone(),
+                            node_cond_type_str(&n.data).to_string(),
+                        )
+                    })
+                    .collect();
+                let mut hit_cnts: HashMap<i32, usize> = HashMap::new();
+                for item in &b_sig {
+                    if item.1 > 0
+                        && let Some(cids) = lp_idx.inv.get(item)
+                    {
+                        for &cid in cids {
+                            if cid != owner_id {
+                                *hit_cnts.entry(cid).or_insert(0) += 1;
+                            }
                         }
-                        let shared_flows = b_flows.intersection(&c_flows).count();
-                        let shared_ints = b_ints.intersection(&c_ints).count();
-                        if shared_flows == 0 && shared_ints < 3 {
-                            continue;
-                        }
-                        let score = (inter * 1000 / union, shared_flows, shared_ints, inter);
+                    }
+                }
+                let mut best_score: Option<(usize, usize, std::cmp::Reverse<i32>)> = None;
+                for (cid, hits) in hit_cnts {
+                    if hits < 3 {
+                        continue;
+                    }
+                    let Some(pset) = lp_idx.pure_sets.get(&cid) else {
+                        continue;
+                    };
+                    let inter = b_sig.intersection(pset).count();
+                    let union = b_sig.len() + pset.len() - inter;
+                    if inter >= 4 && inter * 100 >= union * 70 {
+                        let score = (inter * 1000 / union, inter, std::cmp::Reverse(cid));
                         if best_score.is_none_or(|b| score > b) {
                             best_score = Some(score);
                             chosen = Some(cid);
@@ -4304,35 +4466,63 @@ fn try_apply_pure_twin_order(
     nodes_by_id: &HashMap<i32, usize>,
     db: &AssetsDb,
 ) -> bool {
-    let Ok(Some(twin_id)) = db.query_node_tree_pure_twin(kind, owner_id) else {
-        return false;
-    };
-    if twin_id == owner_id || nodes_by_id.len() != nodes.len() {
+    if nodes_by_id.len() != nodes.len() {
         return false;
     }
-    let Ok(twin_order) = db.query_node_tree_twin_order(kind, twin_id) else {
-        return false;
-    };
-    if twin_order.len() != nodes.len() {
-        return false;
-    }
-    let mut perm: Vec<usize> = Vec::with_capacity(nodes.len());
-    let mut used = vec![false; nodes.len()];
-    for &(tid, tpid) in &twin_order {
-        let Some(&idx) = nodes_by_id.get(&tid) else {
-            return false;
-        };
-        if used[idx] || nodes[idx].parent_id != tpid {
+    let apply_order = |twin_order: &[(i32, i32)], nodes: &mut [NodeEntry]| -> bool {
+        if twin_order.len() != nodes.len() {
             return false;
         }
-        used[idx] = true;
-        perm.push(idx);
+        let mut perm: Vec<usize> = Vec::with_capacity(nodes.len());
+        let mut used = vec![false; nodes.len()];
+        for &(tid, tpid) in twin_order {
+            let Some(&idx) = nodes_by_id.get(&tid) else {
+                return false;
+            };
+            if used[idx] || nodes[idx].parent_id != tpid {
+                return false;
+            }
+            used[idx] = true;
+            perm.push(idx);
+        }
+        let mut slots: Vec<Option<NodeEntry>> = nodes.iter().cloned().map(Some).collect();
+        for (dst, orig) in perm.into_iter().enumerate() {
+            nodes[dst] = slots[orig].take().expect("twin permutation is bijective");
+        }
+        true
+    };
+
+    if let Ok(Some(twin_id)) = db.query_node_tree_pure_twin(kind, owner_id)
+        && twin_id != owner_id
+        && let Ok(twin_order) = db.query_node_tree_twin_order(kind, twin_id)
+        && apply_order(&twin_order, nodes)
+    {
+        return true;
     }
-    let mut slots: Vec<Option<NodeEntry>> = nodes.iter().cloned().map(Some).collect();
-    for (dst, orig) in perm.into_iter().enumerate() {
-        nodes[dst] = slots[orig].take().expect("twin permutation is bijective");
+
+    for cid in db.query_recall_twin_candidates(kind, owner_id) {
+        if cid == owner_id {
+            continue;
+        }
+        let Ok(skel) = db.query_node_tree_skeleton(kind, cid) else {
+            continue;
+        };
+        if skel.len() != nodes.len() {
+            continue;
+        }
+        let skel_ref: Vec<(i32, i32, &str)> = skel
+            .iter()
+            .map(|(id, pid, nt)| (*id, *pid, nt.as_str()))
+            .collect();
+        if !is_strict_dfs_skeleton(&skel_ref) {
+            continue;
+        }
+        let twin_order: Vec<(i32, i32)> = skel.into_iter().map(|(id, pid, _)| (id, pid)).collect();
+        if apply_order(&twin_order, nodes) {
+            return true;
+        }
     }
-    true
+    false
 }
 
 /// Reorders `Sequence` and `Select` children into chronological execution order
@@ -6372,5 +6562,52 @@ mod tests {
                 "LP 109000062 Sequence {pid} (without chest {chest_id}) must match twin 251700010 order"
             );
         }
+    }
+
+    #[test]
+    fn normalize_sequence_child_order_recall_config_and_lp_template_clones() {
+        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        if !db_path.exists() {
+            return;
+        }
+        let db = AssetsDb::open(db_path).unwrap();
+
+        // 1) RecallConfig: Quest 114000026 (62 nodes) recovers 121700000 (39 nodes) shared Sequence orders.
+        let quest_store = LazyNodeStore::with_db(Arc::clone(&db), 0, "");
+        let q114 = quest_store.get_owner_nodes(114_000_026).unwrap();
+        let r1217 = quest_store.get_owner_nodes(121_700_000).unwrap();
+        for sid in [12, 112, 150] {
+            let rk = children_ids(&r1217, sid);
+            let qk = children_ids(&q114, sid);
+            assert!(
+                rk.iter().all(|id| qk.contains(id)),
+                "Quest 114000026 seq {sid} must contain 121700000 children: {qk:?}"
+            );
+            let filtered: Vec<i32> = qk.into_iter().filter(|id| rk.contains(id)).collect();
+            assert_eq!(filtered, rk, "Quest 114000026 seq {sid} must match 121700000 order");
+        }
+
+        // 2) RecallConfig exact length twin missing from node_tree_twins: Quest 125000120 <- 121800000.
+        let q125 = quest_store.get_owner_nodes(125_000_120).unwrap();
+        let r1218 = quest_store.get_owner_nodes(121_800_000).unwrap();
+        for sid in [1, 93, 103] {
+            assert_eq!(
+                children_ids(&q125, sid),
+                children_ids(&r1218, sid),
+                "Quest 125000120 seq {sid} must match RecallConfig twin 121800000"
+            );
+        }
+
+        // 3) LevelPlay 109000062 retains full 251700010 order via RecallConfig Priority 0a.
+        let lp_store = LazyNodeStore::with_db(Arc::clone(&db), 1, "");
+        let lp109 = lp_store.get_owner_nodes(109_000_062).unwrap();
+        assert_eq!(children_ids(&lp109, 31), vec![205, 491, 218, 523, 522, 217, 143, 207]);
+
+        // 4) Template-Clone LevelPlay matching: LpTemplateIndex + broken LP 2750000 <- pure 16000004.
+        let lp_idx = db.get_or_build_lp_template_index().unwrap();
+        assert!(!lp_idx.pure_skels.is_empty());
+        assert!(lp_idx.pure_skels.contains_key(&16_000_004));
+        let lp275 = lp_store.get_owner_nodes(2_750_000).unwrap();
+        assert_eq!(children_ids(&lp275, 1), vec![4, 2, 3]);
     }
 }

@@ -16,7 +16,7 @@ pub mod zon_config;
 
 pub use asset_indexes::AssetIndexes;
 pub use assets::Assets;
-pub use assets_db::AssetsDb;
+pub use assets_db::{AssetsDb, EntityOwnerRef};
 pub use data_tables::{DataTables, WeaponEquipInfo};
 pub use fsm_graph_registry::FsmGraphRegistry;
 pub use lazy_flow_store::LazyFlowStore;

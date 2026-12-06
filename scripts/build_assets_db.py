@@ -89,6 +89,7 @@ DEDICATED_HANDLED_PREFIXES = (
     "Damage.", "BaseProperty.", "TrailPhantomProp.",
     "ModelConfigPreload.", "Condition.", "ConditionGroup.",
     "PassiveSkill.", "DropPackage.", "DropGroup.",
+    "EntityOwnerData.", "ChildEntityOwnerData.",
 )
 
 
@@ -256,8 +257,10 @@ def _extract_owner_twin_features(dlist: list[dict], owner_id: int):
     return flows, tids, descs, ints, frozenset(full_cond_items)
 
 
-def _compute_twin_mappings(kind: int, rows: list[dict]) -> list[tuple[int, int, int]]:
-    """Find content-verified genuine Pure-DFS twin owners for broken-DFS Quest/LevelPlay graphs."""
+def _compute_twin_mappings(
+    kind: int, rows: list[dict], bindata_dir: str | None = None
+) -> list[tuple[int, int, int]]:
+    """Find content-verified Pure-DFS, RecallConfig, and LP template-clone twin owners."""
     owner_skel: dict[int, list[tuple[int, int, str, str]]] = defaultdict(list)
     for entry in rows:
         k = str(entry.get("Key", ""))
@@ -282,6 +285,7 @@ def _compute_twin_mappings(kind: int, rows: list[dict]) -> list[tuple[int, int, 
 
     sig_groups: dict[frozenset, list[int]] = defaultdict(list)
     owner_flags: dict[int, tuple[bool, bool, int]] = {}
+    owner_strict_dfs: set[int] = set()
     for oid, skel in owner_skel.items():
         nids = [x[0] for x in skel]
         if len(nids) != len(set(nids)):
@@ -349,23 +353,57 @@ def _compute_twin_mappings(kind: int, rows: list[dict]) -> list[tuple[int, int, 
             for pid, kids in children.items()
             if pid > 0 and pid in by_pos
         )
+        is_strict_dfs = dfs_breaks == 0 and not term_bad and any_parent_non_id
         is_genuine_pure = (
-            dfs_breaks == 0
-            and not term_bad
+            is_strict_dfs
             and has_terminal
-            and any_parent_non_id
             and any_seq_non_id
         )
         is_broken = dfs_breaks > 0 or term_bad
         if is_genuine_pure or is_broken:
             owner_flags[oid] = (is_genuine_pure, is_broken, len(skel))
             sig_groups[frozenset(skel)].append(oid)
-
-    del owner_skel
+        if is_strict_dfs:
+            owner_strict_dfs.add(oid)
 
     candidate_groups: list[tuple[list[int], list[int]]] = []
     candidate_oids: set[int] = set()
     matched_broken: set[int] = set()
+    recall_twins: list[tuple[int, int, int]] = []
+    if bindata_dir:
+        recall_path = os.path.join(bindata_dir, "RecallConfig.json")
+        if os.path.exists(recall_path):
+            with open(recall_path, "r", encoding="utf-8") as rf:
+                recall_rows = json.load(rf)
+            field_name = "RecallQuests" if kind == 0 else "RecallLevels"
+            recall_map: dict[int, list[int]] = defaultdict(list)
+            for rr in recall_rows:
+                for rk, orig_id in (rr.get(field_name) or {}).items():
+                    try:
+                        rid = int(rk)
+                        oid = int(orig_id)
+                    except (TypeError, ValueError):
+                        continue
+                    if rid > 0 and oid > 0 and rid != oid:
+                        recall_map[oid].append(rid)
+            for oid, rids in recall_map.items():
+                oskel = owner_skel.get(oid)
+                if not oskel:
+                    continue
+                opairs = {(x[0], x[1]) for x in oskel}
+                min_inter = 3 if len(oskel) >= 10 else 2
+                best_cand = None
+                for rid in sorted(set(rids)):
+                    if rid not in owner_strict_dfs or rid not in owner_skel:
+                        continue
+                    inter = sum(1 for x in owner_skel[rid] if (x[0], x[1]) in opairs)
+                    if inter >= min_inter:
+                        cand = (inter, -rid, rid)
+                        if best_cand is None or cand > best_cand:
+                            best_cand = cand
+                if best_cand is not None:
+                    recall_twins.append((kind, oid, best_cand[2]))
+                    matched_broken.add(oid)
     for oids in sig_groups.values():
         if len(oids) < 2:
             continue
@@ -418,8 +456,48 @@ def _compute_twin_mappings(kind: int, rows: list[dict]) -> list[tuple[int, int, 
             candidate_oids.add(boid)
             candidate_oids.update(top_pures)
 
+    lp_template_twins: list[tuple[int, int, int]] = []
+    if kind == 1:
+        lp_pure_sets: dict[int, set[tuple[int, int, str, str]]] = {}
+        lp_inv: dict[tuple[int, int, str, str], list[int]] = defaultdict(list)
+        for oid, skel in owner_skel.items():
+            flags = owner_flags.get(oid)
+            if flags and flags[0] and flags[2] >= 4:
+                sset = set(skel)
+                lp_pure_sets[oid] = sset
+                for item in sset:
+                    if item[1] > 0:
+                        lp_inv[item].append(oid)
+        for boid, skel in owner_skel.items():
+            if boid in matched_broken:
+                continue
+            flags = owner_flags.get(boid)
+            if not flags or not flags[1] or flags[2] < 4:
+                continue
+            bset = set(skel)
+            hits: dict[int, int] = defaultdict(int)
+            for item in bset:
+                if item[1] > 0 and item in lp_inv:
+                    for poid in lp_inv[item]:
+                        if poid != boid:
+                            hits[poid] += 1
+            best_lp = None
+            for poid, hcnt in hits.items():
+                if hcnt < 3:
+                    continue
+                pset = lp_pure_sets[poid]
+                inter = len(bset & pset)
+                union = len(bset | pset)
+                if inter >= 4 and inter * 100 >= union * 70:
+                    score = (inter * 1000 // union, inter, -poid, poid)
+                    if best_lp is None or score > best_lp:
+                        best_lp = score
+            if best_lp is not None:
+                lp_template_twins.append((kind, boid, best_lp[3]))
+                matched_broken.add(boid)
+
     del pure_skel_sets, pure_inv, owner_skel
-    if not candidate_groups and not subset_cands:
+    if not candidate_groups and not subset_cands and not recall_twins and not lp_template_twins:
         return []
 
     candidate_nodes: dict[int, list[dict]] = defaultdict(list)
@@ -444,7 +522,7 @@ def _compute_twin_mappings(kind: int, rows: list[dict]) -> list[tuple[int, int, 
     }
     del candidate_nodes
 
-    twins: list[tuple[int, int, int]] = []
+    twins: list[tuple[int, int, int]] = list(recall_twins) + list(lp_template_twins)
     for brokens, pures in candidate_groups:
         for b in brokens:
             if b not in features:
@@ -665,6 +743,20 @@ def build_db(bindata_dir: str, out_path: str) -> None:
             PRIMARY KEY (quest_id, step_idx)
         );
 
+        CREATE TABLE entity_owners (
+            map_id INTEGER NOT NULL,
+            entity_id INTEGER NOT NULL,
+            owner_type TEXT NOT NULL,
+            owner_id INTEGER NOT NULL
+        );
+
+        CREATE TABLE child_entity_owners (
+            map_id INTEGER NOT NULL,
+            entity_id INTEGER NOT NULL,
+            parent_map_id INTEGER NOT NULL,
+            parent_entity_id INTEGER NOT NULL
+        );
+
         CREATE TABLE raw_files (
             name TEXT PRIMARY KEY,
             data TEXT NOT NULL
@@ -859,7 +951,7 @@ def build_db(bindata_dir: str, out_path: str) -> None:
         conn.commit()
         del batch, seq_counter
 
-        twin_batch = _compute_twin_mappings(kind, rows)
+        twin_batch = _compute_twin_mappings(kind, rows, bindata_dir)
         if twin_batch:
             conn.executemany("INSERT OR REPLACE INTO node_tree_twins VALUES (?,?,?)", twin_batch)
             conn.commit()
@@ -895,7 +987,62 @@ def build_db(bindata_dir: str, out_path: str) -> None:
             conn.commit()
         del phb_rows, phb_batch
 
-    # 7. Remaining JSON files stored in raw_files for fast RewardIndex & DataTables loading
+    # 7. EntityOwnerData & ChildEntityOwnerData indexed lookup tables
+    eo_path = os.path.join(bindata_dir, "EntityOwnerData.json")
+    if os.path.exists(eo_path):
+        with open(eo_path, "r", encoding="utf-8") as f:
+            eo_rows = json.load(f)
+        eo_batch = []
+        for entry in eo_rows:
+            guid = str(entry.get("Guid") or "")
+            if "_" not in guid:
+                continue
+            ms, es = guid.split("_", 1)
+            try:
+                mid = int(ms)
+                eid = int(es)
+            except ValueError:
+                continue
+            for o in entry.get("Owner") or []:
+                otype = str(o.get("Type") or "")
+                oid = int(o.get("QuestId") or o.get("LevelPlayId") or 0)
+                if otype in ("Quest", "LevelPlay") and oid > 0:
+                    eo_batch.append((mid, eid, otype, oid))
+                    if len(eo_batch) >= 20000:
+                        conn.executemany("INSERT INTO entity_owners VALUES (?,?,?,?)", eo_batch)
+                        eo_batch.clear()
+        if eo_batch:
+            conn.executemany("INSERT INTO entity_owners VALUES (?,?,?,?)", eo_batch)
+        conn.commit()
+        del eo_rows, eo_batch
+
+    ceo_path = os.path.join(bindata_dir, "ChildEntityOwnerData.json")
+    if os.path.exists(ceo_path):
+        with open(ceo_path, "r", encoding="utf-8") as f:
+            ceo_rows = json.load(f)
+        ceo_batch = []
+        for entry in ceo_rows:
+            guid = str(entry.get("Guid") or "")
+            if "_" not in guid:
+                continue
+            ms, es = guid.split("_", 1)
+            try:
+                mid = int(ms)
+                eid = int(es)
+            except ValueError:
+                continue
+            for o in entry.get("Owner") or []:
+                if o.get("Type") == "Entity" and o.get("EntityId"):
+                    ceo_batch.append((mid, eid, int(o.get("LevelId") or 0), int(o["EntityId"])))
+                    if len(ceo_batch) >= 20000:
+                        conn.executemany("INSERT INTO child_entity_owners VALUES (?,?,?,?)", ceo_batch)
+                        ceo_batch.clear()
+        if ceo_batch:
+            conn.executemany("INSERT INTO child_entity_owners VALUES (?,?,?,?)", ceo_batch)
+        conn.commit()
+        del ceo_rows, ceo_batch
+
+    # 8. Remaining JSON files stored in raw_files for fast RewardIndex & DataTables loading
     stamps = collect_bindata_stamps(bindata_dir)
     raw_batch = []
     for name in sorted(stamps):
@@ -931,6 +1078,8 @@ def build_db(bindata_dir: str, out_path: str) -> None:
 
         CREATE INDEX idx_esp_bp ON entity_skill_preload(actor_blueprint);
         CREATE INDEX idx_esp_pref ON entity_skill_preload(skill_prefix);
+        CREATE INDEX idx_entity_owners ON entity_owners(map_id, entity_id);
+        CREATE INDEX idx_child_entity_owners ON child_entity_owners(map_id, entity_id);
     """)
 
     conn.executemany(

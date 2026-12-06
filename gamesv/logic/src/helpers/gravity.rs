@@ -121,6 +121,7 @@ pub fn resolve_direction(direction: &GravityDirection, base_rot: [f32; 3]) -> Gr
             configured: true,
         };
     }
+
     GravityResult {
         dir: [0.0, 0.0, -1.0],
         configured: false,
@@ -187,8 +188,39 @@ pub fn gravity_flip_world_dir(base_rot: [f32; 3], flip_val: i32) -> [f32; 3] {
     d
 }
 
+#[inline]
+fn normalize_gravity_dir(raw: [f32; 3]) -> Option<[f32; 3]> {
+    let len_sq = raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2];
+    if len_sq <= 1e-6 {
+        return None;
+    }
+    let inv = len_sq.sqrt().recip();
+    Some([raw[0] * inv, raw[1] * inv, raw[2] * inv])
+}
+
 pub fn resolve_entity_gravity(entity_cfg: &LevelEntityConfig, base_rot: [f32; 3]) -> GravityResult {
     resolve_components_gravity(&entity_cfg.ComponentsData, base_rot)
+}
+
+pub fn resolve_entity_gravity_with_assets(
+    assets: &Assets,
+    map_id: i32,
+    entity_cfg: &LevelEntityConfig,
+    base_rot: [f32; 3],
+) -> GravityResult {
+    let res = resolve_entity_gravity(entity_cfg, base_rot);
+    if res.configured {
+        return res;
+    }
+    if let Some(raw) = assets.find_entity_gravity(map_id, entity_cfg.EntityId)
+        && let Some(dir) = normalize_gravity_dir(raw)
+    {
+        return GravityResult {
+            dir,
+            configured: true,
+        };
+    }
+    res
 }
 
 pub fn resolve_components_gravity(components: &Components, base_rot: [f32; 3]) -> GravityResult {
@@ -291,6 +323,15 @@ pub fn resolve_hook_gravity(
         }
     }
 
+    if let Some(raw) = assets.find_entity_gravity(map_id, cfg_id)
+        && let Some(dir) = normalize_gravity_dir(raw)
+    {
+        return GravityResult {
+            dir,
+            configured: true,
+        };
+    }
+
     GravityResult {
         dir: [0.0, 0.0, -1.0],
         configured: false,
@@ -326,6 +367,21 @@ pub fn offset_along_up(
     [pos[0] + up[0], pos[1] + up[1], pos[2] + up[2]]
 }
 
+#[inline]
+fn finish_rollback_gravity(
+    gres: GravityResult,
+    rot_deg: [f32; 3],
+    gravity_flip: bool,
+) -> Option<[f32; 3]> {
+    if gres.configured {
+        Some(gres.dir)
+    } else if gravity_flip {
+        Some(gravity_from_rotation(rot_deg).unwrap_or([0.0, 0.0, -1.0]))
+    } else {
+        gravity_from_rotation(rot_deg)
+    }
+}
+
 /// Resolves down gravity for a quest/level-play rollback or failure teleport target entity.
 /// Prefers explicit `BaseInfo.GravityConfig`, falling back to `rot_deg` when tilted or when
 /// `gravity_flip` is true (never flipping upright `Roll=0` spawns upside down to `+Z`).
@@ -334,12 +390,20 @@ pub fn resolve_rollback_gravity(
     rot_deg: [f32; 3],
     gravity_flip: bool,
 ) -> Option<[f32; 3]> {
-    let gres = resolve_entity_gravity(entity_cfg, rot_deg);
-    if gres.configured {
-        Some(gres.dir)
-    } else if gravity_flip {
-        Some(gravity_from_rotation(rot_deg).unwrap_or([0.0, 0.0, -1.0]))
-    } else {
-        gravity_from_rotation(rot_deg)
-    }
+    finish_rollback_gravity(resolve_entity_gravity(entity_cfg, rot_deg), rot_deg, gravity_flip)
+}
+
+/// Same as [`resolve_rollback_gravity`], plus `EntityGravityConfig.json` fallback.
+pub fn resolve_rollback_gravity_with_assets(
+    assets: &Assets,
+    map_id: i32,
+    entity_cfg: &LevelEntityConfig,
+    rot_deg: [f32; 3],
+    gravity_flip: bool,
+) -> Option<[f32; 3]> {
+    finish_rollback_gravity(
+        resolve_entity_gravity_with_assets(assets, map_id, entity_cfg, rot_deg),
+        rot_deg,
+        gravity_flip,
+    )
 }

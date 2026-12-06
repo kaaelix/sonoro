@@ -66,6 +66,8 @@ pub struct InstanceDungeon {
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub EnterControlId: i32,
     #[serde(default, deserialize_with = "super::de_null_default")]
+    pub GameplayMode: i32,
+    #[serde(default, deserialize_with = "super::de_null_default")]
     pub EnterCondition: Vec<i32>,
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub EntityLevel: i32,

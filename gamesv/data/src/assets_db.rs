@@ -56,6 +56,20 @@ pub struct LevelEntityIndexRow {
     pub is_client_flag: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntityOwnerRef {
+    Quest(i32),
+    LevelPlay(i32),
+    Entity { level_id: i32, entity_id: i64 },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LpTemplateIndex {
+    pub pure_skels: HashMap<i32, Vec<(i32, i32, String, String)>>,
+    pub pure_sets: HashMap<i32, HashSet<(i32, i32, String, String)>>,
+    pub inv: HashMap<(i32, i32, String, String), Vec<i32>>,
+}
+
 /// 4-bucket rotating cache storing `Arc<V>` values so evicted handles stay valid for existing callers.
 pub struct RingCache<K: Eq + Hash + Clone, V> {
     bucket_cap: usize,
@@ -122,6 +136,10 @@ struct DbInner {
     miss_str: HashMap<&'static str, HashSet<String>>,
     owner_node_counts: HashMap<i32, Vec<(i32, usize)>>,
     subset_twin_cache: HashMap<(i32, i32), Option<i32>>,
+    recall_twins: Option<(HashMap<i32, Vec<i32>>, HashMap<i32, Vec<i32>>)>,
+    lp_template_index: Option<Arc<LpTemplateIndex>>,
+    entity_owners_fallback: Option<HashMap<(i32, i64), Vec<EntityOwnerRef>>>,
+    child_entity_owners_fallback: Option<HashMap<(i32, i64), Vec<(i32, i64)>>>,
 }
 
 pub struct AssetsDb {
@@ -215,6 +233,10 @@ impl AssetsDb {
                 miss_str: HashMap::new(),
                 owner_node_counts: HashMap::new(),
                 subset_twin_cache: HashMap::new(),
+                recall_twins: None,
+                lp_template_index: None,
+                entity_owners_fallback: None,
+                child_entity_owners_fallback: None,
             }),
         }))
     }
@@ -1466,6 +1488,415 @@ impl AssetsDb {
         }
         Ok(ids.into_iter().collect())
     }
+
+    /// Returns candidate twin IDs mapped from `RecallConfig` (`RecallQuests` for `kind=0`, `RecallLevels` for `kind=1`).
+    pub fn query_recall_twin_candidates(&self, kind: i32, owner_id: i32) -> Vec<i32> {
+        if owner_id <= 0 || (kind != 0 && kind != 1) {
+            return Vec::new();
+        }
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((ref qmap, ref lmap)) = guard.recall_twins {
+                let map = if kind == 0 { qmap } else { lmap };
+                return map.get(&owner_id).cloned().unwrap_or_default();
+            }
+        }
+        let raw_opt = self.read_raw_file("RecallConfig");
+        let mut qmap: HashMap<i32, Vec<i32>> = HashMap::new();
+        let mut lmap: HashMap<i32, Vec<i32>> = HashMap::new();
+        if let Some(raw) = raw_opt
+            && let Ok(rows) =
+                serde_json::from_str::<Vec<crate::inline_tables::RecallConfig>>(&raw)
+        {
+            let insert_pair = |map: &mut HashMap<i32, Vec<i32>>, a: i32, b: i32| {
+                if a <= 0 || b <= 0 || a == b {
+                    return;
+                }
+                let entry_a = map.entry(a).or_default();
+                if !entry_a.contains(&b) {
+                    entry_a.push(b);
+                }
+                let entry_b = map.entry(b).or_default();
+                if !entry_b.contains(&a) {
+                    entry_b.push(a);
+                }
+            };
+            for row in rows {
+                for (rk, &orig_id) in &row.RecallQuests {
+                    if let Ok(replay_id) = rk.parse::<i32>() {
+                        insert_pair(&mut qmap, orig_id, replay_id);
+                    }
+                }
+                for (rk, &orig_id) in &row.RecallLevels {
+                    if let Ok(replay_id) = rk.parse::<i32>() {
+                        insert_pair(&mut lmap, orig_id, replay_id);
+                    }
+                }
+            }
+            for list in qmap.values_mut().chain(lmap.values_mut()) {
+                list.sort_unstable();
+            }
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (qref, lref) = guard.recall_twins.get_or_insert((qmap, lmap));
+        let map = if kind == 0 { qref } else { lref };
+        map.get(&owner_id).cloned().unwrap_or_default()
+    }
+
+    /// Lazily builds and caches Pure-DFS LevelPlay structural signatures for template-clone matching.
+    pub fn get_or_build_lp_template_index(&self) -> Result<Arc<LpTemplateIndex>, SqliteError> {
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref idx) = guard.lp_template_index {
+                return Ok(Arc::clone(idx));
+            }
+        }
+        let mut by_owner: HashMap<i32, Vec<(i32, i32, String, String)>> = HashMap::new();
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut stmt = match guard.conn.prepare(
+                "SELECT owner_id, \
+                 CAST(json_extract(data, '$.Id') AS INTEGER), \
+                 COALESCE(CAST(json_extract(data, '$.ParentNodeId') AS INTEGER), 0), \
+                 COALESCE(CAST(json_extract(data, '$.Type') AS TEXT), ''), \
+                 COALESCE(CAST(json_extract(data, '$.Condition.Type') AS TEXT), '') \
+                 FROM node_trees WHERE kind = 1 ORDER BY owner_id, seq",
+            ) {
+                Ok(s) => s,
+                Err(e) if is_missing_table_err(&e) => {
+                    return Ok(Arc::new(LpTemplateIndex::default()));
+                }
+                Err(e) => return Err(SqliteError::from(e)),
+            };
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let owner_id: i32 = row.get(0)?;
+                let Some(nid) = row.get::<_, Option<i32>>(1)? else {
+                    continue;
+                };
+                let pid: i32 = row.get(2)?;
+                let ntype: String = row.get(3)?;
+                let ctype: String = row.get(4)?;
+                by_owner
+                    .entry(owner_id)
+                    .or_default()
+                    .push((nid, pid, ntype, ctype));
+            }
+        }
+        let mut pure_skels: HashMap<i32, Vec<(i32, i32, String, String)>> = HashMap::new();
+        let mut pure_sets: HashMap<i32, HashSet<(i32, i32, String, String)>> = HashMap::new();
+        let mut inv: HashMap<(i32, i32, String, String), Vec<i32>> = HashMap::new();
+        for (owner_id, skel) in by_owner {
+            if !is_genuine_pure_lp_skeleton(&skel) {
+                continue;
+            }
+            let set: HashSet<(i32, i32, String, String)> = skel.iter().cloned().collect();
+            for item in &set {
+                if item.1 > 0 {
+                    inv.entry(item.clone()).or_default().push(owner_id);
+                }
+            }
+            pure_sets.insert(owner_id, set);
+            pure_skels.insert(owner_id, skel);
+        }
+        let built = Arc::new(LpTemplateIndex {
+            pure_skels,
+            pure_sets,
+            inv,
+        });
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard
+            .lp_template_index
+            .get_or_insert_with(|| Arc::clone(&built));
+        Ok(Arc::clone(entry))
+    }
+
+    /// Lazily resolves owning Quests/LevelPlays for `(map_id, entity_id)` from SQLite or `EntityOwnerData`.
+    pub fn query_entity_owners(&self, map_id: i32, entity_id: i64) -> Vec<EntityOwnerRef> {
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref map) = guard.entity_owners_fallback {
+                return map.get(&(map_id, entity_id)).cloned().unwrap_or_default();
+            }
+            match guard.conn.prepare_cached(
+                "SELECT owner_type, owner_id FROM entity_owners WHERE map_id = ?1 AND entity_id = ?2",
+            ) {
+                Ok(mut stmt) => {
+                    if let Ok(mut rows) = stmt.query(params![map_id, entity_id]) {
+                        let mut out = Vec::new();
+                        while let Ok(Some(row)) = rows.next() {
+                            let otype: String = row.get(0).unwrap_or_default();
+                            let oid: i32 = row.get(1).unwrap_or(0);
+                            if otype == "Quest" && oid > 0 {
+                                out.push(EntityOwnerRef::Quest(oid));
+                            } else if otype == "LevelPlay" && oid > 0 {
+                                out.push(EntityOwnerRef::LevelPlay(oid));
+                            }
+                        }
+                        return out;
+                    }
+                }
+                Err(e) if is_missing_table_err(&e) => {}
+                Err(_) => return Vec::new(),
+            }
+        }
+        let parsed_map = self
+            .read_raw_file("EntityOwnerData")
+            .map(|raw| parse_entity_owner_data(&raw))
+            .unwrap_or_default();
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let map = guard.entity_owners_fallback.get_or_insert(parsed_map);
+        map.get(&(map_id, entity_id)).cloned().unwrap_or_default()
+    }
+
+    /// Lazily resolves parent entity references for `(map_id, entity_id)` from SQLite or `ChildEntityOwnerData`.
+    pub fn query_child_entity_parents(&self, map_id: i32, entity_id: i64) -> Vec<(i32, i64)> {
+        {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref map) = guard.child_entity_owners_fallback {
+                return map.get(&(map_id, entity_id)).cloned().unwrap_or_default();
+            }
+            match guard.conn.prepare_cached(
+                "SELECT parent_map_id, parent_entity_id FROM child_entity_owners WHERE map_id = ?1 AND entity_id = ?2",
+            ) {
+                Ok(mut stmt) => {
+                    if let Ok(mut rows) = stmt.query(params![map_id, entity_id]) {
+                        let mut out = Vec::new();
+                        while let Ok(Some(row)) = rows.next() {
+                            let pmap: i32 = row.get(0).unwrap_or(0);
+                            let peid: i64 = row.get(1).unwrap_or(0);
+                            if peid > 0 {
+                                out.push((pmap, peid));
+                            }
+                        }
+                        return out;
+                    }
+                }
+                Err(e) if is_missing_table_err(&e) => {}
+                Err(_) => return Vec::new(),
+            }
+        }
+        let parsed_map = self
+            .read_raw_file("ChildEntityOwnerData")
+            .map(|raw| parse_child_entity_owner_data(&raw))
+            .unwrap_or_default();
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let map = guard
+            .child_entity_owners_fallback
+            .get_or_insert(parsed_map);
+        map.get(&(map_id, entity_id)).cloned().unwrap_or_default()
+    }
+}
+
+fn is_genuine_pure_lp_skeleton(skel: &[(i32, i32, String, String)]) -> bool {
+    if skel.len() < 4 {
+        return false;
+    }
+    let mut by_id: HashMap<i32, usize> = HashMap::with_capacity(skel.len());
+    for (i, (id, _, _, _)) in skel.iter().enumerate() {
+        if by_id.insert(*id, i).is_some() {
+            return false;
+        }
+    }
+    let mut roots: Vec<usize> = Vec::new();
+    let mut ch_idxs: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (i, (_, pid, _, _)) in skel.iter().enumerate() {
+        if *pid > 0 && by_id.contains_key(pid) {
+            ch_idxs.entry(*pid).or_default().push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+    let mut visited = vec![false; skel.len()];
+    let mut dfs_order = Vec::with_capacity(skel.len());
+    let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+    while let Some(idx) = stack.pop() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        dfs_order.push(idx);
+        if let Some(cids) = ch_idxs.get(&skel[idx].0) {
+            for &cidx in cids.iter().rev() {
+                if !visited[cidx] {
+                    stack.push(cidx);
+                }
+            }
+        }
+    }
+    for (i, &seen) in visited.iter().enumerate() {
+        if !seen {
+            dfs_order.push(i);
+        }
+    }
+    if !dfs_order.iter().enumerate().all(|(i, &orig)| i == orig) {
+        return false;
+    }
+    let any_parent_non_id = ch_idxs.values().any(|cids| {
+        cids.len() > 1 && !cids.windows(2).all(|w| skel[w[0]].0 < skel[w[1]].0)
+    });
+    if !any_parent_non_id {
+        return false;
+    }
+    let mut has_terminal = false;
+    let mut any_seq_non_id = false;
+    for (nid, _, ntype, _) in skel {
+        if ntype != "Sequence" {
+            continue;
+        }
+        let Some(cids) = ch_idxs.get(nid) else {
+            continue;
+        };
+        let mut seen_t = false;
+        let mut non_t_ids = Vec::new();
+        for &cidx in cids {
+            let nt = skel[cidx].2.as_str();
+            if matches!(nt, "QuestSucceed" | "QuestFailed" | "Finish" | "Fail") {
+                has_terminal = true;
+                seen_t = true;
+            } else {
+                if seen_t {
+                    return false;
+                }
+                non_t_ids.push(skel[cidx].0);
+            }
+        }
+        if non_t_ids.len() > 1 && !non_t_ids.windows(2).all(|w| w[0] < w[1]) {
+            any_seq_non_id = true;
+        }
+    }
+    has_terminal && any_seq_non_id
+}
+
+fn parse_guid_map_entity(guid: &str) -> Option<(i32, i64)> {
+    let (m_s, e_s) = guid.split_once('_')?;
+    let map_id = m_s.parse::<i32>().ok()?;
+    let entity_id = e_s.parse::<i64>().ok()?;
+    Some((map_id, entity_id))
+}
+
+fn parse_entity_owner_data(raw: &str) -> HashMap<(i32, i64), Vec<EntityOwnerRef>> {
+    #[allow(non_snake_case)]
+    #[derive(serde::Deserialize)]
+    struct OwnerItem {
+        #[serde(default)]
+        Type: String,
+        #[serde(default)]
+        QuestId: Option<i32>,
+        #[serde(default)]
+        LevelPlayId: Option<i32>,
+    }
+    #[allow(non_snake_case)]
+    #[derive(serde::Deserialize)]
+    struct Row {
+        #[serde(default)]
+        Guid: String,
+        #[serde(default)]
+        Owner: Vec<OwnerItem>,
+    }
+    let Ok(rows) = serde_json::from_str::<Vec<Row>>(raw) else {
+        return HashMap::new();
+    };
+    let mut map: HashMap<(i32, i64), Vec<EntityOwnerRef>> = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let Some(key) = parse_guid_map_entity(&row.Guid) else {
+            continue;
+        };
+        let mut refs = Vec::new();
+        for o in row.Owner {
+            match o.Type.as_str() {
+                "Quest" => {
+                    if let Some(qid) = o.QuestId
+                        && qid > 0
+                    {
+                        refs.push(EntityOwnerRef::Quest(qid));
+                    }
+                }
+                "LevelPlay" => {
+                    if let Some(lpid) = o.LevelPlayId
+                        && lpid > 0
+                    {
+                        refs.push(EntityOwnerRef::LevelPlay(lpid));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !refs.is_empty() {
+            map.insert(key, refs);
+        }
+    }
+    map
+}
+
+fn parse_child_entity_owner_data(raw: &str) -> HashMap<(i32, i64), Vec<(i32, i64)>> {
+    #[allow(non_snake_case)]
+    #[derive(serde::Deserialize)]
+    struct OwnerItem {
+        #[serde(default)]
+        Type: String,
+        #[serde(default)]
+        LevelId: Option<i32>,
+        #[serde(default)]
+        EntityId: Option<i64>,
+    }
+    #[allow(non_snake_case)]
+    #[derive(serde::Deserialize)]
+    struct Row {
+        #[serde(default)]
+        Guid: String,
+        #[serde(default)]
+        Owner: Vec<OwnerItem>,
+    }
+    let Ok(rows) = serde_json::from_str::<Vec<Row>>(raw) else {
+        return HashMap::new();
+    };
+    let mut map: HashMap<(i32, i64), Vec<(i32, i64)>> = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let Some(key) = parse_guid_map_entity(&row.Guid) else {
+            continue;
+        };
+        let mut parents = Vec::new();
+        for o in row.Owner {
+            if o.Type == "Entity"
+                && let Some(peid) = o.EntityId
+                && peid > 0
+            {
+                parents.push((o.LevelId.unwrap_or(0), peid));
+            }
+        }
+        if !parents.is_empty() {
+            map.insert(key, parents);
+        }
+    }
+    map
 }
 
 fn is_missing_table_err(err: &rusqlite::Error) -> bool {

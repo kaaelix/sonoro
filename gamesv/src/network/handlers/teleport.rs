@@ -1,3 +1,4 @@
+use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::asset_indexes::{entity_world_pos, entity_world_rot};
 use sonoro_gamesv_data::tables::level_entity_config::LevelEntityConfig;
 use sonoro_gamesv_fs::map_info::MapInfo;
@@ -32,9 +33,22 @@ pub(crate) fn resolve_teleporter_spawn(
     is_nexus: bool,
     entity_cfg: &LevelEntityConfig,
 ) -> Option<SpawnTransform> {
+    resolve_teleporter_spawn_with_assets(None, 0, is_nexus, entity_cfg)
+}
+
+pub(crate) fn resolve_teleporter_spawn_with_assets(
+    assets: Option<&Assets>,
+    map_id: i32,
+    is_nexus: bool,
+    entity_cfg: &LevelEntityConfig,
+) -> Option<SpawnTransform> {
     let base_pos = entity_world_pos(entity_cfg)?;
     let base_rot = entity_world_rot(entity_cfg);
-    let grav = gravity_helper::resolve_entity_gravity(entity_cfg, base_rot);
+    let grav = if let Some(assets) = assets {
+        gravity_helper::resolve_entity_gravity_with_assets(assets, map_id, entity_cfg, base_rot)
+    } else {
+        gravity_helper::resolve_entity_gravity(entity_cfg, base_rot)
+    };
 
     let is_pillar_tp = is_nexus
         || (entity_cfg.BlueprintType.contains("Teleport")
@@ -323,7 +337,12 @@ pub fn handle_teleport_transfer_request(
         &state.assets,
         teleporter.TeleportEntityConfigId,
     );
-    let Some(spawn) = resolve_teleporter_spawn(is_nexus, &entity_cfg) else {
+    let Some(spawn) = resolve_teleporter_spawn_with_assets(
+        Some(&state.assets),
+        teleporter.MapId,
+        is_nexus,
+        &entity_cfg,
+    ) else {
         return Ok(TeleportTransferResponse {
             ErrorCode: Some(ErrorCode::ErrTeleportCreatureIdNotExist),
             ..Default::default()

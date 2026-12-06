@@ -338,6 +338,19 @@ pub struct DataTables {
     pub phantom_recommend: Table<crate::inline_tables::PhantomRecommendCfg, i32>,
     pub boss_rush_score: Table<crate::inline_tables::BossRushScoreCfg, i32>,
     pub gacha_accumulate_reward: Table<crate::inline_tables::GachaAccumulateRewardCfg, i32>,
+    pub entity_gravity_config: Table<crate::inline_tables::EntityGravityConfig, (i32, i64)>,
+    pub weather_switch: Table<crate::inline_tables::WeatherSwitch, i32>,
+    pub world_level: Table<crate::inline_tables::WorldLevel, i32>,
+    pub quest_branch_config: Table<crate::inline_tables::QuestBranchConfig, i32>,
+    pub quest_branch_page_config: Table<crate::inline_tables::QuestBranchPageConfig, i32>,
+    pub quest_branch_component_group: Table<crate::inline_tables::QuestBranchComponentGroup, i32>,
+    pub quest_time_point: Table<crate::inline_tables::QuestTimePointConfig, i32>,
+    pub quest_tracking_config: Table<crate::inline_tables::QuestTrackingConfig, i32>,
+    pub role_quest: Table<crate::inline_tables::RoleQuest, i32>,
+    pub instance_enter_control: Table<crate::inline_tables::InstanceEnterControl, i32>,
+    pub instance_gameplay_mode: Table<crate::inline_tables::InstanceGameplayMode, i32>,
+    pub instance_random_plot: Table<crate::inline_tables::InstanceRandomPlot, i32>,
+    pub common_bt_data: Table<crate::inline_tables::CommonBtData, i32>,
 }
 
 impl DataTables {
@@ -644,6 +657,19 @@ impl DataTables {
         let phantom_recommend = load_table(db.as_deref(), base_path, "PhantomRecommend.json", "PhantomRecommend", |item: &crate::inline_tables::PhantomRecommendCfg| item.RoleId)?;
         let boss_rush_score = load_table(db.as_deref(), base_path, "BossRushScore.json", "BossRushScore", |item: &crate::inline_tables::BossRushScoreCfg| item.Id)?;
         let gacha_accumulate_reward = load_table(db.as_deref(), base_path, "GachaAccumulateReward.json", "GachaAccumulateReward", |item: &crate::inline_tables::GachaAccumulateRewardCfg| item.Id)?;
+        let entity_gravity_config = load_optional_table(db.as_deref(), base_path, "EntityGravityConfig.json", "EntityGravityConfig", |item: &crate::inline_tables::EntityGravityConfig| (item.MapId, item.EntityId))?;
+        let weather_switch = load_optional_table(db.as_deref(), base_path, "WeatherSwitch.json", "WeatherSwitch", |item: &crate::inline_tables::WeatherSwitch| item.Id)?;
+        let world_level = load_optional_table(db.as_deref(), base_path, "WorldLevel.json", "WorldLevel", |item: &crate::inline_tables::WorldLevel| item.Id)?;
+        let quest_branch_config = load_optional_table(db.as_deref(), base_path, "QuestBranchConfig.json", "QuestBranchConfig", |item: &crate::inline_tables::QuestBranchConfig| item.Id)?;
+        let quest_branch_page_config = load_optional_table(db.as_deref(), base_path, "QuestBranchPageConfig.json", "QuestBranchPageConfig", |item: &crate::inline_tables::QuestBranchPageConfig| item.Id)?;
+        let quest_branch_component_group = load_optional_table(db.as_deref(), base_path, "QuestBranchComponentGroup.json", "QuestBranchComponentGroup", |item: &crate::inline_tables::QuestBranchComponentGroup| item.Id)?;
+        let quest_time_point = load_optional_table(db.as_deref(), base_path, "QuestTimePointConfig.json", "QuestTimePointConfig", |item: &crate::inline_tables::QuestTimePointConfig| item.Id)?;
+        let quest_tracking_config = load_optional_table(db.as_deref(), base_path, "QuestTrackingConfig.json", "QuestTrackingConfig", |item: &crate::inline_tables::QuestTrackingConfig| item.Id)?;
+        let role_quest = load_optional_table(db.as_deref(), base_path, "RoleQuest.json", "RoleQuest", |item: &crate::inline_tables::RoleQuest| item.Id)?;
+        let instance_enter_control = load_optional_table(db.as_deref(), base_path, "InstanceEnterControl.json", "InstanceEnterControl", |item: &crate::inline_tables::InstanceEnterControl| item.Id)?;
+        let instance_gameplay_mode = load_optional_table(db.as_deref(), base_path, "InstanceGameplayMode.json", "InstanceGameplayMode", |item: &crate::inline_tables::InstanceGameplayMode| item.Id)?;
+        let instance_random_plot = load_optional_table(db.as_deref(), base_path, "InstanceRandomPlot.json", "InstanceRandomPlot", |item: &crate::inline_tables::InstanceRandomPlot| item.Id)?;
+        let common_bt_data = load_optional_table(db.as_deref(), base_path, "CommonBtData.json", "CommonBtData", |item: &crate::inline_tables::CommonBtData| item.Id)?;
 
         Ok(Self {
             db,
@@ -845,6 +871,19 @@ impl DataTables {
             phantom_recommend,
             boss_rush_score,
             gacha_accumulate_reward,
+            entity_gravity_config,
+            weather_switch,
+            world_level,
+            quest_branch_config,
+            quest_branch_page_config,
+            quest_branch_component_group,
+            quest_time_point,
+            quest_tracking_config,
+            role_quest,
+            instance_enter_control,
+            instance_gameplay_mode,
+            instance_random_plot,
+            common_bt_data,
         })
     }
 
@@ -1272,6 +1311,24 @@ where
         return Ok(Table::from_items(items, key_fn));
     }
     load_table_from_disk(base_path, json_name, key_fn)
+}
+
+fn load_optional_table<T, K>(
+    db: Option<&AssetsDb>,
+    base_path: &str,
+    json_name: &str,
+    stem: &str,
+    key_fn: impl Fn(&T) -> K,
+) -> Result<Table<T, K>, String>
+where
+    T: DeserializeOwned + Clone,
+    K: Eq + Hash,
+{
+    match load_table(db, base_path, json_name, stem, key_fn) {
+        Ok(tbl) => Ok(tbl),
+        Err(err) if err.starts_with("missing table file ") => Ok(Table::default()),
+        Err(err) => Err(err),
+    }
 }
 
 fn load_table_from_disk<T, K>(

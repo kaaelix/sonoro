@@ -927,6 +927,134 @@ impl Assets {
     pub fn battle_tag(&self, id: i32) -> Option<&BattleTagConfigEntry> {
         self.battle_tags.get(&id)
     }
+
+    /// Resolves fallback gravity direction from `EntityGravityConfig.json`.
+    pub fn find_entity_gravity(&self, map_id: i32, entity_id: i64) -> Option<[f32; 3]> {
+        let raw = if map_id > 0 {
+            self.tables
+                .entity_gravity_config
+                .get_data_by_id(&(map_id, entity_id))
+                .map(|e| e.GravityDirection)
+        } else {
+            self.tables
+                .entity_gravity_config
+                .as_slice()
+                .iter()
+                .find(|e| e.EntityId == entity_id)
+                .map(|e| e.GravityDirection)
+        }?;
+        let len_sq = raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2];
+        (len_sq > 1e-6).then_some(raw)
+    }
+
+    pub fn find_entity_owners(
+        &self,
+        map_id: i32,
+        entity_id: i64,
+    ) -> Vec<crate::assets_db::EntityOwnerRef> {
+        self.tables
+            .assets_db()
+            .map(|db| db.query_entity_owners(map_id, entity_id))
+            .unwrap_or_default()
+    }
+
+    pub fn entity_owner_quest_ids(&self, map_id: i32, entity_id: i64) -> Vec<i32> {
+        self.find_entity_owners(map_id, entity_id)
+            .into_iter()
+            .filter_map(|r| match r {
+                crate::assets_db::EntityOwnerRef::Quest(qid) => Some(qid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn entity_owner_level_play_ids(&self, map_id: i32, entity_id: i64) -> Vec<i32> {
+        self.find_entity_owners(map_id, entity_id)
+            .into_iter()
+            .filter_map(|r| match r {
+                crate::assets_db::EntityOwnerRef::LevelPlay(lpid) => Some(lpid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn find_child_entity_parents(&self, map_id: i32, entity_id: i64) -> Vec<(i32, i64)> {
+        self.tables
+            .assets_db()
+            .map(|db| db.query_child_entity_parents(map_id, entity_id))
+            .unwrap_or_default()
+    }
+
+    pub fn world_level_config(&self, world_level: i32) -> Option<&crate::inline_tables::WorldLevel> {
+        self.tables
+            .world_level
+            .get_data_by_id(&world_level)
+            .and_then(|r| match r {
+                crate::data_tables::TableRef::Borrowed(v) => Some(v),
+                crate::data_tables::TableRef::Owned(_) => None,
+            })
+    }
+
+    pub fn instance_enter_control(
+        &self,
+        inst_id: i32,
+    ) -> Option<&crate::inline_tables::InstanceEnterControl> {
+        let dg = self.tables.instance_dungeon.get_data_by_id(&inst_id)?;
+        let ctrl_id = dg.EnterControlId;
+        (ctrl_id > 0)
+            .then(|| match self.tables.instance_enter_control.get_data_by_id(&ctrl_id) {
+                Some(crate::data_tables::TableRef::Borrowed(v)) => Some(v),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    pub fn instance_gameplay_mode(
+        &self,
+        inst_id: i32,
+    ) -> Option<&crate::inline_tables::InstanceGameplayMode> {
+        let dg = self.tables.instance_dungeon.get_data_by_id(&inst_id)?;
+        let mode_id = dg.GameplayMode;
+        (mode_id > 0)
+            .then(|| match self.tables.instance_gameplay_mode.get_data_by_id(&mode_id) {
+                Some(crate::data_tables::TableRef::Borrowed(v)) => Some(v),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    pub fn instance_disables_all_player_roles(&self, inst_id: i32) -> bool {
+        self.instance_gameplay_mode(inst_id)
+            .is_some_and(|m| m.DisableAllPlayerRole)
+    }
+
+    pub fn instance_random_plot(
+        &self,
+        id: i32,
+    ) -> Option<&crate::inline_tables::InstanceRandomPlot> {
+        match self.tables.instance_random_plot.get_data_by_id(&id) {
+            Some(crate::data_tables::TableRef::Borrowed(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn instance_random_plot_for_inst(
+        &self,
+        inst_id: i32,
+    ) -> Option<&crate::inline_tables::InstanceRandomPlot> {
+        self.tables
+            .instance_random_plot
+            .as_slice()
+            .iter()
+            .find(|r| r.InstId == inst_id)
+    }
+
+    pub fn common_bt_data(&self, id: i32) -> Option<&crate::inline_tables::CommonBtData> {
+        match self.tables.common_bt_data.get_data_by_id(&id) {
+            Some(crate::data_tables::TableRef::Borrowed(v)) => Some(v),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -957,5 +1085,36 @@ mod tests {
                 "assets.db raw_files must contain {tbl}"
             );
         }
+    }
+
+    #[test]
+    fn core_world_and_quest_tables_and_lazy_entity_owners() {
+        let db_path = Path::new("/root/wuwa-server/assets/assets.db");
+        if !db_path.is_file() {
+            return;
+        }
+        let assets = Assets::load("/root/wuwa-server/assets/BinData").expect("load assets");
+        assert_eq!(assets.tables.entity_gravity_config.items.len(), 528);
+        assert_eq!(assets.tables.weather_switch.items.len(), 7);
+        assert_eq!(assets.tables.world_level.items.len(), 8);
+        assert_eq!(assets.tables.quest_branch_config.items.len(), 2);
+        assert_eq!(assets.tables.quest_branch_page_config.items.len(), 1);
+        assert_eq!(assets.tables.quest_branch_component_group.items.len(), 36);
+        assert_eq!(assets.tables.quest_time_point.items.len(), 19);
+        assert_eq!(assets.tables.quest_tracking_config.items.len(), 10);
+        assert_eq!(assets.tables.role_quest.items.len(), 6);
+        assert_eq!(assets.tables.instance_enter_control.items.len(), 2);
+        assert_eq!(assets.tables.instance_gameplay_mode.items.len(), 7);
+        assert_eq!(assets.tables.instance_random_plot.items.len(), 1);
+        assert_eq!(assets.tables.common_bt_data.items.len(), 4);
+
+        let r210 = assets.tables.recall_config.get_data_by_id(&210_000).unwrap();
+        assert_eq!(r210.RecallQuests.get("121700000").copied(), Some(114_000_026));
+        let r21040 = assets.tables.recall_config.get_data_by_id(&210_040).unwrap();
+        assert_eq!(r21040.RecallLevels.get("251700010").copied(), Some(109_000_062));
+
+        assert_eq!(assets.entity_owner_quest_ids(8, 2), vec![880_000_011]);
+        assert_eq!(assets.entity_owner_level_play_ids(8, 11_000_213), vec![11_000_011]);
+        assert_eq!(assets.find_child_entity_parents(8, 16_000_422), vec![(8, 109_700_016)]);
     }
 }

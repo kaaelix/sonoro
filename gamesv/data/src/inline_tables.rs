@@ -200,9 +200,21 @@ pub struct RecallConfig {
     #[serde(default, deserialize_with = "crate::tables::de_null_default")]
     pub RecallId: i32,
     #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub NeedFinishQuestIds: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub QuestIds: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub RecallQuests: std::collections::HashMap<String, i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
     pub DungeonEntranceId: i32,
     #[serde(default, deserialize_with = "crate::tables::de_null_default")]
     pub DungeonIds: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub DungeonIdMap: std::collections::HashMap<String, i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub LevelPlayIds: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub RecallLevels: std::collections::HashMap<String, i32>,
 }
 
 #[allow(non_snake_case)]
@@ -472,4 +484,192 @@ pub struct BossRushScoreCfg {
 pub struct GachaAccumulateRewardCfg {
     #[serde(default, deserialize_with = "crate::tables::de_null_default")]
     pub Id: i32,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct EntityGravityConfig {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub MapId: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub EntityId: i64,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub GravityDirection: [f32; 3],
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct WeatherSwitch {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Weather: std::collections::HashMap<String, i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub ValidTime: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub UnlockCondition: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub MarkConfigId: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub QuestId: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub BanAreaList: Vec<i32>,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct WorldLevel {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub PlayerLevelMax: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub ConditionGroupId: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub AiTeamLevelId: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub TrainingLevel: i32,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct QuestBranchConfig {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub CompleteCondition: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub ShownAreaRoute: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Component: Vec<i32>,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct QuestNodePair {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub X: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Y: i32,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct QuestBranchPageConfig {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Branch: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub QuestNodes: Vec<QuestNodePair>,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct QuestBranchComponentGroup {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub BranchComponents: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub ShownArea: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub UnlockCondition: i32,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct QuestTimePointConfig {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub UnlockCondition: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub QuestId: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub BranchPage: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub ComponentGroup: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Sort: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub IsBranchNode: bool,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct QuestTrackingConfig {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub PreQuestIds: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub TrackQuestId: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Priority: i32,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct RoleQuest {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub RoleId: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Region: String,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub IsShow: bool,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub QuestId: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Consume: i32,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct InstanceEnterControl {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub EnterCount: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub EnterCountConsumeType: i32,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct InstanceGameplayMode {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub DisableAllPlayerRole: bool,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub DefaultCameraMode: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub CameraParams: Vec<i32>,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct InstanceRandomPlot {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub InstId: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub ActiveTriggerGroupIdList: Vec<i32>,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct CommonBtData {
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Id: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub LevelId: i32,
+    #[serde(default)]
+    pub RawData: serde_json::Value,
 }

@@ -924,7 +924,9 @@ fn check_avinoleum_void_respawn<S: PushSink + ?Sized>(
                         in_rollback_range = true;
                     }
                     let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
-                    let tgrav = crate::helpers::gravity::resolve_rollback_gravity(
+                    let tgrav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
+                        ctx.assets,
+                        inst_id,
                         &cfg,
                         trot,
                         rb.gravity_flip,
@@ -962,7 +964,9 @@ fn check_avinoleum_void_respawn<S: PushSink + ?Sized>(
                         in_rollback_range = true;
                     }
                     let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
-                    let tgrav = crate::helpers::gravity::resolve_rollback_gravity(
+                    let tgrav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
+                        ctx.assets,
+                        inst_id,
                         &cfg,
                         trot,
                         rb.gravity_flip,
@@ -985,7 +989,12 @@ fn check_avinoleum_void_respawn<S: PushSink + ?Sized>(
             && let Some(tpos) = sonoro_gamesv_data::asset_indexes::entity_world_pos(&cfg)
         {
             let trot = sonoro_gamesv_data::asset_indexes::entity_world_rot(&cfg);
-            let gres = crate::helpers::gravity::resolve_entity_gravity(&cfg, trot);
+            let gres = crate::helpers::gravity::resolve_entity_gravity_with_assets(
+                ctx.assets,
+                inst_id,
+                &cfg,
+                trot,
+            );
             target = Some((tpos, Some(trot), Some(gres.dir)));
         }
     }

@@ -6549,30 +6549,44 @@ pub fn handle_vehicle_platform_get_on_request(
     })
 }
 
-fn weather_switch_to_weather_id(switch_id: i32) -> i32 {
-    match switch_id {
-        1 => 1,
-        2 => 30002,
-        3 => 30003,
-        4 => 30005,
-        5 => 30007,
-        6 => 30008,
-        7 => 30009,
-        _ => {
-            if switch_id > 0 {
-                switch_id
-            } else {
-                1
-            }
+fn weather_switch_to_weather_id(assets: &Assets, area_id: i32, switch_id: i32) -> i32 {
+    if let Some(cfg) = assets.tables.weather_switch.get_data_by_id(&switch_id) {
+        if area_id > 0
+            && let Some(&wid) = cfg.Weather.get(&area_id.to_string())
+        {
+            return wid;
+        }
+        if let Some((_, &wid)) = cfg.Weather.iter().min_by_key(|(k, _)| k.as_str()) {
+            return wid;
         }
     }
+    if switch_id > 0 { switch_id } else { 1 }
 }
 
 pub fn handle_weather_control_info_request(
     state: &mut State,
     _req: WeatherControlInfoRequest,
 ) -> Result<WeatherControlInfoResponse, String> {
-    let mut ids: Vec<i32> = (1..8).collect();
+    let mut ids: Vec<i32> = if !state.assets.tables.weather_switch.as_slice().is_empty() {
+        let eval_ctx = state.eval_context();
+        let mut table_ids: Vec<i32> = state
+            .assets
+            .tables
+            .weather_switch
+            .as_slice()
+            .iter()
+            .filter(|cfg| {
+                cfg.UnlockCondition == 0
+                    || condition::eval_condition_group(&eval_ctx, cfg.UnlockCondition)
+            })
+            .map(|cfg| cfg.Id)
+            .collect();
+        table_ids.sort_unstable();
+        table_ids.dedup();
+        table_ids
+    } else {
+        (1..8).collect()
+    };
     for &wid in &state
         .player_components
         .quest
@@ -6613,7 +6627,8 @@ pub fn handle_weather_control_request(
         i64::from(req.WeatherSwitchId),
     )
     .map_err(|e| e.to_string())?;
-    let weather_id = weather_switch_to_weather_id(req.WeatherSwitchId);
+    let area_id = state.player_components.basic.info.attributes.area_id;
+    let weather_id = weather_switch_to_weather_id(&state.assets, area_id, req.WeatherSwitchId);
     let mut events = EventQueue::new();
     {
         let mut qctx = state.quest_context(&mut events);

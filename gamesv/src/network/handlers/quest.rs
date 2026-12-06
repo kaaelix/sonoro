@@ -545,8 +545,52 @@ pub fn handle_role_quest_accept_request(
     events: &mut EventQueue,
     req: RoleQuestAcceptRequest,
 ) -> Result<RoleQuestAcceptResponse, String> {
-    let mut qctx = state.quest_context(events);
-    quest_engine::accept_quest_by_id(&mut qctx, req.QuestId).map_err(|e| e.to_string())?;
+    let rq_entry = state
+        .assets
+        .tables
+        .role_quest
+        .as_slice()
+        .iter()
+        .find(|r| r.QuestId == req.QuestId)
+        .cloned()
+        .or_else(|| {
+            state
+                .assets
+                .tables
+                .role_quest
+                .get_data_by_id(&req.QuestId)
+                .map(|r| r.into_owned())
+        });
+    let target_qid = rq_entry
+        .as_ref()
+        .map_or(req.QuestId, |r| if r.QuestId > 0 { r.QuestId } else { req.QuestId });
+    let consume_pts = rq_entry.as_ref().map_or(0, |r| r.Consume.max(0));
+    let was_known = state.player_components.quest.info.has_active_quest(target_qid)
+        || state.player_components.quest.info.has_finished_quest(target_qid);
+    {
+        let mut qctx = state.quest_context(events);
+        quest_engine::accept_quest_by_id(&mut qctx, target_qid).map_err(|e| e.to_string())?;
+    }
+    if !was_known
+        && consume_pts > 0
+        && state.player_components.quest.info.has_active_quest(target_qid)
+    {
+        let info = &mut state.player_components.progress.info;
+        let cur_pts = if info.has_claim("role_quest:point_init") {
+            info.get_key_int("role_quest:point").clamp(0, 3)
+        } else {
+            let raw = info.get_key_int("role_quest:point");
+            if raw > 0 { raw.min(3) } else { 3 }
+        };
+        let next_pts = (cur_pts - i64::from(consume_pts)).max(0);
+        info.mark_claim("role_quest:point_init");
+        info.set_key_int("role_quest:point", next_pts);
+        state
+            .player_components
+            .progress
+            .save(&state.fs)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(RoleQuestAcceptResponse {
         ErrorId: Some(ErrorCode::Success),
     })

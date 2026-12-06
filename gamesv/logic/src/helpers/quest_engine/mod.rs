@@ -1261,22 +1261,78 @@ pub fn extract_node_target_entity_ids(node: &NodeEntry) -> Vec<i32> {
 }
 
 pub fn build_quest_branch_info<S: PushSink + ?Sized>(ctx: &QuestContext<'_, S>) -> QuestBranchInfo {
-    let pages = ctx
-        .quest_comp
-        .info
-        .progress
-        .quest_branches
-        .iter()
-        .map(|rec| OneQuestBranchPageInfo {
-            id: rec.page_id,
-            CurBranch: rec.cur_branch,
-            CompleteBranches: rec.complete_branches.clone(),
-        })
-        .collect();
+    let eval_ctx = ctx.make_eval_context();
+    let mut pages_by_id: std::collections::BTreeMap<i32, OneQuestBranchPageInfo> =
+        std::collections::BTreeMap::new();
+    for rec in &ctx.quest_comp.info.progress.quest_branches {
+        pages_by_id.insert(
+            rec.page_id,
+            OneQuestBranchPageInfo {
+                id: rec.page_id,
+                CurBranch: rec.cur_branch,
+                CompleteBranches: rec.complete_branches.clone(),
+            },
+        );
+    }
+
+    for page_cfg in ctx.assets.tables.quest_branch_page_config.as_slice() {
+        let mut completed: Vec<i32> = Vec::new();
+        for &branch_id in &page_cfg.Branch {
+            if let Some(bcfg) = ctx.assets.tables.quest_branch_config.get_data_by_id(&branch_id)
+                && bcfg.CompleteCondition > 0
+                && condition::eval_condition_group(&eval_ctx, bcfg.CompleteCondition)
+                && !completed.contains(&branch_id)
+            {
+                completed.push(branch_id);
+            }
+        }
+        if !completed.is_empty() || pages_by_id.contains_key(&page_cfg.Id) {
+            let entry = pages_by_id.entry(page_cfg.Id).or_insert(OneQuestBranchPageInfo {
+                id: page_cfg.Id,
+                CurBranch: 0,
+                CompleteBranches: Vec::new(),
+            });
+            for bid in completed {
+                if !entry.CompleteBranches.contains(&bid) {
+                    entry.CompleteBranches.push(bid);
+                }
+            }
+        }
+    }
+
+    let mut unlock_time_points: Vec<i32> = Vec::new();
+    let mut unlocked_tp_groups: HashSet<i32> = HashSet::new();
+    for tp in ctx.assets.tables.quest_time_point.as_slice() {
+        let unlocked = tp.UnlockCondition == 0
+            || condition::eval_condition_group(&eval_ctx, tp.UnlockCondition);
+        if unlocked {
+            unlock_time_points.push(tp.Id);
+            for &gid in &tp.ComponentGroup {
+                unlocked_tp_groups.insert(gid);
+            }
+        }
+    }
+    unlock_time_points.sort_unstable();
+    unlock_time_points.dedup();
+
+    let mut unlock_branch_components_group: Vec<i32> = Vec::new();
+    for cg in ctx.assets.tables.quest_branch_component_group.as_slice() {
+        let unlocked = if cg.UnlockCondition > 0 {
+            condition::eval_condition_group(&eval_ctx, cg.UnlockCondition)
+        } else {
+            unlocked_tp_groups.contains(&cg.Id)
+        };
+        if unlocked {
+            unlock_branch_components_group.push(cg.Id);
+        }
+    }
+    unlock_branch_components_group.sort_unstable();
+    unlock_branch_components_group.dedup();
+
     QuestBranchInfo {
-        QuestBranchInfos: pages,
-        UnlockBranchComponentsGroup: Vec::new(),
-        UnlockTimePoints: Vec::new(),
+        QuestBranchInfos: pages_by_id.into_values().collect(),
+        UnlockBranchComponentsGroup: unlock_branch_components_group,
+        UnlockTimePoints: unlock_time_points,
     }
 }
 

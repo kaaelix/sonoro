@@ -918,6 +918,16 @@ pub fn build_inst_data_notify_with_progress(
         let entry = counts_by_share.entry(dg.EnterControlId).or_insert(0);
         *entry = entry.saturating_add(inc);
     }
+    if let Some(progress) = progress_comp {
+        for ec in assets.tables.instance_enter_control.as_slice() {
+            if ec.Id > 0
+                && !counts_by_share.contains_key(&ec.Id)
+                && progress.info.get_key_int(&format!("inst:challenged:{}", ec.Id)) > 0
+            {
+                counts_by_share.insert(ec.Id, 0);
+            }
+        }
+    }
     let enter_infos = counts_by_share
         .into_iter()
         .map(|(share_id, done_count)| {
