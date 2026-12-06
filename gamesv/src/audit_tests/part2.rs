@@ -31179,4 +31179,377 @@ fn audit_266_avinoleum_fall_triggers_safepos_and_resurrection_component() {
     );
 }
 
+#[test]
+fn audit_267_avinoleum_calibrator_568_exit_slot_and_node_217_sync_flow_fade() {
+    use sonoro_gamesv_logic::component::entity::small::GravityComponent;
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_proto::pb::{FlowEndRequest, LevelEventNotify};
+
+    let spawn_role = |h: &mut TestHarness, gravity: [f32; 3]| -> i64 {
+        let scene = h.state.scene.as_mut().unwrap();
+        let pid = scene.player_id;
+        let start_pos = [-8113.0_f32, -32171.0, 54147.0];
+        let mut role_attr = AttributeComponent::default();
+        role_attr.set_prop(EAttributeType::LifeMax, 10_000);
+        role_attr.set_prop(EAttributeType::Life, 10_000);
+        let mut st = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 1,
+                config_id: 1102,
+                config_type: ConfigType::Character,
+                entity_type: EntityType::Player,
+                state: EntityState::Default,
+            },
+        );
+        st.player_id = Some(pid);
+        st.direct_control = true;
+        st.attribute = Some(role_attr);
+        st.position = Some(PositionComponent {
+            location: start_pos,
+            rotation: [0.0, 0.0, 0.0],
+        });
+        st.world_item.gravity = Some(GravityComponent { location: gravity });
+        st.visible = true;
+        st.actor_visible = true;
+        let ent = scene.spawn(st);
+        scene.formation_info.cur_formation = 0;
+        scene.formation_info.formations[0].cur_role = 1102;
+        scene.formation_info.formations[0].roles[0] = Some(FormationRole {
+            role_id: 1102,
+            entity_id: ent.net_id,
+            ..Default::default()
+        });
+        if let Some(p) = scene.instance.players.iter_mut().find(|p| p.id == pid) {
+            p.location = start_pos;
+        } else {
+            scene.instance.players.push(ScenePlayer {
+                id: pid,
+                location: start_pos,
+                ..Default::default()
+            });
+        }
+        ent.net_id
+    };
+
+    // Subtest A: Sequential Repeater 568 (NegativeZ -> NegativeY -> Wait 3.5s -> LockEntity 109008335)
+    {
+        let mut h = TestHarness::new("audit_267_seq_568", Some(903));
+        let mut events = EventQueue::new();
+        let role_nid = spawn_role(&mut h, [0.0, 0.0, -1.0]);
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_008_335);
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_296);
+        }
+        let pc_info = &mut h.state.player_components.progress.info;
+        pc_info.set_key_int("lp_state:109000062", 2);
+        pc_info.mark_claim("lp_bt:109000062");
+        pc_info.mark_claim("lp_save_entered:109000062:216");
+        pc_info.set_key_int("tag_ent:109008335:-231334097", 1);
+        for done_id in [205, 491, 512, 2, 524] {
+            let key = format!("lp_node:109000062:{done_id}");
+            pc_info.mark_claim(&key);
+            pc_info.set_key_int(&key, 1);
+        }
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(109_000_062);
+        if let Some(sc) = h.state.scene.as_mut() {
+            sc.sent_lp_bt_trees.insert(109_000_062);
+            sc.player_reported_range_state.insert(109_750_296, false);
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_062)
+                .expect("step LP 109000062 into 568->12");
+        }
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_act:109000062:12"),
+            1
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_node:109000062:568"),
+            0
+        );
+
+        // Switch role gravity to NegativeY while 109750296 is still out of range:
+        // Node 12 must finish without imposing Slot 2's 3.5s Wait cooldown, activating Node 575.
+        if let Some(sc) = h.state.scene.as_mut()
+            && let Some(ent) = sc.entity_mut(role_nid)
+        {
+            ent.world_item.gravity = Some(GravityComponent {
+                location: [0.0, -1.0, 0.0],
+            });
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_062)
+                .expect("step LP 109000062 after gravity switch to NegativeY");
+        }
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .lp_repeater_cooldowns
+                .is_empty(),
+            "Node 12 completing must NOT trigger a 3.5s cooldown from unselected Slot 2 (Node 575)"
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_act:109000062:575"),
+            1,
+            "Node 575 must become active immediately after Node 12 finishes"
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_node:109000062:568"),
+            0
+        );
+
+        // Enter range 109750296: Repeater 568 must complete Node 575 BEFORE exiting, then schedule 3.5s LockEntity.
+        if let Some(sc) = h.state.scene.as_mut() {
+            sc.player_reported_range_state.insert(109_750_296, true);
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_062)
+                .expect("complete Node 575 and exit Repeater 568");
+        }
+        let t_done = sonoro_gamesv_logic::scene::now_millis();
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_node:109000062:568"),
+            1
+        );
+        assert!(
+            !h.state
+                .player_components
+                .quest
+                .info
+                .is_entity_locked_in_map(903, 109_008_335, false),
+            "LockEntity(109008335) must defer behind Wait(3.5)"
+        );
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::on_timers_due(&mut qctx, t_done + 3_600)
+                .expect("flush Node 575 FinishActions Wait(3.5)");
+        }
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .is_entity_locked_in_map(903, 109_008_335, false),
+            "109008335 must lock after Node 575 Wait(3.5)"
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("tag_ent:109008335:-231334097"),
+            0,
+            "109008335 active performance tag -231334097 must be removed"
+        );
+    }
+
+    // Subtest B: Simultaneous same-tick NegativeY + 109750296 InRange while Node 12 is active
+    {
+        let mut h = TestHarness::new("audit_267_sim_568", Some(903));
+        let mut events = EventQueue::new();
+        let role_nid = spawn_role(&mut h, [0.0, 0.0, -1.0]);
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_008_335);
+            quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_296);
+        }
+        let pc_info = &mut h.state.player_components.progress.info;
+        pc_info.set_key_int("lp_state:109000062", 2);
+        pc_info.mark_claim("lp_bt:109000062");
+        pc_info.mark_claim("lp_save_entered:109000062:216");
+        for done_id in [205, 491, 512, 2, 524] {
+            let key = format!("lp_node:109000062:{done_id}");
+            pc_info.mark_claim(&key);
+            pc_info.set_key_int(&key, 1);
+        }
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(109_000_062);
+        if let Some(sc) = h.state.scene.as_mut() {
+            sc.sent_lp_bt_trees.insert(109_000_062);
+            sc.player_reported_range_state.insert(109_750_296, false);
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_062)
+                .expect("enter Node 12");
+        }
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_act:109000062:12"),
+            1
+        );
+
+        // On the same tick, switch gravity to NegativeY AND report InRange(109750296) = true.
+        if let Some(sc) = h.state.scene.as_mut() {
+            if let Some(ent) = sc.entity_mut(role_nid) {
+                ent.world_item.gravity = Some(GravityComponent {
+                    location: [0.0, -1.0, 0.0],
+                });
+            }
+            sc.player_reported_range_state.insert(109_750_296, true);
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_062)
+                .expect("same-tick complete Node 12 then Node 575");
+        }
+        let t_done = sonoro_gamesv_logic::scene::now_millis();
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_node:109000062:568"),
+            1
+        );
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::on_timers_due(&mut qctx, t_done + 3_600)
+                .expect("flush same-tick Node 575 Wait(3.5)");
+        }
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .is_entity_locked_in_map(903, 109_008_335, false),
+            "109008335 must lock on simultaneous same-tick Node 12 + Node 575 completion"
+        );
+    }
+
+    // Subtest C: Node 217 FadeOutScreen (index 6) gated behind sync PlayFlow(3:18)
+    {
+        let mut h = TestHarness::new("audit_267_node217_flow_fade", Some(903));
+        let mut events = EventQueue::new();
+        let _role_nid = spawn_role(&mut h, [0.0, 0.0, -1.0]);
+        let pc_info = &mut h.state.player_components.progress.info;
+        pc_info.set_key_int("lp_state:109000062", 2);
+        pc_info.mark_claim("lp_bt:109000062");
+        for done_id in [205, 491, 218, 523, 522] {
+            let key = format!("lp_node:109000062:{done_id}");
+            pc_info.mark_claim(&key);
+            pc_info.set_key_int(&key, 1);
+        }
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(109_000_062);
+        if let Some(sc) = h.state.scene.as_mut() {
+            sc.sent_lp_bt_trees.insert(109_000_062);
+        }
+        let _ = h.drain_push_msg_ids();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_062)
+                .expect("step LP 109000062 into Node 217");
+        }
+        let flows: Vec<FlowStartNotify> = h.drain_decoded(FlowStartNotify::MSG_ID);
+        let flow_inc_id = flows
+            .iter()
+            .find(|f| f.FlowId == 3 && f.StateId == 18)
+            .map(|f| f.FlowIncId)
+            .expect("expected FlowStartNotify for Flow(3:18)");
+        assert_eq!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .get_action_node_next_idx(BtType::BtTypeLevelPlay, 109_000_062, 217),
+            Some(2),
+            "Node 217 must pause after PlayFlow(3:18) at cursor=2"
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_node:109000062:217"),
+            0
+        );
+        let early_evts: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+        assert!(
+            !early_evts
+                .iter()
+                .any(|e| e.IncId == 109_000_062 && e.EndIndex >= 2),
+            "Node 217 must NOT push FadeOutScreen (actions 2..=6) before Flow(3:18) ends: {early_evts:?}"
+        );
+
+        crate::network::handlers::flow::handle_flow_end_request(
+            &mut h.state,
+            &mut events,
+            FlowEndRequest {
+                FlowIncId: flow_inc_id,
+                ..Default::default()
+            },
+        )
+        .expect("complete Flow(3:18)");
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_node:109000062:217"),
+            1,
+            "Node 217 must finish once Flow(3:18) ends"
+        );
+        let post_evts: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+        assert!(
+            post_evts
+                .iter()
+                .any(|e| e.IncId == 109_000_062 && e.StartIndex <= 6 && e.EndIndex >= 6),
+            "Node 217 must push FadeOutScreen slice (including index 6) after Flow(3:18) completes: {post_evts:?}"
+        );
+    }
+}
+
 

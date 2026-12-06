@@ -365,6 +365,7 @@ def _compute_twin_mappings(kind: int, rows: list[dict]) -> list[tuple[int, int, 
 
     candidate_groups: list[tuple[list[int], list[int]]] = []
     candidate_oids: set[int] = set()
+    matched_broken: set[int] = set()
     for oids in sig_groups.values():
         if len(oids) < 2:
             continue
@@ -372,11 +373,53 @@ def _compute_twin_mappings(kind: int, rows: list[dict]) -> list[tuple[int, int, 
         brokens = sorted(o for o in oids if owner_flags[o][1])
         if pures and brokens:
             candidate_groups.append((brokens, pures))
+            matched_broken.update(brokens)
             candidate_oids.update(pures)
             candidate_oids.update(brokens)
 
     del sig_groups
-    if not candidate_groups:
+
+    # Subset Pure-DFS twins (e.g. Replay copies missing open-world treasure chest Actions):
+    pure_skel_sets: dict[int, set[tuple[int, int, str, str]]] = {}
+    pure_inv: dict[tuple[int, int, str, str], list[int]] = defaultdict(list)
+    for oid, skel in owner_skel.items():
+        flags = owner_flags.get(oid)
+        if flags and flags[0] and flags[2] >= 10:
+            sset = set(skel)
+            pure_skel_sets[oid] = sset
+            for item in sset:
+                if item[0] >= 10:
+                    pure_inv[item].append(oid)
+
+    subset_cands: list[tuple[int, list[int]]] = []
+    for boid, skel in owner_skel.items():
+        if boid in matched_broken:
+            continue
+        flags = owner_flags.get(boid)
+        if not flags or not flags[1] or flags[2] < 15:
+            continue
+        bset = set(skel)
+        hit_cnts: dict[int, int] = defaultdict(int)
+        for item in bset:
+            if item[0] >= 10 and item in pure_inv:
+                for poid in pure_inv[item]:
+                    hit_cnts[poid] += 1
+        scored_pures = []
+        for poid in hit_cnts:
+            pset = pure_skel_sets[poid]
+            inter = len(bset & pset)
+            union = len(bset | pset)
+            if inter >= 10 and inter * 100 >= union * 85:
+                scored_pures.append((inter * 1000 // union, inter, -poid, poid))
+        if scored_pures:
+            scored_pures.sort(reverse=True)
+            top_pures = [x[3] for x in scored_pures]
+            subset_cands.append((boid, top_pures))
+            candidate_oids.add(boid)
+            candidate_oids.update(top_pures)
+
+    del pure_skel_sets, pure_inv, owner_skel
+    if not candidate_groups and not subset_cands:
         return []
 
     candidate_nodes: dict[int, list[dict]] = defaultdict(list)
@@ -424,6 +467,20 @@ def _compute_twin_mappings(kind: int, rows: list[dict]) -> list[tuple[int, int, 
                 ):
                     twins.append((kind, b, p))
                     break
+
+    for b, pures in subset_cands:
+        if b not in features:
+            continue
+        fb, tb, db_, ib, _ = features[b]
+        for p in pures:
+            if p not in features:
+                continue
+            fp, tp, dp, ip, _ = features[p]
+            if fb and fp and not (fb & fp):
+                continue
+            if (fb & fp) or len(ib & ip) >= 3:
+                twins.append((kind, b, p))
+                break
     return twins
 
 

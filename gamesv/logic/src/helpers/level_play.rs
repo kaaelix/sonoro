@@ -83,8 +83,8 @@ fn is_lp_repeater_transient() -> bool {
 }
 
 /// Returns `true` when every leaf `ChildQuest` in the `Repeater` subtree is a
-/// synchronous condition check (e.g. `CheckConditionGroup` / `CompareVar`), so
-/// post-initial iterations can execute `SetVar`/`Wait` without spamming BT UI notifies.
+/// synchronous condition check (e.g. `CheckConditionGroup` / `CompareVar`), with no
+/// branching `ConditionSelector`, so post-initial iterations can avoid spamming UI notifies.
 fn is_lp_background_poll_repeater(nodes: &[NodeEntry], repeater_id: i32) -> bool {
     let mut stack = vec![repeater_id];
     let mut saw_child_quest = false;
@@ -98,6 +98,9 @@ fn is_lp_background_poll_repeater(nodes: &[NodeEntry], repeater_id: i32) -> bool
             if visited > 64 {
                 return false;
             }
+            if n.node_type == "ConditionSelector" {
+                return false;
+            }
             if n.node_type == "ChildQuest" {
                 saw_child_quest = true;
                 let ctype = quest_engine::get_child_condition_pub(&n.data)
@@ -108,6 +111,161 @@ fn is_lp_background_poll_repeater(nodes: &[NodeEntry], repeater_id: i32) -> bool
                 }
             } else {
                 stack.push(n.id);
+            }
+        }
+    }
+    saw_child_quest
+}
+
+fn executed_lp_subtree_wait_delay_ms(
+    progress_comp: Option<&PlayerProgressComponent>,
+    lp_id: i32,
+    nodes: &[NodeEntry],
+    parent_id: i32,
+) -> i64 {
+    let mut total_ms = 0i64;
+    for child in nodes {
+        if child.parent_id != parent_id || !is_level_play_node_marked(progress_comp, lp_id, child.id)
+        {
+            continue;
+        }
+        if let Value::Object(obj) = &child.data {
+            total_ms += crate::helpers::quest_types::action_list_wait_delay_ms(obj.get("Actions"));
+            total_ms +=
+                crate::helpers::quest_types::action_list_wait_delay_ms(obj.get("FinishActions"));
+            if let Some(single) = obj.get("Action") {
+                total_ms += crate::helpers::quest_types::wait_action_delay_ms(single);
+            }
+        }
+        total_ms += executed_lp_subtree_wait_delay_ms(progress_comp, lp_id, nodes, child.id);
+    }
+    total_ms
+}
+
+fn has_non_empty_action_list(val: Option<&Value>) -> bool {
+    val.and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+}
+
+fn lp_repeater_has_ready_exit_selector_slot<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp_id: i32,
+    nodes: &[NodeEntry],
+    repeater_id: i32,
+    player_pos_opt: Option<[f32; 3]>,
+) -> Option<i32> {
+    let cs = nodes
+        .iter()
+        .find(|n| n.parent_id == repeater_id && n.node_type == "ConditionSelector")?;
+    let Some(Value::Array(slots)) = cs.data.get("Slots") else {
+        return None;
+    };
+    let mut matched_cid: Option<i32> = None;
+    for slot in slots {
+        let Value::Object(sobj) = slot else {
+            continue;
+        };
+        let Some(cid) = sobj
+            .get("Node")
+            .and_then(Value::as_object)
+            .and_then(|sn| json_int(sn.get("Id")))
+        else {
+            continue;
+        };
+        let pass = sobj.get("Condition").is_none_or(|sc| {
+            let qctx = ctx.as_quest_ctx();
+            quest_engine::triggers::eval_inline_condition_bt(
+                &qctx,
+                BtType::BtTypeLevelPlay,
+                lp_id,
+                sc,
+            )
+        });
+        if pass {
+            matched_cid = Some(cid);
+            break;
+        }
+    }
+    let slot_cid = matched_cid?;
+    let mut stack = vec![slot_cid];
+    let mut visited = 0usize;
+    let mut found_ready_with_actions = false;
+    while let Some(nid) = stack.pop() {
+        let Some(n) = find_lp_node_by_id(nodes, nid) else {
+            continue;
+        };
+        visited += 1;
+        if visited > 64 {
+            return None;
+        }
+        if matches!(n.node_type.as_str(), "AlwaysFalse" | "QuestFailed") {
+            continue;
+        }
+        if n.node_type == "ChildQuest" {
+            if is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, n.id) {
+                continue;
+            }
+            if !is_lp_child_quest_satisfied_now(ctx, lp_id, n, player_pos_opt) {
+                return None;
+            }
+            let obj = n.data.as_object();
+            let has_acts = obj.is_some_and(|o| {
+                has_non_empty_action_list(o.get("EnterActions"))
+                    || has_non_empty_action_list(o.get("FinishActions"))
+            });
+            let has_blocking_flow = obj
+                .and_then(|o| o.get("EnterActions"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(quest_engine::triggers::is_sync_play_flow_action)
+                });
+            if has_blocking_flow {
+                return None;
+            }
+            if has_acts {
+                found_ready_with_actions = true;
+            }
+        } else {
+            for child in nodes {
+                if child.parent_id == nid {
+                    stack.push(child.id);
+                }
+            }
+        }
+    }
+    found_ready_with_actions.then_some(slot_cid)
+}
+
+fn is_lp_subtree_child_quests_finished(
+    progress_comp: Option<&PlayerProgressComponent>,
+    lp_id: i32,
+    nodes: &[NodeEntry],
+    root_id: i32,
+) -> bool {
+    let mut stack = vec![root_id];
+    let mut visited = 0usize;
+    let mut saw_child_quest = false;
+    while let Some(nid) = stack.pop() {
+        let Some(n) = find_lp_node_by_id(nodes, nid) else {
+            continue;
+        };
+        visited += 1;
+        if visited > 64 {
+            return false;
+        }
+        if matches!(n.node_type.as_str(), "AlwaysFalse" | "QuestFailed") {
+            continue;
+        }
+        if n.node_type == "ChildQuest" {
+            saw_child_quest = true;
+            if !is_level_play_node_marked(progress_comp, lp_id, n.id) {
+                return false;
+            }
+        } else {
+            for child in nodes {
+                if child.parent_id == nid {
+                    stack.push(child.id);
+                }
             }
         }
     }
@@ -2114,6 +2272,11 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                     && act_items[..act_items.len() - 1]
                         .iter()
                         .any(|a| crate::helpers::quest_types::wait_action_delay_ms(a) > 0);
+                let has_sync_flow_before_end = act_items.len() > 1
+                    && act_items[..act_items.len() - 1]
+                        .iter()
+                        .any(quest_engine::triggers::is_sync_play_flow_action);
+                let split_client_slices = split_on_wait || has_sync_flow_before_end;
                 if start_idx < act_items.len()
                     && (ctx.scene.has_pending_or_deferred_flow_for_bt_node(
                         BtType::BtTypeLevelPlay,
@@ -2138,7 +2301,7 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                                 Status: Some(NodeStatus::Activate),
                             },
                         );
-                        if !split_on_wait {
+                        if !split_client_slices {
                             let mut qctx = ctx.as_quest_ctx();
                             let _ = quest_engine::push_bt_level_events_for_type(
                                 &mut qctx,
@@ -2158,7 +2321,7 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                 while cursor < act_items.len() {
                     let (end_idx, _stopped_flow, wait_delay_ms) =
                         next_lp_action_slice_end(&act_items, cursor, split_on_wait);
-                    if split_on_wait && push_updates {
+                    if split_client_slices && push_updates {
                         let mut qctx = ctx.as_quest_ctx();
                         let _ = quest_engine::triggers::push_bt_level_events_for_slice(
                             &mut qctx,
@@ -2509,9 +2672,11 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                 .unwrap_or(0);
             let is_bg_poll = subtree_wait_delay_ms(nodes, node.id) > 0
                 && is_lp_background_poll_repeater(nodes, node.id);
+            let mut ran_exit_selector_slot = false;
+            let mut exit_slot_attempts = 0u8;
             while *steps < MAX_STEPS_PER_ADVANCE {
                 let cur_cnt = ctx.scene.repeater_counts.get(&cd_key).copied().unwrap_or(0);
-                let exit_ok = node.data.get("ExitCondition").is_some_and(|ec| {
+                let ec_ok = node.data.get("ExitCondition").is_some_and(|ec| {
                     let qctx = ctx.as_quest_ctx();
                     quest_engine::triggers::eval_inline_condition_bt(
                         &qctx,
@@ -2519,8 +2684,25 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                         lp_id,
                         ec,
                     )
-                }) || (max_repeat > 0 && cur_cnt >= max_repeat);
-                if exit_ok {
+                });
+                let max_ok = max_repeat > 0 && cur_cnt >= max_repeat;
+                let exit_ok = ec_ok || max_ok;
+                let exit_slot_cid = if ec_ok
+                    && !max_ok
+                    && !ran_exit_selector_slot
+                    && exit_slot_attempts < 2
+                {
+                    lp_repeater_has_ready_exit_selector_slot(
+                        ctx,
+                        lp_id,
+                        nodes,
+                        node.id,
+                        player_pos_opt,
+                    )
+                } else {
+                    None
+                };
+                if exit_ok && exit_slot_cid.is_none() {
                     ctx.scene.lp_repeater_cooldowns.remove(&cd_key);
                     ctx.scene.repeater_counts.remove(&cd_key);
                     deactivate_lp_subtree(ctx, lp_id, nodes, node.id, push_updates, dirty_pc);
@@ -2534,7 +2716,9 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                     );
                     return Ok(LpStepResult::Completed);
                 }
-                if let Some(&ready_ms) = ctx.scene.lp_repeater_cooldowns.get(&cd_key)
+                if exit_slot_cid.is_some() {
+                    exit_slot_attempts += 1;
+                } else if let Some(&ready_ms) = ctx.scene.lp_repeater_cooldowns.get(&cd_key)
                     && now_millis() < ready_ms
                 {
                     return Ok(LpStepResult::Running);
@@ -2542,6 +2726,7 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                 let rep_push_updates = push_updates && (!is_bg_poll || cur_cnt == 0);
                 let mut any_child = false;
                 let mut child_completed = false;
+                let iter_wait_ms;
                 {
                     let _transient_guard = is_bg_poll.then(RepeaterTransientGuard::enter);
                     let mut transient_dirty = false;
@@ -2577,6 +2762,28 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                         if !is_bg_poll && transient_dirty {
                             *dirty_pc = true;
                         }
+                        if let Some(target_cid) = exit_slot_cid
+                            && is_lp_subtree_child_quests_finished(
+                                ctx.progress_comp.as_deref(),
+                                lp_id,
+                                nodes,
+                                target_cid,
+                            )
+                        {
+                            drop(_transient_guard);
+                            ctx.scene.lp_repeater_cooldowns.remove(&cd_key);
+                            ctx.scene.repeater_counts.remove(&cd_key);
+                            deactivate_lp_subtree(ctx, lp_id, nodes, node.id, push_updates, dirty_pc);
+                            finish_lp_non_child_node(
+                                ctx,
+                                lp_id,
+                                node,
+                                push_updates,
+                                dirty_pc,
+                                deferred_bt_vars.as_deref_mut(),
+                            );
+                            return Ok(LpStepResult::Completed);
+                        }
                         return Ok(LpStepResult::Running);
                     }
                     if !any_child {
@@ -2603,6 +2810,17 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                     }
                     let next_cnt = cur_cnt + 1;
                     ctx.scene.repeater_counts.insert(cd_key, next_cnt);
+                    iter_wait_ms = executed_lp_subtree_wait_delay_ms(
+                        ctx.progress_comp.as_deref(),
+                        lp_id,
+                        nodes,
+                        node.id,
+                    );
+                    if let Some(target_cid) = exit_slot_cid
+                        && is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, target_cid)
+                    {
+                        ran_exit_selector_slot = true;
+                    }
                     reset_lp_subtree_finished_nodes(ctx, lp_id, nodes, node.id, &mut transient_dirty);
                     if !is_bg_poll && transient_dirty {
                         *dirty_pc = true;
@@ -2622,11 +2840,10 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                         return Ok(LpStepResult::Completed);
                     }
                 }
-                let wait_ms = subtree_wait_delay_ms(nodes, node.id);
-                if wait_ms > 0 {
+                if exit_slot_cid.is_none() && !ran_exit_selector_slot && iter_wait_ms > 0 {
                     ctx.scene
                         .lp_repeater_cooldowns
-                        .insert(cd_key, now_millis() + wait_ms);
+                        .insert(cd_key, now_millis() + iter_wait_ms);
                     return Ok(LpStepResult::Running);
                 }
             }

@@ -26,8 +26,8 @@ use crate::helpers::condition;
 use crate::helpers::level_play::{self, LevelPlayContext};
 use crate::helpers::quest_actions;
 use crate::helpers::quest_types::{
-    QuestContext, json_bool, json_float, json_int, json_str, repeater_cooldown_key,
-    subtree_wait_delay_ms,
+    QuestContext, action_list_wait_delay_ms, json_bool, json_float, json_int, json_str,
+    repeater_cooldown_key, wait_action_delay_ms,
 };
 use crate::helpers::reward;
 use crate::helpers::role;
@@ -38,8 +38,9 @@ use crate::sink::PushSink;
 use super::triggers::{
     build_pre_show_quest_list, build_tree_info, child_quest_timer_type, entity_hp_percent,
     ensure_tracked_focus_valid, execute_actions, extract_node_action_items, find_node_by_id,
-    find_root_node, get_child_condition, init_tree_info, next_action_slice_end,
-    push_ancestor_activations, push_bt_level_events, push_bt_node_activate, push_bt_timer_info,
+    find_root_node, get_child_condition, init_tree_info, is_sync_play_flow_action,
+    next_action_slice_end, push_ancestor_activations, push_bt_level_events,
+    push_bt_level_events_for_slice, push_bt_node_activate, push_bt_timer_info,
     push_daily_and_branch_notifies, push_do_interact_options_for_node, push_node_status,
     push_ready_quest_list, quest_failed_timer_type, remove_do_interact_options_for_node,
     should_auto_complete_child_quest, snapshot_active_quest_ids, start_flow_from_obj,
@@ -1272,6 +1273,10 @@ fn step_node_inner<S: PushSink + ?Sized>(
                 {
                     return Ok(StepResult::Running);
                 }
+                let has_sync_flow_before_end = items.len() > 1
+                    && items[..items.len() - 1]
+                        .iter()
+                        .any(is_sync_play_flow_action);
                 if start_idx == 0 && push_updates {
                     ctx.sink.push(
                         UpdateNodeStatusNotify::MSG_ID,
@@ -1282,17 +1287,31 @@ fn step_node_inner<S: PushSink + ?Sized>(
                             Status: Some(NodeStatus::Activate),
                         },
                     );
-                    push_bt_level_events(
-                        ctx,
-                        quest_id,
-                        node.id,
-                        GameCtxType::ActionGroupNodeAction,
-                        &items,
-                    )?;
+                    if !has_sync_flow_before_end {
+                        push_bt_level_events(
+                            ctx,
+                            quest_id,
+                            node.id,
+                            GameCtxType::ActionGroupNodeAction,
+                            &items,
+                        )?;
+                    }
                 }
                 let mut cursor = start_idx;
                 while cursor < items.len() {
                     let (end_idx, _) = next_action_slice_end(&items, cursor);
+                    if has_sync_flow_before_end && push_updates {
+                        push_bt_level_events_for_slice(
+                            ctx,
+                            BtType::BtTypeQuest,
+                            quest_id,
+                            node.id,
+                            GameCtxType::ActionGroupNodeAction,
+                            &items,
+                            cursor,
+                            end_idx,
+                        )?;
+                    }
                     let slice = &items[cursor..=end_idx];
                     let exec_res = execute_actions(ctx, quest_id, node.id, slice);
                     if is_action_with_result {
@@ -1530,20 +1549,32 @@ fn step_node_inner<S: PushSink + ?Sized>(
                 .get("MaxRepeatTimes")
                 .and_then(|v| json_int(Some(v)))
                 .unwrap_or(0);
+            let mut ran_exit_selector_slot = false;
+            let mut exit_slot_attempts = 0u8;
             while *steps < MAX_STEPS_PER_ADVANCE {
-                let exit_ok = node.data.get("ExitCondition").is_some_and(|ec| {
+                let cur_cnt = ctx
+                    .scene
+                    .as_deref()
+                    .and_then(|s| s.repeater_counts.get(&cd_key).copied())
+                    .unwrap_or(0);
+                let ec_ok = node.data.get("ExitCondition").is_some_and(|ec| {
                     condition::eval_inline_condition_block(
                         &ctx.make_eval_context_for_quest(quest_id),
                         ec,
                     )
-                }) || (max_repeat > 0
-                    && ctx
-                        .scene
-                        .as_deref()
-                        .and_then(|s| s.repeater_counts.get(&cd_key).copied())
-                        .unwrap_or(0)
-                        >= max_repeat);
-                if exit_ok {
+                });
+                let max_ok = max_repeat > 0 && cur_cnt >= max_repeat;
+                let exit_ok = ec_ok || max_ok;
+                let exit_slot_cid = if ec_ok
+                    && !max_ok
+                    && !ran_exit_selector_slot
+                    && exit_slot_attempts < 2
+                {
+                    quest_repeater_has_ready_exit_selector_slot(ctx, quest_id, nodes, node.id)
+                } else {
+                    None
+                };
+                if exit_ok && exit_slot_cid.is_none() {
                     if let Some(scene) = ctx.scene.as_deref_mut() {
                         scene.lp_repeater_cooldowns.remove(&cd_key);
                         scene.repeater_counts.remove(&cd_key);
@@ -1552,7 +1583,9 @@ fn step_node_inner<S: PushSink + ?Sized>(
                     finish_non_child_node(ctx, quest_id, node, push_updates)?;
                     return Ok(StepResult::Completed);
                 }
-                if let Some(scene) = ctx.scene.as_deref()
+                if exit_slot_cid.is_some() {
+                    exit_slot_attempts += 1;
+                } else if let Some(scene) = ctx.scene.as_deref()
                     && let Some(&ready_ms) = scene.lp_repeater_cooldowns.get(&cd_key)
                     && now_millis() < ready_ms
                 {
@@ -1581,6 +1614,17 @@ fn step_node_inner<S: PushSink + ?Sized>(
                         child_completed = true;
                         break;
                     }
+                    if let Some(target_cid) = exit_slot_cid
+                        && is_quest_subtree_child_quests_finished(ctx, quest_id, nodes, target_cid)
+                    {
+                        if let Some(scene) = ctx.scene.as_deref_mut() {
+                            scene.lp_repeater_cooldowns.remove(&cd_key);
+                            scene.repeater_counts.remove(&cd_key);
+                        }
+                        deactivate_subtree(ctx, quest_id, nodes, node.id, push_updates)?;
+                        finish_non_child_node(ctx, quest_id, node, push_updates)?;
+                        return Ok(StepResult::Completed);
+                    }
                     return Ok(StepResult::Running);
                 }
                 if !any_child {
@@ -1603,6 +1647,16 @@ fn step_node_inner<S: PushSink + ?Sized>(
                         next
                     })
                     .unwrap_or(0);
+                let iter_wait_ms = executed_quest_subtree_wait_delay_ms(ctx, quest_id, nodes, node.id);
+                if let Some(target_cid) = exit_slot_cid
+                    && ctx
+                        .quest_comp
+                        .info
+                        .find_active_quest(quest_id)
+                        .is_some_and(|aq| aq.finished_nodes.contains(&target_cid))
+                {
+                    ran_exit_selector_slot = true;
+                }
                 reset_quest_subtree_finished_nodes(ctx, quest_id, nodes, node.id);
                 if max_repeat > 0 && new_cnt >= max_repeat {
                     if let Some(scene) = ctx.scene.as_deref_mut() {
@@ -1612,13 +1666,14 @@ fn step_node_inner<S: PushSink + ?Sized>(
                     finish_non_child_node(ctx, quest_id, node, push_updates)?;
                     return Ok(StepResult::Completed);
                 }
-                let wait_ms = subtree_wait_delay_ms(nodes, node.id);
-                if wait_ms > 0
+                if exit_slot_cid.is_none()
+                    && !ran_exit_selector_slot
+                    && iter_wait_ms > 0
                     && let Some(scene) = ctx.scene.as_deref_mut()
                 {
                     scene
                         .lp_repeater_cooldowns
-                        .insert(cd_key, now_millis() + wait_ms);
+                        .insert(cd_key, now_millis() + iter_wait_ms);
                     return Ok(StepResult::Running);
                 }
             }
@@ -1630,6 +1685,156 @@ fn step_node_inner<S: PushSink + ?Sized>(
             Ok(StepResult::Completed)
         }
     }
+}
+
+fn executed_quest_subtree_wait_delay_ms<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    quest_id: i32,
+    nodes: &[NodeEntry],
+    parent_id: i32,
+) -> i64 {
+    let Some(aq) = ctx.quest_comp.info.find_active_quest(quest_id) else {
+        return 0;
+    };
+    let mut total_ms = 0i64;
+    for child in nodes {
+        if child.parent_id != parent_id || !aq.finished_nodes.contains(&child.id) {
+            continue;
+        }
+        if let Value::Object(obj) = &child.data {
+            total_ms += action_list_wait_delay_ms(obj.get("Actions"));
+            total_ms += action_list_wait_delay_ms(obj.get("FinishActions"));
+            if let Some(single) = obj.get("Action") {
+                total_ms += wait_action_delay_ms(single);
+            }
+        }
+        total_ms += executed_quest_subtree_wait_delay_ms(ctx, quest_id, nodes, child.id);
+    }
+    total_ms
+}
+
+fn quest_repeater_has_ready_exit_selector_slot<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    quest_id: i32,
+    nodes: &[NodeEntry],
+    repeater_id: i32,
+) -> Option<i32> {
+    let aq = ctx.quest_comp.info.find_active_quest(quest_id)?;
+    let cs = nodes
+        .iter()
+        .find(|n| n.parent_id == repeater_id && n.node_type == "ConditionSelector")?;
+    let Some(Value::Array(slots)) = cs.data.get("Slots") else {
+        return None;
+    };
+    let mut matched_cid: Option<i32> = None;
+    for slot in slots {
+        let Value::Object(sobj) = slot else {
+            continue;
+        };
+        let Some(cid) = sobj
+            .get("Node")
+            .and_then(Value::as_object)
+            .and_then(|sn| json_int(sn.get("Id")))
+        else {
+            continue;
+        };
+        let pass = sobj.get("Condition").is_none_or(|sc| {
+            condition::eval_inline_condition_block(&ctx.make_eval_context_for_quest(quest_id), sc)
+        });
+        if pass {
+            matched_cid = Some(cid);
+            break;
+        }
+    }
+    let slot_cid = matched_cid?;
+    let mut stack = vec![slot_cid];
+    let mut visited = 0usize;
+    let mut found_ready_with_actions = false;
+    while let Some(nid) = stack.pop() {
+        let Some(n) = find_node_by_id(nodes, nid) else {
+            continue;
+        };
+        visited += 1;
+        if visited > 64 {
+            return None;
+        }
+        if matches!(n.node_type.as_str(), "AlwaysFalse" | "QuestFailed") {
+            continue;
+        }
+        if n.node_type == "ChildQuest" {
+            if aq.finished_nodes.contains(&n.id) {
+                continue;
+            }
+            if !should_auto_complete_child_quest(ctx, quest_id, n) {
+                return None;
+            }
+            let obj = n.data.as_object();
+            let has_acts = obj.is_some_and(|o| {
+                o.get("EnterActions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                    || o.get("FinishActions")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+            });
+            let has_blocking_flow = obj
+                .and_then(|o| o.get("EnterActions"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(is_sync_play_flow_action));
+            if has_blocking_flow {
+                return None;
+            }
+            if has_acts {
+                found_ready_with_actions = true;
+            }
+        } else {
+            for child in nodes {
+                if child.parent_id == nid {
+                    stack.push(child.id);
+                }
+            }
+        }
+    }
+    found_ready_with_actions.then_some(slot_cid)
+}
+
+fn is_quest_subtree_child_quests_finished<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    quest_id: i32,
+    nodes: &[NodeEntry],
+    root_id: i32,
+) -> bool {
+    let Some(aq) = ctx.quest_comp.info.find_active_quest(quest_id) else {
+        return false;
+    };
+    let mut stack = vec![root_id];
+    let mut visited = 0usize;
+    let mut saw_child_quest = false;
+    while let Some(nid) = stack.pop() {
+        let Some(n) = find_node_by_id(nodes, nid) else {
+            continue;
+        };
+        visited += 1;
+        if visited > 64 {
+            return false;
+        }
+        if matches!(n.node_type.as_str(), "AlwaysFalse" | "QuestFailed") {
+            continue;
+        }
+        if n.node_type == "ChildQuest" {
+            saw_child_quest = true;
+            if !aq.finished_nodes.contains(&n.id) {
+                return false;
+            }
+        } else {
+            for child in nodes {
+                if child.parent_id == nid {
+                    stack.push(child.id);
+                }
+            }
+        }
+    }
+    saw_child_quest
 }
 
 fn step_child_quest<S: PushSink + ?Sized>(

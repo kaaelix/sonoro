@@ -2882,6 +2882,7 @@ fn build_sequence_causal_edges(
     sibling_has_transfer_fail: bool,
     in_nonhub_dungeon: bool,
     is_id_sorted: bool,
+    seed_edges: Option<Vec<Vec<usize>>>,
 ) -> Vec<Vec<usize>> {
     let n_cnt = sems.len();
     let num_var_lt = |a: &SlotSemantics, b: &SlotSemantics| -> bool {
@@ -3393,7 +3394,7 @@ fn build_sequence_causal_edges(
         }
     }
 
-    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n_cnt];
+    let mut edges: Vec<Vec<usize>> = seed_edges.unwrap_or_else(|| vec![Vec::new(); n_cnt]);
     candidates.sort();
     for (_, _, u, v) in candidates {
         if !edges[u].contains(&v) && !edge_creates_cycle(&edges, u, v) {
@@ -3996,6 +3997,306 @@ fn apply_plot_handbook_edges(
     }
 }
 
+fn apply_twin_edges(
+    parent_id: i32,
+    slot_ids: impl Iterator<Item = i32>,
+    twin_ranks: &HashMap<(i32, i32), usize>,
+    edges: &mut [Vec<usize>],
+) {
+    let mut ranked: Vec<(usize, usize)> = slot_ids
+        .enumerate()
+        .filter_map(|(idx, id)| twin_ranks.get(&(parent_id, id)).map(|&rank| (rank, idx)))
+        .collect();
+    if ranked.len() < 2 {
+        return;
+    }
+    ranked.sort_unstable();
+    for w in ranked.windows(2) {
+        let u = w[0].1;
+        let v = w[1].1;
+        if !edges[u].contains(&v) && !edge_creates_cycle(edges, u, v) {
+            edges[u].push(v);
+        }
+    }
+}
+
+fn is_pure_dfs_skeleton(skel: &[(i32, i32, &str)]) -> bool {
+    if skel.len() <= 1 {
+        return false;
+    }
+    let mut by_id: HashMap<i32, usize> = HashMap::with_capacity(skel.len());
+    for (i, &(id, _, _)) in skel.iter().enumerate() {
+        if by_id.insert(id, i).is_some() {
+            return false;
+        }
+    }
+    let mut roots: Vec<usize> = Vec::new();
+    let mut ch_idxs: HashMap<i32, Vec<usize>> = HashMap::new();
+    for (i, &(_, pid, _)) in skel.iter().enumerate() {
+        if pid > 0 && by_id.contains_key(&pid) {
+            ch_idxs.entry(pid).or_default().push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+    let mut visited = vec![false; skel.len()];
+    let mut dfs_order = Vec::with_capacity(skel.len());
+    let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+    while let Some(idx) = stack.pop() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        dfs_order.push(idx);
+        if let Some(cids) = ch_idxs.get(&skel[idx].0) {
+            for &cidx in cids.iter().rev() {
+                if !visited[cidx] {
+                    stack.push(cidx);
+                }
+            }
+        }
+    }
+    for (i, &seen) in visited.iter().enumerate() {
+        if !seen {
+            dfs_order.push(i);
+        }
+    }
+    if !dfs_order.iter().enumerate().all(|(i, &orig)| i == orig) {
+        return false;
+    }
+    let any_parent_non_id = ch_idxs.values().any(|cids| {
+        cids.len() > 1 && !cids.windows(2).all(|w| skel[w[0]].0 < skel[w[1]].0)
+    });
+    if !any_parent_non_id {
+        return false;
+    }
+    let mut has_terminal = false;
+    let mut any_seq_non_id = false;
+    for &(nid, _, ntype) in skel {
+        if ntype != "Sequence" {
+            continue;
+        }
+        let Some(cids) = ch_idxs.get(&nid) else {
+            continue;
+        };
+        let mut seen_t = false;
+        let mut non_t_ids = Vec::new();
+        for &cidx in cids {
+            if is_terminal_quest_node(skel[cidx].2) {
+                has_terminal = true;
+                seen_t = true;
+            } else {
+                if seen_t {
+                    return false;
+                }
+                non_t_ids.push(skel[cidx].0);
+            }
+        }
+        if non_t_ids.len() > 1 && !non_t_ids.windows(2).all(|w| w[0] < w[1]) {
+            any_seq_non_id = true;
+        }
+    }
+    has_terminal && any_seq_non_id
+}
+
+fn walk_content_tokens(
+    val: &Value,
+    owner_i64: i64,
+    flows: &mut HashSet<String>,
+    int6s: &mut HashSet<i64>,
+) {
+    match val {
+        Value::Object(map) => {
+            if let Some(fl) = map.get("FlowListName").and_then(Value::as_str)
+                && !fl.is_empty()
+            {
+                flows.insert(fl.to_string());
+            }
+            for v in map.values() {
+                walk_content_tokens(v, owner_i64, flows, int6s);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                walk_content_tokens(item, owner_i64, flows, int6s);
+            }
+        }
+        Value::Number(num) => {
+            if let Some(n) = num.as_i64()
+                && n >= 100_000
+                && n != owner_i64
+            {
+                int6s.insert(n);
+            }
+        }
+        Value::String(s) => {
+            let mut cur: Option<i64> = None;
+            for b in s.bytes() {
+                if b.is_ascii_digit() {
+                    cur = Some(
+                        cur.unwrap_or(0)
+                            .saturating_mul(10)
+                            .saturating_add(i64::from(b - b'0')),
+                    );
+                } else if let Some(n) = cur.take()
+                    && n >= 100_000
+                    && n != owner_i64
+                {
+                    int6s.insert(n);
+                }
+            }
+            if let Some(n) = cur
+                && n >= 100_000
+                && n != owner_i64
+            {
+                int6s.insert(n);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_subset_twin_ranks(
+    kind: i32,
+    owner_id: i32,
+    nodes: &[NodeEntry],
+    db: &AssetsDb,
+) -> HashMap<(i32, i32), usize> {
+    let mut order_opt: Option<Vec<(i32, i32)>> = None;
+
+    // 1) Explicit table entry (e.g. rebuild with subset twin) whose length differs from nodes.len().
+    if let Ok(Some(twin_id)) = db.query_node_tree_pure_twin(kind, owner_id)
+        && twin_id != owner_id
+        && let Ok(twin_order) = db.query_node_tree_twin_order(kind, twin_id)
+        && twin_order.len() != nodes.len()
+        && !twin_order.is_empty()
+    {
+        let node_pairs: HashSet<(i32, i32)> = nodes.iter().map(|n| (n.id, n.parent_id)).collect();
+        let twin_pairs: HashSet<(i32, i32)> = twin_order.iter().copied().collect();
+        let inter = node_pairs.intersection(&twin_pairs).count();
+        let union = node_pairs.len() + twin_pairs.len() - inter;
+        if inter >= 3 && inter * 100 >= union * 75 {
+            order_opt = Some(twin_order);
+        }
+    }
+
+    // 2) Dynamic content-verified subset Pure-DFS match for >=15-node trees.
+    if order_opt.is_none() && nodes.len() >= 15 {
+        let best_id = if let Some(cached) = db.get_cached_subset_pure_twin(kind, owner_id) {
+            cached
+        } else {
+            let n = nodes.len();
+            let min_cnt = (n * 85 / 100).max(10);
+            let max_cnt = n * 100 / 85;
+            let mut chosen: Option<i32> = None;
+            if let Ok(counts) = db.query_node_tree_owner_counts(kind) {
+                let cands: Vec<i32> = counts
+                    .into_iter()
+                    .filter(|&(cid, cnt)| cid != owner_id && cnt >= min_cnt && cnt <= max_cnt)
+                    .map(|(cid, _)| cid)
+                    .collect();
+                if !cands.is_empty() && cands.len() <= 1200 {
+                    let b_set: HashSet<(i32, i32, &str)> = nodes
+                        .iter()
+                        .map(|node| (node.id, node.parent_id, node.node_type.as_str()))
+                        .collect();
+                    let mut b_tokens: Option<(HashSet<String>, HashSet<i64>)> = None;
+                    let mut best_score: Option<(usize, usize, usize, usize)> = None;
+
+                    for cid in cands {
+                        let Ok(skel) = db.query_node_tree_skeleton(kind, cid) else {
+                            continue;
+                        };
+                        if skel.len() < 10 {
+                            continue;
+                        }
+                        let mut inter = 0usize;
+                        for (id, pid, nt) in &skel {
+                            if b_set.contains(&(*id, *pid, nt.as_str())) {
+                                inter += 1;
+                            }
+                        }
+                        if inter < 10 {
+                            continue;
+                        }
+                        let union = b_set.len() + skel.len() - inter;
+                        if inter * 100 < union * 85 {
+                            continue;
+                        }
+                        let skel_ref: Vec<(i32, i32, &str)> = skel
+                            .iter()
+                            .map(|(id, pid, nt)| (*id, *pid, nt.as_str()))
+                            .collect();
+                        if !is_pure_dfs_skeleton(&skel_ref) {
+                            continue;
+                        }
+                        let (b_flows, b_ints) = b_tokens.get_or_insert_with(|| {
+                            let mut flows = HashSet::new();
+                            let mut int6s = HashSet::new();
+                            for node in nodes {
+                                walk_content_tokens(
+                                    &node.data,
+                                    i64::from(owner_id),
+                                    &mut flows,
+                                    &mut int6s,
+                                );
+                            }
+                            (flows, int6s)
+                        });
+                        let Ok(raw_slices) = db.query_node_tree_data_slices(kind, cid) else {
+                            continue;
+                        };
+                        let mut c_flows = HashSet::new();
+                        let mut c_ints = HashSet::new();
+                        for raw in &raw_slices {
+                            if let Ok(val) = serde_json::from_str::<Value>(raw) {
+                                walk_content_tokens(
+                                    &val,
+                                    i64::from(cid),
+                                    &mut c_flows,
+                                    &mut c_ints,
+                                );
+                            }
+                        }
+                        if !b_flows.is_empty() && !c_flows.is_empty() && b_flows.is_disjoint(&c_flows) {
+                            continue;
+                        }
+                        let shared_flows = b_flows.intersection(&c_flows).count();
+                        let shared_ints = b_ints.intersection(&c_ints).count();
+                        if shared_flows == 0 && shared_ints < 3 {
+                            continue;
+                        }
+                        let score = (inter * 1000 / union, shared_flows, shared_ints, inter);
+                        if best_score.is_none_or(|b| score > b) {
+                            best_score = Some(score);
+                            chosen = Some(cid);
+                        }
+                    }
+                }
+            }
+            db.set_cached_subset_pure_twin(kind, owner_id, chosen);
+            chosen
+        };
+        if let Some(pid) = best_id
+            && let Ok(twin_order) = db.query_node_tree_twin_order(kind, pid)
+        {
+            order_opt = Some(twin_order);
+        }
+    }
+
+    let Some(twin_order) = order_opt else {
+        return HashMap::new();
+    };
+    let node_parents: HashMap<i32, i32> = nodes.iter().map(|n| (n.id, n.parent_id)).collect();
+    let mut ranks = HashMap::with_capacity(twin_order.len());
+    for (rank, (nid, tpid)) in twin_order.into_iter().enumerate() {
+        if node_parents.get(&nid).copied() == Some(tpid) {
+            ranks.insert((tpid, nid), rank);
+        }
+    }
+    ranks
+}
+
 fn try_apply_pure_twin_order(
     kind: i32,
     owner_id: i32,
@@ -4172,6 +4473,12 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
 
     let phb_ranks = if kind == 0 && needs_semantic_order {
         db.map(|d| build_plot_handbook_ranks(nodes, owner_id, d))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    let twin_ranks = if needs_semantic_order {
+        db.map(|d| build_subset_twin_ranks(kind, owner_id, nodes, d))
             .unwrap_or_default()
     } else {
         HashMap::new()
@@ -4371,6 +4678,15 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
             let in_nonhub_dungeon = parent_in_nonhub_dungeon(parent_id, nodes, &nodes_by_id);
             let slot_node_types: Vec<&str> =
                 non_term.iter().map(|s| s.entry.node_type.as_str()).collect();
+            let mut seed_edges = vec![Vec::new(); n_cnt];
+            if !twin_ranks.is_empty() {
+                apply_twin_edges(
+                    parent_id,
+                    non_term.iter().map(|s| s.entry.id),
+                    &twin_ranks,
+                    &mut seed_edges,
+                );
+            }
             let mut edges = build_sequence_causal_edges(
                 &sems,
                 &slot_node_types,
@@ -4378,6 +4694,7 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                 sibling_has_transfer_fail,
                 in_nonhub_dungeon,
                 is_id_sorted,
+                Some(seed_edges),
             );
             if !phb_ranks.is_empty() {
                 apply_plot_handbook_edges(
@@ -4496,7 +4813,11 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                                 (2, u32::MAX)
                             }
                         });
-                        (dungeon_cont_key, prox_key, tier, lo, i)
+                        let twin_key = twin_ranks
+                            .get(&(parent_id, non_term[i].entry.id))
+                            .copied()
+                            .unwrap_or(usize::MAX);
+                        (dungeon_cont_key, prox_key, tier, lo, twin_key, i)
                     })
                     .unwrap();
                 let best = ready.swap_remove(best_pos_in_ready);
@@ -4600,6 +4921,15 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                 let in_nonhub_dungeon = parent_in_nonhub_dungeon(parent_id, nodes, &nodes_by_id);
                 let slot_node_types: Vec<&str> =
                     non_term.iter().map(|c| c.node_type.as_str()).collect();
+                let mut seed_edges = vec![Vec::new(); non_term.len()];
+                if !twin_ranks.is_empty() {
+                    apply_twin_edges(
+                        parent_id,
+                        non_term.iter().map(|c| c.id),
+                        &twin_ranks,
+                        &mut seed_edges,
+                    );
+                }
                 let mut causal_edges = build_sequence_causal_edges(
                     &sems,
                     &slot_node_types,
@@ -4607,6 +4937,7 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                     sibling_has_transfer_fail,
                     in_nonhub_dungeon,
                     is_id_sorted,
+                    Some(seed_edges),
                 );
                 if !phb_ranks.is_empty() {
                     apply_plot_handbook_edges(
@@ -5858,5 +6189,188 @@ mod tests {
         let pos = |id: i32| nodes.iter().position(|n| n.id == id).unwrap();
         assert!(pos(80) < pos(81));
         assert!(pos(80) < pos(82));
+    }
+
+    #[test]
+    fn normalize_sequence_child_order_subset_pure_dfs_twin_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let db_path = std::env::temp_dir().join(format!(
+            "sonoro_subset_twin_{}_{unique}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE node_trees (kind INTEGER NOT NULL, owner_id INTEGER NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (kind, owner_id, seq));
+                CREATE TABLE node_tree_twins (kind INTEGER NOT NULL, broken_owner_id INTEGER NOT NULL, pure_owner_id INTEGER NOT NULL, PRIMARY KEY (kind, broken_owner_id));
+                ",
+            )
+            .unwrap();
+
+            // 16-node Pure-DFS twin (301) with non-ID Sequence order ([20, 10, 99], [25, 21..26], [15, 11..16])
+            let pure_301 = [
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"Sequence","Id":20,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":25,"ParentNodeId":20,"FinishActions":[{"Name":"PlayFlow","Params":{"FlowListName":"剧情_测试_SubsetTwin","FlowId":1,"StateId":1}},{"Name":"AwakeEntity","Params":{"EntityIds":[990001]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":21,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":22,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":23,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":24,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":26,"ParentNodeId":20}"#,
+                r#"{"Type":"Sequence","Id":10,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":15,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":11,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":12,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":13,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":14,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":16,"ParentNodeId":10}"#,
+                r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+            ];
+            for (seq, j) in pure_301.into_iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO node_trees VALUES (0, 301, ?1, ?2)",
+                    rusqlite::params![seq as i32, j],
+                )
+                .unwrap();
+            }
+
+            // 17-node ID-sorted broken copy (302) adding extra chest-spawn Action 88 under Seq 20
+            let broken_302 = [
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"Sequence","Id":10,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":11,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":12,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":13,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":14,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":15,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":16,"ParentNodeId":10}"#,
+                r#"{"Type":"Sequence","Id":20,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":21,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":22,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":23,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":24,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":25,"ParentNodeId":20,"FinishActions":[{"Name":"PlayFlow","Params":{"FlowListName":"剧情_测试_SubsetTwin","FlowId":1,"StateId":1}},{"Name":"AwakeEntity","Params":{"EntityIds":[990001]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":26,"ParentNodeId":20}"#,
+                r#"{"Type":"Action","Id":88,"ParentNodeId":20,"Desc":"唤醒宝箱","Actions":[{"Name":"AwakeEntity","Params":{"EntityIds":[990888]}}]}"#,
+                r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+            ];
+            for (seq, j) in broken_302.into_iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO node_trees VALUES (0, 302, ?1, ?2)",
+                    rusqlite::params![seq as i32, j],
+                )
+                .unwrap();
+            }
+
+            // 16-node ID-sorted unrelated tree (303) with same skeleton but disjoint FlowListName/entity IDs
+            let unrelated_303 = [
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"Sequence","Id":10,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":11,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":12,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":13,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":14,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":15,"ParentNodeId":10}"#,
+                r#"{"Type":"ChildQuest","Id":16,"ParentNodeId":10}"#,
+                r#"{"Type":"Sequence","Id":20,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":21,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":22,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":23,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":24,"ParentNodeId":20}"#,
+                r#"{"Type":"ChildQuest","Id":25,"ParentNodeId":20,"FinishActions":[{"Name":"PlayFlow","Params":{"FlowListName":"剧情_完全不同","FlowId":9,"StateId":1}},{"Name":"AwakeEntity","Params":{"EntityIds":[880001]}}]}"#,
+                r#"{"Type":"ChildQuest","Id":26,"ParentNodeId":20}"#,
+                r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+            ];
+            for (seq, j) in unrelated_303.into_iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO node_trees VALUES (0, 303, ?1, ?2)",
+                    rusqlite::params![seq as i32, j],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = AssetsDb::open(&db_path).unwrap();
+        let store = LazyNodeStore::with_db(db, 0, "");
+        let n302 = store.get_owner_nodes(302).unwrap();
+        assert_eq!(children_ids(&n302, 1), vec![20, 10, 99]);
+        assert_eq!(children_ids(&n302, 10), vec![15, 11, 12, 13, 14, 16]);
+        let ch20_302 = children_ids(&n302, 20);
+        assert!(ch20_302.contains(&88));
+        let ch20_shared: Vec<i32> = ch20_302.into_iter().filter(|&id| id != 88).collect();
+        assert_eq!(ch20_shared, vec![25, 21, 22, 23, 24, 26]);
+
+        let n303 = store.get_owner_nodes(303).unwrap();
+        assert_eq!(children_ids(&n303, 1), vec![10, 20, 99]);
+        assert_eq!(children_ids(&n303, 10), vec![11, 12, 13, 14, 15, 16]);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn lp_109000062_recovers_full_three_part_order_from_subset_twin_251700010() {
+        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        if !db_path.exists() {
+            return;
+        }
+        let db = AssetsDb::open(db_path).unwrap();
+        let lp_store = LazyNodeStore::with_db(db, 1, "");
+        let nodes = lp_store.get_owner_nodes(109_000_062).unwrap();
+
+        let exact_seqs: &[(i32, &[i32])] = &[
+            (1, &[433, 3]),
+            (433, &[31, 44, 64]),
+            // Part 1
+            (31, &[205, 491, 218, 523, 522, 217, 143, 207]),
+            (210, &[490, 507, 87, 508]),
+            (511, &[509, 504, 506, 510]),
+            (215, &[216, 135]),
+            (134, &[512, 2, 524, 568, 604, 513]),
+            (136, &[514, 357, 214, 517, 515]),
+            (621, &[521, 37]),
+            (255, &[256, 257]),
+            (312, &[539, 206, 98, 534, 540]),
+            (537, &[541, 538]),
+            // Part 2
+            (44, &[155, 549, 550, 112]),
+            (158, &[316, 159]),
+            (317, &[542, 381, 11, 626, 445, 551, 119, 383, 544, 583, 606, 543]),
+            (160, &[545, 318, 405, 546]),
+            // Part 3
+            (64, &[171, 458, 469, 478, 196, 566, 235, 567, 227, 457]),
+            (459, &[554, 631, 462, 463, 590, 607, 555]),
+            (470, &[556, 473, 608, 557]),
+            (479, &[558, 481, 597, 609, 559]),
+            (204, &[560, 326, 69, 636, 619, 71, 415, 561]),
+        ];
+        for &(pid, expected) in exact_seqs {
+            assert_eq!(
+                children_ids(&nodes, pid),
+                expected,
+                "LP 109000062 Sequence {pid} must match twin 251700010 order"
+            );
+        }
+
+        let chest_seqs: &[(i32, i32, &[i32])] = &[
+            (144, 624, &[525, 152, 528, 612, 529, 443, 530, 333, 301, 576, 605, 526]),
+            (258, 622, &[532, 123, 533]),
+            (181, 625, &[552, 324, 444, 553]),
+            (228, 623, &[562, 75, 563, 620]),
+        ];
+        for &(pid, chest_id, expected_shared) in chest_seqs {
+            let kids = children_ids(&nodes, pid);
+            assert!(
+                kids.contains(&chest_id),
+                "LP 109000062 Sequence {pid} must retain chest Action {chest_id}: {kids:?}"
+            );
+            let shared: Vec<i32> = kids.into_iter().filter(|&id| id != chest_id).collect();
+            assert_eq!(
+                shared, expected_shared,
+                "LP 109000062 Sequence {pid} (without chest {chest_id}) must match twin 251700010 order"
+            );
+        }
     }
 }

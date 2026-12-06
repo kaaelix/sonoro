@@ -120,6 +120,8 @@ struct DbInner {
     ai_fsm_cache: RingCache<String, AiStateMachineConfig>,
     miss_int: HashMap<(&'static str, i64), ()>,
     miss_str: HashMap<&'static str, HashSet<String>>,
+    owner_node_counts: HashMap<i32, Vec<(i32, usize)>>,
+    subset_twin_cache: HashMap<(i32, i32), Option<i32>>,
 }
 
 pub struct AssetsDb {
@@ -211,6 +213,8 @@ impl AssetsDb {
                 ai_fsm_cache: RingCache::new(512),
                 miss_int: HashMap::new(),
                 miss_str: HashMap::new(),
+                owner_node_counts: HashMap::new(),
+                subset_twin_cache: HashMap::new(),
             }),
         }))
     }
@@ -908,6 +912,78 @@ impl AssetsDb {
             }
         }
         Ok(out)
+    }
+
+    /// Queries `(id, parent_id, node_type)` tuples in authored `seq` order without parsing full node JSON.
+    pub fn query_node_tree_skeleton(
+        &self,
+        kind: i32,
+        owner_id: i32,
+    ) -> Result<Vec<(i32, i32, String)>, SqliteError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = match guard.conn.prepare_cached(
+            "SELECT CAST(json_extract(data, '$.Id') AS INTEGER), \
+             COALESCE(CAST(json_extract(data, '$.ParentNodeId') AS INTEGER), 0), \
+             COALESCE(CAST(json_extract(data, '$.Type') AS TEXT), '') \
+             FROM node_trees WHERE kind = ?1 AND owner_id = ?2 ORDER BY seq",
+        ) {
+            Ok(s) => s,
+            Err(e) if is_missing_table_err(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(SqliteError::from(e)),
+        };
+        let mut rows = stmt.query(params![kind, owner_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            if let Some(id) = row.get::<_, Option<i32>>(0)? {
+                let parent_id: i32 = row.get(1)?;
+                let node_type: String = row.get(2)?;
+                out.push((id, parent_id, node_type));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns cached `(owner_id, node_count)` pairs for `kind` using an index scan on `node_trees`.
+    pub fn query_node_tree_owner_counts(&self, kind: i32) -> Result<Vec<(i32, usize)>, SqliteError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = guard.owner_node_counts.get(&kind) {
+            return Ok(cached.clone());
+        }
+        let mut out = Vec::new();
+        {
+            let mut stmt = match guard.conn.prepare_cached(
+                "SELECT owner_id, COUNT(*) FROM node_trees WHERE kind = ?1 GROUP BY owner_id",
+            ) {
+                Ok(s) => s,
+                Err(e) if is_missing_table_err(&e) => return Ok(Vec::new()),
+                Err(e) => return Err(SqliteError::from(e)),
+            };
+            let mut rows = stmt.query(params![kind])?;
+            while let Some(row) = rows.next()? {
+                let owner_id: i32 = row.get(0)?;
+                let cnt_i64: i64 = row.get(1)?;
+                out.push((owner_id, usize::try_from(cnt_i64.max(0)).unwrap_or(0)));
+            }
+        }
+        guard.owner_node_counts.insert(kind, out.clone());
+        Ok(out)
+    }
+
+    pub fn get_cached_subset_pure_twin(&self, kind: i32, owner_id: i32) -> Option<Option<i32>> {
+        let guard = self.inner.lock().ok()?;
+        guard.subset_twin_cache.get(&(kind, owner_id)).copied()
+    }
+
+    pub fn set_cached_subset_pure_twin(&self, kind: i32, owner_id: i32, pure_id: Option<i32>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.subset_twin_cache.insert((kind, owner_id), pure_id);
+        }
     }
 
     pub fn query_plot_handbook_steps(
