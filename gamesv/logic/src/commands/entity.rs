@@ -755,7 +755,7 @@ pub fn call<S: PushSink + ?Sized>(
     is_frozen: Option<bool>,
     is_tune_broken: Option<bool>,
 ) -> Result<(), &'static str> {
-    spawn_with_location(
+    let _ = spawn_with_location_internal(
         events,
         scene,
         fs,
@@ -768,7 +768,12 @@ pub fn call<S: PushSink + ?Sized>(
         None,
         None,
         false,
-    )
+        None,
+        false,
+        false,
+        true,
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -800,6 +805,7 @@ pub fn spawn_with_location<S: PushSink + ?Sized>(
         location_override,
         silent,
         None,
+        false,
         false,
         false,
     )?;
@@ -840,6 +846,7 @@ pub fn spawn_with_location_and_progress<S: PushSink + ?Sized>(
         Some(progress_info),
         respect_sleep_hidden,
         defer_publish,
+        false,
     )
 }
 
@@ -1190,13 +1197,7 @@ pub fn publish_world_spawn_batch<S: PushSink + ?Sized>(
             prepared.push((entity, EntityPb::default()));
             continue;
         };
-        let ai_id = selected
-            .entity_config
-            .ComponentsData
-            .AiComponent
-            .as_ref()
-            .and_then(|c| c.AiId);
-        let repeat_boss = use_repeat_boss_startup(ai_id, assets);
+        let repeat_boss = false;
         match prepare_debug_spawn(
             scene,
             fs,
@@ -1274,6 +1275,7 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     progress_info: Option<&ProgressInfo>,
     respect_sleep_hidden: bool,
     defer_publish: bool,
+    allow_repeat_boss: bool,
 ) -> Result<Option<EntityHandle>, &'static str> {
     let Some(selected) = select_spawn_config(assets, entity_id, scene.instance_id, source_map_id)
     else {
@@ -1324,7 +1326,7 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
 
     let ai_comp = components_data.AiComponent.as_ref();
     let ai_id = ai_comp.and_then(|c| c.AiId);
-    let repeat_boss_startup = use_repeat_boss_startup(ai_id, assets);
+    let repeat_boss_startup = allow_repeat_boss && use_repeat_boss_startup(ai_id, assets);
     if let Some(route) = scene.debug_spawn_route(entity_id)
         && !route.matches(entity_config.MapId, repeat_boss_startup)
     {
@@ -2094,7 +2096,7 @@ pub mod spawn_map {
         is_frozen: Option<bool>,
         is_tune_broken: Option<bool>,
     ) -> Result<(), &'static str> {
-        spawn_with_location(
+        let _ = spawn_with_location_internal(
             events,
             scene,
             fs,
@@ -2107,7 +2109,12 @@ pub mod spawn_map {
             Some(source_map_id),
             None,
             false,
-        )
+            None,
+            false,
+            false,
+            true,
+        )?;
+        Ok(())
     }
 }
 

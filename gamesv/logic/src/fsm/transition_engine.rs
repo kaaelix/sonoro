@@ -17,10 +17,39 @@ use crate::fsm::{blackboard, condition_evaluator, state_hierarchy};
 const PENDING_TRANSITION_TIMEOUT_MS: i64 = 3000;
 const CONDUIT_PARENT_GRACE_MS: i64 = 500;
 const BIDIR_HATE_PREDICT_GRACE_MS: i64 = 250;
+const TASK_SKILL_CLIENT_TAG_GRACE_MS: i64 = 250;
 
 fn is_transient_conduit_for_grace(comp: &FsmComponent, state: i32) -> bool {
     state_hierarchy::is_conduit_state(comp, state)
         && !matches!(state_hierarchy::canonical_state(comp, state), 10355 | 10381)
+}
+
+fn is_task_skill_state(comp: &FsmComponent, state: i32) -> bool {
+    state_hierarchy::find_node(comp, state)
+        .and_then(|n| n.Task.as_ref())
+        .is_some_and(|t| t.TaskSkill.is_some() || t.TaskSkillByName.is_some())
+}
+
+fn state_has_task_skill_client_tag_transition(
+    comp: &FsmComponent,
+    parent_state: i32,
+    active_state: i32,
+) -> bool {
+    if !is_task_skill_state(comp, active_state) {
+        return false;
+    }
+    let Some(parent_node) = comp.graph.find_node(parent_state) else {
+        return false;
+    };
+    let canonical_src = state_hierarchy::canonical_state(comp, active_state);
+    parent_node.Transitions.iter().any(|t| {
+        if t.TransitionPredictionType == Some(1) {
+            return false;
+        }
+        let resolved = state_hierarchy::resolve_override_states(comp, t.From, t.To, false);
+        resolved.from == canonical_src
+            && condition_evaluator::transition_has_client_tag(&t.Conditions)
+    })
 }
 
 fn state_has_bidir_hate_transition(comp: &FsmComponent, parent_state: i32, active_state: i32) -> bool {
@@ -202,6 +231,21 @@ fn refresh_root_wake_requirements(
                     .any(|idx| state_has_bidir_hate_transition(comp, active_path[idx - 1], active_path[idx]))
             {
                 grace_due = Some(grace_due.map_or(candidate, |d| d.min(candidate)));
+            }
+        }
+        for idx in 1..active_len {
+            if state_has_task_skill_client_tag_transition(
+                comp,
+                active_path[idx - 1],
+                active_path[idx],
+            ) {
+                let since = comp.runtime_nodes[runtime_idx].active_since_ms[idx];
+                if since > 0 && now_ms >= since {
+                    let candidate = since.saturating_add(TASK_SKILL_CLIENT_TAG_GRACE_MS);
+                    if candidate > now_ms {
+                        grace_due = Some(grace_due.map_or(candidate, |d| d.min(candidate)));
+                    }
+                }
             }
         }
         if let Some(candidate) = grace_due {
@@ -689,6 +733,28 @@ fn check_transitions_for_state(
             activation_state,
             0,
         ) {
+            continue;
+        }
+        if !client_request
+            && is_task_skill_state(comp, canonical_source)
+            && condition_evaluator::transition_has_client_tag(&transition.Conditions)
+            && condition_evaluator::state_active_since_ms(comp, runtime_fsm_id, activation_state)
+                .is_some_and(|since| {
+                    since > 0
+                        && ctx.now_ms >= since
+                        && ctx.now_ms < since.saturating_add(TASK_SKILL_CLIENT_TAG_GRACE_MS)
+                })
+            && !condition_evaluator::evaluate_ignoring_client_tags(
+                comp,
+                fsm_id,
+                transition,
+                &transition.Conditions,
+                top_condition,
+                ctx,
+                activation_state,
+                0,
+            )
+        {
             continue;
         }
 
@@ -1693,4 +1759,256 @@ fn remove_passes_for_exited_path(
                 .iter()
                 .any(|&s| graph.canonical_state(s) == graph.canonical_state(entry.from)))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use sonoro_gamesv_data::fsm_graph_registry::build_graph;
+    use sonoro_gamesv_data::tables::ai_state_machine_config::{
+        ConditionIndexList, ConditionTag, StateMachineJsonData, StateMachineTask, TaskSkill,
+    };
+
+    use super::*;
+
+    fn build_boss_ult_test_graph() -> Arc<sonoro_gamesv_data::fsm_graph_registry::Graph> {
+        let root = StateMachineNode {
+            Uuid: 10137,
+            IsAnimStateMachine: Some(false),
+            Children: Some(vec![38]),
+            ..Default::default()
+        };
+        let node_38 = StateMachineNode {
+            Uuid: 38,
+            Children: Some(vec![39, 40, 42]),
+            Transitions: vec![
+                StateMachineTransition {
+                    From: 39,
+                    To: 40,
+                    TransitionPredictionType: Some(1),
+                    Conditions: vec![StateMachineCondition {
+                        Index: 0,
+                        Type: Some(4),
+                        IsClient: Some(false),
+                        CondTrue: Some(Default::default()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                StateMachineTransition {
+                    From: 40,
+                    To: 42,
+                    TransitionPredictionType: Some(0),
+                    Conditions: vec![
+                        StateMachineCondition {
+                            Index: 0,
+                            Type: Some(2),
+                            CondOr: Some(ConditionIndexList {
+                                Conditions: vec![1, 2],
+                            }),
+                            ..Default::default()
+                        },
+                        StateMachineCondition {
+                            Index: 1,
+                            Type: Some(101),
+                            IsClient: Some(true),
+                            CondTaskFinish: Some(Default::default()),
+                            ..Default::default()
+                        },
+                        StateMachineCondition {
+                            Index: 2,
+                            Type: Some(14),
+                            IsClient: Some(true),
+                            CondTag: Some(ConditionTag {
+                                TagId: Some(235_871_932),
+                                TagName: Some("变招点".to_string()),
+                            }),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let node_39 = StateMachineNode {
+            Uuid: 39,
+            IsConduitNode: true,
+            ..Default::default()
+        };
+        let node_40 = StateMachineNode {
+            Uuid: 40,
+            Task: Some(StateMachineTask {
+                Name: "TaskSkill".to_string(),
+                Type: Some(1),
+                TaskSkill: Some(TaskSkill {
+                    SkillId: 80_025_014,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let node_42 = StateMachineNode {
+            Uuid: 42,
+            ..Default::default()
+        };
+        let data = StateMachineJsonData {
+            Version: 1,
+            StateMachines: vec![10137],
+            Nodes: vec![root, node_38, node_39, node_40, node_42],
+        };
+        Arc::new(build_graph(&data, &StateMachineJsonData::default()).expect("build test fsm graph"))
+    }
+
+    #[test]
+    fn task_skill_client_tag_grace_defers_stale_tag_but_allows_task_finish_and_sustained_tag() {
+        let graph = build_boss_ult_test_graph();
+
+        // 1) Stale CondTag arriving at +10ms and cleared at +37ms must NOT abort TaskSkill 40 -> 42.
+        {
+            let mut comp = FsmComponent::from_graph(Arc::clone(&graph), 1_000).unwrap();
+            let res = comp
+                .confirm_state_request(
+                    10137,
+                    39,
+                    40,
+                    &EvalContext {
+                        now_ms: 1_000,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(matches!(res, ConfirmResult::Accepted));
+            assert_eq!(
+                comp.runtime_nodes[0].next_timer_due_ms,
+                Some(1_000 + TASK_SKILL_CLIENT_TAG_GRACE_MS),
+                "entering TaskSkill state with CondTag exit must schedule 250ms grace timer wakeup"
+            );
+
+            assert!(matches!(
+                record_client_pass(
+                    &mut comp,
+                    ConditionKey {
+                        fsm_id: 10137,
+                        from: 40,
+                        to: 42,
+                        index: 2,
+                    },
+                    true,
+                ),
+                ClientPassResult::Updated
+            ));
+            assert!(
+                find_ready_transition(
+                    &mut comp,
+                    10137,
+                    &EvalContext {
+                        now_ms: 1_010,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .is_none(),
+                "stale CondTag at +10ms inside TaskSkill grace window must not trigger 40 -> 42"
+            );
+
+            // Cleared at +37ms -> re-checking at +260ms must still stay in 40.
+            assert!(matches!(
+                record_client_pass(
+                    &mut comp,
+                    ConditionKey {
+                        fsm_id: 10137,
+                        from: 40,
+                        to: 42,
+                        index: 2,
+                    },
+                    false,
+                ),
+                ClientPassResult::Updated
+            ));
+            assert!(
+                find_ready_transition(
+                    &mut comp,
+                    10137,
+                    &EvalContext {
+                        now_ms: 1_260,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .is_none()
+            );
+
+            // Sustained CondTag past +250ms MUST transition 40 -> 42.
+            assert!(matches!(
+                record_client_pass(
+                    &mut comp,
+                    ConditionKey {
+                        fsm_id: 10137,
+                        from: 40,
+                        to: 42,
+                        index: 2,
+                    },
+                    true,
+                ),
+                ClientPassResult::Updated
+            ));
+            let ready = find_ready_transition(
+                &mut comp,
+                10137,
+                &EvalContext {
+                    now_ms: 1_260,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(ready.map(|t| (t.from, t.to)), Some((40, 42)));
+        }
+
+        // 2) CondTaskFinish (index 1) must still fire immediately at +10ms without waiting 250ms.
+        {
+            let mut comp = FsmComponent::from_graph(Arc::clone(&graph), 2_000).unwrap();
+            let res = comp
+                .confirm_state_request(
+                    10137,
+                    39,
+                    40,
+                    &EvalContext {
+                        now_ms: 2_000,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(matches!(res, ConfirmResult::Accepted));
+            assert!(matches!(
+                record_client_pass(
+                    &mut comp,
+                    ConditionKey {
+                        fsm_id: 10137,
+                        from: 40,
+                        to: 42,
+                        index: 1,
+                    },
+                    true,
+                ),
+                ClientPassResult::Updated
+            ));
+            let ready = find_ready_transition(
+                &mut comp,
+                10137,
+                &EvalContext {
+                    now_ms: 2_010,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                ready.map(|t| (t.from, t.to)),
+                Some((40, 42)),
+                "real CondTaskFinish must transition immediately without waiting for CondTag grace"
+            );
+        }
+    }
 }

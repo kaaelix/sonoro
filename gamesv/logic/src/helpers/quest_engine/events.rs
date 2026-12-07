@@ -1382,6 +1382,7 @@ fn check_combat_state_for_quest<S: PushSink + ?Sized>(
     quest_id: i32,
     cfg_id: i32,
     hp_ratio: f32,
+    target_is_player: bool,
 ) -> io::Result<bool> {
     let active_nodes = match ctx.quest_comp.info.find_active_quest(quest_id) {
         Some(aq) if !aq.active_nodes.is_empty() => aq.active_nodes.clone(),
@@ -1424,6 +1425,9 @@ fn check_combat_state_for_quest<S: PushSink + ?Sized>(
                     };
                     let te = json_int(obj.get("EntityId")).unwrap_or(0);
                     let st = json_str(obj.get("State")).unwrap_or("");
+                    if target_is_player && te != cfg_id {
+                        continue;
+                    }
                     let check_eid = if te != 0 { te } else { cfg_id };
                     let has_tag = entity_has_state_tag(ctx, check_eid, st);
                     let hp_hit = (te == 0 || te == cfg_id)
@@ -1492,7 +1496,7 @@ pub fn on_entity_killed<S: PushSink + ?Sized>(
             if relevant && let Some(aq_ptr) = ctx.quest_comp.info.find_active_quest_mut(qid) {
                 aq_ptr.record_killed_entity(resolved_cfg_id);
             }
-            if check_combat_state_for_quest(ctx, qid, resolved_cfg_id, 0.0)? {
+            if check_combat_state_for_quest(ctx, qid, resolved_cfg_id, 0.0, false)? {
                 progressed = true;
             }
             let active_nodes = ctx
@@ -1577,18 +1581,25 @@ pub fn on_entity_hit<S: PushSink + ?Sized>(
     target_net_id: i64,
     hp_ratio: f32,
 ) -> io::Result<()> {
-    let cfg_id = ctx
+    let (cfg_id, target_is_player) = ctx
         .scene
         .as_deref()
-        .and_then(|s| s.find_config_id_by_net_id(target_net_id))
-        .unwrap_or(0);
+        .and_then(|s| s.entity(target_net_id))
+        .map_or((0, false), |e| {
+            (
+                e.config.config_id,
+                e.player_id.is_some()
+                    && e.config.entity_type
+                        == crate::component::entity::small::EntityType::Player,
+            )
+        });
     if cfg_id <= 0 {
         return Ok(());
     }
     let mut progressed = false;
     let active_snapshot = snapshot_active_quest_ids(ctx);
     for qid in active_snapshot {
-        if check_combat_state_for_quest(ctx, qid, cfg_id, hp_ratio)? {
+        if check_combat_state_for_quest(ctx, qid, cfg_id, hp_ratio, target_is_player)? {
             progressed = true;
         }
     }
@@ -1597,6 +1608,9 @@ pub fn on_entity_hit<S: PushSink + ?Sized>(
     }
     if progressed {
         finalize_progression(ctx)?;
+    }
+    if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
+        level_play::on_entity_hit(&mut lp_ctx, cfg_id, hp_ratio)?;
     }
     Ok(())
 }
@@ -3919,6 +3933,15 @@ pub(super) fn try_start_pending_play_flow_for_quest<S: PushSink + ?Sized>(
             continue;
         }
         if let Some(Value::Object(flow_obj)) = cond.get("Flow") {
+            if !super::play_flow_node_matches_current_scene(
+                ctx,
+                quest_id,
+                Some(&nodes),
+                node,
+                flow_obj,
+            ) {
+                continue;
+            }
             let already_running = ctx.scene.as_deref().is_some_and(|s| {
                 s.is_flow_active_for_node(BtType::BtTypeQuest, quest_id, nid)
                     || s.async_flows.iter().any(|af| {

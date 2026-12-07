@@ -659,6 +659,34 @@ fn collect_followup_change_requests(
         .collect()
 }
 
+fn collect_followup_pass_updates(
+    data: &[sonoro_proto::pb::CombatSendData],
+) -> Vec<(usize, i64, i32)> {
+    data.iter()
+        .enumerate()
+        .filter_map(|(idx, send_data)| match &send_data.Message {
+            Some(CombatSendDataMessageOneof::Push(push)) => {
+                let Some(CombatPushDataMessageOneof::FsmConditionPassPush(p)) = &push.Message
+                else {
+                    return None;
+                };
+                let eid = push.CombatCommon.as_ref().map_or(0, |c| c.EntityId);
+                (eid != 0).then_some((idx, eid, p.FsmId))
+            }
+            Some(CombatSendDataMessageOneof::Request(sub_req)) => {
+                let Some(CombatRequestDataMessageOneof::FsmConditionPassRequest(r)) =
+                    &sub_req.Message
+                else {
+                    return None;
+                };
+                let eid = sub_req.CombatCommon.as_ref().map_or(0, |c| c.EntityId);
+                (eid != 0).then_some((idx, eid, r.FsmId))
+            }
+            None => None,
+        })
+        .collect()
+}
+
 fn has_followup_change_for(
     state: &State,
     followups: &[(usize, i64, i32)],
@@ -711,6 +739,7 @@ pub fn handle_combat_send_pack_request(
 ) -> Result<CombatSendPackResponse, String> {
     let mut receive_data_pack = Vec::new();
     let followup_changes = collect_followup_change_requests(&req.Data);
+    let followup_passes = collect_followup_pass_updates(&req.Data);
     for (idx, send_data) in req.Data.into_iter().enumerate() {
         match send_data.Message {
             Some(CombatSendDataMessageOneof::Push(push)) => {
@@ -720,6 +749,12 @@ pub fn handle_combat_send_pack_request(
                             has_followup_change_for(
                                 state,
                                 &followup_changes,
+                                idx,
+                                push.CombatCommon.as_ref(),
+                                p.FsmId,
+                            ) || has_followup_change_for(
+                                state,
+                                &followup_passes,
                                 idx,
                                 push.CombatCommon.as_ref(),
                                 p.FsmId,
@@ -752,6 +787,12 @@ pub fn handle_combat_send_pack_request(
                             has_followup_change_for(
                                 state,
                                 &followup_changes,
+                                idx,
+                                sub_req.CombatCommon.as_ref(),
+                                r.FsmId,
+                            ) || has_followup_change_for(
+                                state,
+                                &followup_passes,
                                 idx,
                                 sub_req.CombatCommon.as_ref(),
                                 r.FsmId,

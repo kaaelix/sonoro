@@ -375,12 +375,9 @@ fn has_pending_wait_for_lp_node<S: PushSink + ?Sized>(
 ) -> bool {
     ctx.scene
         .has_pending_or_deferred_flow_for_bt_node(BtType::BtTypeLevelPlay, lp_id, node_id)
-        || ctx.scene.pending_deferred_actions.iter().any(|e| {
-            e.bt_type == BtType::BtTypeLevelPlay
-                && e.quest_id == lp_id
-                && e.node_id == node_id
-                && (e.wait_due_ms.is_some() || e.flow_inc_id.is_some())
-        })
+        || ctx
+            .scene
+            .has_pending_bt_wait_for_node(BtType::BtTypeLevelPlay, lp_id, node_id)
 }
 
 fn next_lp_action_slice_end(
@@ -2560,7 +2557,7 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                         .iter()
                         .any(quest_engine::triggers::is_sync_play_flow_action);
                 let split_client_slices = split_on_wait || has_sync_flow_before_end;
-                if start_idx < act_items.len()
+                if start_idx > 0
                     && (ctx.scene.has_pending_or_deferred_flow_for_bt_node(
                         BtType::BtTypeLevelPlay,
                         lp_id,
@@ -2675,6 +2672,28 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                         node.id,
                     )
                 {
+                    ctx.scene.set_action_node_next_idx(
+                        BtType::BtTypeLevelPlay,
+                        lp_id,
+                        node.id,
+                        act_items.len(),
+                    );
+                    set_lp_node_active(ctx, lp_id, node.id, true, dirty_pc);
+                    return Ok(LpStepResult::Running);
+                }
+                if !action_failed
+                    && push_updates
+                    && !is_lp_repeater_transient()
+                    && start_idx < act_items.len()
+                    && crate::helpers::quest_types::actions_contain_add_trial_character(&act_items)
+                    && ctx.scene.has_unactivated_current_role()
+                {
+                    ctx.scene.enqueue_bt_client_ready_wait(
+                        now_millis() + crate::helpers::quest_types::TRIAL_ROLE_READY_WAIT_MS,
+                        BtType::BtTypeLevelPlay,
+                        lp_id,
+                        node.id,
+                    );
                     ctx.scene.set_action_node_next_idx(
                         BtType::BtTypeLevelPlay,
                         lp_id,
@@ -4045,6 +4064,8 @@ fn complete_level_play_inner<S: PushSink + ?Sized>(
         },
     );
 
+    quest_actions::clear_operation_restriction_on_scene(ctx.scene, ctx.sink);
+
     if was_entered {
         ctx.scene.sent_lp_bt_trees.remove(&level_play_id);
         ctx.sink.push(
@@ -4556,16 +4577,22 @@ pub fn on_entity_killed<S: PushSink + ?Sized>(
                 NORMAL_MONSTER_RESPAWN_MS
             };
             let now_ms = now_millis();
-            let due_ms = crate::helpers::world_controllers::resolve_entity_refresh_due_ms(
+            let refresh_info = crate::helpers::world_controllers::resolve_entity_refresh_due_ms(
                 ctx.assets,
                 ctx.scene.instance_id,
                 i64::from(cfg_id),
                 now_ms,
                 default_ms,
-            )
-            .and_then(|(enabled, due)| enabled.then_some(due))
-            .unwrap_or_else(|| now_ms.saturating_add(default_ms));
-            record_world_respawn_cooldown(ctx, cfg_id, (due_ms - now_ms).max(1000))?;
+            );
+            let maybe_due_ms = match refresh_info {
+                Some((true, due)) => Some(due),
+                Some((false, _)) => None,
+                None if is_sleep_or_hidden => None,
+                None => Some(now_ms.saturating_add(default_ms)),
+            };
+            if let Some(due_ms) = maybe_due_ms {
+                record_world_respawn_cooldown(ctx, cfg_id, (due_ms - now_ms).max(1000))?;
+            }
             check_level_play_kill_progress(ctx, cfg_id, target_net_id)?;
             if (is_monster || reward_id > 0 || vision_id > 0)
                 && is_boss
@@ -5250,6 +5277,7 @@ pub fn leave_off_map_level_plays<S: PushSink + ?Sized>(
         if let Some(scene) = scene_opt.as_deref_mut() {
             let removed = clear_lp_scene_runtime_state(scene, lp_id);
             push_removed_dynamic_interacts(sink, removed);
+            quest_actions::clear_operation_restriction_on_scene(scene, sink);
         }
         sink.push(LeaveLevelPlayNotify::MSG_ID, &LeaveLevelPlayNotify { Id: lp_id });
         if remove_int_value(&mut quest_comp.info.progress.entered_level_plays, lp_id) {
@@ -8456,6 +8484,76 @@ pub fn on_entity_killed_with_conditions<S: PushSink + ?Sized>(
         let _ = finish_level_play_node_and_maybe_complete(ctx, lp_id, node_id, cond_kind)?;
     }
     for lp_id in failed_recheck_lps {
+        if !ctx.quest_comp.info.completed_level_plays.contains(&lp_id)
+            && ctx.quest_comp.info.progress.entered_level_plays.contains(&lp_id)
+            && let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id)
+        {
+            let _ = step_level_play_tree(ctx, lp_id, &nodes, true, None)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn on_entity_hit<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    target_cfg_id: i32,
+    hp_ratio: f32,
+) -> io::Result<()> {
+    if target_cfg_id <= 0 {
+        return Ok(());
+    }
+    let entered = ctx.quest_comp.info.progress.entered_level_plays.clone();
+    let mut completed_nodes: Vec<(i32, NodeEntry)> = Vec::new();
+    let mut step_lps: Vec<i32> = Vec::new();
+    for lp_id in entered {
+        if ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
+            continue;
+        }
+        let Some(lp) = ctx.assets.tables.level_play_data.get_data_by_id(&lp_id) else {
+            continue;
+        };
+        if !matches_scene_instance(ctx.assets, &lp, ctx.scene.instance_id) {
+            continue;
+        }
+        let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id) else {
+            continue;
+        };
+        let qctx = ctx.as_quest_ctx();
+        for node in nodes.iter() {
+            if node.node_type != "ChildQuest"
+                || !is_lp_node_active(qctx.progress_comp.as_deref(), lp_id, node.id)
+                || is_level_play_node_marked(qctx.progress_comp.as_deref(), lp_id, node.id)
+            {
+                continue;
+            }
+            let Some(cond) = quest_engine::get_child_condition_pub(&node.data) else {
+                continue;
+            };
+            let Some(ctype @ ("CheckTargetBattleAttribute" | "WaitBattleCondition")) =
+                json_str(cond.get("Type"))
+            else {
+                continue;
+            };
+            if quest_engine::triggers::is_battle_attr_or_wait_satisfied(
+                &qctx,
+                cond,
+                ctype,
+                target_cfg_id,
+                hp_ratio,
+            ) {
+                completed_nodes.push((lp_id, node.clone()));
+            }
+        }
+    }
+    let mut dirty_pc = false;
+    for (lp_id, node) in completed_nodes {
+        complete_lp_child_quest(ctx, lp_id, &node, true, &mut dirty_pc, None)?;
+        let _ = append_unique_int(&mut step_lps, lp_id);
+    }
+    if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        pc.save(ctx.fs)?;
+    }
+    for lp_id in step_lps {
         if !ctx.quest_comp.info.completed_level_plays.contains(&lp_id)
             && ctx.quest_comp.info.progress.entered_level_plays.contains(&lp_id)
             && let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id)

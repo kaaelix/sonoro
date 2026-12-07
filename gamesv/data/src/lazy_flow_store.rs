@@ -373,6 +373,93 @@ fn is_initial_flow_boundary_action(name: &str) -> bool {
     )
 }
 
+fn is_pre_show_talk_boundary_action(name: &str) -> bool {
+    matches!(
+        name,
+        "ShowTalk"
+            | "PlayMovie"
+            | "PlaySequenceData"
+            | "CloseFlowTemplate"
+            | "ChangeState"
+            | "FinishState"
+    )
+}
+
+fn collect_destroy_ids_from_action(act: &Value, out: &mut Vec<i32>) {
+    let Some(obj) = act.as_object() else {
+        return;
+    };
+    let Some(name) = obj.get("Name").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(Value::Object(params)) = obj.get("Params") else {
+        return;
+    };
+    match name {
+        "DestroyEntity" => {
+            append_single_entity_id(params.get("EntityId"), out);
+            append_entity_id_list(params.get("EntityIds"), out);
+        }
+        "RunActions" => {
+            if let Some(Value::Array(sub_acts)) = params.get("ActionList") {
+                for sub in sub_acts {
+                    collect_destroy_ids_from_action(sub, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects entity IDs from `DestroyEntity` (including nested `RunActions`) before the
+/// first cutscene/dialogue boundary (`ShowTalk`, `PlayMovie`, etc.), intentionally allowing
+/// an intervening `Wait` (e.g., `SetPlotMode(FastFadeIn) -> Wait -> DestroyEntity -> ShowTalk`).
+pub fn collect_initial_destroy_entity_ids(val: &Value, out: &mut Vec<i32>) {
+    let Some(actions) = val.get("Actions").and_then(Value::as_array) else {
+        return;
+    };
+    for act in actions {
+        let Some(name) = act.get("Name").and_then(Value::as_str) else {
+            continue;
+        };
+        if is_pre_show_talk_boundary_action(name) {
+            break;
+        }
+        collect_destroy_ids_from_action(act, out);
+    }
+}
+
+/// Returns `true` when pre-boundary actions open/maintain a black screen before `ShowTalk`
+/// (either via `FadeInScreen` or `SetPlotMode { FastFadeIn: { ... } }`).
+pub fn flow_has_fast_fade_in(val: &Value) -> bool {
+    let Some(actions) = val.get("Actions").and_then(Value::as_array) else {
+        return false;
+    };
+    for act in actions {
+        let Some(obj) = act.as_object() else {
+            continue;
+        };
+        let Some(name) = obj.get("Name").and_then(Value::as_str) else {
+            continue;
+        };
+        if is_pre_show_talk_boundary_action(name) {
+            break;
+        }
+        if name == "FadeInScreen" {
+            return true;
+        }
+        if name == "SetPlotMode"
+            && obj
+                .get("Params")
+                .and_then(|p| p.get("FastFadeIn"))
+                .is_some_and(Value::is_object)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Collects entity IDs that should be pre-awakened at flow start, stopping before
 /// the first cutscene/dialogue/blocking boundary so post-cutscene entities (such as
 /// a playable vehicle replacing a cutscene dummy) are not spawned prematurely.

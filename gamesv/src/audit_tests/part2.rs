@@ -38122,6 +38122,1541 @@ fn audit_284_map1513_do_interact_flow_gi_sublevel_and_quest_succeed_defer() {
     }
 }
 
+#[test]
+fn audit_285_map1513_offmap_flow_blackscreen_and_player_hp() {
+    use sonoro_gamesv_fs::quest_info::ActiveQuest;
+    use sonoro_gamesv_logic::scene::now_millis;
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::pb::{
+        BlackScreenStatePush, FlowEndRequest, FlowServerSkipNotify, FlowStartNotify,
+        TeleportNotify,
+    };
+
+    let drain_all_decoded = |h: &mut TestHarness| -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                out.push((msg.header.message_id(), msg.payload));
+            }
+        }
+        out
+    };
+    let decode_of = |msgs: &[(u16, Vec<u8>)], msg_id: u16| -> Vec<Vec<u8>> {
+        msgs.iter()
+            .filter(|(id, _)| *id == msg_id)
+            .map(|(_, p)| p.clone())
+            .collect()
+    };
+    let mark_lp_predecessors = |h: &mut TestHarness, lp_id: i32, finished_ids: &[i32], active_ids: &[i32]| {
+        append_unique_int(
+            &mut h.state.player_components.quest.info.progress.entered_level_plays,
+            lp_id,
+        );
+        h.state.scene.as_mut().unwrap().sent_lp_bt_trees.insert(lp_id);
+        let pinfo = &mut h.state.player_components.progress.info;
+        pinfo.mark_claim(&format!("lp_bt:{lp_id}"));
+        for &nid in finished_ids {
+            pinfo.mark_claim(&format!("lp_node:{lp_id}:{nid}"));
+            pinfo.set_key_int(&format!("lp_node:{lp_id}:{nid}"), 1);
+            pinfo.set_key_int(&format!("lp_act:{lp_id}:{nid}"), 0);
+        }
+        for &nid in active_ids {
+            pinfo.set_key_int(&format!("lp_act:{lp_id}:{nid}"), 1);
+        }
+    };
+
+    // 1. FinishDungeon + TeleportDungeon(8) ordering in LP 145000000 Node 3:
+    //    must arm pending_transition_instance_id = Some(8), advance Quest 145000005 128 -> 129,
+    //    and MUST NOT emit FlowStartNotify(11, 25) while still inside Map 1513.
+    {
+        let mut h = TestHarness::new("audit_285_finish_order", Some(1513));
+        h.state.player_components.quest.info.tracked_quest_id = 145_000_005;
+        h.state.player_components.quest.info.active_quests.push(ActiveQuest {
+            quest_id: 145_000_005,
+            active_nodes: vec![128],
+            finished_nodes: vec![2, 3, 4, 5, 123],
+            killed_entities: Vec::new(),
+        });
+        mark_lp_predecessors(
+            &mut h,
+            145_000_000,
+            &[
+                612, 2, 618, 619, 587, 588, 589, 590, 119, 620, 6, 650, 624, 625, 626, 627, 628,
+                651, 653, 594, 595, 596, 652, 654, 629, 622, 621, 632, 633, 634, 635, 636, 655,
+                647, 646, 631, 630,
+            ],
+            &[],
+        );
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx =
+                level_play::LevelPlayContext::from_quest_ctx(&mut qctx).expect("lp ctx");
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 145_000_000)
+                .expect("step lp 145000000");
+        }
+        let m0265_flow_inc = decode_of(&drain_all_decoded(&mut h), FlowStartNotify::MSG_ID)
+            .into_iter()
+            .filter_map(|p| FlowStartNotify::decode(&p).ok())
+            .find(|f| f.FlowId == 11 && f.StateId == 19)
+            .map(|f| f.FlowIncId)
+            .expect("M0265 Flow(11, 19) started");
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::events::on_flow_end(&mut qctx, m0265_flow_inc).expect("end M0265");
+        }
+        let msgs = drain_all_decoded(&mut h);
+        let started_flows: Vec<FlowStartNotify> = decode_of(&msgs, FlowStartNotify::MSG_ID)
+            .into_iter()
+            .filter_map(|p| FlowStartNotify::decode(&p).ok())
+            .collect();
+        assert!(
+            !started_flows.iter().any(|f| f.FlowId == 11 && f.StateId == 25),
+            "FinishDungeon + TeleportDungeon(8) must NOT start Map 8 Flow(11, 25) inside Map 1513: {started_flows:?}"
+        );
+        assert_eq!(
+            h.state.scene.as_ref().unwrap().pending_transition_instance_id,
+            Some(8)
+        );
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .find_active_quest(145_000_005)
+                .is_some_and(|aq| aq.active_nodes.contains(&129) && aq.finished_nodes.contains(&128))
+        );
+    }
+
+    // 2. Off-map Quest PlayFlow guard: Map 8 nodes (129/436/435) must NOT auto-start in Map 1513,
+    //    and DO start on Map 8 SceneLoadingFinishRequest.
+    for nid in [129, 436, 435] {
+        let mut h = TestHarness::new("audit_285_offmap_guard", Some(1513));
+        h.state.player_components.quest.info.tracked_quest_id = 145_000_005;
+        h.state.player_components.quest.info.active_quests.push(ActiveQuest {
+            quest_id: 145_000_005,
+            active_nodes: vec![nid],
+            finished_nodes: vec![2, 3, 4, 5, 123, 128, 130, 6],
+            killed_entities: Vec::new(),
+        });
+        let _ = h.drain_count();
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::on_scene_loading_finish(&mut qctx).expect("scene load finish 1513");
+        }
+        let msgs_1513 = drain_all_decoded(&mut h);
+        let flows_1513: Vec<FlowStartNotify> = decode_of(&msgs_1513, FlowStartNotify::MSG_ID)
+            .into_iter()
+            .filter_map(|p| FlowStartNotify::decode(&p).ok())
+            .collect();
+        assert!(
+            flows_1513.is_empty(),
+            "Map 8 PlayFlow node {nid} must NOT auto-start inside Map 1513: {flows_1513:?}"
+        );
+        assert_eq!(h.state.scene.as_ref().unwrap().active_flow_inc_id, 0);
+    }
+    {
+        let mut h = TestHarness::new("audit_285_map8_allow", Some(8));
+        h.state.player_components.quest.info.tracked_quest_id = 145_000_005;
+        h.state.player_components.quest.info.active_quests.push(ActiveQuest {
+            quest_id: 145_000_005,
+            active_nodes: vec![129],
+            finished_nodes: vec![2, 3, 4, 5, 123, 128, 130, 6],
+            killed_entities: Vec::new(),
+        });
+        let _ = h.drain_count();
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::on_scene_loading_finish(&mut qctx).expect("scene load finish 8");
+        }
+        let flows_8: Vec<FlowStartNotify> =
+            decode_of(&drain_all_decoded(&mut h), FlowStartNotify::MSG_ID)
+                .into_iter()
+                .filter_map(|p| FlowStartNotify::decode(&p).ok())
+                .collect();
+        assert!(
+            flows_8.iter().any(|f| f.FlowId == 11 && f.StateId == 25),
+            "Map 8 Node 129 Flow(11, 25) MUST auto-start once in Map 8: {flows_8:?}"
+        );
+    }
+
+    // 3. Chained skip black-screen suppression:
+    //    3a) Skipping 11:25 -> 11:26 (SequenceDataAsset) and 12:4 -> 11:15 (PlayMovie M0267)
+    //        MUST NOT push FlowServerSkipNotify { FadeOutScreen: true }.
+    for (from_state, to_flow, to_state) in [(25, 11, 26), (4, 11, 15)] {
+        let mut h = TestHarness::new("audit_285_chained_skip_keep", Some(8));
+        let mut events = EventQueue::new();
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.set_active_flow(10, 145_000_005, 129, "剧情_2_2_阿维纽林主线", 11, from_state);
+            sc.client_black_screen_open = true;
+            sc.enqueue_pending_flow(145_000_005, 433, "剧情_2_2_阿维纽林主线", to_flow, to_state);
+        }
+        let _ = h.drain_count();
+        crate::network::handlers::flow::handle_flow_end_request(
+            &mut h.state,
+            &mut events,
+            FlowEndRequest {
+                FlowIncId: 10,
+                OptionInfos: BTreeMap::new(),
+                IsSkip: true,
+                ..Default::default()
+            },
+        )
+        .expect("chained skip into fade-managed flow");
+        let skips: Vec<FlowServerSkipNotify> = h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+        assert!(
+            skips.is_empty(),
+            "Chained skip from ({from_state}) into fade-managed ({to_flow}:{to_state}) must NOT emit FlowServerSkipNotify: {skips:?}"
+        );
+    }
+    //    3b) Skipping 11:24 -> 11:3 (LevelD, no Sequence/Movie/FadeOutScreen) STILL emits FlowServerSkipNotify.
+    {
+        let mut h = TestHarness::new("audit_285_chained_skip_leveld", Some(8));
+        let mut events = EventQueue::new();
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.set_active_flow(10, 145_000_005, 443, "剧情_2_2_阿维纽林主线", 11, 24);
+            sc.client_black_screen_open = true;
+            sc.enqueue_pending_flow(145_000_005, 443, "剧情_2_2_阿维纽林主线", 11, 3);
+        }
+        let _ = h.drain_count();
+        crate::network::handlers::flow::handle_flow_end_request(
+            &mut h.state,
+            &mut events,
+            FlowEndRequest {
+                FlowIncId: 10,
+                OptionInfos: BTreeMap::new(),
+                IsSkip: true,
+                ..Default::default()
+            },
+        )
+        .expect("chained skip into LevelD");
+        let skips: Vec<FlowServerSkipNotify> = h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+        assert!(
+            skips.iter().any(|s| s.FadeOutScreen),
+            "Chained skip into plain LevelD(11:3) MUST still emit FlowServerSkipNotify: {skips:?}"
+        );
+    }
+
+    // 4. Deferred SwitchSubLevels black-screen preservation: ending Flow 13:1 in LP 145000000 Node 2
+    //    with client_black_screen_open = true must NOT push FlowServerSkipNotify before the 1.5s wait completes,
+    //    and flushing the wait (SetPlayerPos + FadeOutScreen) clears client_black_screen_open cleanly.
+    {
+        let mut h = TestHarness::new("audit_285_sublevel_blackscreen", Some(1513));
+        h.state.player_components.basic.info.attributes.sex = 1;
+        h.state.player_components.quest.info.finished_quests.push(139_000_025);
+        mark_lp_predecessors(&mut h, 145_000_000, &[612], &[2]);
+        let flow_inc = {
+            let sc = h.state.scene.as_mut().unwrap();
+            let inc = h.state.player_components.quest.info.alloc_flow_inc_id();
+            sc.set_active_flow_for_bt(
+                inc,
+                BtType::BtTypeLevelPlay,
+                145_000_000,
+                2,
+                "剧情_2_2_阿维纽林主线",
+                13,
+                1,
+            );
+            sc.client_black_screen_open = true;
+            inc
+        };
+        let _ = h.drain_count();
+        let mut events = EventQueue::new();
+        crate::network::handlers::flow::handle_flow_end_request(
+            &mut h.state,
+            &mut events,
+            FlowEndRequest {
+                FlowIncId: flow_inc,
+                OptionInfos: BTreeMap::new(),
+                IsSkip: false,
+                ..Default::default()
+            },
+        )
+        .expect("flow 13:1 end");
+        crate::network::handlers::minimal::handle_black_screen_state_push(
+            &mut h.state,
+            BlackScreenStatePush {
+                IsOpen: true,
+                BlackScreenReason: b"FlowActionSetPlotMode_WaitFadeIn".to_vec(),
+                ..Default::default()
+            },
+        )
+        .expect("black screen push");
+        let early_skips: Vec<FlowServerSkipNotify> = h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+        assert!(
+            early_skips.is_empty(),
+            "Must NOT push FlowServerSkipNotify while SwitchSubLevels deferred wait is pending: {early_skips:?}"
+        );
+        assert!(h.state.scene.as_ref().unwrap().has_pending_black_screen_transition());
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::on_timers_due(&mut qctx, now_millis() + 1_700)
+                .expect("flush Node 2 sublevel wait");
+        }
+        let tp_after: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+        assert_eq!(tp_after.len(), 1, "Node 2 SetPlayerPos must run after 1.5s wait");
+        assert!(
+            !h.state.scene.as_ref().unwrap().client_black_screen_open,
+            "FadeOutScreen action in deferred slice must clear client_black_screen_open"
+        );
+    }
+
+    // 5. CheckTargetBattleAttribute "Type": "Player" HP check in LP 145000000 Node 596:
+    //    must NOT trigger at 100% Player HP, and DOES trigger via damage::on_entity_hit at 1% HP.
+    {
+        let mut h = TestHarness::new("audit_285_player_hp_attr", Some(1513));
+        mark_lp_predecessors(
+            &mut h,
+            145_000_000,
+            &[612, 2, 587, 588, 589, 590, 119],
+            &[618, 619, 620, 6, 650, 594, 595, 596],
+        );
+        let mut events = EventQueue::new();
+        let max_idx = EAttributeType::LifeMax.to_i32() as usize;
+        let life_idx = EAttributeType::Life.to_i32() as usize;
+        let (player_nid, boss_nid) = {
+            let mut sc = h.state.scene.take().unwrap();
+            let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+            if sc.find_entity_net_id_by_config_id(145_000_001).is_none() {
+                entity_cmd::spawn_with_location(
+                    &mut events,
+                    &mut sc,
+                    &h.state.fs,
+                    &h.state.assets,
+                    &mut sink,
+                    &h.state.player_components.basic,
+                    145_000_001,
+                    None,
+                    None,
+                    Some(1513),
+                    None,
+                    true,
+                )
+                .expect("spawn boss 145000001");
+            }
+            let boss_nid = sc
+                .find_entity_net_id_by_config_id(145_000_001)
+                .expect("boss nid");
+            {
+                let battr = sc.entity_mut(boss_nid).unwrap().attribute.as_mut().expect("boss attr");
+                battr.attributes[max_idx].base = 10_000;
+                battr.attributes[max_idx].current = 10_000;
+                battr.attributes[life_idx].base = 9_500;
+                battr.attributes[life_idx].current = 9_500;
+            }
+            let cur_role = sc
+                .formation_info
+                .formations
+                .first()
+                .map(|f| f.cur_role)
+                .filter(|&r| r > 0)
+                .unwrap_or(1102);
+            if let Some(f) = sc.formation_info.formations.first_mut() {
+                f.cur_role = cur_role;
+            }
+            let mut pst = EntityComponentStorage::new(
+                0,
+                ConfigComponent {
+                    camp: 1,
+                    entity_type: EntityType::Player,
+                    config_type: ConfigType::Character,
+                    config_id: cur_role,
+                    state: EntityState::Default,
+                },
+            );
+            pst.player_id = Some(sc.player_id);
+            let mut pattr = AttributeComponent::default();
+            pattr.attributes[max_idx].base = 10_000;
+            pattr.attributes[max_idx].current = 10_000;
+            pattr.attributes[life_idx].base = 10_000;
+            pattr.attributes[life_idx].current = 10_000;
+            pst.attribute = Some(pattr);
+            let pnid = sc.spawn(pst).net_id;
+            h.state.scene = Some(sc);
+            (pnid, boss_nid)
+        };
+        let _ = h.drain_count();
+
+        // Hit boss at 95% while Player is at 100% -> Node 596 MUST stay incomplete.
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::events::on_entity_hit(&mut qctx, boss_nid, 0.95).expect("hit boss");
+        }
+        assert!(
+            !h.state
+                .player_components
+                .progress
+                .info
+                .has_claim("lp_node:145000000:596"),
+            "LP 145000000 Node 596 must NOT complete when Player HP is 100%"
+        );
+
+        // Hit player down to 1% HP while boss is at 95% -> Node 596 MUST complete now!
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            let pattr = sc.entity_mut(player_nid).unwrap().attribute.as_mut().expect("pattr");
+            pattr.attributes[life_idx].current = 100;
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::events::on_entity_hit(&mut qctx, player_nid, 0.01).expect("hit player");
+        }
+        assert!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .has_claim("lp_node:145000000:596"),
+            "LP 145000000 Node 596 MUST complete when Player HP is 1% and Boss HP is 95%"
+        );
+    }
+}
+
+#[test]
+fn audit_286_story_boss_phase1_and_respawn_location_guards() {
+    use sonoro_gamesv_logic::helpers::world_controllers;
+
+    const REPEAT_BOSS_TAG_ID: i32 = 1_639_442_014;
+    const STORY_BOSS_TAG_ID: i32 = -1_276_461_747;
+    const SIGNAL4_TAG_ID: i32 = 1_101_062_808;
+    const SIGNAL1_TAG_ID: i32 = 1_184_950_903;
+
+    // 1. Story boss 145000001 spawned via world/quest path in Map 1513 must keep 剧情 tag,
+    //    must NOT get REPEAT_BOSS_TAG_ID or Buff 70000103, and must accept 信号4 & 信号1.
+    {
+        let mut h = TestHarness::new("audit_286_story_boss_phase1", Some(1513));
+        let mut events = EventQueue::new();
+        let handle = {
+            let mut sc = h.state.scene.take().unwrap();
+            let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+            let handle = entity_cmd::spawn_with_location_and_progress(
+                &mut events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut sink,
+                &h.state.player_components.basic,
+                145_000_001,
+                None,
+                None,
+                Some(1513),
+                None,
+                true,
+                &ProgressInfo::default(),
+                false,
+                true,
+            )
+            .expect("spawn story boss 145000001")
+            .expect("story boss handle");
+            entity_cmd::publish_world_spawn(
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut sink,
+                handle,
+                145_000_001,
+                1513,
+            )
+            .expect("publish story boss 145000001");
+            h.state.scene = Some(sc);
+            handle
+        };
+        {
+            let sc = h.state.scene.as_ref().unwrap();
+            let ent = sc.entity(handle.net_id).expect("boss storage");
+            let tags = ent.tag.as_ref().expect("boss tags");
+            assert!(
+                tags.tag_count(STORY_BOSS_TAG_ID) > 0,
+                "Story boss 145000001 must retain STORY_BOSS_TAG_ID (-1276461747)"
+            );
+            assert_eq!(
+                tags.tag_count(REPEAT_BOSS_TAG_ID),
+                0,
+                "Story boss 145000001 must NOT receive REPEAT_BOSS_TAG_ID (1639442014)"
+            );
+            assert!(
+                !ent.buffs
+                    .as_ref()
+                    .is_some_and(|b| b.buffs.iter().any(|bi| bi.BuffId == 70_000_103)),
+                "Story boss 145000001 must NOT be granted Buff 70000103"
+            );
+            assert!(
+                sc.debug_spawn_route(145_000_001)
+                    .is_some_and(|r| !r.repeat_boss),
+                "World spawn route for story boss 145000001 must have repeat_boss=false"
+            );
+        }
+
+        let set_sig4: Value = serde_json::json!({
+            "Name": "ExecBattleAction",
+            "Params": {
+                "BattleOption": {
+                    "Type": "SetBattleTags",
+                    "Configs": [{"EntityId": 145_000_001, "TagConfigId": 900_005}]
+                }
+            }
+        });
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = quest_engine::action_callbacks();
+            execute_action_list(&mut qctx, &mut cbs, 145_000_000, 596, &[set_sig4])
+                .expect("SetBattleTags 900005");
+        }
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entity(handle.net_id)
+                .unwrap()
+                .tag
+                .as_ref()
+                .unwrap()
+                .tag_count(SIGNAL4_TAG_ID)
+                > 0,
+            "SetBattleTags(900005) must apply 信号4 (1101062808) onto Boss 145000001"
+        );
+
+        let wait_sig1: Value = serde_json::from_str(
+            r#"{"Type":"WaitBattleCondition","Count":0,"Option":[{"Type":"BattleTag","EntityId":145000001,"TagConfigId":5}]}"#,
+        )
+        .unwrap();
+        {
+            let qctx = h.state.quest_context(&mut events);
+            assert!(
+                !quest_engine::triggers::is_battle_attr_or_wait_satisfied(
+                    &qctx,
+                    wait_sig1.as_object().unwrap(),
+                    "WaitBattleCondition",
+                    0,
+                    1.0,
+                ),
+                "LP 145000000 Node 6 WaitBattleCondition(5) must be false before 信号1"
+            );
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_actions::apply_entity_gameplay_tag_change(
+                &mut qctx,
+                handle.net_id,
+                &[SIGNAL1_TAG_ID],
+                true,
+            );
+        }
+        {
+            let qctx = h.state.quest_context(&mut events);
+            assert!(
+                quest_engine::triggers::is_battle_attr_or_wait_satisfied(
+                    &qctx,
+                    wait_sig1.as_object().unwrap(),
+                    "WaitBattleCondition",
+                    0,
+                    1.0,
+                ),
+                "LP 145000000 Node 6 WaitBattleCondition(5) must pass once 信号1 (1184950903) is set"
+            );
+        }
+    }
+
+    // 2. Explicit GM /spawn on 145000001 still keeps repeat_boss debug startup behavior.
+    {
+        let mut h = TestHarness::new("audit_286_gm_spawn_repeat_boss", Some(1513));
+        let mut events = EventQueue::new();
+        let mut sc = h.state.scene.take().unwrap();
+        let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+        entity_cmd::call(
+            &mut events,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut sink,
+            &h.state.player_components.basic,
+            145_000_001,
+            None,
+            None,
+        )
+        .expect("GM spawn 145000001");
+        let nid = sc
+            .find_entity_net_id_by_config_id(145_000_001)
+            .expect("GM boss nid");
+        assert!(
+            sc.entity(nid)
+                .unwrap()
+                .buffs
+                .as_ref()
+                .is_some_and(|b| b.buffs.iter().any(|bi| bi.BuffId == 70_000_103)),
+            "GM /spawn must still grant Buff 70000103"
+        );
+        assert!(
+            sc.debug_spawn_route(145_000_001)
+                .is_some_and(|r| r.repeat_boss),
+            "GM /spawn route must still set repeat_boss=true"
+        );
+        h.state.scene = Some(sc);
+    }
+
+    // 3. Map 8 world_controllers & InSleep quest-monster respawn guards + OpenQte hardening.
+    {
+        let mut h = TestHarness::new("audit_286_map8_respawn_and_open_qte", Some(8));
+        let mut events = EventQueue::new();
+        let player_loc = [751_926.0, 605_099.0, 5_623.0];
+
+        let nid_102 = {
+            let mut sc = h.state.scene.take().unwrap();
+            if let Some(p) = sc.instance.players.first_mut() {
+                p.location = player_loc;
+            }
+            let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+            entity_cmd::spawn_with_location(
+                &mut events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut sink,
+                &h.state.player_components.basic,
+                145_750_102,
+                None,
+                None,
+                Some(8),
+                None,
+                true,
+            )
+            .expect("spawn InSleep quest monster 145750102");
+            let nid = sc
+                .find_entity_net_id_by_config_id(145_750_102)
+                .expect("145750102 nid");
+            h.state.scene = Some(sc);
+            nid
+        };
+
+        // Killing an InSleep one-time quest monster with no RefreshComponent must NOT record a respawn cooldown.
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::on_entity_killed(&mut lp_ctx, nid_102, Some(145_750_102))
+                .expect("kill 145750102");
+        }
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .instance
+                .respawn_cooldowns
+                .iter()
+                .all(|e| e.config_id != 145_750_102),
+            "Killing InSleep non-refresh quest monster 145750102 must NOT schedule a respawn cooldown"
+        );
+
+        // Even with a legacy stale cooldown AND stale shown_entities entry, tick_world_controllers must NOT
+        // respawn 145750102 when it is not an active quest target, and must clean up stale shown state.
+        let multi_102 = quest_actions::is_multi_map_entity(&h.state.assets, 145_750_102);
+        let past_due = sonoro_gamesv_logic::scene::now_millis() - 1_000;
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            let _ = sc.remove(&h.state.fs, nid_102);
+            sc.instance
+                .set_respawn_cooldown(145_750_102, past_due - 5_000, past_due);
+            sc.instance
+                .set_respawn_cooldown(102_001_084, past_due - 5_000, past_due);
+        }
+        h.state
+            .player_components
+            .quest
+            .info
+            .set_entity_shown_in_map(8, 145_750_102, multi_102);
+        while events.dequeue().is_some() {}
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            world_controllers::tick_world_controllers(&mut qctx)
+                .expect("tick world controllers on map 8");
+        }
+
+        let sc = h.state.scene.as_ref().unwrap();
+        assert!(
+            sc.find_entity_net_id_by_config_id(145_750_102).is_none(),
+            "InSleep finished quest monster 145750102 must NOT respawn on stale cooldown"
+        );
+        assert!(
+            sc.instance
+                .respawn_cooldowns
+                .iter()
+                .all(|e| e.config_id != 145_750_102 && e.config_id != 102_001_084),
+            "Expired cooldown entries must be cleared"
+        );
+        assert!(
+            !h.state
+                .player_components
+                .quest
+                .info
+                .is_entity_shown_in_map(8, 145_750_102, multi_102),
+            "Stale shown flag for inactive InSleep quest monster must be cleaned up"
+        );
+
+        // Open-world entity 102001084 (InSleep=false) MUST spawn at its real world coordinates, not player_loc,
+        // and without emitting ChatCommandResponse.
+        let nid_084 = sc
+            .find_entity_net_id_by_config_id(102_001_084)
+            .expect("open-world 102001084 must respawn");
+        let loc_084 = sc.entity(nid_084).unwrap().position.as_ref().unwrap().location;
+        assert!(
+            (loc_084[0] - (-66_375.08)).abs() < 50.0 && (loc_084[1] - 178_358.67).abs() < 50.0,
+            "102001084 must spawn at its world coordinates, not player_loc: {loc_084:?}"
+        );
+        while let Some(ev) = events.dequeue() {
+            assert!(
+                !matches!(ev, Event::ChatCommandResponse { .. }),
+                "world_controllers respawn must be silent (got ChatCommandResponse)"
+            );
+        }
+
+        // OpenQte action referencing LevelQteEntity 146850312 must spawn it and record qte:open.
+        let open_qte_act: Value = serde_json::json!({
+            "Name": "OpenQte",
+            "Params": {
+                "Config": {
+                    "Type": "LevelQte",
+                    "LevelQteEntity": { "Type": "Target", "EntityId": 146_850_312 }
+                }
+            }
+        });
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = quest_engine::action_callbacks();
+            execute_action_list(&mut qctx, &mut cbs, 143_850_005, 5, &[open_qte_act])
+                .expect("execute OpenQte");
+        }
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("qte:open"),
+            146_850_312,
+            "OpenQte must record LevelQteEntity EntityId in qte:open"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(146_850_312)
+                .is_some(),
+            "OpenQte must ensure LevelQteEntity 146850312 is spawned in scene"
+        );
+    }
+}
+
+#[test]
+fn audit_287_flow_pre_destroy_live_boss_and_trial_role_activation_wait() {
+    use sonoro_gamesv_logic::helpers::quest_types::bt_tree_inc_id;
+    use sonoro_gamesv_logic::scene::now_millis;
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::{BtType, ERemoveEntityType, ErrorCode};
+    use sonoro_proto::pb::{
+        ActionFinishRequest, EntityActiveRequest, EntityRemoveNotify, FlowActionRequest,
+        FlowServerSkipNotify, FlowStartNotify,
+    };
+
+    let drain_all_decoded = |h: &mut TestHarness| -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                out.push((msg.header.message_id(), msg.payload));
+            }
+        }
+        out
+    };
+
+    let mark_lp_predecessors =
+        |h: &mut TestHarness, lp_id: i32, finished_ids: &[i32], active_ids: &[i32]| {
+            append_unique_int(
+                &mut h.state.player_components.quest.info.progress.entered_level_plays,
+                lp_id,
+            );
+            h.state.scene.as_mut().unwrap().sent_lp_bt_trees.insert(lp_id);
+            let pinfo = &mut h.state.player_components.progress.info;
+            pinfo.mark_claim(&format!("lp_bt:{lp_id}"));
+            for &nid in finished_ids {
+                pinfo.mark_claim(&format!("lp_node:{lp_id}:{nid}"));
+                pinfo.set_key_int(&format!("lp_node:{lp_id}:{nid}"), 1);
+                pinfo.set_key_int(&format!("lp_act:{lp_id}:{nid}"), 0);
+            }
+            for &nid in active_ids {
+                pinfo.set_key_int(&format!("lp_act:{lp_id}:{nid}"), 1);
+            }
+        };
+
+    // 1. Pre-boundary Monster DestroyEntity on Flow 13:9 & non-monster preservation.
+    {
+        let mut h = TestHarness::new("audit_287_pre_destroy_boss", Some(1513));
+        mark_lp_predecessors(
+            &mut h,
+            145_000_000,
+            &[612, 2, 587, 588, 589, 590, 119, 6],
+            &[618, 619, 620, 650],
+        );
+        let mut events = EventQueue::new();
+        let boss_nid = {
+            let mut sc = h.state.scene.take().unwrap();
+            let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+            entity_cmd::spawn_with_location(
+                &mut events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut sink,
+                &h.state.player_components.basic,
+                145_000_001,
+                None,
+                None,
+                Some(1513),
+                None,
+                true,
+            )
+            .expect("spawn boss 145000001");
+            sc.client_black_screen_open = true;
+            let boss_nid = sc
+                .find_entity_net_id_by_config_id(145_000_001)
+                .expect("boss nid");
+            h.state.scene = Some(sc);
+            boss_nid
+        };
+        let _ = h.drain_count();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::triggers::start_flow_params_bt(
+                &mut qctx,
+                145_000_000,
+                651,
+                BtType::BtTypeLevelPlay,
+                "剧情_2_2_阿维纽林主线",
+                13,
+                9,
+                false,
+                false,
+            )
+            .expect("start Flow 13:9");
+        }
+
+        let msgs = drain_all_decoded(&mut h);
+        let remove_pos = msgs
+            .iter()
+            .position(|(id, p)| {
+                *id == EntityRemoveNotify::MSG_ID
+                    && EntityRemoveNotify::decode(p).is_ok_and(|n| {
+                        n.RemoveInfos.iter().any(|info| {
+                            info.EntityId == boss_nid
+                                && info.Type == Some(ERemoveEntityType::RemoveTypeForce)
+                        })
+                    })
+            })
+            .expect("EntityRemoveNotify(RemoveTypeForce) must be pushed for boss 145000001");
+        let flow_start_pos = msgs
+            .iter()
+            .position(|(id, p)| {
+                *id == FlowStartNotify::MSG_ID
+                    && FlowStartNotify::decode(p)
+                        .is_ok_and(|n| n.FlowId == 13 && n.StateId == 9)
+            })
+            .expect("FlowStartNotify(13:9) must be pushed");
+        assert!(
+            remove_pos < flow_start_pos,
+            "EntityRemoveNotify ({remove_pos}) must arrive strictly before FlowStartNotify ({flow_start_pos})"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(145_000_001)
+                .is_none(),
+            "Boss 145000001 must be removed from scene.entities before Flow 13:9 ShowTalk"
+        );
+
+        let flow_inc_id = FlowStartNotify::decode(&msgs[flow_start_pos].1)
+            .expect("decode FlowStartNotify")
+            .FlowIncId;
+        let flow_act_resp = crate::network::handlers::flow::handle_flow_action_request(
+            &mut h.state,
+            &mut events,
+            FlowActionRequest {
+                FlowIncId: flow_inc_id,
+                ActionId: 5_000_359,
+                ..Default::default()
+            },
+        )
+        .expect("idempotent FlowActionRequest(5000359)");
+        assert_eq!(flow_act_resp.ErrorCode, Some(ErrorCode::Success));
+
+        // Non-monster SceneItem in pre-boundary DestroyEntity must NOT be pre-destroyed.
+        let non_monster_nid = {
+            let sc = h.state.scene.as_mut().unwrap();
+            let item = EntityComponentStorage::new(
+                0,
+                ConfigComponent {
+                    camp: 0,
+                    entity_type: EntityType::SceneItem,
+                    config_type: ConfigType::Level,
+                    config_id: 145_750_267,
+                    state: EntityState::Default,
+                },
+            );
+            sc.spawn(item).net_id
+        };
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::triggers::prepare_flow_state_entities(
+                &mut qctx,
+                "剧情_2_2_阿维纽林主线",
+                5,
+                2,
+            );
+        }
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entity(non_monster_nid)
+                .is_some(),
+            "Pre-boundary DestroyEntity must never pre-destroy non-monster SceneItem entities"
+        );
+    }
+
+    // 2a. AddTrialCharacter -> Node 626 pauses while client_tracks_entity_active & 1008039 is unactivated;
+    //     early ActionFinishRequest does not release it, whereas EntityActiveRequest + ActionFinishRequest does.
+    {
+        let mut h = TestHarness::new("audit_287_trial_wait_finish", Some(1513));
+        h.state.player_components.basic.info.attributes.sex = 1;
+        mark_lp_predecessors(
+            &mut h,
+            145_000_000,
+            &[612, 2, 587, 588, 589, 590, 119],
+            &[618, 619, 620, 6, 650],
+        );
+        let mut events = EventQueue::new();
+        {
+            let mut sc = h.state.scene.take().unwrap();
+            let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+            entity_cmd::spawn_with_location(
+                &mut events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut sink,
+                &h.state.player_components.basic,
+                145_000_001,
+                None,
+                None,
+                Some(1513),
+                None,
+                true,
+            )
+            .expect("spawn boss 145000001");
+            sc.client_black_screen_open = true;
+            h.state.scene = Some(sc);
+        }
+        // Simulate client tracking entity activation by activating an initial entity.
+        let init_nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entities
+            .first()
+            .map(|e| e.net_id)
+            .expect("initial scene entity");
+        crate::network::handlers::scene::handle_entity_active_request(
+            &mut h.state,
+            EntityActiveRequest { EntityId: init_nid },
+        )
+        .expect("activate initial entity");
+        let _ = h.drain_count();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx =
+                level_play::LevelPlayContext::from_quest_ctx(&mut qctx).expect("lp ctx");
+            assert!(
+                level_play::on_server_finish_level_play_condition(&mut lp_ctx, 145_000_000, 6)
+                    .expect("complete Node 6")
+            );
+        }
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .has_pending_bt_wait_for_node(BtType::BtTypeLevelPlay, 145_000_000, 6),
+            "Node 6 FinishActions FadeInScreen must enqueue a 600ms wait before Node 626"
+        );
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::on_timers_due(&mut qctx, now_millis() + 700)
+                .expect("drain Node 6 FadeInScreen wait");
+        }
+
+        let sc_after_6 = h.state.scene.as_ref().unwrap();
+        let role_1008039_nid = sc_after_6.current_role_entity_id();
+        assert!(role_1008039_nid > 0 && role_1008039_nid != init_nid);
+        assert_eq!(
+            sc_after_6
+                .entity(role_1008039_nid)
+                .map(|e| e.config.config_id),
+            Some(1_008_039),
+            "Node 626 must switch active role to Trial Cartethyia 1008039"
+        );
+        assert!(
+            sc_after_6.has_unactivated_current_role(),
+            "Newly spawned 1008039 must report unactivated before EntityActiveRequest"
+        );
+        assert!(
+            sc_after_6
+                .paused_action_node_ids_for_bt(BtType::BtTypeLevelPlay, 145_000_000)
+                .contains(&626),
+            "Node 626 must pause before Node 651 starts Flow 13:9"
+        );
+        let msgs_after_6 = drain_all_decoded(&mut h);
+        assert!(
+            !msgs_after_6.iter().any(|(id, p)| {
+                *id == FlowStartNotify::MSG_ID
+                    && FlowStartNotify::decode(p)
+                        .is_ok_and(|n| n.FlowId == 13 && n.StateId == 9)
+            }),
+            "FlowStartNotify(13:9) must NOT be sent while 1008039 is unactivated"
+        );
+        assert!(
+            !msgs_after_6.iter().any(|(id, p)| {
+                *id == FlowServerSkipNotify::MSG_ID
+                    && FlowServerSkipNotify::decode(p).is_ok_and(|n| n.FadeOutScreen)
+            }),
+            "Node 6 FadeInScreen wait drain must NOT emit FlowServerSkipNotify(FadeOutScreen: true) while Node 626 pauses for 1008039"
+        );
+
+        let lp_inc_id = bt_tree_inc_id(BtType::BtTypeLevelPlay, 145_000_000) as i32;
+        // Premature ActionFinishRequest BEFORE EntityActiveRequest(1008039) must NOT release Node 626.
+        crate::network::handlers::quest::handle_action_finish_request(
+            &mut h.state,
+            &mut events,
+            ActionFinishRequest {
+                IncId: lp_inc_id,
+                StartIndex: 0,
+                ..Default::default()
+            },
+        )
+        .expect("early ActionFinishRequest");
+        let msgs_early = drain_all_decoded(&mut h);
+        assert!(
+            !msgs_early.iter().any(|(id, _)| *id == FlowStartNotify::MSG_ID),
+            "Early ActionFinishRequest before EntityActiveRequest must not start Flow 13:9"
+        );
+
+        // Now client activates 1008039 and sends post-AddTrialEvent ActionFinishRequest.
+        crate::network::handlers::scene::handle_entity_active_request(
+            &mut h.state,
+            EntityActiveRequest {
+                EntityId: role_1008039_nid,
+            },
+        )
+        .expect("activate 1008039");
+        assert!(
+            !h.state.scene.as_ref().unwrap().has_unactivated_current_role(),
+            "1008039 must be ready after EntityActiveRequest"
+        );
+        crate::network::handlers::quest::handle_action_finish_request(
+            &mut h.state,
+            &mut events,
+            ActionFinishRequest {
+                IncId: lp_inc_id,
+                StartIndex: 1,
+                ..Default::default()
+            },
+        )
+        .expect("ActionFinishRequest after EntityActiveRequest");
+
+        let msgs_resumed = drain_all_decoded(&mut h);
+        let boss_rem_pos = msgs_resumed
+            .iter()
+            .position(|(id, _)| *id == EntityRemoveNotify::MSG_ID)
+            .expect("Boss 145000001 EntityRemoveNotify on Flow 13:9 start");
+        let flow_13_9_pos = msgs_resumed
+            .iter()
+            .position(|(id, p)| {
+                *id == FlowStartNotify::MSG_ID
+                    && FlowStartNotify::decode(p)
+                        .is_ok_and(|n| n.FlowId == 13 && n.StateId == 9)
+            })
+            .expect("FlowStartNotify(13:9) must start immediately after EntityActiveRequest + ActionFinishRequest");
+        assert!(
+            boss_rem_pos < flow_13_9_pos,
+            "EntityRemoveNotify must precede FlowStartNotify(13:9)"
+        );
+        assert!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .has_claim("lp_node:145000000:626"),
+            "Node 626 must be marked finished once resumed"
+        );
+    }
+
+    // 2b. Fallback 1500ms timer resumes Node 626 without emitting spurious FlowServerSkipNotify(FadeOutScreen).
+    {
+        let mut h = TestHarness::new("audit_287_trial_wait_timer_fallback", Some(1513));
+        h.state.player_components.basic.info.attributes.sex = 1;
+        mark_lp_predecessors(
+            &mut h,
+            145_000_000,
+            &[612, 2, 587, 588, 589, 590, 119],
+            &[618, 619, 620, 6, 650],
+        );
+        let mut events = EventQueue::new();
+        {
+            let mut sc = h.state.scene.take().unwrap();
+            let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+            entity_cmd::spawn_with_location(
+                &mut events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut sink,
+                &h.state.player_components.basic,
+                145_000_001,
+                None,
+                None,
+                Some(1513),
+                None,
+                true,
+            )
+            .expect("spawn boss 145000001");
+            sc.client_black_screen_open = true;
+            h.state.scene = Some(sc);
+        }
+        let init_nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entities
+            .first()
+            .map(|e| e.net_id)
+            .expect("initial scene entity");
+        crate::network::handlers::scene::handle_entity_active_request(
+            &mut h.state,
+            EntityActiveRequest { EntityId: init_nid },
+        )
+        .expect("activate initial entity");
+        let _ = h.drain_count();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx =
+                level_play::LevelPlayContext::from_quest_ctx(&mut qctx).expect("lp ctx");
+            assert!(
+                level_play::on_server_finish_level_play_condition(&mut lp_ctx, 145_000_000, 6)
+                    .expect("complete Node 6")
+            );
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::on_timers_due(&mut qctx, now_millis() + 700)
+                .expect("drain Node 6 FadeInScreen wait");
+        }
+        let role_1008039_nid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+        crate::network::handlers::scene::handle_entity_active_request(
+            &mut h.state,
+            EntityActiveRequest {
+                EntityId: role_1008039_nid,
+            },
+        )
+        .expect("activate 1008039");
+        let _ = h.drain_count();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::on_timers_due(&mut qctx, now_millis() + 1_600)
+                .expect("on_timers_due fallback");
+        }
+        let msgs_due = drain_all_decoded(&mut h);
+        assert!(
+            msgs_due.iter().any(|(id, p)| {
+                *id == FlowStartNotify::MSG_ID
+                    && FlowStartNotify::decode(p)
+                        .is_ok_and(|n| n.FlowId == 13 && n.StateId == 9)
+            }),
+            "1500ms fallback timer must release Node 626 and start Flow 13:9"
+        );
+        assert!(
+            !msgs_due.iter().any(|(id, p)| {
+                *id == FlowServerSkipNotify::MSG_ID
+                    && FlowServerSkipNotify::decode(p).is_ok_and(|n| n.FadeOutScreen)
+            }),
+            "Timer fallback starting blocking Flow 13:9 must NOT emit FlowServerSkipNotify(FadeOutScreen: true)"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(145_000_001)
+                .is_none(),
+            "Boss 145000001 must be removed on timer fallback Flow 13:9 start"
+        );
+    }
+}
+
+#[test]
+fn audit_288_fsm_stale_cond_tag_combat_pack() {
+    use sonoro_gamesv_logic::scene::now_millis;
+    use sonoro_proto::pb::{
+        ChangeStateNotify, CombatCommon, CombatPushData, CombatPushDataMessageOneof,
+        CombatSendData, CombatSendDataMessageOneof, CombatSendPackRequest, FsmConditionPassPush,
+    };
+
+    let mut h = TestHarness::new("audit_288_fsm_pack", Some(1513));
+    let mut events = EventQueue::new();
+    let boss_nid = {
+        let mut sc = h.state.scene.take().unwrap();
+        let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+        entity_cmd::spawn_with_location(
+            &mut events,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut sink,
+            &h.state.player_components.basic,
+            145_750_000,
+            None,
+            None,
+            Some(1513),
+            None,
+            true,
+        )
+        .expect("spawn boss 145750000");
+        let nid = sc
+            .find_entity_net_id_by_config_id(145_750_000)
+            .expect("boss 145750000 net_id");
+        let past_ms = now_millis() - 1_000;
+        let fsm = sc.entity_mut(nid).unwrap().fsm.as_mut().expect("boss fsm");
+        fsm.init_runtime(past_ms).unwrap();
+        if let Some(rt) = fsm
+            .runtime_nodes
+            .iter_mut()
+            .find(|r| fsm.graph.canonical_state(r.fsm_id) == 10137 || r.fsm_id == 10137)
+        {
+            rt.active_path[..3].copy_from_slice(&[rt.fsm_id, 38, 40]);
+            rt.active_since_ms[..3].copy_from_slice(&[past_ms, past_ms, past_ms]);
+            rt.active_len = 3;
+            rt.pending_from = None;
+            rt.pending_to = None;
+            rt.pending_len = 0;
+        }
+        h.state.scene = Some(sc);
+        nid
+    };
+
+    // Pack FsmConditionPassPush(true) followed by FsmConditionPassPush(false) for 40->42 (idx=2)
+    // in the same CombatSendPackRequest: defer must prevent transient true from triggering 40->42.
+    let resp = crate::network::handlers::combat::handle_combat_send_pack_request(
+        &mut h.state,
+        &mut events,
+        CombatSendPackRequest {
+            Data: vec![
+                CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Push(CombatPushData {
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: boss_nid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatPushDataMessageOneof::FsmConditionPassPush(
+                            FsmConditionPassPush {
+                                FsmId: 10137,
+                                FromState: 40,
+                                ToState: 42,
+                                ConditionIndex: 2,
+                                Value: true,
+                            },
+                        )),
+                    })),
+                },
+                CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Push(CombatPushData {
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: boss_nid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatPushDataMessageOneof::FsmConditionPassPush(
+                            FsmConditionPassPush {
+                                FsmId: 10137,
+                                FromState: 40,
+                                ToState: 42,
+                                ConditionIndex: 2,
+                                Value: false,
+                            },
+                        )),
+                    })),
+                },
+            ],
+            HostPlayerId: 0,
+        },
+    )
+    .expect("handle_combat_send_pack_request");
+
+    let recv = resp.ReceivePackNotify.map(|n| n.Data).unwrap_or_default();
+    let has_40_to_42 = recv.iter().any(|d| {
+        matches!(
+            &d.Message,
+            Some(CombatReceiveDataMessageOneof::CombatNotifyData(cn))
+                if matches!(
+                    &cn.Message,
+                    Some(CombatNotifyDataMessageOneof::ChangeStateNotify(ChangeStateNotify {
+                        FromState: 40,
+                        ToState: 42,
+                        ..
+                    }))
+                )
+        )
+    });
+    assert!(
+        !has_40_to_42,
+        "Transient CondTag true+false in same CombatSendPackRequest must NOT emit ChangeStateNotify(40->42): {recv:?}"
+    );
+    let cur_state = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(boss_nid)
+        .unwrap()
+        .fsm
+        .as_ref()
+        .unwrap()
+        .current_state(10137);
+    assert_eq!(cur_state, Some(40), "Boss FSM must remain in state 40");
+}
+
+#[test]
+fn audit_289_do_interact_preserves_npc_without_reveal() {
+    use sonoro_gamesv_fs::quest_info::ActiveQuest;
+    use sonoro_proto::pb::EntityIsVisibleNotify;
+
+    let mut h = TestHarness::new("audit_289_node133", Some(8));
+    let mut events = EventQueue::new();
+    h.state
+        .player_components
+        .quest
+        .info
+        .finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+    append_unique_int(
+        &mut h.state.player_components.quest.info.world.shown_entities,
+        145_000_258,
+    );
+    let mut aq = ActiveQuest {
+        quest_id: 145_000_005,
+        ..Default::default()
+    };
+    aq.mark_node_active(133);
+    h.state
+        .player_components
+        .quest
+        .info
+        .active_quests
+        .retain(|q| q.quest_id != 145_000_005);
+    h.state.player_components.quest.info.active_quests.push(aq);
+
+    let npc_nid = {
+        let mut sc = h.state.scene.take().unwrap();
+        let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+        entity_cmd::spawn_with_location(
+            &mut events,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut sink,
+            &h.state.player_components.basic,
+            145_000_258,
+            None,
+            None,
+            Some(8),
+            None,
+            true,
+        )
+        .expect("spawn Cartethyia 145000258");
+        let nid = sc
+            .find_entity_net_id_by_config_id(145_000_258)
+            .expect("145000258 nid");
+        let ent = sc.entity_mut(nid).unwrap();
+        ent.visible = true;
+        ent.actor_visible = true;
+        h.state.scene = Some(sc);
+        nid
+    };
+    let _ = h.drain_count();
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let handled = quest_engine::events::on_interact_handled(&mut qctx, npc_nid, 0)
+            .expect("interact with Cartethyia 145000258");
+        assert!(handled, "Node 133 DoInteract on 145000258 must succeed");
+    }
+
+    let vis_notifs: Vec<EntityIsVisibleNotify> = h.drain_decoded(EntityIsVisibleNotify::MSG_ID);
+    assert!(
+        !vis_notifs
+            .iter()
+            .any(|v| v.Id == npc_nid && !v.IsVisible),
+        "Node 133 finish must NOT push EntityIsVisibleNotify(false) for Cartethyia {npc_nid}: {vis_notifs:?}"
+    );
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .world
+            .shown_entities
+            .contains(&145_000_258),
+        "145000258 must remain in world.shown_entities until Node 606 destroys it"
+    );
+    let ent = h.state.scene.as_ref().unwrap().entity(npc_nid).unwrap();
+    assert!(
+        ent.visible && ent.actor_visible,
+        "145000258 must remain visible and actor_visible after talking"
+    );
+}
+
+#[test]
+fn audit_290_lp_exit_clears_op_restriction_and_skips_stale_level_event() {
+    use sonoro_proto::enums::{BtType, GameCtxType};
+    use sonoro_proto::pb::LevelEventNotify;
+
+    let mut h = TestHarness::new("audit_290_op_restr", Some(1513));
+    let mut events = EventQueue::new();
+
+    // 1) SetPlayerOperationRestriction(DisableModule) sets scene.operation_restriction_active,
+    //    and complete_level_play clears it via OperationRestrictionNotify { IsNull: true }.
+    let disable_act = serde_json::json!({
+        "Name": "SetPlayerOperationRestriction",
+        "Params": { "Type": "DisableModule", "ShowMiniMap": false, "ShowSystem": false }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        execute_action(&mut qctx, &mut cbs, 145_000_000, 655, &disable_act)
+            .expect("SetPlayerOperationRestriction");
+    }
+    assert!(
+        h.state.scene.as_ref().unwrap().operation_restriction_active,
+        "DisableModule must set operation_restriction_active"
+    );
+    let _ = h.drain_count();
+
+    append_unique_int(
+        &mut h.state.player_components.quest.info.progress.entered_level_plays,
+        145_000_000,
+    );
+    h.state
+        .scene
+        .as_mut()
+        .unwrap()
+        .sent_lp_bt_trees
+        .insert(145_000_000);
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::complete_level_play(&mut lp_ctx, 145_000_000)
+            .expect("complete_level_play 145000000");
+    }
+    let restr_after_lp: Vec<OperationRestrictionNotify> =
+        h.drain_decoded(OperationRestrictionNotify::MSG_ID);
+    assert!(
+        restr_after_lp.iter().any(|n| n.IsNull),
+        "completing restricted LevelPlay must emit OperationRestrictionNotify(IsNull: true): {restr_after_lp:?}"
+    );
+    assert!(
+        !h.state.scene.as_ref().unwrap().operation_restriction_active,
+        "operation_restriction_active must be cleared after LP completion"
+    );
+
+    // 2) Stale post-leave LevelEventNotify (ActionNotify) for completed & left LP 145000000 is suppressed.
+    let change_state_acts = vec![serde_json::json!({
+        "Name": "ChangeEntityState",
+        "Params": { "EntityId": 109_750_004, "State": "关卡.Common.状态.常态", "Type": "Directly" }
+    })];
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::push_bt_level_events_for_slice(
+            &mut qctx,
+            BtType::BtTypeLevelPlay,
+            145_000_000,
+            3,
+            GameCtxType::SuccessNodeAction,
+            &change_state_acts,
+            0,
+            0,
+        )
+        .expect("push_bt_level_events_for_slice after LP left");
+    }
+    let stale_ev: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+    assert!(
+        stale_ev.is_empty(),
+        "Completed & left LP 145000000 must NOT emit stale LevelEventNotify/ActionNotify: {stale_ev:?}"
+    );
+
+    // 3) transition_to_scene from dungeon 1513 -> 8 clears any client-side restriction.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::transition_to_scene(&mut qctx, 8, None, None)
+            .expect("transition_to_scene 1513 -> 8");
+    }
+    let restr_on_exit: Vec<OperationRestrictionNotify> =
+        h.drain_decoded(OperationRestrictionNotify::MSG_ID);
+    assert!(
+        restr_on_exit.iter().any(|n| n.IsNull),
+        "leaving dungeon instance 1513 must emit OperationRestrictionNotify(IsNull: true): {restr_on_exit:?}"
+    );
+
+    // 4) Overworld join sync_world_state_on_join emits IsNull: true when no active restriction exists,
+    //    and preserves an active restriction set earlier during login.
+    let mut h_world = TestHarness::new("audit_290_world_join", Some(8));
+    let _ = h_world.drain_count();
+    {
+        let mut qctx = h_world.state.quest_context(&mut events);
+        quest_actions::sync_world_state_on_join(&mut qctx).expect("sync_world_state_on_join");
+    }
+    let join_restr: Vec<OperationRestrictionNotify> =
+        h_world.drain_decoded(OperationRestrictionNotify::MSG_ID);
+    assert!(
+        join_restr.iter().any(|n| n.IsNull),
+        "sync_world_state_on_join on Map 8 must clear stale client restrictions: {join_restr:?}"
+    );
+
+    h_world.state.scene.as_mut().unwrap().operation_restriction_active = true;
+    {
+        let mut qctx = h_world.state.quest_context(&mut events);
+        quest_actions::sync_world_state_on_join(&mut qctx).expect("sync_world_state_on_join active");
+    }
+    let join_restr_active: Vec<OperationRestrictionNotify> =
+        h_world.drain_decoded(OperationRestrictionNotify::MSG_ID);
+    assert!(
+        join_restr_active.is_empty(),
+        "sync_world_state_on_join must NOT clobber an active scene restriction: {join_restr_active:?}"
+    );
+}
+
+
 
 
 

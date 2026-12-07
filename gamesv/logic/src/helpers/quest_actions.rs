@@ -372,6 +372,7 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
     let mut has_queued_wait_action = false;
     let mut has_explicit_wait = false;
     let mut has_fade_in_wait = false;
+    let mut deferred_finish_dungeon_inst: Option<i32> = None;
 
     for (idx, act) in actions.iter().enumerate() {
         let can_defer = !callbacks.defer_flow_transition && ctx.scene.is_some();
@@ -554,12 +555,28 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
                     Some("TeleportDungeon" | "ExitDungeon" | "LeaveDungeon")
                 )
             });
+        let finish_before_exit = json_str(act.get("Name")) == Some("FinishDungeon")
+            && !callbacks.defer_flow_transition
+            && actions[idx + 1..].iter().any(|next_act| {
+                matches!(
+                    json_str(next_act.get("Name")),
+                    Some("TeleportDungeon" | "TeleportDungeonPos" | "ExitDungeon" | "LeaveDungeon")
+                )
+            });
         if teleport_follows
             && let Some(params) = act.get("Params").and_then(Value::as_object)
         {
             let load_layers = parse_int_list(params.get("LoadDataLayers"));
             let unload_layers = parse_int_list(params.get("UnloadDataLayers"));
             apply_data_layer_change_with_notify(ctx, &load_layers, &unload_layers, false)?;
+        } else if finish_before_exit {
+            let empty_map = Map::new();
+            let params = act.get("Params").and_then(Value::as_object).unwrap_or(&empty_map);
+            // Run TeleportDungeon/ExitDungeon first so `pending_transition_instance_id` is armed
+            // before `on_dungeon_event` advances quests into post-dungeon PlayFlow nodes.
+            if let Some(inst_id) = apply_finish_dungeon_with_event(ctx, params, false)? {
+                deferred_finish_dungeon_inst = Some(inst_id);
+            }
         } else {
             execute_action(ctx, callbacks, quest_id, node_id, act)?;
             collect_state_change_cfg_ids(
@@ -586,6 +603,9 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
             cumulative_wait_ms += step_delay_ms;
             weather_defer = Some(WeatherDeferTarget::Wait(now_millis() + cumulative_wait_ms));
         }
+    }
+    if let Some(inst_id) = deferred_finish_dungeon_inst {
+        crate::helpers::quest_engine::events::on_dungeon_event(ctx, inst_id, true)?;
     }
     if !callbacks.defer_flow_transition
         && has_fade_in_wait
@@ -748,6 +768,9 @@ pub fn execute_action<S: PushSink + ?Sized>(
         }
         "SetPlayerOperationRestriction" => {
             let is_enable_all = json_str(params.get("Type")) == Some("EnableAll");
+            if let Some(scene) = ctx.scene.as_deref_mut() {
+                scene.operation_restriction_active = !is_enable_all;
+            }
             let encoded_params = if is_enable_all {
                 Vec::new()
             } else {
@@ -1496,8 +1519,33 @@ pub fn execute_action<S: PushSink + ?Sized>(
             record_progress_int(ctx, "slide_rail:active", 1, false)?;
         }
         "OpenQte" => {
-            let qid = json_int(params.get("QteId")).unwrap_or(1);
+            let level_qte_eid = params
+                .get("Config")
+                .and_then(|c| c.get("LevelQteEntity"))
+                .and_then(|e| e.get("EntityId"))
+                .and_then(|v| json_int(Some(v)))
+                .filter(|&id| id > 0);
+            if let Some(eid) = level_qte_eid {
+                ensure_quest_entity_spawned(ctx, eid);
+            }
+            let qid = json_int(params.get("QteId"))
+                .or(level_qte_eid)
+                .unwrap_or(1);
             record_progress_int(ctx, "qte:open", i64::from(qid), false)?;
+        }
+        "FadeInScreen" => {
+            if !callbacks.defer_flow_transition
+                && let Some(scene) = ctx.scene.as_deref_mut()
+            {
+                scene.client_black_screen_open = true;
+            }
+        }
+        "FadeOutScreen" => {
+            if !callbacks.defer_flow_transition
+                && let Some(scene) = ctx.scene.as_deref_mut()
+            {
+                scene.client_black_screen_open = false;
+            }
         }
         "VehicleWaterfallClimbing" => apply_vehicle_waterfall_climbing(ctx, params)?,
         _ if is_tracked_or_client_action(name) => return Ok(()),
@@ -3083,6 +3131,21 @@ pub fn transition_to_scene<S: PushSink + ?Sized>(
         target_dungeon_id,
     )?;
 
+    if cur_inst_id != 8 {
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene.operation_restriction_active = false;
+        }
+        ctx.sink.push(
+            OperationRestrictionNotify::MSG_ID,
+            &OperationRestrictionNotify {
+                IsNull: true,
+                Params: Vec::new(),
+            },
+        );
+    } else {
+        clear_operation_restriction_if_active(ctx);
+    }
+
     ctx.sink.push(
         LeaveSceneNotify::MSG_ID,
         &LeaveSceneNotify {
@@ -3940,9 +4003,45 @@ fn execute_entity_state_change_behaviors<S: PushSink + ?Sized>(
     execute_state_actions_with_wait(ctx, &mut behavior_cbs, entity_cfg_id, 0, entity_cfg_id, &matched_actions)
 }
 
+pub fn clear_operation_restriction_on_scene<S: PushSink + ?Sized>(
+    scene: &mut Scene,
+    sink: &mut S,
+) {
+    if scene.operation_restriction_active {
+        scene.operation_restriction_active = false;
+        sink.push(
+            OperationRestrictionNotify::MSG_ID,
+            &OperationRestrictionNotify {
+                IsNull: true,
+                Params: Vec::new(),
+            },
+        );
+    }
+}
+
+pub fn clear_operation_restriction_if_active<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) {
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        clear_operation_restriction_on_scene(scene, ctx.sink);
+    }
+}
+
 pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
 ) -> io::Result<()> {
+    if let Some(scene) = ctx.scene.as_deref()
+        && scene.instance_id == 8
+        && !scene.operation_restriction_active
+    {
+        ctx.sink.push(
+            OperationRestrictionNotify::MSG_ID,
+            &OperationRestrictionNotify {
+                IsNull: true,
+                Params: Vec::new(),
+            },
+        );
+    }
     // Only push WeatherNotify when a quest or player action has explicitly set a weather;
     // otherwise leave weather unset so quest weather triggers apply at their proper step.
     if ctx.quest_comp.info.env.weather_id > 0 {
@@ -8532,6 +8631,35 @@ fn destroy_config_ids_with_opts<S: PushSink + ?Sized>(
     remove_entities_by_config_ids_with_type(ctx, ids, false, remove_type)
 }
 
+/// Pre-destroys live `EntityType::Monster` entities at flow start when a pre-boundary
+/// `DestroyEntity` sits behind a black screen (so combat hatred/BGM clears before ShowTalk).
+/// Strictly skips `SceneItem`/`Npc` so destroy stage animations and NPC scripts remain intact.
+pub(crate) fn destroy_live_monsters_by_config_ids<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    ids: &[i32],
+) -> io::Result<()> {
+    let Some(scene) = ctx.scene.as_deref() else {
+        return Ok(());
+    };
+    let mut monster_ids = Vec::new();
+    for &cfg_id in ids {
+        if cfg_id <= 0 || monster_ids.contains(&cfg_id) {
+            continue;
+        }
+        let has_live_monster = scene.entities.iter().any(|s| {
+            s.config.config_id == cfg_id
+                && s.config.entity_type == crate::component::entity::small::EntityType::Monster
+        });
+        if has_live_monster {
+            monster_ids.push(cfg_id);
+        }
+    }
+    if monster_ids.is_empty() {
+        return Ok(());
+    }
+    destroy_config_ids_with_opts(ctx, &monster_ids, true, false)
+}
+
 fn parse_vector_pos(val_opt: Option<&Value>) -> Option<[f32; 3]> {
     let v = val_opt?.as_object()?;
     let x = json_float(v.get("X"))?;
@@ -9207,10 +9335,11 @@ fn apply_guide_trigger<S: PushSink + ?Sized>(
     Ok(())
 }
 
-fn apply_finish_dungeon<S: PushSink + ?Sized>(
+fn apply_finish_dungeon_with_event<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     params: &Map<String, Value>,
-) -> io::Result<()> {
+    fire_dungeon_event: bool,
+) -> io::Result<Option<i32>> {
     let is_success = json_bool(params.get("IsSuccess")).unwrap_or(true);
     let inst_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     if is_success && inst_id > 0 {
@@ -9229,9 +9358,21 @@ fn apply_finish_dungeon<S: PushSink + ?Sized>(
             },
         );
         if is_success && inst_id != 8 {
-            crate::helpers::quest_engine::events::on_dungeon_event(ctx, inst_id, true)?;
+            if fire_dungeon_event {
+                crate::helpers::quest_engine::events::on_dungeon_event(ctx, inst_id, true)?;
+            } else {
+                return Ok(Some(inst_id));
+            }
         }
     }
+    Ok(None)
+}
+
+fn apply_finish_dungeon<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    params: &Map<String, Value>,
+) -> io::Result<()> {
+    let _ = apply_finish_dungeon_with_event(ctx, params, true)?;
     Ok(())
 }
 

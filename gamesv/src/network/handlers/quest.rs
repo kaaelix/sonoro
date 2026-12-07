@@ -393,6 +393,47 @@ pub fn handle_action_finish_request(
     let mut qctx = state.quest_context(events);
     quest_engine::events::on_condition_state_changed(&mut qctx).map_err(|e| e.to_string())?;
 
+    if let Some(sc) = qctx.scene.as_deref_mut()
+        && !sc.has_unactivated_current_role()
+    {
+        let req_inc_id = i64::from(req.IncId);
+        let quest_owners: Vec<i32> = qctx
+            .quest_comp
+            .info
+            .active_quests
+            .iter()
+            .filter(|aq| {
+                i64::from(aq.quest_id) == req_inc_id
+                    || sonoro_gamesv_logic::helpers::quest_types::bt_tree_inc_id(
+                        BtType::BtTypeQuest,
+                        aq.quest_id,
+                    ) == req_inc_id
+            })
+            .map(|aq| aq.quest_id)
+            .collect();
+        for qid in quest_owners {
+            sc.clear_empty_bt_node_waits_for_owner(BtType::BtTypeQuest, qid);
+        }
+        let lp_owners: Vec<i32> = qctx
+            .quest_comp
+            .info
+            .progress
+            .entered_level_plays
+            .iter()
+            .copied()
+            .filter(|&lp_id| {
+                i64::from(lp_id) == req_inc_id
+                    || sonoro_gamesv_logic::helpers::quest_types::bt_tree_inc_id(
+                        BtType::BtTypeLevelPlay,
+                        lp_id,
+                    ) == req_inc_id
+            })
+            .collect();
+        for lp_id in lp_owners {
+            sc.clear_empty_bt_node_waits_for_owner(BtType::BtTypeLevelPlay, lp_id);
+        }
+    }
+
     let is_held_by_flow_or_wait =
         |sc: &sonoro_gamesv_logic::scene::Scene, bt_type: BtType, owner_id: i32, node_id: i32| {
             sc.has_pending_or_deferred_flow_for_bt_node(bt_type, owner_id, node_id)

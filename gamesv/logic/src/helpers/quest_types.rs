@@ -480,6 +480,29 @@ pub fn repeater_cooldown_key(tree_id: i32, node_id: i32) -> i64 {
 }
 
 pub const SUBLEVEL_SWITCH_TELEPORT_DELAY_MS: i64 = 1_500;
+pub const TRIAL_ROLE_READY_WAIT_MS: i64 = 1_500;
+
+pub fn actions_contain_add_trial_character(items: &[Value]) -> bool {
+    items.iter().any(action_contains_add_trial_character)
+}
+
+fn action_contains_add_trial_character(act: &Value) -> bool {
+    let Some(obj) = act.as_object() else {
+        return false;
+    };
+    let Some(name) = json_str(obj.get("Name")) else {
+        return false;
+    };
+    if name == "AddTrialCharacter" {
+        return true;
+    }
+    if name == "RunActions"
+        && let Some(Value::Array(sub)) = obj.get("Params").and_then(|p| p.get("ActionList"))
+    {
+        return actions_contain_add_trial_character(sub);
+    }
+    false
+}
 
 pub fn switch_sub_levels_teleport_defer_ms(actions: &[Value], idx: usize) -> i64 {
     let Some(obj) = actions.get(idx).and_then(Value::as_object) else {

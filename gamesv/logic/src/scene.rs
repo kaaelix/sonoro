@@ -175,6 +175,7 @@ pub struct PendingDeferredAction {
     pub self_entity_config_id: i32,
     pub actions: Vec<serde_json::Value>,
     pub level_event_meta: Option<PendingBtLevelEventMeta>,
+    pub wait_for_client_ready: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -302,6 +303,7 @@ pub struct Scene {
     pub flow_next_state_id: i32,
     pub executed_flow_action_ids: Vec<i32>,
     pub pending_transition_instance_id: Option<i32>,
+    pub operation_restriction_active: bool,
     pub next_action_inc_id: i32,
     pub client_black_screen_open: bool,
     pub join_scene_pushed: bool,
@@ -442,6 +444,7 @@ impl Scene {
             flow_next_state_id: 0,
             executed_flow_action_ids: Vec::new(),
             pending_transition_instance_id: None,
+            operation_restriction_active: false,
             next_action_inc_id: 1,
             client_black_screen_open: false,
             join_scene_pushed: false,
@@ -759,6 +762,10 @@ impl Scene {
         self.active_flow_inc_id != 0 || self.active_async_blocking_flow_inc_id != 0
     }
 
+    pub fn has_pending_black_screen_transition(&self) -> bool {
+        !self.pending_flows.is_empty() || !self.pending_deferred_actions.is_empty()
+    }
+
     pub fn clear_active_async_blocking_flow(&mut self) {
         self.active_async_blocking_flow_inc_id = 0;
     }
@@ -962,6 +969,7 @@ impl Scene {
             self_entity_config_id,
             actions,
             level_event_meta,
+            wait_for_client_ready: false,
         });
     }
 
@@ -1008,6 +1016,7 @@ impl Scene {
             self_entity_config_id,
             actions,
             level_event_meta,
+            wait_for_client_ready: false,
         });
     }
 
@@ -1027,7 +1036,54 @@ impl Scene {
             self_entity_config_id: 0,
             actions: Vec::new(),
             level_event_meta: None,
+            wait_for_client_ready: false,
         });
+    }
+
+    pub fn enqueue_bt_client_ready_wait(
+        &mut self,
+        due_ms: i64,
+        bt_type: BtType,
+        quest_id: i32,
+        node_id: i32,
+    ) {
+        self.pending_deferred_actions.push(PendingDeferredAction {
+            flow_inc_id: None,
+            wait_due_ms: Some(due_ms),
+            bt_type,
+            quest_id,
+            node_id,
+            self_entity_config_id: 0,
+            actions: Vec::new(),
+            level_event_meta: None,
+            wait_for_client_ready: true,
+        });
+    }
+
+    pub fn has_pending_bt_wait_for_node(
+        &self,
+        bt_type: BtType,
+        owner_id: i32,
+        node_id: i32,
+    ) -> bool {
+        self.pending_deferred_actions.iter().any(|e| {
+            e.bt_type == bt_type
+                && e.quest_id == owner_id
+                && e.node_id == node_id
+                && (e.wait_due_ms.is_some() || e.flow_inc_id.is_some())
+        })
+    }
+
+    pub fn clear_empty_bt_node_waits_for_owner(&mut self, bt_type: BtType, owner_id: i32) -> bool {
+        let before = self.pending_deferred_actions.len();
+        self.pending_deferred_actions.retain(|e| {
+            !(e.wait_for_client_ready
+                && e.wait_due_ms.is_some()
+                && e.actions.is_empty()
+                && e.bt_type == bt_type
+                && e.quest_id == owner_id)
+        });
+        self.pending_deferred_actions.len() != before
     }
 
     pub fn rebind_post_flow_actions(&mut self, old_inc_id: i64, new_inc_id: i64) {
@@ -1348,6 +1404,12 @@ impl Scene {
             }
             None => false,
         }
+    }
+
+    pub fn has_unactivated_current_role(&self) -> bool {
+        self.client_tracks_entity_active
+            && self.current_role_entity_id() > 0
+            && !self.is_entity_client_ready(self.current_role_entity_id())
     }
 
     fn combat_receive_data_entity_id(item: &CombatReceiveData) -> i64 {

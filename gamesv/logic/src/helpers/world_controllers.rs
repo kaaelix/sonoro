@@ -173,6 +173,10 @@ fn try_spawn_level_entity_near_player<S: crate::sink::PushSink + ?Sized>(
         }
         return Some(existing);
     }
+    let map_id = assets.resolve_map_config_id(scene.instance_id);
+    let ecfg = assets.find_level_entity(map_id, cfg_id);
+    let source_map_id = ecfg.as_deref().map(|c| c.MapId);
+    let spawn_loc = loc_override.or_else(|| ecfg.as_deref().and_then(entity_world_pos));
     let progress_info = qctx
         .progress_comp
         .as_ref()
@@ -188,9 +192,9 @@ fn try_spawn_level_entity_near_player<S: crate::sink::PushSink + ?Sized>(
         cfg_id,
         None,
         None,
-        None,
-        loc_override,
-        false,
+        source_map_id,
+        spawn_loc,
+        true,
         &progress_info,
         false,
         false,
@@ -322,12 +326,28 @@ fn tick_respawn_cooldowns<S: crate::sink::PushSink + ?Sized>(
             .info
             .is_entity_shown_in_map(map_id, cfg_id, multi_map);
         let is_active_target = active_targets.contains(&cfg_id);
-        if let Some(lcfg) = qctx.assets.find_level_entity(map_id, i64::from(cfg_id))
-            && (lcfg.InSleep || lcfg.IsHidden)
-            && !was_shown
-            && !is_active_target
-        {
-            continue;
+        let is_sleep_or_hidden = qctx
+            .assets
+            .find_level_entity(map_id, i64::from(cfg_id))
+            .is_some_and(|lcfg| lcfg.InSleep || lcfg.IsHidden);
+        if is_sleep_or_hidden {
+            let has_enabled_refresh = resolve_entity_refresh_due_ms(
+                qctx.assets,
+                map_id,
+                i64::from(cfg_id),
+                now_ms,
+                1000,
+            )
+            .is_some_and(|(enabled, _)| enabled);
+            if !is_active_target && !has_enabled_refresh {
+                if was_shown {
+                    qctx.quest_comp
+                        .info
+                        .unmark_entity_shown_in_map(map_id, cfg_id, multi_map);
+                    progress_dirty = true;
+                }
+                continue;
+            }
         }
         clear_destroyed_entity(qctx, cfg_id);
         if was_shown || is_active_target {

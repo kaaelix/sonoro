@@ -1550,6 +1550,43 @@ pub(super) fn is_free_movement_plot_mode(
     })
 }
 
+pub fn flow_manages_own_black_screen_fade(
+    assets: &Assets,
+    flow_name: &str,
+    flow_id: i32,
+    state_id: i32,
+) -> bool {
+    let Ok(Some(state_val)) = assets.flow_states.get_flow_state(flow_name, flow_id, state_id)
+    else {
+        return false;
+    };
+    let Some(Value::Array(acts)) = state_val.get("Actions") else {
+        return false;
+    };
+    acts.iter().any(|act| {
+        let Some(obj) = act.as_object() else {
+            return false;
+        };
+        let Some(name) = json_str(obj.get("Name")) else {
+            return false;
+        };
+        if matches!(name, "PlayMovie" | "PlaySequenceData" | "FadeOutScreen") {
+            return true;
+        }
+        if name == "ShowTalk"
+            && let Some(params) = obj.get("Params").and_then(Value::as_object)
+        {
+            let has_seq_asset = json_str(params.get("SequenceDataAsset")).is_some_and(|s| !s.is_empty());
+            let has_seq_names = params
+                .get("SequenceNames")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            return has_seq_asset || has_seq_names;
+        }
+        false
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn start_flow_params_bt<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
@@ -1666,6 +1703,16 @@ pub fn prepare_flow_state_entities<S: PushSink + ?Sized>(
 
     let mut awake_ids = Vec::new();
     lazy_flow_store::collect_initial_awake_entity_ids(&state_val, &mut awake_ids);
+    let screen_is_black = ctx.scene.as_deref().is_some_and(|s| s.client_black_screen_open)
+        || lazy_flow_store::flow_has_fast_fade_in(&state_val);
+    if screen_is_black {
+        let mut destroy_ids = Vec::new();
+        lazy_flow_store::collect_initial_destroy_entity_ids(&state_val, &mut destroy_ids);
+        destroy_ids.retain(|eid| !awake_ids.contains(eid));
+        if !destroy_ids.is_empty() {
+            let _ = quest_actions::destroy_live_monsters_by_config_ids(ctx, &destroy_ids);
+        }
+    }
     for &eid in &awake_ids {
         quest_actions::ensure_quest_entity_awakened(ctx, eid);
     }
@@ -3274,6 +3321,36 @@ pub fn first_bt_action_slice_end(actions: &[Value]) -> usize {
     actions.len() - 1
 }
 
+fn is_bt_tree_live_for_level_event<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    bt_type: BtType,
+    owner_id: i32,
+) -> bool {
+    if ctx
+        .scene
+        .as_deref()
+        .is_some_and(|s| s.pending_transition_instance_id.is_some())
+    {
+        return false;
+    }
+    if bt_type == BtType::BtTypeLevelPlay
+        && ctx.quest_comp.info.completed_level_plays.contains(&owner_id)
+        && !ctx
+            .quest_comp
+            .info
+            .progress
+            .entered_level_plays
+            .contains(&owner_id)
+        && ctx
+            .scene
+            .as_deref()
+            .is_none_or(|s| !s.sent_lp_bt_trees.contains(&owner_id))
+    {
+        return false;
+    }
+    true
+}
+
 pub fn push_bt_level_events_for_type<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     bt_type: BtType,
@@ -3282,7 +3359,7 @@ pub fn push_bt_level_events_for_type<S: PushSink + ?Sized>(
     ctx_type: GameCtxType,
     actions: &[Value],
 ) -> io::Result<()> {
-    if actions.is_empty() {
+    if actions.is_empty() || !is_bt_tree_live_for_level_event(ctx, bt_type, owner_id) {
         return Ok(());
     }
     let Some(game_ctx) = build_bt_game_ctx(bt_type, owner_id, node_id, ctx_type) else {
@@ -3303,7 +3380,11 @@ pub fn push_bt_level_events_for_slice<S: PushSink + ?Sized>(
     slice_start: usize,
     slice_end: usize,
 ) -> io::Result<()> {
-    if full_actions.is_empty() || slice_start > slice_end || slice_end >= full_actions.len() {
+    if full_actions.is_empty()
+        || slice_start > slice_end
+        || slice_end >= full_actions.len()
+        || !is_bt_tree_live_for_level_event(ctx, bt_type, owner_id)
+    {
         return Ok(());
     }
     let Some(game_ctx) = build_bt_game_ctx(bt_type, owner_id, node_id, ctx_type) else {
@@ -5291,6 +5372,41 @@ pub fn entity_hp_percent<S: PushSink + ?Sized>(
     None
 }
 
+pub fn player_hp_percent<S: PushSink + ?Sized>(ctx: &QuestContext<'_, S>) -> Option<f32> {
+    let scene = ctx.scene.as_deref()?;
+    let life_idx = EAttributeType::Life.to_i32() as usize;
+    let max_idx = EAttributeType::LifeMax.to_i32() as usize;
+    let cur_role = scene
+        .formation_info
+        .formations
+        .get(scene.formation_info.cur_formation as usize)
+        .map_or(0, |f| f.cur_role);
+    let mut fallback: Option<f32> = None;
+    for s in &scene.entities {
+        let is_player = s.player_id == Some(scene.player_id)
+            && s.config.entity_type == crate::component::entity::small::EntityType::Player;
+        if !is_player {
+            continue;
+        }
+        let Some(attr) = &s.attribute else {
+            continue;
+        };
+        let max_hp = attr.attributes[max_idx].current;
+        if max_hp <= 0 {
+            continue;
+        }
+        let cur_hp = attr.attributes[life_idx].current;
+        let pct = cur_hp as f32 / max_hp as f32 * 100.0;
+        if cur_role > 0 && s.config.config_id == cur_role {
+            return Some(pct);
+        }
+        if fallback.is_none() {
+            fallback = Some(pct);
+        }
+    }
+    fallback
+}
+
 pub fn is_battle_attr_or_wait_satisfied<S: PushSink + ?Sized>(
     ctx: &QuestContext<'_, S>,
     cond: &Map<String, Value>,
@@ -5336,7 +5452,27 @@ pub fn is_battle_attr_or_wait_satisfied<S: PushSink + ?Sized>(
                     }
                 }
             } else if json_str(obj.get("Type")) == Some("Player") {
-                passed += 1;
+                if inner.is_some() {
+                    let is_hit_player = hit_cfg_id != 0
+                        && ctx.scene.as_deref().is_some_and(|s| {
+                            s.entities.iter().any(|e| {
+                                e.config.config_id == hit_cfg_id
+                                    && e.player_id == Some(s.player_id)
+                                    && e.config.entity_type
+                                        == crate::component::entity::small::EntityType::Player
+                            })
+                        });
+                    let pct = if is_hit_player {
+                        hp_ratio * 100.0
+                    } else {
+                        player_hp_percent(ctx).unwrap_or(100.0)
+                    };
+                    if pct >= min_pct && pct <= max_pct {
+                        passed += 1;
+                    }
+                } else {
+                    passed += 1;
+                }
             }
         } else {
             let eid = json_int(obj.get("EntityId")).unwrap_or(0);

@@ -212,7 +212,6 @@ pub fn handle_damage_execute_request(
         );
             }
         } else if !execute_data.KilledTarget
-            && !target_is_player
             && let Some(ratio) = hp_ratio
         {
             let mut qctx = state.quest_context(events);

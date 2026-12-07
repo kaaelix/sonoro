@@ -5,7 +5,7 @@ pub mod triggers;
 use std::collections::HashSet;
 use std::io;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sonoro_gamesv_data::asset_indexes::entity_world_pos;
 use sonoro_gamesv_data::lazy_node_store::NodeEntry;
 use sonoro_gamesv_fs::quest_info::{QuestInfo, append_unique_int, remove_int_value};
@@ -333,6 +333,188 @@ fn reenter_save_blocks_after_login<S: PushSink + ?Sized>(
     }
     tree::finalize_progression(ctx)?;
     Ok(())
+}
+
+fn collect_entity_ids_from_action_val(act: &Value, out: &mut Vec<i64>) {
+    let Some(obj) = act.as_object() else {
+        return;
+    };
+    let Some(params) = obj.get("Params").and_then(Value::as_object) else {
+        return;
+    };
+    for key in ["EntityId", "TargetEntityId"] {
+        if let Some(eid) = params.get(key).and_then(Value::as_i64).filter(|&v| v > 0) {
+            out.push(eid);
+        }
+    }
+    if let Some(Value::Array(arr)) = params.get("EntityIds") {
+        for v in arr {
+            if let Some(eid) = v.as_i64().filter(|&x| x > 0) {
+                out.push(eid);
+            }
+        }
+    }
+    if let Some(hc) = params.get("HideConfig").and_then(Value::as_object) {
+        for key in ["HideRangeEntities", "AppendEntities"] {
+            if let Some(Value::Array(arr)) = hc.get(key) {
+                for v in arr {
+                    if let Some(eid) = v.as_i64().filter(|&x| x > 0) {
+                        out.push(eid);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_entity_ids_from_flow_state(
+    assets: &sonoro_gamesv_data::Assets,
+    flow_obj: &Map<String, Value>,
+    out: &mut Vec<i64>,
+) {
+    let flow_name = json_str(flow_obj.get("FlowListName")).unwrap_or("");
+    let flow_id = json_int(flow_obj.get("FlowId")).unwrap_or(0);
+    let state_id = json_int(flow_obj.get("StateId")).unwrap_or(0);
+    if flow_name.is_empty() || flow_id <= 0 || state_id <= 0 {
+        return;
+    }
+    let Ok(Some(state_val)) = assets.flow_states.get_flow_state(flow_name, flow_id, state_id) else {
+        return;
+    };
+    if let Some(Value::Array(acts)) = state_val.get("Actions") {
+        for act in acts {
+            let name = act
+                .as_object()
+                .and_then(|o| json_str(o.get("Name")))
+                .unwrap_or("");
+            if matches!(
+                name,
+                "AwakeEntity"
+                    | "DestroyEntity"
+                    | "HideByRangeInFlow"
+                    | "ChangeEntityState"
+                    | "SetEntityVisible"
+            ) {
+                collect_entity_ids_from_action_val(act, out);
+            }
+        }
+    }
+}
+
+pub(super) fn play_flow_node_matches_current_scene<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    quest_id: i32,
+    nodes_opt: Option<&[NodeEntry]>,
+    node: &NodeEntry,
+    flow_obj: &Map<String, Value>,
+) -> bool {
+    let cur_inst = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
+    let cur_is_dungeon = cur_inst != 8
+        && ctx
+            .assets
+            .tables
+            .instance_dungeon
+            .get_data_by_id(&cur_inst)
+            .is_some_and(|d| d.InstType != 1);
+    if !cur_is_dungeon {
+        return true;
+    }
+
+    let owned_nodes;
+    let nodes: &[NodeEntry] = match nodes_opt {
+        Some(n) => n,
+        None => {
+            let Ok(fetched) = ctx.assets.quest_nodes.get_owner_nodes(quest_id) else {
+                return false;
+            };
+            owned_nodes = fetched;
+            &owned_nodes
+        }
+    };
+
+    let mut ancestor_dungeon_id = node
+        .data
+        .get("DungeonId")
+        .and_then(Value::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .filter(|&d| d > 0);
+    if ancestor_dungeon_id.is_none() {
+        let mut parent_id = node.parent_id;
+        for _ in 0..32 {
+            if parent_id <= 0 {
+                break;
+            }
+            let Some(pnode) = nodes.iter().find(|n| n.id == parent_id) else {
+                break;
+            };
+            if let Some(did) = pnode
+                .data
+                .get("DungeonId")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|&d| d > 0)
+            {
+                ancestor_dungeon_id = Some(did);
+                break;
+            }
+            parent_id = pnode.parent_id;
+        }
+    }
+    let expected_dungeon_id = ancestor_dungeon_id
+        .or_else(|| {
+            ctx.assets
+                .tables
+                .quest_data
+                .get_data_by_id(&quest_id)
+                .map(|q| q.Data.DungeonId)
+                .filter(|&d| d > 0)
+        })
+        .unwrap_or(8);
+
+    let mut eids = Vec::new();
+    for key in ["EnterActions", "FinishActions"] {
+        if let Some(Value::Array(arr)) = node.data.get(key) {
+            for act in arr {
+                collect_entity_ids_from_action_val(act, &mut eids);
+            }
+        }
+    }
+    if let Some(tt) = node.data.get("TrackTarget").and_then(|t| t.get("TrackType")) {
+        if let Some(eid) = tt.get("EntityId").and_then(Value::as_i64).filter(|&v| v > 0) {
+            eids.push(eid);
+        }
+        if let Some(Value::Array(arr)) = tt.get("EntityIds") {
+            for v in arr {
+                if let Some(eid) = v.as_i64().filter(|&x| x > 0) {
+                    eids.push(eid);
+                }
+            }
+        }
+    }
+    collect_entity_ids_from_flow_state(ctx.assets, flow_obj, &mut eids);
+
+    let mut any_in_cur = false;
+    let mut any_in_other = false;
+    for eid in eids {
+        if ctx.assets.find_level_entity(cur_inst, eid).is_some() {
+            any_in_cur = true;
+        } else if ctx.assets.find_level_entity(8, eid).is_some()
+            || (expected_dungeon_id != cur_inst
+                && ctx
+                    .assets
+                    .find_level_entity(expected_dungeon_id, eid)
+                    .is_some())
+        {
+            any_in_other = true;
+        }
+    }
+    if any_in_other && !any_in_cur {
+        return false;
+    }
+    if expected_dungeon_id != cur_inst && !any_in_cur {
+        return false;
+    }
+    true
 }
 
 pub(super) fn should_auto_start_play_flow_for_quest<S: PushSink + ?Sized>(
@@ -2339,6 +2521,7 @@ pub fn reconcile_account_state<S: PushSink + ?Sized>(
         && scene.instance_id != 8
     {
         let inst_id = scene.instance_id;
+        let map_id = ctx.assets.resolve_map_config_id(inst_id);
         let owned_by_finished = ctx.quest_comp.info.finished_quests.iter().any(|&fq| {
             !ctx.quest_comp.info.has_active_quest(fq)
                 && ctx
@@ -2348,7 +2531,72 @@ pub fn reconcile_account_state<S: PushSink + ?Sized>(
                     .get_data_by_id(&fq)
                     .is_some_and(|q| q.Data.DungeonId == inst_id)
         });
-        if owned_by_finished {
+        let completed_without_pending_work = ctx.quest_comp.info.completed_dungeons.contains(&inst_id)
+            && !ctx
+                .quest_comp
+                .info
+                .progress
+                .entered_level_plays
+                .iter()
+                .any(|&lp_id| {
+                    !ctx.quest_comp.info.completed_level_plays.contains(&lp_id)
+                        && ctx
+                            .assets
+                            .tables
+                            .level_play_data
+                            .get_data_by_id(&lp_id)
+                            .is_some_and(|lp| {
+                                lp.Data.InstanceId == inst_id
+                                    || (lp.Data.InstanceId <= 0 && lp.Data.LevelId == map_id)
+                            })
+                })
+            && !ctx.quest_comp.info.active_quests.iter().any(|aq| {
+                let q_owns_inst = ctx
+                    .assets
+                    .tables
+                    .quest_data
+                    .get_data_by_id(&aq.quest_id)
+                    .is_some_and(|q| q.Data.DungeonId == inst_id);
+                if q_owns_inst {
+                    return true;
+                }
+                let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(aq.quest_id) else {
+                    return false;
+                };
+                aq.active_nodes.iter().any(|&nid| {
+                    let Some(node) = nodes.iter().find(|n| n.id == nid) else {
+                        return false;
+                    };
+                    let mut cur = node.id;
+                    for _ in 0..32 {
+                        let Some(cur_n) = nodes.iter().find(|n| n.id == cur) else {
+                            break;
+                        };
+                        if cur_n
+                            .data
+                            .get("DungeonId")
+                            .and_then(Value::as_i64)
+                            .and_then(|v| i32::try_from(v).ok())
+                            == Some(inst_id)
+                        {
+                            return true;
+                        }
+                        if cur_n.parent_id <= 0 {
+                            break;
+                        }
+                        cur = cur_n.parent_id;
+                    }
+                    let Some(cond) = triggers::get_child_condition(&node.data) else {
+                        return false;
+                    };
+                    let ctype = json_str(cond.get("Type")).unwrap_or("");
+                    (ctype == "FinishDungeon"
+                        && triggers::nested_dungeon_id(cond, "Condition") == inst_id)
+                        || (ctype == "EnterDungeon"
+                            && triggers::nested_dungeon_id(cond, "EnterType") == inst_id)
+                })
+            });
+        if owned_by_finished || completed_without_pending_work {
             quest_actions::leave_current_dungeon(ctx, 0)?;
             report.left_dungeon = true;
         }

@@ -17,10 +17,10 @@ use sonoro_proto::enums::{
 use sonoro_proto::pb::{
     BehaviorTreeInfoNotify, BtRollbackInfo, BtRollbackInfoNotify, BtRollbackNotify,
     BtRollbackStartNotify, BtSuspendNotify, ElevatorMoveNotify, FailRollbackData,
-    LowMemoryChangeSceneStartNotify, OccupationPbInfo, OperationRestrictionNotify, PlayerAttr,
-    PlayerAttrNotify, PlayerAttrValueOneof, QuestFinishListNotify, QuestInfo as PbQuestInfo,
-    QuestListNotify, QuestRollBackEndNotify, QuestShowListNotify, RemoveGuestNotify,
-    TraceQuestNotify, UpdateNodeStatusNotify,
+    FlowServerSkipNotify, LowMemoryChangeSceneStartNotify, OccupationPbInfo,
+    OperationRestrictionNotify, PlayerAttr, PlayerAttrNotify, PlayerAttrValueOneof,
+    QuestFinishListNotify, QuestInfo as PbQuestInfo, QuestListNotify, QuestRollBackEndNotify,
+    QuestShowListNotify, RemoveGuestNotify, TraceQuestNotify, UpdateNodeStatusNotify,
 };
 use sonoro_proto::wire::PbEnum;
 
@@ -1266,9 +1266,13 @@ fn step_node_inner<S: PushSink + ?Sized>(
                     .as_deref()
                     .and_then(|sc| sc.get_action_node_next_idx(BtType::BtTypeQuest, quest_id, node.id))
                     .unwrap_or(0);
-                if start_idx < items.len()
+                if start_idx > 0
                     && ctx.scene.as_deref().is_some_and(|sc| {
                         sc.has_pending_or_deferred_flow_for_bt_node(
+                            BtType::BtTypeQuest,
+                            quest_id,
+                            node.id,
+                        ) || sc.has_pending_bt_wait_for_node(
                             BtType::BtTypeQuest,
                             quest_id,
                             node.id,
@@ -1351,6 +1355,25 @@ fn step_node_inner<S: PushSink + ?Sized>(
                         quest_id,
                         node.id,
                     ) {
+                        scene.set_action_node_next_idx(
+                            BtType::BtTypeQuest,
+                            quest_id,
+                            node.id,
+                            items.len(),
+                        );
+                        return Ok(StepResult::Running);
+                    }
+                    if push_updates
+                        && start_idx < items.len()
+                        && crate::helpers::quest_types::actions_contain_add_trial_character(&items)
+                        && scene.has_unactivated_current_role()
+                    {
+                        scene.enqueue_bt_client_ready_wait(
+                            now_millis() + crate::helpers::quest_types::TRIAL_ROLE_READY_WAIT_MS,
+                            BtType::BtTypeQuest,
+                            quest_id,
+                            node.id,
+                        );
                         scene.set_action_node_next_idx(
                             BtType::BtTypeQuest,
                             quest_id,
@@ -2143,6 +2166,7 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
         .as_deref_mut()
         .map(|s| s.pop_due_wait_actions(now_ms))
         .unwrap_or_default();
+    let drained_any_wait = !due_wait_actions.is_empty();
     let mut lp_wait_recheck_ids = Vec::new();
     let mut quest_wait_recheck_ids = Vec::new();
     for entry in due_wait_actions {
@@ -2191,6 +2215,25 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
         for lpid in lp_wait_recheck_ids {
             let _ = crate::helpers::level_play::step_entered_tree_by_id(&mut lp_ctx, lpid)?;
         }
+    }
+    if drained_any_wait
+        && ctx.scene.as_deref().is_some_and(|s| {
+            s.client_black_screen_open
+                && !s.has_any_active_blocking_flow()
+                && !s.has_pending_black_screen_transition()
+                && !s.is_scene_loading_or_transitioning()
+        })
+    {
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene.client_black_screen_open = false;
+        }
+        ctx.sink.push(
+            FlowServerSkipNotify::MSG_ID,
+            &FlowServerSkipNotify {
+                FadeOutScreen: true,
+                ..Default::default()
+            },
+        );
     }
 
     if let Some(lp_ctx_check) = LevelPlayContext::from_quest_ctx(ctx) {
@@ -2342,7 +2385,8 @@ fn on_enter_child_quest_special<S: PushSink + ?Sized>(
             .scene
             .as_deref()
             .is_some_and(|s| !s.is_scene_loading_or_transitioning())
-            && super::should_auto_start_play_flow_for_quest(ctx, quest_id);
+            && super::should_auto_start_play_flow_for_quest(ctx, quest_id)
+            && super::play_flow_node_matches_current_scene(ctx, quest_id, None, node, flow_val);
         let already_running = ctx.scene.as_deref().is_some_and(|s| {
             s.is_flow_active_for_node(BtType::BtTypeQuest, quest_id, node.id)
                 || s.async_flows.iter().any(|af| {
@@ -3600,6 +3644,9 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
             scene.last_server_rollback_ms = now_millis();
         }
         interrupt_active_flow_for_quest(ctx, quest_id);
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene.operation_restriction_active = false;
+        }
         ctx.sink.push(
             OperationRestrictionNotify::MSG_ID,
             &OperationRestrictionNotify {
@@ -4570,6 +4617,43 @@ fn collect_set_entity_visible_targets(acts: &[Value], want_visible: bool) -> Vec
     ids
 }
 
+fn collect_finish_action_preserved_entity_ids(acts: &[Value]) -> Vec<i32> {
+    let mut ids = Vec::new();
+    for item in acts {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if !matches!(
+            json_str(obj.get("Name")),
+            Some("PlayRegisteredMontage" | "AwakeEntity" | "ChangeEntityState")
+        ) {
+            continue;
+        }
+        let Some(params) = obj.get("Params").and_then(Value::as_object) else {
+            continue;
+        };
+        for key in ["EntityIds", "EntityId", "EntityConfigId"] {
+            match params.get(key) {
+                Some(Value::Array(arr)) => {
+                    for v in arr {
+                        if let Some(eid) = json_int(Some(v)).filter(|&e| e > 0 && !ids.contains(&e))
+                        {
+                            ids.push(eid);
+                        }
+                    }
+                }
+                Some(v) => {
+                    if let Some(eid) = json_int(Some(v)).filter(|&e| e > 0 && !ids.contains(&e)) {
+                        ids.push(eid);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    ids
+}
+
 fn do_interact_add_option_entity_ids(node: &NodeEntry) -> Vec<i32> {
     let mut ids = Vec::new();
     let Some(cond) = get_child_condition(&node.data) else {
@@ -4661,17 +4745,24 @@ fn cleanup_finished_do_interact_temp_entities<S: PushSink + ?Sized>(
     if opt_ids.is_empty() {
         return Ok(());
     }
-    let reveal_on_finish = node
-        .data
-        .get("FinishActions")
-        .and_then(Value::as_array)
+    let finish_actions = node.data.get("FinishActions").and_then(Value::as_array);
+    let reveal_on_finish = finish_actions
         .map(|acts| collect_set_entity_visible_targets(acts, true))
+        .unwrap_or_default();
+    if reveal_on_finish.is_empty() {
+        return Ok(());
+    }
+    let referenced_on_finish = finish_actions
+        .map(|acts| collect_finish_action_preserved_entity_ids(acts))
         .unwrap_or_default();
     let active_targets = super::collect_active_quest_target_ids(ctx);
     let inst_id = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
     let mut to_hide = Vec::new();
     for eid in opt_ids {
-        if reveal_on_finish.contains(&eid) || active_targets.contains(&eid) {
+        if reveal_on_finish.contains(&eid)
+            || referenced_on_finish.contains(&eid)
+            || active_targets.contains(&eid)
+        {
             continue;
         }
         if is_temporary_do_interact_entity(ctx, inst_id, eid) {

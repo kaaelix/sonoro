@@ -24,6 +24,12 @@ pub fn transition_uses_hate(conditions: &[StateMachineCondition]) -> bool {
     condition_uses_hate(conditions, root, 0)
 }
 
+pub fn transition_has_client_tag(conditions: &[StateMachineCondition]) -> bool {
+    conditions
+        .iter()
+        .any(|c| c.IsClient.unwrap_or(false) && c.CondTag.is_some() && !c.Reverse)
+}
+
 fn condition_uses_hate(
     conditions: &[StateMachineCondition],
     condition: &StateMachineCondition,
@@ -287,6 +293,55 @@ pub fn evaluate(
     activation_state: i32,
     depth: usize,
 ) -> bool {
+    evaluate_inner(
+        comp,
+        fsm_id,
+        transition,
+        conditions,
+        condition,
+        ctx,
+        activation_state,
+        depth,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_ignoring_client_tags(
+    comp: &FsmComponent,
+    fsm_id: i32,
+    transition: &StateMachineTransition,
+    conditions: &[StateMachineCondition],
+    condition: &StateMachineCondition,
+    ctx: &EvalContext<'_>,
+    activation_state: i32,
+    depth: usize,
+) -> bool {
+    evaluate_inner(
+        comp,
+        fsm_id,
+        transition,
+        conditions,
+        condition,
+        ctx,
+        activation_state,
+        depth,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_inner(
+    comp: &FsmComponent,
+    fsm_id: i32,
+    transition: &StateMachineTransition,
+    conditions: &[StateMachineCondition],
+    condition: &StateMachineCondition,
+    ctx: &EvalContext<'_>,
+    activation_state: i32,
+    depth: usize,
+    ignore_client_tags: bool,
+) -> bool {
     if depth > 12 {
         return false;
     }
@@ -298,6 +353,9 @@ pub fn evaluate(
         false,
     );
     if condition.IsClient.unwrap_or(false) {
+        if ignore_client_tags && condition.CondTag.is_some() && !condition.Reverse {
+            return false;
+        }
         let key = ConditionKey {
             fsm_id: state_hierarchy::canonical_state(comp, fsm_id),
             from: resolved.from,
@@ -317,7 +375,7 @@ pub fn evaluate(
     } else if let Some(and) = &condition.CondAnd {
         and.Conditions.iter().all(|&child_idx| {
             find_condition(conditions, child_idx).is_some_and(|child| {
-                evaluate(
+                evaluate_inner(
                     comp,
                     fsm_id,
                     transition,
@@ -326,13 +384,14 @@ pub fn evaluate(
                     ctx,
                     activation_state,
                     depth + 1,
+                    ignore_client_tags,
                 )
             })
         })
     } else if let Some(or) = &condition.CondOr {
         or.Conditions.iter().any(|&child_idx| {
             find_condition(conditions, child_idx).is_some_and(|child| {
-                evaluate(
+                evaluate_inner(
                     comp,
                     fsm_id,
                     transition,
@@ -341,6 +400,7 @@ pub fn evaluate(
                     ctx,
                     activation_state,
                     depth + 1,
+                    ignore_client_tags,
                 )
             })
         })
@@ -695,7 +755,11 @@ fn instance_state_matches(comp: &FsmComponent, ctx: &EvalContext<'_>, expected: 
     has_tag(comp, ctx, expected)
 }
 
-fn state_active_since_ms(comp: &FsmComponent, fsm_id: i32, activation_state: i32) -> Option<i64> {
+pub(crate) fn state_active_since_ms(
+    comp: &FsmComponent,
+    fsm_id: i32,
+    activation_state: i32,
+) -> Option<i64> {
     let runtime = state_hierarchy::runtime_node(comp, fsm_id)?;
     let target = state_hierarchy::canonical_state(comp, activation_state);
     for (idx, &state) in runtime.active().iter().enumerate() {

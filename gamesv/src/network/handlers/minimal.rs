@@ -1156,6 +1156,7 @@ pub fn handle_black_screen_state_push(
         }
         if push.IsOpen
             && !scene.has_any_active_blocking_flow()
+            && !scene.has_pending_black_screen_transition()
             && !scene.is_scene_loading_or_transitioning()
             && (push.BlackScreenReason.starts_with(b"SkipPlot_")
                 || push.BlackScreenReason == b"Plot_LastFadeEnd"

@@ -70,14 +70,36 @@ pub fn handle_flow_end_request(
         .scene
         .as_ref()
         .is_some_and(|s| s.client_black_screen_open);
-    let chained_skip = req.IsSkip && had_active_flow && active_flow_inc_id != 0;
-    if (!has_blocking_flow && client_black_screen_open) || chained_skip {
+    let has_pending_transition = state
+        .scene
+        .as_ref()
+        .is_some_and(|s| s.has_pending_black_screen_transition());
+    let active_flow_manages_fade = state.scene.as_ref().is_some_and(|s| {
+        s.active_flow_inc_id != 0
+            && quest_engine::triggers::flow_manages_own_black_screen_fade(
+                &state.assets,
+                &s.active_flow_list_name,
+                s.active_flow_id,
+                s.active_flow_state_id,
+            )
+    });
+    let chained_skip =
+        req.IsSkip && had_active_flow && active_flow_inc_id != 0 && !active_flow_manages_fade;
+    if (!has_blocking_flow && !has_pending_transition && client_black_screen_open) || chained_skip
+    {
         if same_instance {
             push_skip_black_screen_clear(state, prev_flow_list, prev_flow_id, prev_state_id);
         } else if let Some(scene) = state.scene.as_mut() {
             // Defer clearing until SceneLoadingFinishRequest so CameraFade stays active during load.
             scene.client_black_screen_open = true;
         }
+    } else if req.IsSkip
+        && had_active_flow
+        && !has_blocking_flow
+        && (!same_instance || has_pending_transition)
+        && let Some(scene) = state.scene.as_mut()
+    {
+        scene.client_black_screen_open = true;
     }
 
     Ok(FlowEndResponse {
@@ -107,7 +129,10 @@ pub(crate) fn push_skip_black_screen_clear(
 
 pub(crate) fn clear_client_black_screen_if_idle(state: &mut State) {
     let should_clear = state.scene.as_ref().is_some_and(|scene| {
-        scene.client_black_screen_open && !scene.has_any_active_blocking_flow()
+        scene.client_black_screen_open
+            && !scene.has_any_active_blocking_flow()
+            && !scene.has_pending_black_screen_transition()
+            && !scene.is_scene_loading_or_transitioning()
     });
     if should_clear {
         push_skip_black_screen_clear(state, String::new(), 0, 0);
