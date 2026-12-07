@@ -1,14 +1,12 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 use sonoro_proto::enums::{
     GainDataUpdateType, MowTowerRewardStatus, RoguelikeGainDataType, RoverRogueGainDataType,
 };
 use sonoro_proto::pb::{
-    AbyssChallengeRoomInfoNotify, AbyssChallengeSubLevelNotify, AchievementCountChangeNotify,
-    AchievementEntry, AchievementProgress, AchievementProgressNotify, BattleFormation,
+    AbyssChallengeRoomInfoNotify, AbyssChallengeSubLevelNotify, BattleFormation,
     BossPilingInstNotify, HonamiStoryBagInfo, HonamiStoryBagInfoUpdateNotify,
     HonamiStoryBagItemInfo, HonamiStoryItemInfo, HonamiStoryItemInfoItemInfoOneof,
     HonamiStoryNormalItemInfo, HonamiStoryPosInfo, HonamiStorySafeLeaveNotify,
@@ -43,53 +41,20 @@ pub fn apply_client_unlock_achievement<S: PushSink + ?Sized>(
     let Some(ach_id) = json_int(params.get("Id")).filter(|&id| id > 0) else {
         return Ok(());
     };
-    if ctx.assets.tables.achievement.get_data_by_id(&ach_id).is_none() {
-        return Ok(());
-    }
     let Some(pc) = ctx.progress_comp.as_deref_mut() else {
         return Ok(());
     };
-    let now_u32 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1, |d| d.as_secs().clamp(1, u64::from(u32::MAX)) as u32);
-    let (entry_pb, finish_count, star_count) = {
-        let rec = pc.info.finish_achievement(ach_id, now_u32);
-        let pb = AchievementEntry {
-            Id: rec.id,
-            FinishTime: rec.finish_time,
-            IsReceive: rec.received,
-            Progress: Some(AchievementProgress {
-                CurProgress: rec.cur_progress,
-                TotalProgress: rec.total_progress,
-            }),
-        };
-        let mut fc = 0i32;
-        let mut sc = 0i32;
-        for entry in &pc.info.achievement.entries {
-            if entry.finish_time == 0 {
-                continue;
-            }
-            fc += 1;
-            if let Some(cfg) = ctx.assets.tables.achievement.get_data_by_id(&entry.id) {
-                sc += cfg.Level.max(1);
-            }
-        }
-        (pb, fc, sc)
-    };
-    pc.save(ctx.fs)?;
-    ctx.sink.push(
-        AchievementProgressNotify::MSG_ID,
-        &AchievementProgressNotify {
-            AchievementEntry: Some(entry_pb),
-        },
-    );
-    ctx.sink.push(
-        AchievementCountChangeNotify::MSG_ID,
-        &AchievementCountChangeNotify {
-            StarCount: star_count,
-            FinishCount: finish_count,
-        },
-    );
+    let now_u32 = crate::helpers::achievement::now_u32();
+    if crate::helpers::achievement::unlock_achievement_and_notify(
+        ctx.assets,
+        &mut pc.info,
+        ctx.sink,
+        ctx.basic_comp.player_id,
+        ach_id,
+        now_u32,
+    ) {
+        pc.save(ctx.fs)?;
+    }
     Ok(())
 }
 

@@ -68,9 +68,15 @@ pub struct InstanceDungeon {
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub GameplayMode: i32,
     #[serde(default, deserialize_with = "super::de_null_default")]
+    pub SubLevels: Vec<String>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub TrialRoleFormation: i32,
+    #[serde(default, deserialize_with = "super::de_null_default")]
     pub EnterCondition: Vec<i32>,
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub EntityLevel: i32,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub CurveId: i32,
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub AutoLeaveTime: i32,
     #[serde(default, deserialize_with = "super::de_null_default")]

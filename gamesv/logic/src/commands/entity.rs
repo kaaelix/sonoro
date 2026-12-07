@@ -891,6 +891,7 @@ pub fn spawn_synthetic_template_entity<S: PushSink + ?Sized>(
                 assets,
                 components_data,
                 blueprint_config.EntityLogic,
+                scene.instance_id,
                 1,
                 basic_comp.info.attributes.cur_world_level,
             )
@@ -1364,6 +1365,7 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
                 assets,
                 components_data,
                 blueprint_config.EntityLogic,
+                scene.instance_id,
                 entity_config.AreaId,
                 basic_comp.info.attributes.cur_world_level,
             )

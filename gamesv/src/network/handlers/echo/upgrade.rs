@@ -462,6 +462,7 @@ pub fn handle_phantom_level_up_request(
         let mut qctx = state.quest_context(events);
         quest_engine::on_condition_state_changed(&mut qctx).map_err(|e| e.to_string())?;
     }
+    super::super::achievement::sync_and_notify_achievements(state)?;
 
     Ok(PhantomLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),

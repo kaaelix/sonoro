@@ -1851,6 +1851,7 @@ impl Scene {
             "关卡.Common.状态.关闭",
             "关卡.Common.状态.开启",
             "关卡.Common.状态.锁定",
+            "关卡.Common.状态.封锁",
             "关卡.Common.状态.销毁",
             "关卡.Common.状态.已破坏",
             "关卡.Common.状态.未激活",

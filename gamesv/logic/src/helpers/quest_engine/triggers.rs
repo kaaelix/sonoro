@@ -230,11 +230,28 @@ pub fn handle_entity_range_trigger<S: PushSink + ?Sized>(
     }
     let had_state = scene.player_range_states.contains_key(&entity_id);
     let ent_visible = scene.entity(entity_id).is_some_and(|e| e.visible);
+    let rev_needs_reactivate = is_enter
+        && trigger_is_reversible_self_state(trig)
+        && trigger_enter_target_state(trig)
+            .and_then(|s| {
+                crate::helpers::gameplay_tags::id_from_name(
+                    &ctx.assets.tables.gameplay_tag_remap,
+                    s,
+                )
+            })
+            .is_some_and(|target_tag| {
+                scene
+                    .entity(entity_id)
+                    .is_some_and(|e| e.state_tag.map(|st| st.state_tag_id) != Some(target_tag))
+            });
     let state = scene.player_range_states.entry(entity_id).or_default();
 
     let mut progress_dirty = false;
     if is_enter {
         state.in_range = true;
+        if rev_needs_reactivate {
+            state.enter_fired = false;
+        }
         if !state.enter_fired {
             let max_times = if is_preload {
                 0
@@ -325,6 +342,122 @@ pub fn handle_entity_range_trigger<S: PushSink + ?Sized>(
         }
     }
     Ok(progress_dirty)
+}
+
+/// Fires `TriggerComponent.ExitConfig` (client `EntityLeaveTrigger` `LevelEventNotify` + server
+/// exit actions) for trigger entities in `ids` while they are still alive in the scene, before
+/// entity removal or explicit hide.
+///
+/// Honors `ExitConfig.DisableExecuteActionsWhenDestroy == true` and skips boundary/leash teleport
+/// exits (`SetPlayerPos`/`ServerSetPlayerPos`/`TeleportToLatestResetPoint`).
+///
+/// When `force_camera_restore_exit` is true (an enclosing BT action list ran `AdjustPlayerCamera`
+/// without its own `RestorePlayerCameraAdjustment`), a spawned trigger whose `ExitConfig.Actions`
+/// consists solely of `RestorePlayerCameraAdjustment` still fires even if the player was outside
+/// its range (e.g., broke the target from >800cm away with a ranged weapon).
+pub fn fire_trigger_exit_actions_on_destroy<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    ids: &[i32],
+    force_camera_restore_exit: bool,
+) -> io::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let (instance_id, targets): (i32, Vec<(i32, i64)>) = {
+        let Some(scene) = ctx.scene.as_deref() else {
+            return Ok(());
+        };
+        let mut out = Vec::new();
+        let mut seen_nids = HashSet::new();
+        for &cfg_id in ids {
+            if cfg_id <= 0 {
+                continue;
+            }
+            for storage in &scene.entities {
+                if storage.config.config_id != cfg_id || !seen_nids.insert(storage.net_id) {
+                    continue;
+                }
+                let in_range = scene
+                    .player_range_states
+                    .get(&storage.net_id)
+                    .is_some_and(|st| st.in_range);
+                if in_range || force_camera_restore_exit {
+                    out.push((cfg_id, storage.net_id));
+                }
+            }
+        }
+        (scene.instance_id, out)
+    };
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    for (cfg_id, net_id) in targets {
+        let Some(lcfg) = ctx.assets.find_level_entity(instance_id, i64::from(cfg_id)) else {
+            continue;
+        };
+        let mut components = lcfg.ComponentsData.clone();
+        if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
+            tpl.ComponentsData.merge_into(&mut components);
+        }
+        let Some(trig) = components.TriggerComponent.as_ref() else {
+            continue;
+        };
+        if trig.Disabled.unwrap_or(false) {
+            continue;
+        }
+        let was_in_range = if let Some(scene) = ctx.scene.as_deref_mut()
+            && let Some(st) = scene.player_range_states.get_mut(&net_id)
+        {
+            let prev = st.in_range;
+            st.in_range = false;
+            st.enter_fired = false;
+            prev
+        } else {
+            false
+        };
+        let Value::Object(exit_obj) = &trig.ExitConfig else {
+            continue;
+        };
+        if exit_obj
+            .get("DisableExecuteActionsWhenDestroy")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            continue;
+        }
+        let exit_cond = exit_obj.get("Condition").unwrap_or(&Value::Null);
+        let exit_acts = exit_obj.get("Actions").unwrap_or(&Value::Null);
+        let Value::Array(items) = exit_acts else {
+            continue;
+        };
+        if items.is_empty() || action_list_has_teleport(exit_acts) {
+            continue;
+        }
+        if !was_in_range {
+            let alive = ctx
+                .scene
+                .as_deref()
+                .is_some_and(|s| s.entity(net_id).is_some());
+            let only_camera_restore = items.iter().all(|act| {
+                act.as_object().and_then(|o| json_str(o.get("Name")))
+                    == Some("RestorePlayerCameraAdjustment")
+            });
+            if !force_camera_restore_exit || !alive || !only_camera_restore {
+                continue;
+            }
+        }
+        if exit_cond.is_object() {
+            let mut eval_ctx = ctx.make_eval_context();
+            eval_ctx.self_entity_config_id = cfg_id;
+            if !condition::eval_inline_condition_block(&eval_ctx, exit_cond) {
+                continue;
+            }
+        }
+        push_trigger_level_events(ctx, net_id, cfg_id, false, items);
+        execute_entity_actions(ctx, net_id, cfg_id, items)?;
+    }
+    Ok(())
 }
 
 /// Processes a `TrampleComponent` press (`Down` / `EnterActions`) or release (`Up` / `ExitActions`).
@@ -897,6 +1030,33 @@ fn trigger_is_reversible_self_state(trig: &TriggerComponent) -> bool {
         )
 }
 
+fn trigger_enter_target_state(trig: &TriggerComponent) -> Option<&str> {
+    let arr = trig.Actions.as_array()?;
+    for act in arr {
+        let Some(obj) = act.as_object() else {
+            continue;
+        };
+        if obj.get("Name").and_then(Value::as_str) != Some("ChangeSelfEntityState") {
+            continue;
+        }
+        if let Some(st) = obj
+            .get("Params")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get("EntityState").or_else(|| p.get("State")))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                obj.get("EntityState")
+                    .or_else(|| obj.get("State"))
+                    .and_then(Value::as_str)
+            })
+            && !st.is_empty()
+        {
+            return Some(st);
+        }
+    }
+    None
+}
+
 fn trigger_match_allows_player(trig: &TriggerComponent) -> bool {
     let Some(Value::Object(m)) = trig.Match.as_ref() else {
         return true;
@@ -1019,14 +1179,29 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
         } else {
             0.0
         };
-        let inside = visible
+        let inside_enter = visible
             && components
                 .RangeComponent
                 .as_ref()
                 .and_then(|rc| rc.Shape.as_ref())
                 .is_some_and(|sh| {
-                    condition::is_pos_inside_range_shape_with_extra(pos, ent_pos, ent_rot, sh, 0.0, 0.0, extra)
+                    condition::is_pos_inside_range_shape_with_extra(
+                        pos, ent_pos, ent_rot, sh, 0.0, 0.0, 0.0,
+                    )
                 });
+        let inside = if extra > 0.0 && !inside_enter && visible {
+            components
+                .RangeComponent
+                .as_ref()
+                .and_then(|rc| rc.Shape.as_ref())
+                .is_some_and(|sh| {
+                    condition::is_pos_inside_range_shape_with_extra(
+                        pos, ent_pos, ent_rot, sh, 0.0, 0.0, extra,
+                    )
+                })
+        } else {
+            inside_enter
+        };
         if is_rev_state && loading {
             continue;
         }
@@ -1050,9 +1225,33 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
             }
             continue;
         }
-        if inside != was_in_range && handle_entity_range_trigger(ctx, net_id, cfg_id, trig, inside)?
+        if inside != was_in_range {
+            if handle_entity_range_trigger(ctx, net_id, cfg_id, trig, inside)? {
+                dirty = true;
+            }
+        } else if is_rev_state
+            && inside_enter
+            && was_in_range
+            && let Some(target_tag) = trigger_enter_target_state(trig).and_then(|s| {
+                crate::helpers::gameplay_tags::id_from_name(
+                    &ctx.assets.tables.gameplay_tag_remap,
+                    s,
+                )
+            })
+            && ctx
+                .scene
+                .as_deref()
+                .and_then(|sc| sc.entity(net_id))
+                .is_some_and(|e| e.state_tag.map(|st| st.state_tag_id) != Some(target_tag))
         {
-            dirty = true;
+            if let Some(sc) = ctx.scene.as_deref_mut()
+                && let Some(st) = sc.player_range_states.get_mut(&net_id)
+            {
+                st.enter_fired = false;
+            }
+            if handle_entity_range_trigger(ctx, net_id, cfg_id, trig, true)? {
+                dirty = true;
+            }
         }
     }
     if dirty && let Some(pc) = ctx.progress_comp.as_deref_mut() {
@@ -3054,6 +3253,7 @@ pub fn first_bt_action_slice_end(actions: &[Value]) -> usize {
     for (idx, act) in actions[..actions.len() - 1].iter().enumerate() {
         if crate::helpers::quest_types::wait_action_delay_ms(act) > 0
             || is_sync_play_flow_action(act)
+            || crate::helpers::quest_types::switch_sub_levels_teleport_defer_ms(actions, idx) > 0
         {
             return idx;
         }

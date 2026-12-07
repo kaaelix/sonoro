@@ -1,3 +1,4 @@
+pub mod achievement;
 pub mod attributes;
 pub mod autopilot;
 pub mod buff;

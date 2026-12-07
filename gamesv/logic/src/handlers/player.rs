@@ -1,4 +1,5 @@
 use sonoro_gamesv_data::Assets;
+use sonoro_gamesv_fs::basic_info::{DEFAULT_BACKGROUND_CARD_ID, normalize_birthday_mmdd};
 use sonoro_proto::pb::{
     BasicInfoNotify, CardShowEntry, DressPlayerTitleUpdateNotify, RoleShowEntry,
 };
@@ -19,8 +20,12 @@ pub fn push_data<S: PushSink + ?Sized>(
         Attributes: basic_comp.info.attributes.to_proto().to_vec(),
         RoleShowList: build_role_show_list(&basic_comp.info.role_show_list, role_comp),
         CardUnlockList: build_card_unlock_list(assets, player_id),
-        CurCardId: basic_comp.info.cur_card_id,
-        Birthday: basic_comp.info.birthday,
+        CurCardId: if basic_comp.info.cur_card_id > 0 {
+            basic_comp.info.cur_card_id
+        } else {
+            DEFAULT_BACKGROUND_CARD_ID
+        },
+        Birthday: normalize_birthday_mmdd(basic_comp.info.birthday),
         DisplayBirthDay: basic_comp.info.display_birthday,
         LastModifyNameTime: basic_comp.info.last_modify_name_time,
         ModifyNameTime: Vec::new(),

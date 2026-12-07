@@ -479,6 +479,52 @@ pub fn repeater_cooldown_key(tree_id: i32, node_id: i32) -> i64 {
     (i64::from(tree_id) << 32) | (i64::from(node_id) & 0xffff_ffff)
 }
 
+pub const SUBLEVEL_SWITCH_TELEPORT_DELAY_MS: i64 = 1_000;
+
+pub fn switch_sub_levels_teleport_defer_ms(actions: &[Value], idx: usize) -> i64 {
+    let Some(obj) = actions.get(idx).and_then(Value::as_object) else {
+        return 0;
+    };
+    if json_str(obj.get("Name")) != Some("SwitchSubLevels") {
+        return 0;
+    }
+    let Some(Value::Object(params)) = obj.get("Params") else {
+        return 0;
+    };
+    if json_str(params.get("Type")).unwrap_or("Directly") == "Preload" {
+        return 0;
+    }
+    let has_loads = params
+        .get("LoadLevels")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_unloads = params
+        .get("UnloadLevels")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if !has_loads && !has_unloads {
+        return 0;
+    }
+    for later in &actions[idx + 1..] {
+        if wait_action_delay_ms(later) > 0 {
+            return 0;
+        }
+        let Some(later_obj) = later.as_object() else {
+            continue;
+        };
+        match json_str(later_obj.get("Name")) {
+            Some("PlayFlow") if !json_bool(later_obj.get("Async")).unwrap_or(false) => {
+                return 0;
+            }
+            Some("SetPlayerPos" | "ServerSetPlayerPos") => {
+                return SUBLEVEL_SWITCH_TELEPORT_DELAY_MS;
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
 pub fn wait_action_delay_ms(act_val: &Value) -> i64 {
     let Some(obj) = act_val.as_object() else {
         return 0;

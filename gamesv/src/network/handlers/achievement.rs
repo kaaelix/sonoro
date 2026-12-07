@@ -1,54 +1,66 @@
 use std::collections::BTreeMap;
 
 use sonoro_gamesv_fs::progress_info::ProgressInfo;
-use sonoro_gamesv_logic::helpers::{client_compat, craft, energy};
+use sonoro_gamesv_logic::helpers::{achievement, client_compat, craft};
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
-    AchievementCountChangeNotify, AchievementEntry, AchievementFinishRequest,
-    AchievementFinishResponse, AchievementGroupEntry, AchievementGroupInfo,
-    AchievementGroupProgressNotify, AchievementInfoRequest, AchievementInfoResponse,
-    AchievementProgress, AchievementProgressNotify, AchievementReceiveRequest,
-    AchievementReceiveResponse, MulAchievementReceiveRequest, MulAchievementReceiveResponse,
-    UpdateAchievementInfoRequest, UpdateAchievementInfoResponse,
+    AchievementEntry, AchievementFinishRequest, AchievementFinishResponse, AchievementGroupEntry,
+    AchievementGroupInfo, AchievementGroupProgressNotify, AchievementInfoRequest,
+    AchievementInfoResponse, AchievementProgress, AchievementProgressNotify,
+    AchievementReceiveRequest, AchievementReceiveResponse, MulAchievementReceiveRequest,
+    MulAchievementReceiveResponse, UpdateAchievementInfoRequest, UpdateAchievementInfoResponse,
 };
 
 use super::State;
 
-fn compute_achievement_totals(state: &State) -> (i32, i32) {
-    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
-    let mut finish_count = 0i32;
-    let mut star_count = 0i32;
-    for rec in &state.player_components.progress.info.achievement.entries {
-        if rec.finish_time == 0 {
-            continue;
-        }
-        if pre_4_0 && client_compat::is_v4_only_achievement(rec.id) {
-            continue;
-        }
-        finish_count += 1;
-        if let Some(cfg) = state.assets.tables.achievement.get_data_by_id(&rec.id) {
-            star_count += cfg.Level.max(1);
-        }
+pub fn sync_and_notify_achievements(state: &mut State) -> Result<(), String> {
+    let now_ts = achievement::now_u32();
+    let res = achievement::sync_player_achievements(
+        &state.assets,
+        &mut state.player_components.progress.info,
+        &state.player_components.role,
+        &state.player_components.echo,
+        state.player_id,
+        now_ts,
+    );
+    if res.dirty {
+        state
+            .player_components
+            .progress
+            .save(&state.fs)
+            .map_err(|e| e.to_string())?;
+        achievement::push_sync_notifications(
+            &state.assets,
+            &state.player_components.progress.info,
+            &mut state.conn,
+            state.player_id,
+            &res,
+        );
     }
-    (finish_count, star_count)
-}
-
-pub fn entry_to_pb(rec: &sonoro_gamesv_fs::progress_info::AchievementRecord) -> AchievementEntry {
-    AchievementEntry {
-        Id: rec.id,
-        FinishTime: rec.finish_time,
-        IsReceive: rec.received,
-        Progress: Some(AchievementProgress {
-            CurProgress: rec.cur_progress,
-            TotalProgress: rec.total_progress,
-        }),
-    }
+    Ok(())
 }
 
 pub fn handle_achievement_info_request(
     state: &mut State,
     _req: AchievementInfoRequest,
 ) -> Result<AchievementInfoResponse, String> {
+    let now_ts = achievement::now_u32();
+    let res = achievement::sync_player_achievements(
+        &state.assets,
+        &mut state.player_components.progress.info,
+        &state.player_components.role,
+        &state.player_components.echo,
+        state.player_id,
+        now_ts,
+    );
+    if res.dirty {
+        state
+            .player_components
+            .progress
+            .save(&state.fs)
+            .map_err(|e| e.to_string())?;
+    }
+
     let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let mut groups = Vec::new();
     let progress = &state.player_components.progress.info;
@@ -74,7 +86,7 @@ pub fn handle_achievement_info_request(
                 .iter()
                 .find(|r| r.id == ach.Id)
             {
-                entries.push(entry_to_pb(rec));
+                entries.push(achievement::entry_to_pb(rec));
                 if rec.finish_time > 0 {
                     max_finish_time = max_finish_time.max(rec.finish_time);
                 } else {
@@ -93,7 +105,10 @@ pub fn handle_achievement_info_request(
                 });
             }
         }
-        let group_done = has_any && all_finished;
+        if !has_any {
+            continue;
+        }
+        let group_done = all_finished;
         let group_received = progress.achievement.claimed_groups.contains(&grp.Id);
         groups.push(AchievementGroupInfo {
             AchievementGroupEntry: Some(AchievementGroupEntry {
@@ -105,7 +120,11 @@ pub fn handle_achievement_info_request(
         });
     }
 
-    let (finish_count, star_count) = compute_achievement_totals(state);
+    let (finish_count, star_count) = achievement::compute_totals(
+        &state.assets,
+        &state.player_components.progress.info,
+        pre_4_0,
+    );
     Ok(AchievementInfoResponse {
         AchievementGroupInfoList: groups,
         AchievementFinishedStar: star_count,
@@ -117,6 +136,8 @@ pub fn handle_update_achievement_info_request(
     state: &mut State,
     _req: UpdateAchievementInfoRequest,
 ) -> Result<UpdateAchievementInfoResponse, String> {
+    sync_and_notify_achievements(state)?;
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let list = state
         .player_components
         .progress
@@ -124,7 +145,8 @@ pub fn handle_update_achievement_info_request(
         .achievement
         .entries
         .iter()
-        .map(entry_to_pb)
+        .filter(|r| !(pre_4_0 && client_compat::is_v4_only_achievement(r.id)))
+        .map(achievement::entry_to_pb)
         .collect();
     Ok(UpdateAchievementInfoResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -136,6 +158,7 @@ pub fn handle_achievement_finish_request(
     state: &mut State,
     req: AchievementFinishRequest,
 ) -> Result<AchievementFinishResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let Some(cfg) = state
         .assets
         .tables
@@ -147,46 +170,26 @@ pub fn handle_achievement_finish_request(
             ErrorCode: Some(ErrorCode::RequestParamError),
         });
     };
-    if !cfg.ClientTrigger {
+    if !cfg.ClientTrigger || (pre_4_0 && client_compat::is_v4_only_achievement(req.Id)) {
         return Ok(AchievementFinishResponse {
             ErrorCode: Some(ErrorCode::RequestParamError),
         });
     }
-    if state
-        .player_components
-        .progress
-        .info
-        .achievement
-        .entries
-        .iter()
-        .any(|r| r.id == req.Id && r.finish_time > 0)
-    {
-        return Ok(AchievementFinishResponse {
-            ErrorCode: Some(ErrorCode::Success),
-        });
+    let now_u32 = achievement::now_u32();
+    if achievement::unlock_achievement_and_notify(
+        &state.assets,
+        &mut state.player_components.progress.info,
+        &mut state.conn,
+        state.player_id,
+        req.Id,
+        now_u32,
+    ) {
+        state
+            .player_components
+            .progress
+            .save(&state.fs)
+            .map_err(|e| e.to_string())?;
     }
-    let now_u32 = energy::now_seconds().clamp(1, i64::from(u32::MAX)) as u32;
-    let entry_pb = {
-        let pc = &mut state.player_components.progress;
-        let rec = pc.info.finish_achievement(req.Id, now_u32);
-        let pb = entry_to_pb(rec);
-        pc.save(&state.fs).map_err(|e| e.to_string())?;
-        pb
-    };
-    let _ = state.conn.push_msg(
-        AchievementProgressNotify::MSG_ID,
-        &AchievementProgressNotify {
-            AchievementEntry: Some(entry_pb),
-        },
-    );
-    let (finish_count, star_count) = compute_achievement_totals(state);
-    let _ = state.conn.push_msg(
-        AchievementCountChangeNotify::MSG_ID,
-        &AchievementCountChangeNotify {
-            StarCount: star_count,
-            FinishCount: finish_count,
-        },
-    );
     Ok(AchievementFinishResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -198,6 +201,7 @@ fn claim_single_achievement(
     is_group: bool,
     out_items: &mut BTreeMap<i32, i32>,
 ) -> Result<bool, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     if is_group {
         let Some(grp) = state
             .assets
@@ -208,6 +212,9 @@ fn claim_single_achievement(
         else {
             return Ok(false);
         };
+        if !grp.Enable || grp.DropId <= 0 {
+            return Ok(false);
+        }
         if state
             .player_components
             .progress
@@ -218,29 +225,14 @@ fn claim_single_achievement(
         {
             return Ok(false);
         }
-        let group_ids: Vec<i32> = state
-            .assets
-            .tables
-            .achievement
-            .items
-            .iter()
-            .filter(|a| a.GroupId == id)
-            .map(|a| a.Id)
-            .collect();
-        let all_finished = !group_ids.is_empty()
-            && group_ids.iter().all(|&aid| {
-                state
-                    .player_components
-                    .progress
-                    .info
-                    .achievement
-                    .entries
-                    .iter()
-                    .any(|r| r.id == aid && r.finish_time > 0)
-            });
-        if !all_finished {
+        let Some(grp_time) = achievement::group_completion_time(
+            &state.assets,
+            &state.player_components.progress.info,
+            id,
+            pre_4_0,
+        ) else {
             return Ok(false);
-        }
+        };
         ProgressInfo::append_unique_id(
             &mut state.player_components.progress.info.achievement.claimed_groups,
             id,
@@ -248,13 +240,12 @@ fn claim_single_achievement(
         let mut cctx = state.craft_context();
         craft::grant_drop_and_collect_items(&mut cctx, grp.DropId, 3, 20, 19101, out_items)
             .map_err(|e| e.to_string())?;
-        let now_u32 = energy::now_seconds().clamp(1, i64::from(u32::MAX)) as u32;
         let _ = state.conn.push_msg(
             AchievementGroupProgressNotify::MSG_ID,
             &AchievementGroupProgressNotify {
                 AchievementGroupEntry: Some(AchievementGroupEntry {
                     Id: id,
-                    FinishTime: now_u32,
+                    FinishTime: grp_time,
                     IsReceive: true,
                 }),
             },
@@ -262,6 +253,9 @@ fn claim_single_achievement(
         return Ok(true);
     }
 
+    if pre_4_0 && client_compat::is_v4_only_achievement(id) {
+        return Ok(false);
+    }
     let Some(cfg) = state
         .assets
         .tables
@@ -284,13 +278,14 @@ fn claim_single_achievement(
             return Ok(false);
         }
         rec.received = true;
-        entry_to_pb(rec)
+        achievement::entry_to_pb(rec)
     };
-    let fallback_astrite = cfg.Level.max(1) * 5;
+    let drop_id = achievement::resolve_achievement_drop_id(&state.assets, &cfg);
+    let fallback_astrite = achievement::fallback_astrite_for_level(cfg.Level);
     let mut cctx = state.craft_context();
     craft::grant_drop_and_collect_items(
         &mut cctx,
-        cfg.OverrideDropId,
+        drop_id,
         3,
         fallback_astrite,
         19100,

@@ -699,6 +699,20 @@ pub fn grant_items<S: PushSink + ?Sized>(
                 Count: entry.count,
                 IncrId: 0,
             });
+        } else if ctx
+            .assets
+            .tables
+            .background_card
+            .get_data_by_id(&entry.item_id)
+            .is_some()
+        {
+            result.granted_count += 1;
+            reward_infos.push(RewardItemInfo {
+                ShowPlanId: 0,
+                ItemId: entry.item_id,
+                Count: entry.count,
+                IncrId: 0,
+            });
         }
     }
 

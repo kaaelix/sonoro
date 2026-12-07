@@ -11,7 +11,7 @@ use sonoro_gamesv_logic::component::player::{
     PlayerMotorComponent, PlayerMusicComponent, PlayerProgressComponent, PlayerQuestComponent,
     PlayerRoleComponent, PlayerSceneComponent, PlayerSettingsComponent, PlayerWeaponComponent,
 };
-use sonoro_gamesv_logic::coop_service::CoopService;
+use sonoro_gamesv_logic::coop_service::{CoopService, RoleShowRecord};
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::handlers::PlayerRuntime;
 use sonoro_gamesv_logic::handlers::chat::GmCommandOutput;
@@ -147,6 +147,36 @@ impl State {
             );
         }
         if let Some(cs) = self.coop_service.as_ref() {
+            let role_show_list = self
+                .player_components
+                .basic
+                .info
+                .role_show_list
+                .iter()
+                .filter_map(|&rid| {
+                    if rid <= 0 {
+                        return None;
+                    }
+                    let level = self
+                        .player_components
+                        .role
+                        .role_map
+                        .get(&rid)
+                        .map_or(1, |r| r.level.max(1));
+                    Some(RoleShowRecord {
+                        role_id: rid,
+                        level,
+                    })
+                })
+                .collect();
+            let now_s = (now_millis() / 1000).max(0);
+            let _ = cs.sync_social_profile(
+                &self.fs,
+                self.player_id,
+                &self.player_components.basic.info,
+                role_show_list,
+                Some(now_s),
+            );
             cs.unregister_online(self.player_id);
         }
         if let Some(scene) = self.scene.as_ref() {

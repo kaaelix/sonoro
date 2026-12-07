@@ -393,9 +393,12 @@ fn next_lp_action_slice_end(
             return (start_idx + offset, true, 0);
         }
         if split_on_wait {
-            let delay_ms = crate::helpers::quest_types::wait_action_delay_ms(act);
+            let idx = start_idx + offset;
+            let delay_ms = crate::helpers::quest_types::wait_action_delay_ms(act).max(
+                crate::helpers::quest_types::switch_sub_levels_teleport_defer_ms(items, idx),
+            );
             if delay_ms > 0 {
-                return (start_idx + offset, false, delay_ms.clamp(100, 60_000));
+                return (idx, false, delay_ms.clamp(100, 60_000));
             }
         }
     }
@@ -585,7 +588,64 @@ pub fn resolve_entity_config(
     })
 }
 
+fn is_recall_level_play(assets: &Assets, lp: &LevelPlayData) -> bool {
+    lp.Data.Key.contains("回顾_")
+        || assets
+            .tables
+            .recall_config
+            .items
+            .iter()
+            .any(|rc| rc.LevelPlayIds.contains(&lp.LevelPlayId))
+}
+
+fn is_recall_instance(assets: &Assets, instance_id: i32) -> bool {
+    assets
+        .tables
+        .instance_dungeon
+        .get_data_by_id(&instance_id)
+        .is_some_and(|d| d.InstType == 6)
+        || assets
+            .tables
+            .recall_config
+            .items
+            .iter()
+            .any(|rc| rc.DungeonIds.contains(&instance_id))
+}
+
+fn recall_lp_matches_scene(assets: &Assets, lp: &LevelPlayData, scene_instance_id: i32) -> bool {
+    let lp_is_recall = is_recall_level_play(assets, lp);
+    let inst_is_recall = is_recall_instance(assets, scene_instance_id);
+    if lp_is_recall {
+        if !inst_is_recall {
+            return false;
+        }
+        if lp.Data.InstanceId != 0 {
+            return lp.Data.InstanceId == scene_instance_id;
+        }
+        let matching_configs: Vec<_> = assets
+            .tables
+            .recall_config
+            .items
+            .iter()
+            .filter(|rc| rc.LevelPlayIds.contains(&lp.LevelPlayId))
+            .collect();
+        if !matching_configs.is_empty() {
+            return matching_configs
+                .iter()
+                .any(|rc| rc.DungeonIds.contains(&scene_instance_id));
+        }
+        return true;
+    }
+    if inst_is_recall {
+        return lp.Data.InstanceId == scene_instance_id;
+    }
+    true
+}
+
 fn matches_scene_instance(assets: &Assets, lp: &LevelPlayData, scene_instance_id: i32) -> bool {
+    if !recall_lp_matches_scene(assets, lp, scene_instance_id) {
+        return false;
+    }
     let map_id = assets.resolve_map_config_id(scene_instance_id);
     // Map 100 is the developer test/sample level; never run its entries on live maps.
     if lp.Data.LevelId == 100 {
@@ -2451,7 +2511,13 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                     && act_items.len() > 1
                     && act_items[..act_items.len() - 1]
                         .iter()
-                        .any(|a| crate::helpers::quest_types::wait_action_delay_ms(a) > 0);
+                        .enumerate()
+                        .any(|(i, a)| {
+                            crate::helpers::quest_types::wait_action_delay_ms(a) > 0
+                                || crate::helpers::quest_types::switch_sub_levels_teleport_defer_ms(
+                                    &act_items, i,
+                                ) > 0
+                        });
                 let has_sync_flow_before_end = act_items.len() > 1
                     && act_items[..act_items.len() - 1]
                         .iter()
@@ -4946,6 +5012,9 @@ fn dungeon_level_play_matches_instance(
     if lp.Data.Type != "Dungeon" || (lp.Data.Id <= 0 && lp.LevelPlayId <= 0) {
         return false;
     }
+    if !recall_lp_matches_scene(assets, lp, inst_id) {
+        return false;
+    }
     if lp.Data.InstanceId == inst_id {
         return true;
     }
@@ -4961,12 +5030,13 @@ fn dungeon_level_play_matches_instance(
     if has_matching_pack {
         return true;
     }
-    inst_id == map_id
+    let is_matched_recall = is_recall_level_play(assets, lp) && is_recall_instance(assets, inst_id);
+    (inst_id == map_id || is_matched_recall)
         && assets
             .tables
             .instance_dungeon
             .get_data_by_id(&inst_id)
-            .is_some_and(|d| d.InstSubType == 2)
+            .is_some_and(|d| is_matched_recall || d.InstSubType == 2)
         && !lp.Data.Reference.iter().any(|r| {
             parse_ref_entity_id(r)
                 .and_then(|eid| assets.find_level_entity(map_id, i64::from(eid)))
@@ -5651,6 +5721,14 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
             continue;
         };
         if !matches_scene_instance(ctx.assets, &lp, ctx.scene.instance_id) {
+            ctx.scene.lp_fail_timers.cancel_quest(lp_id);
+            let removed = clear_lp_scene_runtime_state(ctx.scene, lp_id);
+            push_removed_dynamic_interacts(ctx.sink, removed);
+            ctx.sink
+                .push(LeaveLevelPlayNotify::MSG_ID, &LeaveLevelPlayNotify { Id: lp_id });
+            if remove_int_value(&mut ctx.quest_comp.info.progress.entered_level_plays, lp_id) {
+                dirty_entered = true;
+            }
             continue;
         }
         if target_inst_id == 8

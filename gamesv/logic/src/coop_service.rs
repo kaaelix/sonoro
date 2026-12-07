@@ -7,7 +7,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 use sonoro_common::fs::FileSystem;
-use sonoro_gamesv_fs::basic_info::BasicInfo;
+use sonoro_gamesv_fs::basic_info::{
+    BasicInfo, DEFAULT_BACKGROUND_CARD_ID, normalize_birthday_mmdd,
+};
 use sonoro_gamesv_fs::file_util::{load_or_create_zon, parse_zon, serialize_zon};
 use sonoro_gamesv_fs::formation_info::FormationInfo;
 use sonoro_gamesv_fs::progress_info::ProgressInfo;
@@ -24,8 +26,8 @@ use sonoro_proto::pb::{
     JoinWorldTeamNotify, MatchConfirmNotify, MatchFailNotify, MatchPlayerInfo, MatchTeamInfo,
     MatchTeamNotify, MatchTeamStateNotify, MovePackageNotify, MovingEntityData, PlayerDetails,
     PlayerEnterWorldTeamNotify, PlayerLeaveWorldTeamNotify, PlayerLocation,
-    PlayerTeleportStateNotify, PrivateChatHistoryContentProto, Rotator, StartMatchNotify,
-    SyncPlayerLocationNotify, TeamMatchAcceptInviteNotify, TeamMatchInviteNotify,
+    PlayerTeleportStateNotify, PrivateChatHistoryContentProto, RoleShowEntry, Rotator,
+    StartMatchNotify, SyncPlayerLocationNotify, TeamMatchAcceptInviteNotify, TeamMatchInviteNotify,
     TeamMatchInviteRetToHostNotify, TeamTeleportStartNotify, Vector, WorldTeamPlayerFightInfo,
     WorldTeamPlayerInfo, WorldTeamPlayerInfoChangeNotify, WorldTeamRoleInfo,
 };
@@ -65,6 +67,20 @@ pub struct RecentTeamRecord {
     pub team_time: i64,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RoleShowRecord {
+    pub role_id: i32,
+    pub level: i32,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FriendApplyTimeRecord {
+    pub id: i32,
+    pub created_time: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SocialRecord {
@@ -76,8 +92,16 @@ pub struct SocialRecord {
     pub head_frame_id: i32,
     pub signature: String,
     pub sex: i32,
+    pub cur_card: i32,
+    pub card_show_list: Vec<i32>,
+    pub role_show_list: Vec<RoleShowRecord>,
+    pub birthday: i32,
+    pub display_birthday: bool,
+    pub player_title_id: i32,
+    pub last_offline_time: i64,
     pub friends: Vec<FriendRecord>,
     pub pending_applies: Vec<i32>,
+    pub pending_apply_times: Vec<FriendApplyTimeRecord>,
     pub blocked: Vec<i32>,
     pub recent_teams: Vec<RecentTeamRecord>,
 }
@@ -93,8 +117,16 @@ impl Default for SocialRecord {
             head_frame_id: 0,
             signature: String::new(),
             sex: 0,
+            cur_card: DEFAULT_BACKGROUND_CARD_ID,
+            card_show_list: Vec::new(),
+            role_show_list: Vec::new(),
+            birthday: 0,
+            display_birthday: true,
+            player_title_id: 0,
+            last_offline_time: 0,
             friends: Vec::new(),
             pending_applies: Vec::new(),
+            pending_apply_times: Vec::new(),
             blocked: Vec::new(),
             recent_teams: Vec::new(),
         }
@@ -163,6 +195,12 @@ pub struct OnlinePlayer {
     pub head_frame_id: i32,
     pub signature: String,
     pub sex: i32,
+    pub cur_card: i32,
+    pub card_show_list: Vec<i32>,
+    pub role_show_list: Vec<RoleShowRecord>,
+    pub birthday: i32,
+    pub display_birthday: bool,
+    pub player_title_id: i32,
     pub cur_role_id: i32,
     pub enter_permission: WorldEnterPermission,
     pub is_can_lobby_online: bool,
@@ -189,6 +227,12 @@ impl OnlinePlayer {
             head_frame_id: 0,
             signature: String::new(),
             sex: 0,
+            cur_card: DEFAULT_BACKGROUND_CARD_ID,
+            card_show_list: Vec::new(),
+            role_show_list: Vec::new(),
+            birthday: 0,
+            display_birthday: true,
+            player_title_id: 0,
             cur_role_id: 1104,
             enter_permission: WorldEnterPermission::ConfirmJoin,
             is_can_lobby_online: true,
@@ -385,7 +429,7 @@ impl CoopService {
                     WorldTeamPlayerChangeType::Level => p.level = int_value,
                     WorldTeamPlayerChangeType::Signature => p.signature = str_value.to_string(),
                     WorldTeamPlayerChangeType::Sex => p.sex = int_value,
-                    WorldTeamPlayerChangeType::PlayerTitle => {}
+                    WorldTeamPlayerChangeType::PlayerTitle => p.player_title_id = int_value,
                 }
             }
         }
@@ -399,6 +443,20 @@ impl CoopService {
                 StringValue: str_value.as_bytes().to_vec(),
             },
         );
+    }
+
+    pub fn is_online(&self, player_id: i32) -> bool {
+        self.online
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&player_id)
+    }
+
+    pub fn update_player_profile(&self, player_id: i32, f: impl FnOnce(&mut OnlinePlayer)) {
+        let mut online = self.online.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(p) = online.get_mut(&player_id) {
+            f(p);
+        }
     }
 
     pub fn update_active_role(&self, player_id: i32, role_id: i32) {
@@ -695,6 +753,142 @@ impl CoopService {
         fs.write_file(&format!("social/{player_id}"), &bytes)
     }
 
+    pub fn player_exists_on_disk(fs: &FileSystem, player_id: i32) -> bool {
+        if player_id <= 0 {
+            return false;
+        }
+        matches!(
+            fs.read_file(&format!("player/{player_id}/basic_info")),
+            Ok(Some(_))
+        )
+    }
+
+    pub fn resolve_offline_details(fs: &FileSystem, target_id: i32) -> Option<PlayerDetails> {
+        if target_id <= 0 {
+            return None;
+        }
+        let basic_bytes = fs
+            .read_file(&format!("player/{target_id}/basic_info"))
+            .ok()
+            .flatten()?;
+        let basic = parse_zon::<BasicInfo>(&basic_bytes).ok()?;
+        let social_opt = {
+            let _guard = SOCIAL_FILE_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+            fs.read_file(&format!("social/{target_id}"))
+                .ok()
+                .flatten()
+                .and_then(|bytes| parse_zon::<SocialRecord>(&bytes).ok())
+        };
+        let cur_card = if basic.cur_card_id > 0 {
+            basic.cur_card_id
+        } else {
+            DEFAULT_BACKGROUND_CARD_ID
+        };
+        let role_show_list: Vec<RoleShowEntry> = basic
+            .role_show_list
+            .iter()
+            .filter_map(|&rid| {
+                if rid <= 0 {
+                    return None;
+                }
+                let lv = fs
+                    .read_file(&format!("player/{target_id}/role/{rid}"))
+                    .ok()
+                    .flatten()
+                    .and_then(|b| parse_zon::<RoleInfo>(&b).ok())
+                    .map_or(1, |r| r.level.max(1));
+                Some(RoleShowEntry {
+                    RoleId: rid,
+                    Level: lv,
+                })
+            })
+            .collect();
+        let name_bytes = if basic.attributes.name.is_empty() {
+            format!("Rover {target_id}").into_bytes()
+        } else {
+            basic.attributes.name.into_bytes()
+        };
+        let head_id = if basic.attributes.head_photo > 0 {
+            basic.attributes.head_photo
+        } else {
+            82_001_209
+        };
+        Some(PlayerDetails {
+            PlayerId: target_id,
+            Name: name_bytes,
+            Level: basic.attributes.level.max(1),
+            OriginWorldLevel: basic.attributes.origin_world_level,
+            CurWorldLevel: basic.attributes.cur_world_level,
+            HeadId: head_id,
+            HeadFrameId: basic.attributes.head_frame,
+            Signature: basic.attributes.sign.into_bytes(),
+            IsOnline: false,
+            IsCanLobbyOnline: false,
+            LastOfflineTime: social_opt.as_ref().map_or(0, |s| s.last_offline_time),
+            Birthday: normalize_birthday_mmdd(basic.birthday),
+            RoleShowList: role_show_list,
+            CardShowList: vec![cur_card],
+            CurCard: cur_card,
+            DisplayBirthday: basic.display_birthday,
+            CrossPlayEnabled: true,
+            PlayerTitleId: basic.cur_player_title_id,
+            CurPlayerTitleId: i32::from(basic.cur_player_title_id > 0),
+            Sex: basic.attributes.sex,
+            ..Default::default()
+        })
+    }
+
+    pub fn resolve_player_details(
+        &self,
+        fs: &FileSystem,
+        target_id: i32,
+    ) -> Option<PlayerDetails> {
+        if let Some(details) = self.get_online_details(target_id) {
+            return Some(details);
+        }
+        Self::resolve_offline_details(fs, target_id)
+    }
+
+    pub fn sync_social_profile(
+        &self,
+        fs: &FileSystem,
+        player_id: i32,
+        basic: &BasicInfo,
+        role_show_list: Vec<RoleShowRecord>,
+        last_offline_time: Option<i64>,
+    ) -> io::Result<()> {
+        if player_id <= 0 {
+            return Ok(());
+        }
+        let _guard = self.social_mutex.lock().unwrap_or_else(|p| p.into_inner());
+        let mut rec = Self::load_social(fs, player_id)?;
+        let cur_card = if basic.cur_card_id > 0 {
+            basic.cur_card_id
+        } else {
+            DEFAULT_BACKGROUND_CARD_ID
+        };
+        rec.name = basic.attributes.name.clone();
+        rec.level = basic.attributes.level.max(1);
+        rec.origin_world_level = basic.attributes.origin_world_level;
+        rec.cur_world_level = basic.attributes.cur_world_level;
+        rec.head_id = basic.attributes.head_photo;
+        rec.head_frame_id = basic.attributes.head_frame;
+        rec.signature = basic.attributes.sign.clone();
+        rec.sex = basic.attributes.sex;
+        rec.cur_card = cur_card;
+        if !rec.card_show_list.contains(&cur_card) {
+            rec.card_show_list = vec![cur_card];
+        }
+        rec.role_show_list = role_show_list;
+        rec.birthday = normalize_birthday_mmdd(basic.birthday);
+        rec.display_birthday = basic.display_birthday;
+        rec.player_title_id = basic.cur_player_title_id;
+        if let Some(ts) = last_offline_time {
+            rec.last_offline_time = ts;
+        }
+        Self::save_social(fs, player_id, &rec)
+    }
+
     pub fn record_recent_team(
         &self,
         fs: &FileSystem,
@@ -725,26 +919,56 @@ impl CoopService {
         target_id: i32,
     ) -> io::Result<ErrorCode> {
         if sender_id == target_id {
-            return Ok(ErrorCode::RequestParamError);
+            return Ok(ErrorCode::ErrCanNotFriendApplySendToSelf);
         }
+        if target_id <= 0 || (!self.is_online(target_id) && !Self::player_exists_on_disk(fs, target_id))
+        {
+            return Ok(ErrorCode::InvalidUserId);
+        }
+        let now_s = now_seconds();
         {
             let _guard = self.social_mutex.lock().unwrap_or_else(|p| p.into_inner());
+            let sender = Self::load_social(fs, sender_id)?;
             let mut target = Self::load_social(fs, target_id)?;
+            if sender.friends.iter().any(|f| f.id == target_id)
+                || target.friends.iter().any(|f| f.id == sender_id)
+            {
+                return Ok(ErrorCode::ErrAlreadyOnFriendList);
+            }
+            if sender.blocked.contains(&target_id) {
+                return Ok(ErrorCode::ErrIsBlockedPlayer);
+            }
             if target.blocked.contains(&sender_id) {
-                return Ok(ErrorCode::RequestParamError);
+                return Ok(ErrorCode::ErrYouAreBlocked);
+            }
+            if target.pending_applies.contains(&sender_id) {
+                return Ok(ErrorCode::ErrFriendApplySended);
+            }
+            if sender.pending_applies.contains(&target_id) {
+                return Ok(ErrorCode::ErrAlreadyOnFriendApplyList);
+            }
+            if target.pending_applies.len() >= 50 {
+                return Ok(ErrorCode::ErrReceiverApplyListCountMax);
+            }
+            if sender.friends.len() >= 100 {
+                return Ok(ErrorCode::ErrInitiatorFriendListCountMax);
+            }
+            if target.friends.len() >= 100 {
+                return Ok(ErrorCode::ErrFriendListCountMax);
             }
             append_unique_i32(&mut target.pending_applies, sender_id);
+            set_pending_apply_time(&mut target.pending_apply_times, sender_id, now_s);
             Self::save_social(fs, target_id, &target)?;
         }
 
-        if let Some(det) = self.get_online_details(sender_id) {
+        if let Some(det) = self.resolve_player_details(fs, sender_id) {
             let _ = self.push_to_player(
                 target_id,
                 FriendApplyReceivedNotify::MSG_ID,
                 &FriendApplyReceivedNotify {
                     FriendApply: Some(FriendApply {
                         Info: Some(det),
-                        CreatedTime: now_seconds(),
+                        CreatedTime: now_s,
                     }),
                 },
             );
@@ -763,6 +987,7 @@ impl CoopService {
             let _guard = self.social_mutex.lock().unwrap_or_else(|p| p.into_inner());
             let mut mine = Self::load_social(fs, player_id)?;
             remove_i32(&mut mine.pending_applies, requester_id);
+            remove_pending_apply_time(&mut mine.pending_apply_times, requester_id);
             if approve {
                 add_friend(&mut mine, requester_id, "");
             }
@@ -770,13 +995,15 @@ impl CoopService {
 
             if approve {
                 let mut other = Self::load_social(fs, requester_id)?;
+                remove_i32(&mut other.pending_applies, player_id);
+                remove_pending_apply_time(&mut other.pending_apply_times, player_id);
                 add_friend(&mut other, player_id, "");
                 Self::save_social(fs, requester_id, &other)?;
             }
         }
 
         if approve {
-            if let Some(det) = self.get_online_details(player_id) {
+            if let Some(det) = self.resolve_player_details(fs, player_id) {
                 let _ = self.push_to_player(
                     requester_id,
                     FriendAddedNotify::MSG_ID,
@@ -788,7 +1015,7 @@ impl CoopService {
                     },
                 );
             }
-            if let Some(det) = self.get_online_details(requester_id) {
+            if let Some(det) = self.resolve_player_details(fs, requester_id) {
                 let _ = self.push_to_player(
                     player_id,
                     FriendAddedNotify::MSG_ID,
@@ -834,6 +1061,45 @@ impl CoopService {
         Ok(())
     }
 
+    pub fn block_player_with_cleanup(
+        &self,
+        fs: &FileSystem,
+        player_id: i32,
+        target_id: i32,
+        is_block: bool,
+    ) -> io::Result<()> {
+        let mut removed_friend = false;
+        {
+            let _guard = self.social_mutex.lock().unwrap_or_else(|p| p.into_inner());
+            let mut mine = Self::load_social(fs, player_id)?;
+            if is_block {
+                append_unique_i32(&mut mine.blocked, target_id);
+                remove_i32(&mut mine.pending_applies, target_id);
+                remove_pending_apply_time(&mut mine.pending_apply_times, target_id);
+                if remove_friend(&mut mine, target_id) {
+                    removed_friend = true;
+                }
+            } else {
+                remove_i32(&mut mine.blocked, target_id);
+            }
+            Self::save_social(fs, player_id, &mine)?;
+
+            if removed_friend {
+                let mut other = Self::load_social(fs, target_id)?;
+                remove_friend(&mut other, player_id);
+                Self::save_social(fs, target_id, &other)?;
+            }
+        }
+        if removed_friend {
+            let _ = self.push_to_player(
+                target_id,
+                FriendDeletedNotify::MSG_ID,
+                &FriendDeletedNotify { Id: player_id },
+            );
+        }
+        Ok(())
+    }
+
     pub fn block_player(
         fs: &FileSystem,
         player_id: i32,
@@ -843,6 +1109,9 @@ impl CoopService {
         let mut mine = Self::load_social(fs, player_id)?;
         if is_block {
             append_unique_i32(&mut mine.blocked, target_id);
+            remove_i32(&mut mine.pending_applies, target_id);
+            remove_pending_apply_time(&mut mine.pending_apply_times, target_id);
+            remove_friend(&mut mine, target_id);
         } else {
             remove_i32(&mut mine.blocked, target_id);
         }
@@ -1494,6 +1763,20 @@ pub fn remove_friend(rec: &mut SocialRecord, target_id: i32) -> bool {
     }
 }
 
+fn set_pending_apply_time(list: &mut Vec<FriendApplyTimeRecord>, id: i32, created_time: i64) {
+    if let Some(entry) = list.iter_mut().find(|e| e.id == id) {
+        entry.created_time = created_time;
+    } else {
+        list.push(FriendApplyTimeRecord { id, created_time });
+    }
+}
+
+fn remove_pending_apply_time(list: &mut Vec<FriendApplyTimeRecord>, id: i32) {
+    if let Some(pos) = list.iter().position(|e| e.id == id) {
+        list.remove(pos);
+    }
+}
+
 fn count_room_members_locked(online: &HashMap<i32, OnlinePlayer>, host_id: i32) -> i32 {
     online
         .values()
@@ -1502,6 +1785,24 @@ fn count_room_members_locked(online: &HashMap<i32, OnlinePlayer>, host_id: i32) 
 }
 
 fn to_details(p: &OnlinePlayer, count: i32) -> PlayerDetails {
+    let cur_card = if p.cur_card > 0 {
+        p.cur_card
+    } else {
+        DEFAULT_BACKGROUND_CARD_ID
+    };
+    let card_show_list = if p.card_show_list.is_empty() {
+        vec![cur_card]
+    } else {
+        p.card_show_list.clone()
+    };
+    let role_show_list = p
+        .role_show_list
+        .iter()
+        .map(|r| RoleShowEntry {
+            RoleId: r.role_id,
+            Level: r.level.max(1),
+        })
+        .collect();
     PlayerDetails {
         PlayerId: p.player_id,
         Name: p.name.as_bytes().to_vec(),
@@ -1514,7 +1815,14 @@ fn to_details(p: &OnlinePlayer, count: i32) -> PlayerDetails {
         IsOnline: true,
         IsCanLobbyOnline: p.is_can_lobby_online,
         TeamMemberCount: count,
+        Birthday: normalize_birthday_mmdd(p.birthday),
+        RoleShowList: role_show_list,
+        CardShowList: card_show_list,
+        CurCard: cur_card,
+        DisplayBirthday: p.display_birthday,
         Sex: p.sex,
+        PlayerTitleId: p.player_title_id,
+        CurPlayerTitleId: i32::from(p.player_title_id > 0),
         CrossPlayEnabled: true,
         ..Default::default()
     }

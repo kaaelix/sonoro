@@ -35695,6 +35695,1831 @@ fn audit_278_waterfall_qte_single_callback_and_node_284_exit() {
     );
 }
 
+#[test]
+fn audit_279_door_of_unity_range_before_loading_sync_and_lock_cleanup() {
+    use sonoro_proto::pb::EntityCommonTagNotify;
+
+    let player_near = [65_166.7_f32, 37_199.7, 55_836.9];
+    let mut h = TestHarness::new("audit_279_door_of_unity", Some(903));
+    let mut events = EventQueue::new();
+    h.state
+        .player_components
+        .quest
+        .info
+        .finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+
+    let mm_498 = quest_actions::is_multi_map_entity(&h.state.assets, 169_750_498);
+    h.state.player_components.quest.info.set_entity_state_in_map(
+        903,
+        169_750_498,
+        "关卡.Common.状态.常态",
+        mm_498,
+    );
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_var_bool("Entity:169800000:传送门3是否可交互", true);
+
+    {
+        let mut sc = h.state.scene.take().unwrap();
+        sc.scene_loading_finished = false;
+        sc.join_scene_pushed = true;
+        sc.deferred_join_sync_pending = true;
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = player_near;
+        } else {
+            sc.instance.players.push(ScenePlayer {
+                id: h.state.player_id,
+                group_type: 0,
+                location: player_near,
+                rotation: [0.0, 0.0, 0.0],
+            });
+        }
+        h.state.scene = Some(sc);
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_awakened(&mut qctx, 169_800_000);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 169_800_000);
+        quest_actions::ensure_quest_entity_awakened(&mut qctx, 169_750_498);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 169_750_498);
+    }
+    let nid_498 = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(169_750_498)
+        .expect("Door of Unity 169750498 must spawn");
+    let lcfg_498 = h
+        .state
+        .assets
+        .find_level_entity(903, 169_750_498)
+        .expect("169750498 config");
+    let mut comps_498 = lcfg_498.ComponentsData.clone();
+    if let Some(tpl) = h.state.assets.find_template_config(&lcfg_498.BlueprintType) {
+        tpl.ComponentsData.merge_into(&mut comps_498);
+    }
+    let trig_498 = comps_498
+        .TriggerComponent
+        .as_ref()
+        .expect("169750498 TriggerComponent")
+        .clone();
+
+    let active_tag = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "关卡.Common.状态.激活",
+    )
+    .expect("active tag");
+    let default_tag = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "关卡.Common.状态.常态",
+    )
+    .expect("default tag");
+    let lock_tag = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "关卡.Common.状态.封锁",
+    )
+    .expect("lock tag");
+    let _ = h.drain_count();
+
+    // 1. Pre-loading client range enter triggers 169750498 -> 激活, and sync_world_state_on_join
+    //    must preserve it instead of overwriting back to persisted 常态.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::handle_entity_range_trigger(
+            &mut qctx,
+            nid_498,
+            169_750_498,
+            &trig_498,
+            true,
+        )
+        .expect("pre-loading range enter");
+    }
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(nid_498)
+            .and_then(|e| e.state_tag)
+            .map(|s| s.state_tag_id),
+        Some(active_tag),
+        "169750498 must activate on pre-loading enter trigger"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .player_range_states
+            .get(&nid_498)
+            .is_some_and(|st| st.in_range && st.enter_fired)
+    );
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::sync_world_state_on_join(&mut qctx).expect("sync_world_state_on_join");
+    }
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(nid_498)
+            .and_then(|e| e.state_tag)
+            .map(|s| s.state_tag_id),
+        Some(active_tag),
+        "sync_world_state_on_join must preserve live 激活 when in_range for reversible trigger"
+    );
+
+    // 2. External ChangeEntityState(常态) resets 169750498 to 常态 AND clears enter_fired,
+    //    so evaluate_preload_range_triggers inside inner radius re-activates it cleanly.
+    let reset_act = serde_json::json!({
+        "Name": "ChangeEntityState",
+        "Params": {
+            "EntityId": 169_750_498,
+            "State": "关卡.Common.状态.常态",
+            "Type": "Directly"
+        }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = ActionCallbacks::default();
+        quest_actions::execute_action(&mut qctx, &mut cbs, 0, 0, &reset_act)
+            .expect("external ChangeEntityState 常态");
+    }
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(nid_498)
+            .and_then(|e| e.state_tag)
+            .map(|s| s.state_tag_id),
+        Some(default_tag)
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .player_range_states
+            .get(&nid_498)
+            .is_some_and(|st| st.in_range && !st.enter_fired),
+        "external ChangeEntityState(常态) must clear enter_fired"
+    );
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.deferred_join_sync_pending = false;
+    }
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::evaluate_preload_range_triggers(&mut qctx, player_near)
+            .expect("inner-radius reactivate");
+    }
+    let tag_notifs: Vec<EntityCommonTagNotify> =
+        h.drain_decoded(EntityCommonTagNotify::MSG_ID);
+    assert!(
+        tag_notifs.iter().any(|n| n.Id == nid_498),
+        "reactivation must emit EntityCommonTagNotify"
+    );
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(nid_498)
+            .and_then(|e| e.state_tag)
+            .map(|s| s.state_tag_id),
+        Some(active_tag),
+        "169750498 must reactivate inside inner radius while in_range was already true"
+    );
+
+    // 3. 关卡.Common.状态.封锁 cleans sibling Common state tags and is cleaned when returning to 激活.
+    {
+        let assets = Arc::clone(&h.state.assets);
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.update_entity_state_tag(
+            &assets.tables.gameplay_tag_remap,
+            nid_498,
+            "关卡.Common.状态.封锁",
+        );
+        let tags = sc.entity(nid_498).and_then(|e| e.tag.as_ref()).unwrap();
+        assert!(tags.entity_common_tags.contains(&lock_tag));
+        assert!(!tags.entity_common_tags.contains(&active_tag));
+        assert!(!tags.entity_common_tags.contains(&default_tag));
+
+        sc.update_entity_state_tag(
+            &assets.tables.gameplay_tag_remap,
+            nid_498,
+            "关卡.Common.状态.激活",
+        );
+        let tags_after = sc.entity(nid_498).and_then(|e| e.tag.as_ref()).unwrap();
+        assert!(tags_after.entity_common_tags.contains(&active_tag));
+        assert!(!tags_after.entity_common_tags.contains(&lock_tag));
+    }
+}
+
+#[test]
+fn audit_280_trophy_groups_drops_sigil_and_retroactive_sync() {
+    use sonoro_gamesv_logic::helpers::achievement as ach_helper;
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::pb::{
+        AchievementCountChangeNotify, AchievementGroupProgressNotify, AchievementListProgressNotify,
+        AchievementReceiveRequest, UpdateAchievementInfoRequest,
+    };
+
+    // 1. AchievementInfoRequest filters out empty groups (e.g. 1018, 3012) and starts at 0 totals.
+    let mut h = TestHarness::new("audit_280_trophies", None);
+    let info_resp =
+        achievement::handle_achievement_info_request(&mut h.state, AchievementInfoRequest {})
+            .expect("achievement_info");
+    assert!(!info_resp.AchievementGroupInfoList.is_empty());
+    assert!(
+        info_resp
+            .AchievementGroupInfoList
+            .iter()
+            .all(|g| !g.AchievementEntryList.is_empty()),
+        "AchievementInfoResponse must not contain empty groups (causes -2147483648% UI bug)"
+    );
+    assert!(
+        !info_resp
+            .AchievementGroupInfoList
+            .iter()
+            .any(|g| matches!(g.AchievementGroupEntry.as_ref().map(|e| e.Id), Some(1018 | 3012))),
+        "empty groups 1018/3012 must be omitted"
+    );
+    assert_eq!(info_resp.FinishedAchievementNum, 0);
+    assert_eq!(info_resp.AchievementFinishedStar, 0);
+
+    // 2. Lv 3 main trophy claim grants Astrite 20 and compute_totals counts (+1, +3).
+    let lv3_cfg = h
+        .state
+        .assets
+        .tables
+        .achievement
+        .items
+        .iter()
+        .find(|a| {
+            a.Level == 3
+                && a.OverrideDropId == 0
+                && h.state
+                    .assets
+                    .tables
+                    .achievement_group
+                    .get_data_by_id(&a.GroupId)
+                    .is_some_and(|g| ach_helper::is_main_trophy_group(&g))
+        })
+        .expect("Lv 3 main achievement")
+        .clone();
+    let _ = h
+        .state
+        .player_components
+        .progress
+        .info
+        .finish_achievement(lv3_cfg.Id, 1_700_000_000);
+    assert_eq!(
+        ach_helper::compute_totals(
+            &h.state.assets,
+            &h.state.player_components.progress.info,
+            false
+        ),
+        (1, 3)
+    );
+    let recv_lv3 = achievement::handle_achievement_receive_request(
+        &mut h.state,
+        AchievementReceiveRequest {
+            Id: lv3_cfg.Id,
+            IsGroupId: false,
+        },
+    )
+    .expect("claim Lv 3 trophy");
+    assert_eq!(recv_lv3.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        recv_lv3.ItemMap.get(&3).copied(),
+        Some(20),
+        "Lv 3 trophy must grant 20 Astrite"
+    );
+
+    // 3. AchievementStarLevel Level == 7 resolves via AchievementStarLevel.DropId (not level.clamp Astrite fallback).
+    if let Some(lv7_star) = h
+        .state
+        .assets
+        .tables
+        .achievement_star_level
+        .get_data_by_id(&7)
+        .map(|s| s.into_owned())
+    {
+        assert!(
+            lv7_star.DropId > 0,
+            "Level 7 AchievementStarLevel must have DropId"
+        );
+        if let Some(lv7_cfg) = h
+            .state
+            .assets
+            .tables
+            .achievement
+            .items
+            .iter()
+            .find(|a| a.Level == 7 && a.Id != lv3_cfg.Id)
+            .cloned()
+        {
+            let resolved = ach_helper::resolve_achievement_drop_id(&h.state.assets, &lv7_cfg);
+            assert!(resolved > 0);
+            let _ = h
+                .state
+                .player_components
+                .progress
+                .info
+                .finish_achievement(lv7_cfg.Id, 1_700_000_001);
+            let recv_lv7 = achievement::handle_achievement_receive_request(
+                &mut h.state,
+                AchievementReceiveRequest {
+                    Id: lv7_cfg.Id,
+                    IsGroupId: false,
+                },
+            )
+            .expect("claim Lv 7 trophy");
+            assert_eq!(recv_lv7.ErrorCode, Some(ErrorCode::Success));
+            assert!(
+                !recv_lv7.ItemMap.is_empty(),
+                "Lv 7 trophy must grant its AchievementStarLevel drop rewards"
+            );
+        }
+    }
+
+    // 4. Completing an enabled AchievementGroup with BackgroundCard Sigil drop grants the Sigil and pushes notifies.
+    let sigil_grp = h
+        .state
+        .assets
+        .tables
+        .achievement_group
+        .items
+        .iter()
+        .find(|g| {
+            g.Enable
+                && g.DropId > 0
+                && h.state
+                    .assets
+                    .tables
+                    .achievement
+                    .items
+                    .iter()
+                    .any(|a| a.GroupId == g.Id)
+                && reward::preview_drop_items(&h.state.assets, g.DropId)
+                    .iter()
+                    .any(|ri| {
+                        h.state
+                            .assets
+                            .tables
+                            .background_card
+                            .get_data_by_id(&ri.item_id)
+                            .is_some()
+                    })
+        })
+        .expect("enabled AchievementGroup with BackgroundCard drop")
+        .clone();
+    let expected_card_id = reward::preview_drop_items(&h.state.assets, sigil_grp.DropId)
+        .into_iter()
+        .find(|ri| {
+            h.state
+                .assets
+                .tables
+                .background_card
+                .get_data_by_id(&ri.item_id)
+                .is_some()
+        })
+        .expect("sigil item_id")
+        .item_id;
+    let group_achs: Vec<i32> = h
+        .state
+        .assets
+        .tables
+        .achievement
+        .items
+        .iter()
+        .filter(|a| a.GroupId == sigil_grp.Id)
+        .map(|a| a.Id)
+        .collect();
+    for aid in group_achs {
+        let _ = h
+            .state
+            .player_components
+            .progress
+            .info
+            .finish_achievement(aid, 1_700_000_010);
+    }
+    let _ = h.drain_count();
+    let grp_claim = achievement::handle_achievement_receive_request(
+        &mut h.state,
+        AchievementReceiveRequest {
+            Id: sigil_grp.Id,
+            IsGroupId: true,
+        },
+    )
+    .expect("claim AchievementGroup Sigil reward");
+    assert_eq!(grp_claim.ErrorCode, Some(ErrorCode::Success));
+    assert!(
+        grp_claim.ItemMap.contains_key(&expected_card_id),
+        "Group claim ItemMap must contain Sigil {expected_card_id}: {:?}",
+        grp_claim.ItemMap
+    );
+    let mut grp_pushes = Vec::new();
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() >= 3
+            && let Ok(msg) = crate::network::message::Message::decode(&frame[3..])
+        {
+            grp_pushes.push((msg.header.message_id(), msg.payload));
+        }
+    }
+    if h.state
+        .assets
+        .tables
+        .drop_package
+        .get_data_by_id(&sigil_grp.DropId)
+        .is_none_or(|p| p.ShowBg)
+    {
+        let reward_notifs: Vec<ItemRewardNotify> = grp_pushes
+            .iter()
+            .filter(|(id, _)| *id == ItemRewardNotify::MSG_ID)
+            .filter_map(|(_, p)| ItemRewardNotify::decode(p).ok())
+            .collect();
+        assert!(
+            reward_notifs.iter().any(|n| {
+                n.RewardItems
+                    .values()
+                    .flat_map(|list| list.ItemList.iter())
+                    .any(|item| item.ItemId == expected_card_id)
+            }),
+            "Group claim must emit ItemRewardNotify containing BackgroundCard {expected_card_id}"
+        );
+    }
+    let grp_notifs: Vec<AchievementGroupProgressNotify> = grp_pushes
+        .iter()
+        .filter(|(id, _)| *id == AchievementGroupProgressNotify::MSG_ID)
+        .filter_map(|(_, p)| AchievementGroupProgressNotify::decode(p).ok())
+        .collect();
+    assert!(
+        grp_notifs.iter().any(|n| {
+            n.AchievementGroupEntry
+                .as_ref()
+                .is_some_and(|e| e.Id == sigil_grp.Id && e.IsReceive && e.FinishTime > 0)
+        }),
+        "Group claim must emit AchievementGroupProgressNotify with IsReceive=true"
+    );
+
+    // 5. Retroactive sync via handle_update_achievement_info_request unlocks 400206 & 400111 and pushes notifies.
+    let mut h_retro = TestHarness::new("audit_280_retro", None);
+    let five_star_echo_id = h_retro
+        .state
+        .assets
+        .tables
+        .phantom_item
+        .items
+        .iter()
+        .find(|p| p.QualityId >= 5)
+        .expect("5-star PhantomItem")
+        .ItemId;
+    h_retro.state.player_components.echo.echo_map.insert(
+        90_001,
+        EchoInfo {
+            id: five_star_echo_id,
+            level: 25,
+            ..Default::default()
+        },
+    );
+    let first_role = h_retro
+        .state
+        .player_components
+        .role
+        .role_map
+        .values_mut()
+        .next()
+        .expect("starter role");
+    first_role.breakthrough = 6;
+    let _ = h_retro.drain_count();
+    let update_resp = achievement::handle_update_achievement_info_request(
+        &mut h_retro.state,
+        UpdateAchievementInfoRequest {},
+    )
+    .expect("update_achievement_info");
+    assert_eq!(update_resp.ErrorCode, Some(ErrorCode::Success));
+    assert!(
+        update_resp
+            .AchievementEntryList
+            .iter()
+            .any(|e| e.Id == 400_206 && e.FinishTime > 0),
+        "400206 (Lv25 5-star Echo) must sync retroactively"
+    );
+    assert!(
+        update_resp
+            .AchievementEntryList
+            .iter()
+            .any(|e| e.Id == 400_111 && e.FinishTime > 0),
+        "400111 (Breakthrough 6 Resonator) must sync retroactively"
+    );
+    let mut retro_pushes = Vec::new();
+    while let Ok(frame) = h_retro.rx.try_recv() {
+        if frame.len() >= 3
+            && let Ok(msg) = crate::network::message::Message::decode(&frame[3..])
+        {
+            retro_pushes.push((msg.header.message_id(), msg.payload));
+        }
+    }
+    let list_notifs: Vec<AchievementListProgressNotify> = retro_pushes
+        .iter()
+        .filter(|(id, _)| *id == AchievementListProgressNotify::MSG_ID)
+        .filter_map(|(_, p)| AchievementListProgressNotify::decode(p).ok())
+        .collect();
+    assert!(
+        list_notifs.iter().any(|n| {
+            n.AchievementEntryList.iter().any(|e| e.Id == 400_206)
+                && n.AchievementEntryList.iter().any(|e| e.Id == 400_111)
+        }),
+        "sync must push AchievementListProgressNotify"
+    );
+    let count_notifs: Vec<AchievementCountChangeNotify> = retro_pushes
+        .iter()
+        .filter(|(id, _)| *id == AchievementCountChangeNotify::MSG_ID)
+        .filter_map(|(_, p)| AchievementCountChangeNotify::decode(p).ok())
+        .collect();
+    assert!(
+        count_notifs
+            .iter()
+            .any(|n| n.FinishCount >= 2 && n.StarCount > 0),
+        "sync must push AchievementCountChangeNotify"
+    );
+}
+
+#[test]
+fn audit_281_friend_and_profile_details_validation() {
+    use sonoro_gamesv_fs::basic_info::{DEFAULT_BACKGROUND_CARD_ID, normalize_birthday_mmdd};
+    use sonoro_gamesv_fs::file_util::serialize_zon;
+    use sonoro_gamesv_logic::coop_service::RoleShowRecord;
+    use sonoro_gamesv_logic::handlers::player as player_logic;
+    use sonoro_proto::pb::{
+        BasicInfoNotify, BirthdayInitRequest, BlockPlayerRequest, ChangeCardRequest,
+        ChangePlayerTitleRequest, FriendAddedNotify, FriendApplySendRequest, FriendDeleteRequest,
+        ModifyNameRequest, ModifySignatureRequest, PlayerBasicInfoGetRequest,
+        RoleShowListUpdateRequest,
+    };
+    use crate::network::handlers::{friend, profile};
+    use crate::network::state::PlayerComponentStorage;
+
+    let mut h = TestHarness::new("audit_281_friend_profile", None);
+    let _ = h.drain_count();
+
+    // 1. Default BasicInfoNotify has CurCardId = 80060000 and Birthday = 407.
+    player_logic::push_data(
+        &mut h.state.conn,
+        h.state.player_id,
+        &h.state.assets,
+        &h.state.player_components.basic,
+        &h.state.player_components.role,
+    );
+    let basic_notifs: Vec<BasicInfoNotify> = h.drain_decoded(BasicInfoNotify::MSG_ID);
+    let initial_basic = basic_notifs.last().expect("initial BasicInfoNotify");
+    assert_eq!(initial_basic.CurCardId, DEFAULT_BACKGROUND_CARD_ID);
+    assert_eq!(initial_basic.Birthday, 407);
+
+    // 2. Attach CoopService, register player 1 online, and verify profile edits sync live + disk.
+    let coop = Arc::new(CoopService::new());
+    h.state.coop_service = Some(Arc::clone(&coop));
+    coop.register_online(OnlinePlayer::new(
+        h.state.player_id,
+        Arc::new(h.state.conn.clone()),
+        &h.state.player_components.basic.info.attributes.name,
+    ));
+
+    let bd_resp = profile::handle_birthday_init_request(
+        &mut h.state,
+        BirthdayInitRequest { Birthday: 20260716 },
+    )
+    .expect("birthday init");
+    assert_eq!(bd_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(h.state.player_components.basic.info.birthday, 716);
+
+    let custom_card_id = h
+        .state
+        .assets
+        .tables
+        .background_card
+        .items
+        .iter()
+        .find(|c| c.Id != DEFAULT_BACKGROUND_CARD_ID)
+        .map_or(DEFAULT_BACKGROUND_CARD_ID, |c| c.Id);
+    let card_resp = profile::handle_change_card_request(
+        &mut h.state,
+        ChangeCardRequest {
+            CardId: custom_card_id,
+        },
+    )
+    .expect("change card");
+    assert_eq!(card_resp.ErrorCode, Some(ErrorCode::Success));
+
+    let p1_role_id = *h
+        .state
+        .player_components
+        .role
+        .role_map
+        .keys()
+        .next()
+        .expect("player 1 role");
+    let p1_role_lv = h
+        .state
+        .player_components
+        .role
+        .role_map
+        .get(&p1_role_id)
+        .unwrap()
+        .level
+        .max(1);
+    let rsl_resp = profile::handle_role_show_list_update_request(
+        &mut h.state,
+        RoleShowListUpdateRequest {
+            RoleList: vec![p1_role_id],
+        },
+    )
+    .expect("role show update");
+    assert_eq!(rsl_resp.ErrorCode, Some(ErrorCode::Success));
+
+    let title_id = h
+        .state
+        .assets
+        .tables
+        .player_title
+        .items
+        .first()
+        .expect("player title")
+        .Id;
+    let title_resp = profile::handle_change_player_title_request(
+        &mut h.state,
+        ChangePlayerTitleRequest {
+            PlayerTitleId: title_id,
+        },
+    )
+    .expect("change title");
+    assert_eq!(title_resp.ErrorCode, Some(ErrorCode::Success));
+
+    let name_resp = profile::handle_modify_name_request(
+        &mut h.state,
+        ModifyNameRequest {
+            Name: b"TestRover".to_vec(),
+        },
+    )
+    .expect("modify name");
+    assert_eq!(name_resp.ErrorCode, Some(ErrorCode::Success));
+
+    let sig_resp = profile::handle_modify_signature_request(
+        &mut h.state,
+        ModifySignatureRequest {
+            Signature: b"Hello Solaris".to_vec(),
+        },
+    )
+    .expect("modify signature");
+    assert_eq!(sig_resp.ErrorCode, Some(ErrorCode::Success));
+
+    let p1_det = coop
+        .resolve_player_details(&h.state.fs, h.state.player_id)
+        .expect("p1 online PlayerDetails");
+    assert!(p1_det.IsOnline);
+    assert_eq!(p1_det.Name, b"TestRover".to_vec());
+    assert_eq!(p1_det.Signature, b"Hello Solaris".to_vec());
+    assert_eq!(p1_det.Birthday, 716);
+    assert!(p1_det.DisplayBirthday);
+    assert_eq!(p1_det.CurCard, custom_card_id);
+    assert_eq!(p1_det.CardShowList, vec![custom_card_id]);
+    assert_eq!(p1_det.PlayerTitleId, title_id);
+    assert_eq!(p1_det.CurPlayerTitleId, 1);
+    assert_eq!(p1_det.RoleShowList.len(), 1);
+    assert_eq!(p1_det.RoleShowList[0].RoleId, p1_role_id);
+    assert_eq!(p1_det.RoleShowList[0].Level, p1_role_lv);
+
+    // 3. Create offline player 2 on disk and verify PlayerBasicInfoGetRequest self/missing/offline/online.
+    let mut pcs2 = PlayerComponentStorage::init(&h.state.fs, &h.state.assets, 2)
+        .expect("init player 2 storage");
+    let p2_role_id = *pcs2.role.role_map.keys().next().expect("player 2 role");
+    let p2_role_lv = pcs2.role.role_map.get(&p2_role_id).unwrap().level.max(1);
+    pcs2.basic.info.attributes.name = "FriendTwo".to_string();
+    pcs2.basic.info.birthday = normalize_birthday_mmdd(20001225);
+    pcs2.basic.info.display_birthday = true;
+    pcs2.basic.info.cur_card_id = custom_card_id;
+    pcs2.basic.info.cur_player_title_id = title_id;
+    pcs2.basic.info.role_show_list = vec![p2_role_id];
+    let p2_basic_bytes = serialize_zon(&pcs2.basic.info).expect("serialize p2 basic");
+    h.state
+        .fs
+        .write_file("player/2/basic_info", &p2_basic_bytes)
+        .expect("write p2 basic");
+
+    let self_info = friend::handle_player_basic_info_get_request(
+        &mut h.state,
+        PlayerBasicInfoGetRequest { Id: 1 },
+    )
+    .expect("get self basic info");
+    assert_eq!(self_info.ErrorCode, Some(ErrorCode::ErrCanNotGetSelfBasicInfo));
+    assert!(self_info.Info.is_none());
+
+    for bad_id in [0, 999_999] {
+        let bad_info = friend::handle_player_basic_info_get_request(
+            &mut h.state,
+            PlayerBasicInfoGetRequest { Id: bad_id },
+        )
+        .expect("get invalid basic info");
+        assert_eq!(bad_info.ErrorCode, Some(ErrorCode::InvalidUserId));
+        assert!(bad_info.Info.is_none());
+    }
+
+    let p2_offline_info = friend::handle_player_basic_info_get_request(
+        &mut h.state,
+        PlayerBasicInfoGetRequest { Id: 2 },
+    )
+    .expect("get offline p2 info");
+    assert_eq!(p2_offline_info.ErrorCode, Some(ErrorCode::Success));
+    let p2_det_off = p2_offline_info.Info.expect("p2 offline details");
+    assert!(!p2_det_off.IsOnline);
+    assert_eq!(p2_det_off.Name, b"FriendTwo".to_vec());
+    assert_eq!(p2_det_off.Birthday, 1225);
+    assert!(p2_det_off.DisplayBirthday);
+    assert_eq!(p2_det_off.CurCard, custom_card_id);
+    assert_eq!(p2_det_off.CardShowList, vec![custom_card_id]);
+    assert_eq!(p2_det_off.PlayerTitleId, title_id);
+    assert_eq!(p2_det_off.CurPlayerTitleId, 1);
+    assert_eq!(p2_det_off.RoleShowList.len(), 1);
+    assert_eq!(p2_det_off.RoleShowList[0].RoleId, p2_role_id);
+    assert_eq!(p2_det_off.RoleShowList[0].Level, p2_role_lv);
+
+    coop.register_online(OnlinePlayer::new(
+        2,
+        Arc::new(VecCoopSender::default()),
+        "FriendTwo",
+    ));
+    let p2_online_info = friend::handle_player_basic_info_get_request(
+        &mut h.state,
+        PlayerBasicInfoGetRequest { Id: 2 },
+    )
+    .expect("get online p2 info");
+    assert_eq!(p2_online_info.ErrorCode, Some(ErrorCode::Success));
+    assert!(p2_online_info.Info.is_some_and(|d| d.IsOnline));
+
+    coop.sync_social_profile(
+        &h.state.fs,
+        2,
+        &pcs2.basic.info,
+        vec![RoleShowRecord {
+            role_id: p2_role_id,
+            level: p2_role_lv,
+        }],
+        Some(1_700_000_123),
+    )
+    .expect("sync p2 offline time");
+    coop.unregister_online(2);
+    let p2_after_logout = friend::handle_player_basic_info_get_request(
+        &mut h.state,
+        PlayerBasicInfoGetRequest { Id: 2 },
+    )
+    .expect("get p2 after logout");
+    let p2_after_det = p2_after_logout.Info.expect("p2 after logout details");
+    assert!(!p2_after_det.IsOnline);
+    assert_eq!(p2_after_det.LastOfflineTime, 1_700_000_123);
+
+    // 4. Friend apply send, duplicate/cross checks, approve FriendAddedNotify, delete & block cleanup.
+    let self_apply = friend::handle_friend_apply_send_request(
+        &mut h.state,
+        FriendApplySendRequest {
+            Id: 1,
+            ..Default::default()
+        },
+    )
+    .expect("apply self");
+    assert_eq!(
+        self_apply.ErrorCode,
+        Some(ErrorCode::ErrCanNotFriendApplySendToSelf)
+    );
+
+    let missing_apply = friend::handle_friend_apply_send_request(
+        &mut h.state,
+        FriendApplySendRequest {
+            Id: 999_999,
+            ..Default::default()
+        },
+    )
+    .expect("apply missing");
+    assert_eq!(missing_apply.ErrorCode, Some(ErrorCode::InvalidUserId));
+
+    let ok_apply = friend::handle_friend_apply_send_request(
+        &mut h.state,
+        FriendApplySendRequest {
+            Id: 2,
+            ..Default::default()
+        },
+    )
+    .expect("apply 1 -> 2");
+    assert_eq!(ok_apply.ErrorCode, Some(ErrorCode::Success));
+    let p2_social = CoopService::load_social(&h.state.fs, 2).expect("load p2 social");
+    assert!(p2_social.pending_applies.contains(&1));
+    assert!(
+        p2_social
+            .pending_apply_times
+            .iter()
+            .any(|t| t.id == 1 && t.created_time > 0)
+    );
+
+    let dup_apply = friend::handle_friend_apply_send_request(
+        &mut h.state,
+        FriendApplySendRequest {
+            Id: 2,
+            ..Default::default()
+        },
+    )
+    .expect("dup apply 1 -> 2");
+    assert_eq!(dup_apply.ErrorCode, Some(ErrorCode::ErrFriendApplySended));
+
+    let cross_apply = coop
+        .send_friend_apply(&h.state.fs, 2, 1)
+        .expect("cross apply 2 -> 1");
+    assert_eq!(cross_apply, ErrorCode::ErrAlreadyOnFriendApplyList);
+
+    let _ = h.drain_count();
+    coop.handle_friend_apply(&h.state.fs, 2, 1, true)
+        .expect("p2 approve p1");
+    let added_notifs: Vec<FriendAddedNotify> = h.drain_decoded(FriendAddedNotify::MSG_ID);
+    assert!(
+        added_notifs
+            .iter()
+            .any(|n| n.Info.as_ref().and_then(|fi| fi.Info.as_ref()).is_some_and(|d| d.PlayerId == 2)),
+        "online p1 must receive FriendAddedNotify when p2 approves"
+    );
+
+    let already_friend = friend::handle_friend_apply_send_request(
+        &mut h.state,
+        FriendApplySendRequest {
+            Id: 2,
+            ..Default::default()
+        },
+    )
+    .expect("apply already friend");
+    assert_eq!(
+        already_friend.ErrorCode,
+        Some(ErrorCode::ErrAlreadyOnFriendList)
+    );
+
+    let del_missing = friend::handle_friend_delete_request(
+        &mut h.state,
+        FriendDeleteRequest { Id: 999 },
+    )
+    .expect("delete non-friend");
+    assert_eq!(del_missing.ErrorCode, Some(ErrorCode::ErrNotOnFriendList));
+
+    let block_self = friend::handle_block_player_request(
+        &mut h.state,
+        BlockPlayerRequest { Id: 1 },
+    )
+    .expect("block self");
+    assert_eq!(block_self.ErrorCode, Some(ErrorCode::RequestParamError));
+
+    let block_p2 = friend::handle_block_player_request(
+        &mut h.state,
+        BlockPlayerRequest { Id: 2 },
+    )
+    .expect("block friend 2");
+    assert_eq!(block_p2.ErrorCode, Some(ErrorCode::Success));
+    let p1_after_block = CoopService::load_social(&h.state.fs, 1).expect("p1 social");
+    let p2_after_block = CoopService::load_social(&h.state.fs, 2).expect("p2 social");
+    assert!(!p1_after_block.friends.iter().any(|f| f.id == 2));
+    assert!(!p2_after_block.friends.iter().any(|f| f.id == 1));
+
+    let apply_blocked = friend::handle_friend_apply_send_request(
+        &mut h.state,
+        FriendApplySendRequest {
+            Id: 2,
+            ..Default::default()
+        },
+    )
+    .expect("apply blocked target");
+    assert_eq!(apply_blocked.ErrorCode, Some(ErrorCode::ErrIsBlockedPlayer));
+
+    let blocked_sender_apply = coop
+        .send_friend_apply(&h.state.fs, 2, 1)
+        .expect("blocked sender 2 -> 1");
+    assert_eq!(blocked_sender_apply, ErrorCode::ErrYouAreBlocked);
+}
+
+#[test]
+fn audit_282_trigger_exit_config_fires_on_destroy_and_hide() {
+    use sonoro_gamesv_logic::scene::PendingBtLevelEventMeta;
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::GameCtxType;
+    use sonoro_proto::pb::{
+        EntityRemoveNotify, GameCtxPbCtxInfoOneof, LevelEventNotify, TeleportNotify,
+    };
+
+    let drain_ordered = |h: &mut TestHarness| -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                out.push((msg.header.message_id(), msg.payload));
+            }
+        }
+        out
+    };
+    let is_leave_trigger_for = |mid: u16, payload: &[u8], cfg_id: i32, nid: i64| -> bool {
+        if mid != LevelEventNotify::MSG_ID {
+            return false;
+        }
+        let Ok(ev) = LevelEventNotify::decode(payload) else {
+            return false;
+        };
+        ev.StartIndex == 0
+            && ev.EndIndex == 0
+            && ev.GameCtx.as_ref().is_some_and(|gc| {
+                gc.CtxType == Some(GameCtxType::EntityLeaveTrigger)
+                    && matches!(
+                        &gc.CtxInfo,
+                        Some(GameCtxPbCtxInfoOneof::EntityLeaveTriggerCtx(et))
+                            if et.EntityCtx.as_ref().is_some_and(|ec| ec.ConfigId == cfg_id && ec.IncId == nid)
+                    )
+            })
+    };
+    let is_remove_for = |mid: u16, payload: &[u8], nid: i64| -> bool {
+        if mid != EntityRemoveNotify::MSG_ID {
+            return false;
+        }
+        EntityRemoveNotify::decode(payload)
+            .is_ok_and(|rm| rm.RemoveInfos.iter().any(|info| info.EntityId == nid))
+    };
+
+    // 1. Main Client.log case (map 903, trigger 169750598): destroying an in-range trigger must
+    //    emit EntityLeaveTrigger (RestorePlayerCameraAdjustment) strictly BEFORE EntityRemoveNotify.
+    {
+        let mut h = TestHarness::new("audit_282_cam_trigger_destroy", Some(903));
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let awake = serde_json::json!({
+                "Name": "AwakeEntity",
+                "Params": { "EntityIds": [169_750_598] }
+            });
+            execute_action(&mut qctx, &mut cbs, 0, 0, &awake).expect("awake 169750598");
+        }
+        let nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(169_750_598)
+            .expect("169750598 net_id");
+        let _ = h.drain_count();
+
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: nid,
+                AccessRangeType: Some(AccessRangeType::RangeEnter),
+            },
+        )
+        .expect("RangeEnter 169750598");
+        let enter_evs: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+        assert!(
+            enter_evs.iter().any(|ev| {
+                ev.GameCtx.as_ref().is_some_and(|gc| {
+                    gc.CtxType == Some(GameCtxType::EntityTrigger)
+                        && matches!(
+                            &gc.CtxInfo,
+                            Some(GameCtxPbCtxInfoOneof::EntityTrigger(et))
+                                if et.EntityCtx.as_ref().is_some_and(|ec| ec.ConfigId == 169_750_598)
+                        )
+                })
+            }),
+            "RangeEnter 169750598 must emit EntityTrigger LevelEventNotify"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .player_range_states
+                .get(&nid)
+                .is_some_and(|st| st.in_range),
+            "player_range_states must track in_range for 169750598"
+        );
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let destroy = serde_json::json!({
+                "Name": "DestroyEntity",
+                "Params": { "EntityIds": [169_750_598] }
+            });
+            execute_action(&mut qctx, &mut cbs, 109_000_063, 49, &destroy)
+                .expect("destroy 169750598");
+        }
+        let msgs = drain_ordered(&mut h);
+        let leave_pos = msgs
+            .iter()
+            .position(|(mid, p)| is_leave_trigger_for(*mid, p, 169_750_598, nid))
+            .expect("DestroyEntity(169750598) must emit EntityLeaveTrigger LevelEventNotify");
+        let remove_pos = msgs
+            .iter()
+            .position(|(mid, p)| is_remove_for(*mid, p, nid))
+            .expect("DestroyEntity(169750598) must emit EntityRemoveNotify");
+        assert!(
+            leave_pos < remove_pos,
+            "EntityLeaveTrigger ({leave_pos}) must precede EntityRemoveNotify ({remove_pos})"
+        );
+    }
+
+    // 2. Ranged-hit / out-of-range fallback on LevelPlay 109000063 Node 49 FinishActions.
+    {
+        let mut h = TestHarness::new("audit_282_ranged_fallback", Some(903));
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let awake = serde_json::json!({
+                "Name": "AwakeEntity",
+                "Params": { "EntityIds": [169_750_598] }
+            });
+            execute_action(&mut qctx, &mut cbs, 0, 0, &awake).expect("awake 169750598");
+        }
+        let nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(169_750_598)
+            .expect("169750598 net_id");
+        let nodes_109 = h
+            .state
+            .assets
+            .level_play_nodes
+            .get_owner_nodes(109_000_063)
+            .expect("109000063 nodes");
+        let node_49 = nodes_109
+            .iter()
+            .find(|n| n.id == 49)
+            .expect("109000063 node 49");
+        let finish_actions = node_49
+            .data
+            .get("FinishActions")
+            .and_then(Value::as_array)
+            .expect("node 49 FinishActions")
+            .clone();
+        let _ = h.drain_count();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            cbs.bt_type = BtType::BtTypeLevelPlay;
+            cbs.bt_level_event = Some(PendingBtLevelEventMeta {
+                ctx_type: GameCtxType::ChildQuestNodeFinishAction,
+                full_actions: finish_actions,
+                start_offset: 6,
+            });
+            let destroy = serde_json::json!({
+                "Name": "DestroyEntity",
+                "Params": { "EntityIds": [169_750_598] }
+            });
+            execute_action(&mut qctx, &mut cbs, 109_000_063, 49, &destroy)
+                .expect("destroy 169750598 with Node 49 meta");
+        }
+        let msgs = drain_ordered(&mut h);
+        let leave_pos = msgs
+            .iter()
+            .position(|(mid, p)| is_leave_trigger_for(*mid, p, 169_750_598, nid))
+            .expect("unrestored AdjustPlayerCamera BT meta must force RestorePlayerCameraAdjustment exit");
+        let remove_pos = msgs
+            .iter()
+            .position(|(mid, p)| is_remove_for(*mid, p, nid))
+            .expect("EntityRemoveNotify for 169750598");
+        assert!(
+            leave_pos < remove_pos,
+            "fallback EntityLeaveTrigger ({leave_pos}) must precede EntityRemoveNotify ({remove_pos})"
+        );
+    }
+
+    // 3. DisableExecuteActionsWhenDestroy: true opt-out (entity 610000169 on map 100).
+    {
+        let mut h = TestHarness::new("audit_282_disable_on_destroy", Some(100));
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let awake = serde_json::json!({
+                "Name": "AwakeEntity",
+                "Params": { "EntityIds": [610_000_169, 610_000_172] }
+            });
+            execute_action(&mut qctx, &mut cbs, 0, 0, &awake).expect("awake 610000169 & 610000172");
+        }
+        let nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(610_000_169)
+            .expect("610000169 net_id");
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: nid,
+                AccessRangeType: Some(AccessRangeType::RangeEnter),
+            },
+        )
+        .expect("RangeEnter 610000169");
+        let _ = h.drain_count();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let destroy = serde_json::json!({
+                "Name": "DestroyEntity",
+                "Params": { "EntityIds": [610_000_169] }
+            });
+            execute_action(&mut qctx, &mut cbs, 0, 0, &destroy).expect("destroy 610000169");
+        }
+        let msgs = drain_ordered(&mut h);
+        assert!(
+            !msgs
+                .iter()
+                .any(|(mid, p)| is_leave_trigger_for(*mid, p, 610_000_169, nid)),
+            "DisableExecuteActionsWhenDestroy: true must suppress EntityLeaveTrigger on destroy"
+        );
+        assert!(
+            msgs.iter().any(|(mid, p)| is_remove_for(*mid, p, nid)),
+            "610000169 must still be removed"
+        );
+        assert_ne!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .get_entity_state_in_map(100, 610_000_172, false),
+            Some("关卡.打击机关.状态5")
+        );
+    }
+
+    // 4. Leash/boundary teleport ExitConfig (entity 228700938 on map 8) must NOT teleport on destroy.
+    {
+        let mut h = TestHarness::new("audit_282_teleport_exit_skip", Some(8));
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let awake = serde_json::json!({
+                "Name": "AwakeEntity",
+                "Params": { "EntityIds": [228_700_938] }
+            });
+            execute_action(&mut qctx, &mut cbs, 0, 0, &awake).expect("awake 228700938");
+        }
+        let nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(228_700_938)
+            .expect("228700938 net_id");
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: nid,
+                AccessRangeType: Some(AccessRangeType::RangeEnter),
+            },
+        )
+        .expect("RangeEnter 228700938");
+        let _ = h.drain_count();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let destroy = serde_json::json!({
+                "Name": "DestroyEntity",
+                "Params": { "EntityIds": [228_700_938] }
+            });
+            execute_action(&mut qctx, &mut cbs, 0, 0, &destroy).expect("destroy 228700938");
+        }
+        let msgs = drain_ordered(&mut h);
+        assert!(
+            !msgs.iter().any(|(mid, _)| *mid == TeleportNotify::MSG_ID),
+            "destroying leash trigger 228700938 must never emit TeleportNotify"
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|(mid, p)| is_leave_trigger_for(*mid, p, 228_700_938, nid)),
+            "teleport ExitConfig trigger must not emit EntityLeaveTrigger on destroy"
+        );
+        assert!(
+            msgs.iter().any(|(mid, p)| is_remove_for(*mid, p, nid)),
+            "228700938 must still be removed"
+        );
+    }
+
+    // 5. Explicit SetEntityVisible(false) fires ExitConfig once, and subsequent RangeLeave does not double-fire.
+    {
+        let mut h = TestHarness::new("audit_282_explicit_hide", Some(903));
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let awake = serde_json::json!({
+                "Name": "AwakeEntity",
+                "Params": { "EntityIds": [169_750_598] }
+            });
+            execute_action(&mut qctx, &mut cbs, 0, 0, &awake).expect("awake 169750598");
+        }
+        let nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(169_750_598)
+            .expect("169750598 net_id");
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: nid,
+                AccessRangeType: Some(AccessRangeType::RangeEnter),
+            },
+        )
+        .expect("RangeEnter 169750598");
+        let _ = h.drain_count();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let hide = serde_json::json!({
+                "Name": "SetEntityVisible",
+                "Params": { "EntityIds": [169_750_598], "Visible": false }
+            });
+            execute_action(&mut qctx, &mut cbs, 0, 0, &hide).expect("SetEntityVisible false");
+        }
+        let hide_msgs = drain_ordered(&mut h);
+        let leave_count = hide_msgs
+            .iter()
+            .filter(|(mid, p)| is_leave_trigger_for(*mid, p, 169_750_598, nid))
+            .count();
+        assert_eq!(
+            leave_count, 1,
+            "SetEntityVisible(false) on active trigger must emit EntityLeaveTrigger once"
+        );
+
+        map::handle_player_access_range_request(
+            &mut h.state,
+            &mut events,
+            PlayerAccessRangeRequest {
+                RangeEntityId: nid,
+                AccessRangeType: Some(AccessRangeType::RangeLeave),
+            },
+        )
+        .expect("late RangeLeave 169750598");
+        let late_msgs = drain_ordered(&mut h);
+        assert!(
+            !late_msgs
+                .iter()
+                .any(|(mid, p)| is_leave_trigger_for(*mid, p, 169_750_598, nid)),
+            "late RangeLeave after hide must not double-fire EntityLeaveTrigger"
+        );
+    }
+}
+
+#[test]
+fn audit_283_map1513_recall_sublevels_boss_level_and_trial_roles() {
+    use sonoro_gamesv_logic::helpers::{entity_attributes, trial_roles};
+    use sonoro_gamesv_logic::scene::{PendingBtLevelEventMeta, now_millis};
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::GameCtxType;
+    use sonoro_proto::pb::{
+        BehaviorTreeInfoNotify, EnterLevelPlayNotify, LeaveLevelPlayNotify,
+        SceneSubLevelsChangedNotify, TeleportNotify,
+    };
+
+    // 1. Bug #1: Recall LevelPlay 251700012 must not run or stay entered on Map 1513, and must run on 20221513.
+    {
+        let mut h = TestHarness::new("audit_283_recall_1513", Some(1513));
+        h.state
+            .player_components
+            .quest
+            .info
+            .finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(251_700_012);
+        let _ = h.drain_count();
+
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lctx = sonoro_gamesv_logic::helpers::level_play::LevelPlayContext::from_quest_ctx(
+                &mut qctx,
+            )
+            .expect("lp ctx");
+            level_play::sync_on_login(&mut lctx).expect("sync_on_login on 1513");
+        }
+
+        let entered = &h
+            .state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays;
+        assert!(
+            !entered.contains(&251_700_012),
+            "Recall LP 251700012 must be evicted from Map 1513 entered_level_plays: {entered:?}"
+        );
+        assert!(
+            entered.contains(&145_000_000),
+            "Story LP 145000000 must be entered on Map 1513: {entered:?}"
+        );
+
+        let leaves: Vec<LeaveLevelPlayNotify> = h.drain_decoded(LeaveLevelPlayNotify::MSG_ID);
+        assert!(
+            leaves.iter().any(|l| l.Id == 251_700_012),
+            "sync_on_login must push LeaveLevelPlayNotify for evicted recall LP 251700012"
+        );
+    }
+    {
+        let mut h = TestHarness::new("audit_283_recall_1513_msgs", Some(1513));
+        h.state
+            .player_components
+            .quest
+            .info
+            .finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(251_700_012);
+        let _ = h.drain_count();
+
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lctx = sonoro_gamesv_logic::helpers::level_play::LevelPlayContext::from_quest_ctx(
+                &mut qctx,
+            )
+            .expect("lp ctx");
+            level_play::sync_on_login(&mut lctx).expect("sync_on_login");
+        }
+
+        let mut enter_ids = Vec::new();
+        let mut bt_owner_ids = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                if msg.header.message_id() == EnterLevelPlayNotify::MSG_ID
+                    && let Ok(n) = EnterLevelPlayNotify::decode(&msg.payload)
+                {
+                    enter_ids.push(n.Id);
+                } else if msg.header.message_id() == BehaviorTreeInfoNotify::MSG_ID
+                    && let Ok(bt) = BehaviorTreeInfoNotify::decode(&msg.payload)
+                {
+                    for ti in bt.TreeInfos {
+                        bt_owner_ids.push(ti.TreeOwnerId);
+                    }
+                }
+            }
+        }
+        assert_eq!(enter_ids, vec![145_000_000], "only LP 145000000 must enter");
+        assert!(
+            bt_owner_ids.contains(&145_000_000) && !bt_owner_ids.contains(&251_700_012),
+            "BehaviorTreeInfoNotify must include 145000000 and never 251700012: {bt_owner_ids:?}"
+        );
+
+        // On Recall dungeon 20221513, only 251700012 must enter and never 145000000.
+        let mut hr = TestHarness::new("audit_283_recall_20221513", Some(20_221_513));
+        hr.state
+            .player_components
+            .quest
+            .info
+            .finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+        let mut rev = EventQueue::new();
+        {
+            let mut qctx = hr.state.quest_context(&mut rev);
+            let mut lctx = sonoro_gamesv_logic::helpers::level_play::LevelPlayContext::from_quest_ctx(
+                &mut qctx,
+            )
+            .expect("lp ctx");
+            level_play::sync_dungeon_level_plays(&mut lctx).expect("sync_dungeon_level_plays");
+        }
+        let r_entered = &hr
+            .state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays;
+        assert!(
+            r_entered.contains(&251_700_012) && !r_entered.contains(&145_000_000),
+            "Recall dungeon 20221513 must enter 251700012 only: {r_entered:?}"
+        );
+    }
+
+    // 2 & 3. Bug #2 (SubLevels full NewLoaded + SwitchSubLevels->SetPlayerPos deferral) & Bug #3 (Boss Lv 100):
+    {
+        let mut h = TestHarness::new("audit_283_sublevels_and_boss", Some(1513));
+        h.state.player_components.basic.info.attributes.cur_world_level = 3;
+        h.state
+            .player_components
+            .quest
+            .info
+            .world
+            .loaded_sublevels
+            .push("/Game/Aki/Map/World/Map8_TestSubLevel".to_string());
+        let nodes = h
+            .state
+            .assets
+            .level_play_nodes
+            .get_owner_nodes(145_000_000)
+            .expect("LP 145000000 nodes");
+        let node2 = nodes.iter().find(|n| n.id == 2).expect("Node 2");
+        let finish_acts = node2
+            .data
+            .get("FinishActions")
+            .and_then(Value::as_array)
+            .expect("Node 2 FinishActions");
+        assert_eq!(
+            quest_engine::triggers::first_bt_action_slice_end(finish_acts),
+            0,
+            "SwitchSubLevels followed by SetPlayerPos must end first BT slice at index 0"
+        );
+
+        let _ = h.drain_count();
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            cbs.bt_type = BtType::BtTypeLevelPlay;
+            cbs.bt_level_event = Some(PendingBtLevelEventMeta {
+                ctx_type: GameCtxType::ChildQuestNodeFinishAction,
+                full_actions: finish_acts.clone(),
+                start_offset: 0,
+            });
+            execute_action_list(&mut qctx, &mut cbs, 145_000_000, 2, finish_acts)
+                .expect("execute Node 2 FinishActions");
+        }
+
+        let mut sub_notifies = Vec::new();
+        let mut tp_notifies_now = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                if msg.header.message_id() == SceneSubLevelsChangedNotify::MSG_ID
+                    && let Ok(n) = SceneSubLevelsChangedNotify::decode(&msg.payload)
+                {
+                    sub_notifies.push(n);
+                } else if msg.header.message_id() == TeleportNotify::MSG_ID
+                    && let Ok(n) = TeleportNotify::decode(&msg.payload)
+                {
+                    tp_notifies_now.push(n);
+                }
+            }
+        }
+        assert_eq!(sub_notifies.len(), 1, "expected 1 SceneSubLevelsChangedNotify");
+        let loaded_strs: Vec<String> = sub_notifies[0]
+            .NewLoaded
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        let unloaded_strs: Vec<String> = sub_notifies[0]
+            .NewUnloaded
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        assert!(
+            loaded_strs.iter().any(|s| s.ends_with("Instance_Katixiya_GI"))
+                && loaded_strs.iter().any(|s| s.ends_with("Instance_Katixiya_02"))
+                && !loaded_strs.iter().any(|s| s.ends_with("Instance_Katixiya_01")),
+            "NewLoaded must keep GI + add 02 + drop 01: {loaded_strs:?}"
+        );
+        assert!(
+            unloaded_strs.iter().any(|s| s.ends_with("Instance_Katixiya_01")),
+            "NewUnloaded must contain Instance_Katixiya_01: {unloaded_strs:?}"
+        );
+        assert!(
+            !loaded_strs
+                .iter()
+                .any(|s| s == "/Game/Aki/Map/World/Map8_TestSubLevel"),
+            "Map 1513 SceneSubLevelsChangedNotify must filter out unrelated overworld sublevels: {loaded_strs:?}"
+        );
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .world
+                .loaded_sublevels
+                .iter()
+                .any(|s| s == "/Game/Aki/Map/World/Map8_TestSubLevel"),
+            "unrelated overworld sublevel must stay preserved in loaded_sublevels"
+        );
+        assert!(
+            tp_notifies_now.is_empty(),
+            "SetPlayerPos after SwitchSubLevels must be deferred so geometry loads before TeleportNotify"
+        );
+
+        let due_ms = now_millis() + 1_100;
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::on_timers_due(&mut qctx, due_ms).expect("on_timers_due");
+        }
+        let tp_later: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+        assert_eq!(tp_later.len(), 1, "deferred SetPlayerPos must fire after 1s delay");
+        let pos = tp_later[0].Pos.as_ref().expect("TeleportNotify Pos");
+        assert!((pos.X - 409.39).abs() < 0.1 && (pos.Y - -622.56).abs() < 0.1);
+
+        // Bug #3: Fleurdelys Phase 1 (145000001) must spawn at InstanceDungeon 1513 EntityLevel = 100.
+        let mut sc = h.state.scene.take().unwrap();
+        let boss1_nid = sc
+            .find_entity_net_id_by_config_id(145_000_001)
+            .expect("Fleurdelys 145000001 spawned by deferred FinishActions");
+        let boss1_attr = sc
+            .entity(boss1_nid)
+            .unwrap()
+            .attribute
+            .as_ref()
+            .expect("boss1 attribute");
+        assert_eq!(
+            boss1_attr.get_current(EAttributeType::Lv),
+            100,
+            "Fleurdelys 145000001 must spawn at Level 100 instead of Level 1"
+        );
+        assert!(
+            boss1_attr.get_current(EAttributeType::LifeMax) > 1_000_000,
+            "Fleurdelys 145000001 LifeMax must be scaled for Lv 100, got {}",
+            boss1_attr.get_current(EAttributeType::LifeMax)
+        );
+
+        // Fleurdelys Phase 2 (145750000) must also spawn at Level 100.
+        let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+        entity_cmd::spawn_with_location(
+            &mut events,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut sink,
+            &h.state.player_components.basic,
+            145_750_000,
+            None,
+            None,
+            Some(1513),
+            None,
+            true,
+        )
+        .expect("spawn 145750000");
+        let boss2_nid = sc
+            .find_entity_net_id_by_config_id(145_750_000)
+            .expect("Fleurdelys phase 2 145750000");
+        let boss2_attr = sc
+            .entity(boss2_nid)
+            .unwrap()
+            .attribute
+            .as_ref()
+            .expect("boss2 attribute");
+        assert_eq!(boss2_attr.get_current(EAttributeType::Lv), 100);
+        assert!(boss2_attr.get_current(EAttributeType::LifeMax) > 1_000_000);
+        h.state.scene = Some(sc);
+
+        // Verify EntityLevel == 0 dungeon with placeholder Level=1 + WorldLevelBonusId falls back to world level,
+        // while fixed Lv 120 open-world monster stays 120.
+        let tpl = h
+            .state
+            .assets
+            .tables
+            .template_config
+            .get_data_by_id(&665_000_019)
+            .expect("template 665000019");
+        let attr_1509 = entity_attributes::create_combat_attributes(
+            &h.state.assets,
+            &tpl.ComponentsData,
+            sonoro_gamesv_data::tables::blueprint_config::EntityLogic::Monster,
+            1509,
+            1,
+            3,
+        )
+        .expect("attrs 1509");
+        assert_eq!(attr_1509.get_current(EAttributeType::Lv), 42);
+
+        let mut red_comp = tpl.ComponentsData.clone();
+        red_comp.AttributeComponent.as_mut().unwrap().Level = Some(120);
+        let attr_fixed = entity_attributes::create_combat_attributes(
+            &h.state.assets,
+            &red_comp,
+            sonoro_gamesv_data::tables::blueprint_config::EntityLogic::Monster,
+            8,
+            1,
+            3,
+        )
+        .expect("attrs fixed 120");
+        assert_eq!(attr_fixed.get_current(EAttributeType::Lv), 120);
+    }
+
+    // 4. Bug #4: TeleportDungeon to 1513 applies InstanceTrialRoleConfig 1513 (Lv 90 trial Rover),
+    // Story Cartethyia 1008039 materializes at Lv 90, and leaving 1513 -> 8 restores owned team.
+    {
+        let mut h = TestHarness::new("audit_283_trial_1513", Some(903));
+        h.state.player_components.basic.info.attributes.sex = 1;
+        h.state.player_components.basic.info.attributes.cur_world_level = 3;
+
+        // Seed an owned Lv 60 role (1512) in active formation so we verify it gets replaced & restored.
+        let props_60 = RoleInfo::compute_scaled_base_props(&h.state.assets, 1512, 60, 3)
+            .expect("1512 props at lv 60");
+        h.state.player_components.role.role_map.insert(
+            1512,
+            RoleInfo {
+                level: 60,
+                breakthrough: 3,
+                star: 5,
+                base_prop: props_60,
+                ..Default::default()
+            },
+        );
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            let cur_idx = sc.formation_info.cur_formation as usize;
+            sc.formation_info.formations[cur_idx].roles = [
+                Some(FormationRole {
+                    role_id: 1512,
+                    entity_id: -1,
+                    on_stage_without_control: false,
+                }),
+                None,
+                None,
+            ];
+            sc.formation_info.formations[cur_idx].cur_role = 1512;
+            sc.save(&h.state.fs).expect("save formation");
+        }
+        let _ = h.drain_count();
+
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let tp_1513 = serde_json::json!({
+                "Name": "TeleportDungeon",
+                "Params": { "DungeonId": 1513 }
+            });
+            execute_action(&mut qctx, &mut cbs, 0, 0, &tp_1513).expect("TeleportDungeon 1513");
+        }
+        while let Some(ev) = events.dequeue() {
+            let mut rt = h.state.as_runtime(
+                &mut events,
+                Some(crate::network::handlers::activity::push_activity_update_notify),
+            );
+            sonoro_gamesv_logic::handlers::dispatch_event(&mut rt, ev)
+                .expect("dispatch_event 1513");
+        }
+
+        assert_eq!(
+            h.state.player_components.quest.info.env.trial_roles,
+            vec![1_008_033],
+            "entering Map 1513 must activate Trial Rover 1008033"
+        );
+        let sc_1513 = h.state.scene.as_ref().expect("scene 1513");
+        assert_eq!(sc_1513.instance_id, 1513);
+        let cur_idx = sc_1513.formation_info.cur_formation as usize;
+        let form_ids: Vec<i32> = sc_1513.formation_info.formations[cur_idx]
+            .roles
+            .iter()
+            .flatten()
+            .map(|r| r.role_id)
+            .collect();
+        assert_eq!(
+            form_ids,
+            vec![1_008_033],
+            "Map 1513 OnlyTrial formation must replace owned team with [1008033]"
+        );
+        assert_eq!(sc_1513.formation_info.formations[cur_idx].cur_role, 1_008_033);
+        let trial_nid = sc_1513
+            .find_entity_net_id_by_config_id(1_008_033)
+            .expect("trial entity 1008033 spawned in 1513");
+        assert_eq!(
+            sc_1513
+                .entity(trial_nid)
+                .unwrap()
+                .attribute
+                .as_ref()
+                .unwrap()
+                .get_current(EAttributeType::Lv),
+            90,
+            "Trial Rover 1008033 must spawn at Level 90"
+        );
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .world
+                .loaded_sublevels
+                .iter()
+                .any(|s| s.ends_with("Instance_Katixiya_GI"))
+                && h.state
+                    .player_components
+                    .quest
+                    .info
+                    .world
+                    .loaded_sublevels
+                    .iter()
+                    .any(|s| s.ends_with("Instance_Katixiya_01")),
+            "Map 1513 SubLevels must be seeded on entry"
+        );
+
+        // Verify Story Cartethyia (1008039, ParentId 5024) also materializes at Level 90.
+        assert!(trial_roles::materialize_trial_role(
+            &h.state.assets,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            1_008_039,
+        ));
+        let cart = h
+            .state
+            .player_components
+            .role
+            .role_map
+            .get(&1_008_039)
+            .expect("1008039 role");
+        assert_eq!(cart.level, 90);
+        assert_eq!(cart.base_prop[EAttributeType::Lv.to_i32() as usize], 90);
+
+        // Exiting Map 1513 -> Map 8 must restore owned Lv 60 role 1512 & clear Katixiya SubLevels.
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = ActionCallbacks::default();
+            let tp_8 = serde_json::json!({
+                "Name": "TeleportDungeon",
+                "Params": { "DungeonId": 8 }
+            });
+            execute_action(&mut qctx, &mut cbs, 0, 0, &tp_8).expect("TeleportDungeon 8");
+        }
+        while let Some(ev) = events.dequeue() {
+            let mut rt = h.state.as_runtime(
+                &mut events,
+                Some(crate::network::handlers::activity::push_activity_update_notify),
+            );
+            sonoro_gamesv_logic::handlers::dispatch_event(&mut rt, ev)
+                .expect("dispatch_event 8");
+        }
+        let sc_8 = h.state.scene.as_ref().expect("scene 8");
+        assert_eq!(sc_8.instance_id, 8);
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .env
+                .trial_roles
+                .is_empty(),
+            "leaving Map 1513 must clean up OnlyTrial roles"
+        );
+        let cur_idx_8 = sc_8.formation_info.cur_formation as usize;
+        let restored_ids: Vec<i32> = sc_8.formation_info.formations[cur_idx_8]
+            .roles
+            .iter()
+            .flatten()
+            .map(|r| r.role_id)
+            .collect();
+        assert_eq!(
+            restored_ids,
+            vec![1512],
+            "leaving Map 1513 must restore owned team [1512]"
+        );
+        assert!(
+            !h.state
+                .player_components
+                .quest
+                .info
+                .world
+                .loaded_sublevels
+                .iter()
+                .any(|s| s.contains("2_2_Katixiya")),
+            "Katixiya sublevels must be cleared after exiting Map 1513"
+        );
+    }
+}
+
+
 
 
 

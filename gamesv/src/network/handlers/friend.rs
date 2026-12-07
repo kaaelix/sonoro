@@ -1,3 +1,4 @@
+use sonoro_gamesv_fs::basic_info::{DEFAULT_BACKGROUND_CARD_ID, normalize_birthday_mmdd};
 use sonoro_gamesv_logic::coop_service::CoopService;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
@@ -7,35 +8,79 @@ use sonoro_proto::pb::{
     FriendDeleteRequest, FriendDeleteResponse, FriendInfo, FriendRecentlyTeamRequest,
     FriendRecentlyTeamResponse, FriendRemarkRequest, FriendRemarkResponse,
     PlayerBasicInfoGetRequest, PlayerBasicInfoGetResponse, PlayerDetails, RecentlyTeamInfo,
-    ReportPlayerRequest, ReportPlayerResponse, UnblockPlayerRequest, UnblockPlayerResponse,
+    ReportPlayerRequest, ReportPlayerResponse, RoleShowEntry, UnblockPlayerRequest,
+    UnblockPlayerResponse,
 };
 
 use super::State;
 
-fn resolve_player_details(state: &State, target_id: i32) -> PlayerDetails {
-    if let Some(coop) = state.coop_service.as_ref()
-        && let Some(details) = coop.get_online_details(target_id)
-    {
-        return details;
+fn resolve_player_details(state: &State, target_id: i32) -> Option<PlayerDetails> {
+    if target_id <= 0 {
+        return None;
     }
-    let rec = CoopService::load_social(&state.fs, target_id).unwrap_or_default();
-    PlayerDetails {
-        PlayerId: target_id,
-        Name: if rec.name.is_empty() {
+    if target_id == state.player_id {
+        let info = &state.player_components.basic.info;
+        let attrs = &info.attributes;
+        let cur_card = if info.cur_card_id > 0 {
+            info.cur_card_id
+        } else {
+            DEFAULT_BACKGROUND_CARD_ID
+        };
+        let role_show_list = info
+            .role_show_list
+            .iter()
+            .filter_map(|&rid| {
+                if rid <= 0 {
+                    return None;
+                }
+                let lv = state
+                    .player_components
+                    .role
+                    .role_map
+                    .get(&rid)
+                    .map_or(1, |r| r.level.max(1));
+                Some(RoleShowEntry {
+                    RoleId: rid,
+                    Level: lv,
+                })
+            })
+            .collect();
+        let name_bytes = if attrs.name.is_empty() {
             format!("Rover {target_id}").into_bytes()
         } else {
-            rec.name.into_bytes()
-        },
-        Level: rec.level,
-        OriginWorldLevel: rec.origin_world_level,
-        CurWorldLevel: rec.cur_world_level,
-        HeadId: rec.head_id,
-        HeadFrameId: rec.head_frame_id,
-        Signature: rec.signature.into_bytes(),
-        IsOnline: false,
-        Sex: rec.sex,
-        ..Default::default()
+            attrs.name.as_bytes().to_vec()
+        };
+        return Some(PlayerDetails {
+            PlayerId: target_id,
+            Name: name_bytes,
+            Level: attrs.level.max(1),
+            OriginWorldLevel: attrs.origin_world_level,
+            CurWorldLevel: attrs.cur_world_level,
+            HeadId: attrs.head_photo,
+            HeadFrameId: attrs.head_frame,
+            Signature: attrs.sign.as_bytes().to_vec(),
+            IsOnline: true,
+            IsCanLobbyOnline: state.coop_service.is_some(),
+            TeamMemberCount: state
+                .coop_service
+                .as_ref()
+                .map_or(1, |c| c.count_room_members(state.player_id).max(1)),
+            Birthday: normalize_birthday_mmdd(info.birthday),
+            RoleShowList: role_show_list,
+            CardShowList: vec![cur_card],
+            CurCard: cur_card,
+            DisplayBirthday: info.display_birthday,
+            CrossPlayEnabled: true,
+            PlayerTitleId: info.cur_player_title_id,
+            CurPlayerTitleId: i32::from(info.cur_player_title_id > 0),
+            Sex: attrs.sex,
+            ..Default::default()
+        });
     }
+    if let Some(coop) = state.coop_service.as_ref() {
+        return coop.resolve_player_details(&state.fs, target_id);
+    }
+    CoopService::resolve_offline_details(&state.fs, target_id)
 }
 
 pub fn handle_friend_all_request(
@@ -46,17 +91,28 @@ pub fn handle_friend_all_request(
     let friends = rec
         .friends
         .iter()
-        .map(|f| FriendInfo {
-            Info: Some(resolve_player_details(state, f.id)),
-            Remark: f.remark.as_bytes().to_vec(),
+        .filter_map(|f| {
+            let info = resolve_player_details(state, f.id)?;
+            Some(FriendInfo {
+                Info: Some(info),
+                Remark: f.remark.as_bytes().to_vec(),
+            })
         })
         .collect();
     let applies = rec
         .pending_applies
         .iter()
-        .map(|&from_id| FriendApply {
-            Info: Some(resolve_player_details(state, from_id)),
-            CreatedTime: 1,
+        .filter_map(|&from_id| {
+            let info = resolve_player_details(state, from_id)?;
+            let created_time = rec
+                .pending_apply_times
+                .iter()
+                .find(|t| t.id == from_id)
+                .map_or(1, |t| t.created_time.max(1));
+            Some(FriendApply {
+                Info: Some(info),
+                CreatedTime: created_time,
+            })
         })
         .collect();
 
@@ -71,14 +127,26 @@ pub fn handle_player_basic_info_get_request(
     state: &mut State,
     req: PlayerBasicInfoGetRequest,
 ) -> Result<PlayerBasicInfoGetResponse, String> {
+    if req.Id == state.player_id {
+        return Ok(PlayerBasicInfoGetResponse {
+            Info: None,
+            ErrorCode: Some(ErrorCode::ErrCanNotGetSelfBasicInfo),
+        });
+    }
     if req.Id <= 0 {
         return Ok(PlayerBasicInfoGetResponse {
             Info: None,
-            ErrorCode: Some(ErrorCode::RequestParamError),
+            ErrorCode: Some(ErrorCode::InvalidUserId),
         });
     }
+    let Some(info) = resolve_player_details(state, req.Id) else {
+        return Ok(PlayerBasicInfoGetResponse {
+            Info: None,
+            ErrorCode: Some(ErrorCode::InvalidUserId),
+        });
+    };
     Ok(PlayerBasicInfoGetResponse {
-        Info: Some(resolve_player_details(state, req.Id)),
+        Info: Some(info),
         ErrorCode: Some(ErrorCode::Success),
     })
 }
@@ -140,6 +208,17 @@ pub fn handle_friend_delete_request(
             ErrorCode: Some(ErrorCode::InternalError),
         });
     };
+    if req.Id == state.player_id || req.Id <= 0 {
+        return Ok(FriendDeleteResponse {
+            ErrorCode: Some(ErrorCode::ErrNotOnFriendList),
+        });
+    }
+    let rec = CoopService::load_social(&state.fs, state.player_id).unwrap_or_default();
+    if !rec.friends.iter().any(|f| f.id == req.Id) {
+        return Ok(FriendDeleteResponse {
+            ErrorCode: Some(ErrorCode::ErrNotOnFriendList),
+        });
+    }
     coop.delete_friend(&state.fs, state.player_id, req.Id)
         .map_err(|e| e.to_string())?;
     Ok(FriendDeleteResponse {
@@ -181,9 +260,12 @@ pub fn handle_friend_recently_team_request(
     let infos = rec
         .recent_teams
         .iter()
-        .map(|rt| RecentlyTeamInfo {
-            Info: Some(resolve_player_details(state, rt.id)),
-            TeamTime: rt.team_time,
+        .filter_map(|rt| {
+            let info = resolve_player_details(state, rt.id)?;
+            Some(RecentlyTeamInfo {
+                Info: Some(info),
+                TeamTime: rt.team_time,
+            })
         })
         .collect();
     Ok(FriendRecentlyTeamResponse {
@@ -196,17 +278,29 @@ pub fn handle_block_player_request(
     state: &mut State,
     req: BlockPlayerRequest,
 ) -> Result<BlockPlayerResponse, String> {
-    if state.coop_service.is_none() {
+    let Some(coop) = state.coop_service.as_ref() else {
         return Ok(BlockPlayerResponse {
             ErrorCode: Some(ErrorCode::InternalError),
             Info: None,
         });
+    };
+    if req.Id == state.player_id || req.Id <= 0 {
+        return Ok(BlockPlayerResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            Info: None,
+        });
     }
-    CoopService::block_player(&state.fs, state.player_id, req.Id, true)
+    if !coop.is_online(req.Id) && !CoopService::player_exists_on_disk(&state.fs, req.Id) {
+        return Ok(BlockPlayerResponse {
+            ErrorCode: Some(ErrorCode::InvalidUserId),
+            Info: None,
+        });
+    }
+    coop.block_player_with_cleanup(&state.fs, state.player_id, req.Id, true)
         .map_err(|e| e.to_string())?;
     Ok(BlockPlayerResponse {
         ErrorCode: Some(ErrorCode::Success),
-        Info: Some(resolve_player_details(state, req.Id)),
+        Info: resolve_player_details(state, req.Id),
     })
 }
 
@@ -214,12 +308,17 @@ pub fn handle_unblock_player_request(
     state: &mut State,
     req: UnblockPlayerRequest,
 ) -> Result<UnblockPlayerResponse, String> {
-    if state.coop_service.is_none() {
+    let Some(coop) = state.coop_service.as_ref() else {
         return Ok(UnblockPlayerResponse {
             ErrorCode: Some(ErrorCode::InternalError),
         });
+    };
+    if req.Id == state.player_id || req.Id <= 0 {
+        return Ok(UnblockPlayerResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
     }
-    CoopService::block_player(&state.fs, state.player_id, req.Id, false)
+    coop.block_player_with_cleanup(&state.fs, state.player_id, req.Id, false)
         .map_err(|e| e.to_string())?;
     Ok(UnblockPlayerResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -234,7 +333,7 @@ pub fn handle_block_list_request(
     let list = rec
         .blocked
         .iter()
-        .map(|&bid| resolve_player_details(state, bid))
+        .filter_map(|&bid| resolve_player_details(state, bid))
         .collect();
     Ok(BlockListResponse {
         BlockList: list,
@@ -246,6 +345,12 @@ pub fn handle_report_player_request(
     state: &mut State,
     req: ReportPlayerRequest,
 ) -> Result<ReportPlayerResponse, String> {
+    if req.TargetPlayerId == state.player_id || req.TargetPlayerId <= 0 {
+        return Ok(ReportPlayerResponse {
+            ReportCount: 0,
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
     let key = format!("social:report:{}", req.TargetPlayerId);
     let cnt = state
         .player_components

@@ -290,6 +290,23 @@ fn collect_state_change_cfg_ids(
     }
 }
 
+fn bt_meta_has_unrestored_adjust_camera(
+    meta: Option<&crate::scene::PendingBtLevelEventMeta>,
+) -> bool {
+    let Some(m) = meta else {
+        return false;
+    };
+    let has_adjust = m
+        .full_actions
+        .iter()
+        .any(|act| json_str(act.get("Name")) == Some("AdjustPlayerCamera"));
+    let has_restore = m
+        .full_actions
+        .iter()
+        .any(|act| json_str(act.get("Name")) == Some("RestorePlayerCameraAdjustment"));
+    has_adjust && !has_restore
+}
+
 fn collect_destroy_target_cfg_ids(
     scene_opt: Option<&Scene>,
     self_cfg_id: i32,
@@ -379,8 +396,17 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
         } else {
             0
         };
-        if explicit_wait_ms > 0 && idx + 1 < actions.len() {
-            let total_delay_ms = cumulative_wait_ms.saturating_add(explicit_wait_ms);
+        let sublevel_defer_ms = if can_defer && !is_sync_flow && explicit_wait_ms <= 0 {
+            crate::helpers::quest_types::switch_sub_levels_teleport_defer_ms(actions, idx)
+        } else {
+            0
+        };
+        if (explicit_wait_ms > 0 || sublevel_defer_ms > 0) && idx + 1 < actions.len() {
+            if sublevel_defer_ms > 0 {
+                execute_action(ctx, callbacks, quest_id, node_id, act)?;
+            }
+            let total_delay_ms =
+                cumulative_wait_ms.saturating_add(explicit_wait_ms.max(sublevel_defer_ms));
             let due_ms = now_millis().saturating_add(total_delay_ms);
             if let Some(scene) = ctx.scene.as_deref_mut() {
                 scene.enqueue_wait_actions_with_meta(
@@ -477,13 +503,21 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
                 }
             }
             if !deferred_ids.is_empty() {
+                let force_cam =
+                    bt_meta_has_unrestored_adjust_camera(callbacks.bt_level_event.as_ref());
                 if !immediate_ids.is_empty() {
-                    destroy_config_ids_with_remove_type(
+                    destroy_config_ids_with_opts(
                         ctx,
                         &immediate_ids,
                         callbacks.force_destroy_entities,
+                        force_cam,
                     )?;
                 }
+                crate::helpers::quest_engine::triggers::fire_trigger_exit_actions_on_destroy(
+                    ctx,
+                    &deferred_ids,
+                    force_cam,
+                )?;
                 clear_active_air_passages(ctx, Some(&deferred_ids))?;
                 reset_trigger_counts_for_config_ids(ctx, &deferred_ids)?;
                 for &eid in &deferred_ids {
@@ -574,7 +608,12 @@ pub fn execute_action<S: PushSink + ?Sized>(
 
     match name {
         "AwakeEntity" => apply_awake_entity(ctx, params)?,
-        "DestroyEntity" => apply_destroy_entity(ctx, params, callbacks.force_destroy_entities)?,
+        "DestroyEntity" => apply_destroy_entity(
+            ctx,
+            params,
+            callbacks.force_destroy_entities,
+            bt_meta_has_unrestored_adjust_camera(callbacks.bt_level_event.as_ref()),
+        )?,
         "DestroySelf" => {
             if callbacks.self_entity_config_id > 0 {
                 destroy_config_ids(ctx, &[callbacks.self_entity_config_id])?;
@@ -2153,6 +2192,68 @@ pub fn update_player_scene_state<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn instance_sublevel_prefixes(
+    inst: &sonoro_gamesv_data::tables::instance_dungeon::InstanceDungeon,
+) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    for path in &inst.SubLevels {
+        let prefix = if let Some(idx) = path.find("/Art/").or_else(|| path.find("/Audio/")) {
+            &path[..=idx]
+        } else if let Some(idx) = path.rfind('/') {
+            &path[..=idx]
+        } else {
+            continue;
+        };
+        if !prefixes.iter().any(|p| p == prefix) {
+            prefixes.push(prefix.to_string());
+        }
+    }
+    prefixes
+}
+
+fn clear_instance_sublevels(
+    loaded_sublevels: &mut Vec<String>,
+    hidden_sublevels: &mut Vec<String>,
+    inst: &sonoro_gamesv_data::tables::instance_dungeon::InstanceDungeon,
+) -> bool {
+    if inst.InstType == 1 || inst.SubLevels.is_empty() {
+        return false;
+    }
+    let prefixes = instance_sublevel_prefixes(inst);
+    let matches_inst = |s: &String| -> bool {
+        inst.SubLevels.iter().any(|b| b == s)
+            || prefixes.iter().any(|p| s.starts_with(p.as_str()))
+    };
+    let prev_loaded = loaded_sublevels.len();
+    let prev_hidden = hidden_sublevels.len();
+    loaded_sublevels.retain(|s| !matches_inst(s));
+    hidden_sublevels.retain(|s| !matches_inst(s));
+    loaded_sublevels.len() != prev_loaded || hidden_sublevels.len() != prev_hidden
+}
+
+pub fn filter_sublevels_for_instance(
+    inst: Option<&sonoro_gamesv_data::tables::instance_dungeon::InstanceDungeon>,
+    levels: &[String],
+    extra: &[String],
+) -> Vec<Vec<u8>> {
+    let Some(inst) = inst else {
+        return levels.iter().map(|s| s.as_bytes().to_vec()).collect();
+    };
+    if inst.InstType == 1 || inst.SubLevels.is_empty() {
+        return levels.iter().map(|s| s.as_bytes().to_vec()).collect();
+    }
+    let prefixes = instance_sublevel_prefixes(inst);
+    levels
+        .iter()
+        .filter(|s| {
+            inst.SubLevels.iter().any(|b| b == *s)
+                || prefixes.iter().any(|p| s.starts_with(p.as_str()))
+                || extra.iter().any(|e| e == *s)
+        })
+        .map(|s| s.as_bytes().to_vec())
+        .collect()
+}
+
 pub fn apply_sub_level_change<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     load_levels: &[String],
@@ -2168,6 +2269,27 @@ pub fn apply_sub_level_change<S: PushSink + ?Sized>(
         return Ok(());
     }
 
+    let inst_cfg = ctx
+        .scene
+        .as_deref()
+        .and_then(|s| ctx.assets.tables.instance_dungeon.get_data_by_id(&s.instance_id));
+    if let Some(inst_cfg) = inst_cfg.as_deref()
+        && !inst_cfg.SubLevels.is_empty()
+    {
+        let already_seeded = ctx
+            .quest_comp
+            .info
+            .world
+            .loaded_sublevels
+            .iter()
+            .any(|s| inst_cfg.SubLevels.contains(s) || unload_levels.contains(s));
+        if !already_seeded {
+            for base_lvl in &inst_cfg.SubLevels {
+                append_unique_str(&mut ctx.quest_comp.info.world.loaded_sublevels, base_lvl);
+            }
+        }
+    }
+
     let mut notify = SceneSubLevelsChangedNotify {
         TeleportEntityId: teleport_entity_id,
         ..Default::default()
@@ -2175,16 +2297,25 @@ pub fn apply_sub_level_change<S: PushSink + ?Sized>(
     for lvl in load_levels {
         append_unique_str(&mut ctx.quest_comp.info.world.loaded_sublevels, lvl);
         remove_str_value(&mut ctx.quest_comp.info.world.hidden_sublevels, lvl);
-        notify.NewLoaded.push(lvl.as_bytes().to_vec());
     }
     for lvl in unload_levels {
         remove_str_value(&mut ctx.quest_comp.info.world.loaded_sublevels, lvl);
+        remove_str_value(&mut ctx.quest_comp.info.world.hidden_sublevels, lvl);
         notify.NewUnloaded.push(lvl.as_bytes().to_vec());
     }
     for lvl in hide_levels {
         append_unique_str(&mut ctx.quest_comp.info.world.hidden_sublevels, lvl);
-        notify.HideSubLevels.push(lvl.as_bytes().to_vec());
     }
+    notify.NewLoaded = filter_sublevels_for_instance(
+        inst_cfg.as_deref(),
+        &ctx.quest_comp.info.world.loaded_sublevels,
+        load_levels,
+    );
+    notify.HideSubLevels = filter_sublevels_for_instance(
+        inst_cfg.as_deref(),
+        &ctx.quest_comp.info.world.hidden_sublevels,
+        hide_levels,
+    );
 
     if teleport_entity_id > 0
         && let Some(inst_id) = ctx.scene.as_deref().map(|s| s.instance_id)
@@ -2333,11 +2464,17 @@ pub fn apply_instance_trial_roles<S: PushSink + ?Sized>(
         return Ok(());
     }
 
+    let inst_cfg = ctx.assets.tables.instance_dungeon.get_data_by_id(&inst_id);
+    let trial_cfg_id = inst_cfg
+        .as_deref()
+        .filter(|d| d.TrialRoleFormation > 0)
+        .map_or(inst_id, |d| d.TrialRoleFormation);
+
     if let Some(trial_cfg) = ctx
         .assets
         .tables
         .instance_trial_role_config
-        .get_data_by_id(&inst_id)
+        .get_data_by_id(&trial_cfg_id)
     {
         let is_male = ctx.basic_comp.info.attributes.sex == 1;
         let form = if is_male {
@@ -2350,7 +2487,7 @@ pub fn apply_instance_trial_roles<S: PushSink + ?Sized>(
                 ctx,
                 form,
                 true,
-                true,
+                trial_cfg.OnlyTrial,
                 trial_cfg.AutoChange,
                 &[inst_id],
             );
@@ -2368,7 +2505,7 @@ pub fn apply_instance_trial_roles<S: PushSink + ?Sized>(
         return apply_trial_roles_with_options(ctx, &[rt.TrialRoleId], true, true, true, &[inst_id]);
     }
 
-    if let Some(inst_cfg) = ctx.assets.tables.instance_dungeon.get_data_by_id(&inst_id) {
+    if let Some(inst_cfg) = inst_cfg {
         let ids: Vec<i32> = inst_cfg
             .TrialRoleInfo
             .iter()
@@ -2378,6 +2515,79 @@ pub fn apply_instance_trial_roles<S: PushSink + ?Sized>(
         if !ids.is_empty() {
             return apply_trial_roles_with_options(ctx, &ids, true, true, true, &[inst_id]);
         }
+    }
+    Ok(())
+}
+
+fn cleanup_dungeon_trial_roles_on_exit<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    cur_inst_id: i32,
+    target_inst: &sonoro_gamesv_data::tables::instance_dungeon::InstanceDungeon,
+) -> io::Result<()> {
+    if cur_inst_id <= 0
+        || target_inst.InstType != 1
+        || ctx.quest_comp.info.env.trial_roles.is_empty()
+    {
+        return Ok(());
+    }
+    let Some(cur_inst) = ctx
+        .assets
+        .tables
+        .instance_dungeon
+        .get_data_by_id(&cur_inst_id)
+    else {
+        return Ok(());
+    };
+    if cur_inst.InstType == 1 {
+        return Ok(());
+    }
+
+    let trial_cfg_id = if cur_inst.TrialRoleFormation > 0 {
+        cur_inst.TrialRoleFormation
+    } else {
+        cur_inst_id
+    };
+    let trial_cfg = ctx
+        .assets
+        .tables
+        .instance_trial_role_config
+        .get_data_by_id(&trial_cfg_id);
+    if trial_cfg.as_deref().is_some_and(|c| c.OnlyTrial) {
+        return remove_trial_roles(ctx, &[]);
+    }
+
+    let mut cur_dungeon_trial_candidates = Vec::new();
+    if let Some(cfg) = trial_cfg {
+        cur_dungeon_trial_candidates.extend(cfg.MaleFormation.iter().copied());
+        cur_dungeon_trial_candidates.extend(cfg.FemaleFormation.iter().copied());
+        cur_dungeon_trial_candidates.extend(cfg.MaleDelayFormation.iter().copied());
+        cur_dungeon_trial_candidates.extend(cfg.FemaleDelayFormation.iter().copied());
+    }
+    for &id in &cur_inst.TrialRoleInfo {
+        if id > 0 {
+            cur_dungeon_trial_candidates.push(id);
+        }
+    }
+    for rt in &ctx.assets.tables.role_trial_info.items {
+        if rt.InstanceId == cur_inst_id && rt.TrialRoleId > 0 {
+            cur_dungeon_trial_candidates.push(rt.TrialRoleId);
+        }
+    }
+    if cur_dungeon_trial_candidates.is_empty() {
+        return Ok(());
+    }
+    let all_from_dungeon = ctx.quest_comp.info.env.trial_roles.iter().all(|&tid| {
+        let group_id = ctx
+            .assets
+            .tables
+            .trial_role_info
+            .get_data_by_id(&tid)
+            .map(|t| t.GroupId);
+        cur_dungeon_trial_candidates.contains(&tid)
+            || group_id.is_some_and(|gid| cur_dungeon_trial_candidates.contains(&gid))
+    });
+    if all_from_dungeon {
+        remove_trial_roles(ctx, &[])?;
     }
     Ok(())
 }
@@ -2740,10 +2950,45 @@ pub fn transition_to_scene<S: PushSink + ?Sized>(
         return Ok(());
     }
 
-    if let Some(scene) = ctx.scene.as_deref_mut() {
-        if scene.pending_transition_instance_id == Some(target_dungeon_id) {
-            return Ok(());
+    if let Some(scene) = ctx.scene.as_deref_mut()
+        && scene.pending_transition_instance_id == Some(target_dungeon_id)
+    {
+        return Ok(());
+    }
+
+    cleanup_dungeon_trial_roles_on_exit(ctx, cur_inst_id, &target_inst)?;
+    if target_inst.InstType != 1 {
+        apply_instance_trial_roles(ctx, target_dungeon_id)?;
+    }
+
+    let mut sublevels_dirty = false;
+    if cur_inst_id > 0
+        && let Some(cur_inst) = ctx.assets.tables.instance_dungeon.get_data_by_id(&cur_inst_id)
+        && cur_inst.InstType != 1
+    {
+        sublevels_dirty |= clear_instance_sublevels(
+            &mut ctx.quest_comp.info.world.loaded_sublevels,
+            &mut ctx.quest_comp.info.world.hidden_sublevels,
+            &cur_inst,
+        );
+    }
+    if target_inst.InstType != 1 && !target_inst.SubLevels.is_empty() {
+        sublevels_dirty |= clear_instance_sublevels(
+            &mut ctx.quest_comp.info.world.loaded_sublevels,
+            &mut ctx.quest_comp.info.world.hidden_sublevels,
+            &target_inst,
+        );
+        for lvl in &target_inst.SubLevels {
+            if append_unique_str(&mut ctx.quest_comp.info.world.loaded_sublevels, lvl) {
+                sublevels_dirty = true;
+            }
         }
+    }
+    if sublevels_dirty {
+        ctx.quest_comp.save(ctx.fs)?;
+    }
+
+    if let Some(scene) = ctx.scene.as_deref_mut() {
         if let Some(pc) = ctx.progress_comp.as_deref_mut() {
             crate::helpers::role::dismount_active_vehicle(
                 ctx.sink,
@@ -3218,6 +3463,13 @@ fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
     if ctx.scene.is_some() {
         let mut combat_pack = Vec::new();
         let mut state_updates = Vec::new();
+        let external_rev_default_reset = callbacks.self_entity_config_id != entity_cfg_id
+            && state_str == "关卡.Common.状态.常态"
+            && is_reversible_proximity_trigger_entity(
+                ctx.assets,
+                map_id,
+                i64::from(entity_cfg_id),
+            );
         let net_ids: Vec<i64> = {
             let scene = ctx.scene.as_deref_mut().expect("checked");
             scene
@@ -3243,6 +3495,11 @@ fn apply_entity_state_change_with_persist<S: PushSink + ?Sized>(
                 && upd.old_tag_id != upd.new_tag_id
             {
                 state_updates.push((nid, upd));
+            }
+            if external_rev_default_reset
+                && let Some(st) = scene.player_range_states.get_mut(&nid)
+            {
+                st.enter_fired = false;
             }
             if scene
                 .entity(nid)
@@ -3786,6 +4043,11 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
             .into_iter()
             .map(|(eid, st)| (eid, st.to_string()))
             .collect();
+        let active_tag_id = gameplay_tags::id_from_name(
+            &ctx.assets.tables.gameplay_tag_remap,
+            "关卡.Common.状态.激活",
+        )
+        .unwrap_or(0);
         let mut state_updates = Vec::new();
         {
             let scene = ctx.scene.as_deref_mut().expect("checked");
@@ -3793,13 +4055,27 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
                 let Ok(cfg_id) = i32::try_from(*entity_id) else {
                     continue;
                 };
-                if let Some(nid) = scene.find_entity_net_id_by_config_id(cfg_id)
-                    && let Some(upd) = scene.update_entity_state_tag(
-                        &ctx.assets.tables.gameplay_tag_remap,
-                        nid,
-                        state_name,
-                    )
-                    && upd.old_tag_id != upd.new_tag_id
+                let Some(nid) = scene.find_entity_net_id_by_config_id(cfg_id) else {
+                    continue;
+                };
+                if state_name == "关卡.Common.状态.常态"
+                    && active_tag_id != 0
+                    && is_reversible_proximity_trigger_entity(ctx.assets, map_id, *entity_id)
+                    && scene
+                        .entity(nid)
+                        .is_some_and(|s| s.state_tag.is_some_and(|st| st.state_tag_id == active_tag_id))
+                    && scene
+                        .player_range_states
+                        .get(&nid)
+                        .is_some_and(|st| st.in_range)
+                {
+                    continue;
+                }
+                if let Some(upd) = scene.update_entity_state_tag(
+                    &ctx.assets.tables.gameplay_tag_remap,
+                    nid,
+                    state_name,
+                ) && upd.old_tag_id != upd.new_tag_id
                 {
                     state_updates.push((nid, upd));
                 }
@@ -4143,6 +4419,11 @@ fn apply_set_entity_visible<S: PushSink + ?Sized>(
 ) -> io::Result<()> {
     let visible = json_bool(params.get("Visible")).unwrap_or(true);
     let ids = parse_int_list(params.get("EntityIds"));
+    if !visible {
+        crate::helpers::quest_engine::triggers::fire_trigger_exit_actions_on_destroy(
+            ctx, &ids, false,
+        )?;
+    }
     send_quest_entity_visibility(ctx, &ids, visible)
 }
 
@@ -4152,6 +4433,11 @@ fn apply_entity_visibility_list<S: PushSink + ?Sized>(
     visible: bool,
 ) -> io::Result<()> {
     let ids = parse_int_list(ids_opt);
+    if !visible {
+        crate::helpers::quest_engine::triggers::fire_trigger_exit_actions_on_destroy(
+            ctx, &ids, false,
+        )?;
+    }
     send_quest_entity_visibility(ctx, &ids, visible)
 }
 
@@ -4219,6 +4505,13 @@ fn apply_hide_group<S: PushSink + ?Sized>(
         );
     }
     if !entities_to_hide.is_empty() {
+        if hide_ty == "SpecifyEntity" {
+            crate::helpers::quest_engine::triggers::fire_trigger_exit_actions_on_destroy(
+                ctx,
+                &entities_to_hide,
+                false,
+            )?;
+        }
         send_quest_entity_visibility(ctx, &entities_to_hide, false)?;
     }
     if !layers_to_unload.is_empty() {
@@ -7147,6 +7440,7 @@ fn apply_destroy_entity<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     params: &Map<String, Value>,
     force_remove: bool,
+    force_camera_restore_exit: bool,
 ) -> io::Result<()> {
     let mut ids = Vec::new();
     if let Some(eid) = json_int(params.get("EntityId"))
@@ -7159,7 +7453,7 @@ fn apply_destroy_entity<S: PushSink + ?Sized>(
             ids.push(eid);
         }
     }
-    destroy_config_ids_with_remove_type(ctx, &ids, force_remove)
+    destroy_config_ids_with_opts(ctx, &ids, force_remove, force_camera_restore_exit)
 }
 
 pub(crate) fn apply_destroy_self<S: PushSink + ?Sized>(
@@ -8128,6 +8422,7 @@ pub(crate) fn remove_entities_by_config_ids_with_type<S: PushSink + ?Sized>(
             ctx.basic_comp.player_id,
         );
     }
+    crate::helpers::quest_engine::triggers::fire_trigger_exit_actions_on_destroy(ctx, ids, false)?;
     let Some(scene) = ctx.scene.as_deref_mut() else {
         return Ok(());
     };
@@ -8154,17 +8449,23 @@ fn destroy_config_ids<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     ids: &[i32],
 ) -> io::Result<()> {
-    destroy_config_ids_with_remove_type(ctx, ids, false)
+    destroy_config_ids_with_opts(ctx, ids, false, false)
 }
 
-fn destroy_config_ids_with_remove_type<S: PushSink + ?Sized>(
+fn destroy_config_ids_with_opts<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     ids: &[i32],
     force_remove: bool,
+    force_camera_restore_exit: bool,
 ) -> io::Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
+    crate::helpers::quest_engine::triggers::fire_trigger_exit_actions_on_destroy(
+        ctx,
+        ids,
+        force_camera_restore_exit,
+    )?;
     clear_active_air_passages(ctx, Some(ids))?;
     reset_trigger_counts_for_config_ids(ctx, ids)?;
     let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);

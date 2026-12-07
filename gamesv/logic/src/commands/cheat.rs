@@ -14,14 +14,15 @@ use crate::commands::respond;
 use crate::component::comp_util;
 use crate::component::player::{
     PlayerBasicComponent, PlayerEchoComponent, PlayerInventoryComponent, PlayerMapComponent,
-    PlayerRoleComponent, PlayerWeaponComponent,
+    PlayerProgressComponent, PlayerRoleComponent, PlayerWeaponComponent,
 };
 use crate::event_queue::EventQueue;
 use crate::events::Event;
 use crate::helpers::quest_types::QuestContext;
 use crate::helpers::reward::{self, RewardContext, RewardItem};
 use crate::helpers::{
-    quest_actions, quest_engine, role as role_helper, role_attribute_sync, role_stats,
+    achievement as ach_helper, client_compat, quest_actions, quest_engine, role as role_helper,
+    role_attribute_sync, role_stats,
 };
 use crate::scene::Scene;
 use crate::sink::PushSink;
@@ -1117,6 +1118,165 @@ pub mod switch_rover {
             player_id,
             format!("switched Rover from {source_id} to {target_id} ({element_arg})"),
         );
+        Ok(())
+    }
+}
+
+pub mod achievement_cmd {
+    use super::*;
+
+    pub const ALIAS: &str = "ach";
+    pub const DESCRIPTION: &str =
+        "syncs or unlocks trophies.\nusage: achievement [sync|unlock <id>|group <group_id>]";
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn call<S: PushSink + ?Sized>(
+        events: &mut EventQueue,
+        fs: &FileSystem,
+        assets: &Assets,
+        sink: &mut S,
+        player_id: i32,
+        role_comp: &PlayerRoleComponent,
+        echo_comp: &PlayerEchoComponent,
+        progress_comp: &mut PlayerProgressComponent,
+        action: Option<&str>,
+        id_opt: Option<i32>,
+    ) -> io::Result<()> {
+        let now_ts = ach_helper::now_u32();
+        match action {
+            None | Some("sync") => {
+                let res = ach_helper::sync_player_achievements(
+                    assets,
+                    &mut progress_comp.info,
+                    role_comp,
+                    echo_comp,
+                    player_id,
+                    now_ts,
+                );
+                let count = res.changed_entries.len();
+                if res.dirty {
+                    progress_comp.save(fs)?;
+                    ach_helper::push_sync_notifications(
+                        assets,
+                        &progress_comp.info,
+                        sink,
+                        player_id,
+                        &res,
+                    );
+                }
+                respond(events, player_id, format!("synced +{count} trophies"));
+            }
+            Some("unlock") => {
+                let Some(ach_id) = id_opt.filter(|&v| v > 0) else {
+                    respond(events, player_id, "usage: achievement unlock <achievement_id>");
+                    return Ok(());
+                };
+                if assets.tables.achievement.get_data_by_id(&ach_id).is_none() {
+                    respond(events, player_id, format!("unknown achievement {ach_id}"));
+                    return Ok(());
+                }
+                let unlocked = ach_helper::unlock_achievement_and_notify(
+                    assets,
+                    &mut progress_comp.info,
+                    sink,
+                    player_id,
+                    ach_id,
+                    now_ts,
+                );
+                if unlocked {
+                    progress_comp.save(fs)?;
+                    respond(events, player_id, format!("unlocked achievement {ach_id}"));
+                } else {
+                    respond(
+                        events,
+                        player_id,
+                        format!("achievement {ach_id} already unlocked or filtered"),
+                    );
+                }
+            }
+            Some("group") => {
+                let Some(group_id) = id_opt.filter(|&v| v > 0) else {
+                    respond(events, player_id, "usage: achievement group <group_id>");
+                    return Ok(());
+                };
+                if assets
+                    .tables
+                    .achievement_group
+                    .get_data_by_id(&group_id)
+                    .is_none()
+                {
+                    respond(events, player_id, format!("unknown achievement group {group_id}"));
+                    return Ok(());
+                }
+                let pre_4_0 = client_compat::is_player_pre_4_0(player_id);
+                let ids: Vec<i32> = assets
+                    .tables
+                    .achievement
+                    .items
+                    .iter()
+                    .filter(|a| {
+                        a.GroupId == group_id
+                            && !(pre_4_0 && client_compat::is_v4_only_achievement(a.Id))
+                    })
+                    .map(|a| a.Id)
+                    .collect();
+                let mut res = ach_helper::AchievementSyncResult::default();
+                for ach_id in ids {
+                    if !progress_comp
+                        .info
+                        .achievement
+                        .entries
+                        .iter()
+                        .any(|r| r.id == ach_id && r.finish_time > 0)
+                    {
+                        let rec = progress_comp.info.finish_achievement(ach_id, now_ts);
+                        res.changed_entries.push(ach_helper::entry_to_pb(rec));
+                        res.dirty = true;
+                    }
+                }
+                if let Some(grp_time) = ach_helper::group_completion_time(
+                    assets,
+                    &progress_comp.info,
+                    group_id,
+                    pre_4_0,
+                ) {
+                    res.completed_groups.push(
+                        sonoro_proto::pb::AchievementGroupEntry {
+                            Id: group_id,
+                            FinishTime: grp_time,
+                            IsReceive: progress_comp
+                                .info
+                                .achievement
+                                .claimed_groups
+                                .contains(&group_id),
+                        },
+                    );
+                }
+                let unlocked = res.changed_entries.len();
+                if res.dirty {
+                    progress_comp.save(fs)?;
+                    ach_helper::push_sync_notifications(
+                        assets,
+                        &progress_comp.info,
+                        sink,
+                        player_id,
+                        &res,
+                    );
+                }
+                respond(
+                    events,
+                    player_id,
+                    format!("unlocked +{unlocked} achievements in group {group_id}"),
+                );
+            }
+            Some(other) => {
+                respond(
+                    events,
+                    player_id,
+                    format!("unknown subcommand '{other}' (use sync|unlock|group)"),
+                );
+            }
+        }
         Ok(())
     }
 }

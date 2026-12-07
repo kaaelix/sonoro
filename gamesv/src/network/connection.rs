@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_data::Assets;
-use sonoro_gamesv_logic::coop_service::{CoopSender, CoopService, OnlinePlayer};
+use sonoro_gamesv_fs::basic_info::{DEFAULT_BACKGROUND_CARD_ID, normalize_birthday_mmdd};
+use sonoro_gamesv_logic::coop_service::{
+    CoopSender, CoopService, OnlinePlayer, RoleShowRecord,
+};
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::events::Event;
 use sonoro_gamesv_logic::handlers::{self as logic_handlers};
@@ -842,9 +845,41 @@ fn log_unknown_message_once(msg_id: u16, rpc_id: u16, is_request: bool, payload:
     );
 }
 
+fn build_role_show_records(s: &State) -> Vec<RoleShowRecord> {
+    s.player_components
+        .basic
+        .info
+        .role_show_list
+        .iter()
+        .filter_map(|&rid| {
+            if rid <= 0 {
+                return None;
+            }
+            let level = s
+                .player_components
+                .role
+                .role_map
+                .get(&rid)
+                .map_or(1, |r| r.level.max(1));
+            Some(RoleShowRecord {
+                role_id: rid,
+                level,
+            })
+        })
+        .collect()
+}
+
 fn register_online_coop(coop: &CoopService, s: &State, player_id: i32) {
-    let attrs = &s.player_components.basic.info.attributes;
+    let info = &s.player_components.basic.info;
+    let attrs = &info.attributes;
     let perm = <WorldEnterPermission as PbEnum>::from_i32_or_default(attrs.world_permission);
+    let cur_card = if info.cur_card_id > 0 {
+        info.cur_card_id
+    } else {
+        DEFAULT_BACKGROUND_CARD_ID
+    };
+    let birthday = normalize_birthday_mmdd(info.birthday);
+    let role_show_list = build_role_show_records(s);
     coop.register_online(OnlinePlayer {
         player_id,
         sender: Arc::new(s.conn.clone()),
@@ -856,6 +891,12 @@ fn register_online_coop(coop: &CoopService, s: &State, player_id: i32) {
         head_frame_id: attrs.head_frame,
         signature: attrs.sign.clone(),
         sex: attrs.sex,
+        cur_card,
+        card_show_list: vec![cur_card],
+        role_show_list: role_show_list.clone(),
+        birthday,
+        display_birthday: info.display_birthday,
+        player_title_id: info.cur_player_title_id,
         cur_role_id: 0,
         enter_permission: perm,
         is_can_lobby_online: perm != WorldEnterPermission::ForbidJoin,
@@ -868,6 +909,7 @@ fn register_online_coop(coop: &CoopService, s: &State, player_id: i32) {
         match_roles: [0; 4],
         area_id: attrs.area_id,
     });
+    let _ = coop.sync_social_profile(&s.fs, player_id, info, role_show_list, None);
 }
 
 fn dispatch_single_state_message(

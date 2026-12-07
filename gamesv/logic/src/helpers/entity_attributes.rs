@@ -101,17 +101,29 @@ fn fallback_monster_level(world_level: i32) -> Option<i32> {
 fn effective_level(
     area_table: &Table<Area, i32>,
     components: &Components,
+    dungeon_entity_level: i32,
     area_id: i32,
     world_level: i32,
 ) -> i32 {
+    if dungeon_entity_level > 0 {
+        return clamp_level(dungeon_entity_level);
+    }
     let attr = components.AttributeComponent.as_ref();
     let explicit_level = attr.and_then(|a| a.Level).map(clamp_level);
     let world_bonus_type = attr
         .and_then(|a| a.WorldLevelBonusType.as_ref())
         .and_then(|w| w.Type)
         .unwrap_or(0);
+    let world_bonus_id = attr
+        .and_then(|a| a.WorldLevelBonusId)
+        .or_else(|| {
+            attr.and_then(|a| a.WorldLevelBonusType.as_ref())
+                .and_then(|w| w.WorldLevelBonusId)
+        })
+        .unwrap_or(0);
     if world_bonus_type != 1
         && let Some(level) = explicit_level
+        && !(level == 1 && world_bonus_id > 0)
     {
         return level;
     }
@@ -121,13 +133,13 @@ fn effective_level(
         .unwrap_or(1)
 }
 
-fn configured_curve_id(components: &Components) -> i32 {
+fn configured_curve_id(components: &Components, dungeon_curve_id: i32) -> i32 {
     components
         .AttributeComponent
         .as_ref()
         .and_then(|a| a.MonsterPropGrowthId)
         .filter(|&id| id > 0)
-        .unwrap_or(0)
+        .unwrap_or(dungeon_curve_id)
 }
 
 fn hardness_mode_id(components: &Components) -> i32 {
@@ -183,8 +195,14 @@ fn apply_monster_growth_config(props: &mut [i32], config: &MonsterPropertyGrowth
     );
 }
 
-fn apply_monster_growth(tables: &DataTables, props: &mut [i32], components: &Components, level: i32) {
-    if let Some(config) = monster_growth_at(tables, level, configured_curve_id(components)) {
+fn apply_monster_growth(
+    tables: &DataTables,
+    props: &mut [i32],
+    components: &Components,
+    level: i32,
+    dungeon_curve_id: i32,
+) {
+    if let Some(config) = monster_growth_at(tables, level, configured_curve_id(components, dungeon_curve_id)) {
         apply_monster_growth_config(props, &config);
     }
 }
@@ -204,17 +222,29 @@ pub fn create_combat_attributes(
     assets: &Assets,
     components: &Components,
     entity_logic: EntityLogic,
+    instance_id: i32,
     area_id: i32,
     world_level: i32,
 ) -> Option<AttributeComponent> {
     let prop_id = property_id(components, entity_logic)?;
-    let level = effective_level(&assets.tables.area, components, area_id, world_level);
+    let instance_dungeon = (instance_id > 0 && instance_id != 8)
+        .then(|| assets.tables.instance_dungeon.get_data_by_id(&instance_id))
+        .flatten();
+    let dungeon_entity_level = instance_dungeon.as_deref().map_or(0, |d| d.EntityLevel);
+    let dungeon_curve_id = instance_dungeon.as_deref().map_or(0, |d| d.CurveId);
+    let level = effective_level(
+        &assets.tables.area,
+        components,
+        dungeon_entity_level,
+        area_id,
+        world_level,
+    );
     let mut props = assets.tables.get_props(prop_id);
     if props.is_empty() {
         return None;
     }
     set_if_present(&mut props, EAttributeType::Lv, level);
-    apply_monster_growth(&assets.tables, &mut props, components, level);
+    apply_monster_growth(&assets.tables, &mut props, components, level, dungeon_curve_id);
     normalize_life(&mut props);
 
     Some(AttributeComponent::create_with_modes(

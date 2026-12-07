@@ -11,6 +11,10 @@ pub struct InstanceTrialRoleConfig {
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub FemaleFormation: Vec<i32>,
     #[serde(default, deserialize_with = "super::de_null_default")]
+    pub MaleDelayFormation: Vec<i32>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub FemaleDelayFormation: Vec<i32>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
     pub OnlyTrial: bool,
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub AutoChange: bool,

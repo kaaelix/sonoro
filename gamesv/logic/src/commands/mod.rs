@@ -271,6 +271,11 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         alias: Some(cheat::switch_rover::ALIAS),
         description: cheat::switch_rover::DESCRIPTION,
     },
+    CommandSpec {
+        name: "achievement",
+        alias: Some(cheat::achievement_cmd::ALIAS),
+        description: cheat::achievement_cmd::DESCRIPTION,
+    },
 ];
 
 pub const fn command_specs() -> &'static [CommandSpec] {
@@ -745,6 +750,23 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.weapon_comp,
                 rt.echo_comp,
                 args[0],
+            )?;
+        }
+        "achievement" => {
+            check_arity(args, 0, 2)?;
+            let action = opt_str(args, 0);
+            let id_opt = opt_int(args, 1)?;
+            cheat::achievement_cmd::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.basic_comp.player_id,
+                rt.role_comp,
+                rt.echo_comp,
+                rt.progress_comp,
+                action,
+                id_opt,
             )?;
         }
         _ => return Err(CommandError::UnknownFunction),

@@ -1,4 +1,6 @@
+use sonoro_gamesv_fs::basic_info::{DEFAULT_BACKGROUND_CARD_ID, normalize_birthday_mmdd};
 use sonoro_gamesv_fs::file_util::serialize_zon;
+use sonoro_gamesv_logic::coop_service::RoleShowRecord;
 use sonoro_gamesv_logic::helpers::{client_compat, energy, pb_kv};
 use sonoro_proto::enums::{ErrorCode, PlayerAttrKey, PlayerAttrType};
 use sonoro_proto::pb::{
@@ -19,6 +21,75 @@ fn save_basic_info(state: &State) -> Result<(), String> {
     let path = format!("player/{}/basic_info", state.player_id);
     let serialized = serialize_zon(&state.player_components.basic.info).map_err(|e| e.to_string())?;
     state.fs.write_file(&path, &serialized).map_err(|e| e.to_string())
+}
+
+fn build_role_show_records(state: &State) -> Vec<RoleShowRecord> {
+    state
+        .player_components
+        .basic
+        .info
+        .role_show_list
+        .iter()
+        .filter_map(|&rid| {
+            if rid <= 0 {
+                return None;
+            }
+            let level = state
+                .player_components
+                .role
+                .role_map
+                .get(&rid)
+                .map_or(1, |r| r.level.max(1));
+            Some(RoleShowRecord {
+                role_id: rid,
+                level,
+            })
+        })
+        .collect()
+}
+
+fn sync_coop_profile(state: &State) {
+    let Some(coop) = state.coop_service.as_ref() else {
+        return;
+    };
+    let info = &state.player_components.basic.info;
+    let attrs = &info.attributes;
+    let cur_card = if info.cur_card_id > 0 {
+        info.cur_card_id
+    } else {
+        DEFAULT_BACKGROUND_CARD_ID
+    };
+    let birthday = normalize_birthday_mmdd(info.birthday);
+    let role_show_list = build_role_show_records(state);
+    let name = attrs.name.clone();
+    let head_id = attrs.head_photo;
+    let head_frame_id = attrs.head_frame;
+    let signature = attrs.sign.clone();
+    let sex = attrs.sex;
+    let level = attrs.level;
+    let origin_world_level = attrs.origin_world_level;
+    let cur_world_level = attrs.cur_world_level;
+    let display_birthday = info.display_birthday;
+    let player_title_id = info.cur_player_title_id;
+    let rsl_online = role_show_list.clone();
+
+    coop.update_player_profile(state.player_id, |p| {
+        p.name = name;
+        p.level = level;
+        p.origin_world_level = origin_world_level;
+        p.cur_world_level = cur_world_level;
+        p.head_id = head_id;
+        p.head_frame_id = head_frame_id;
+        p.signature = signature;
+        p.sex = sex;
+        p.cur_card = cur_card;
+        p.card_show_list = vec![cur_card];
+        p.role_show_list = rsl_online;
+        p.birthday = birthday;
+        p.display_birthday = display_birthday;
+        p.player_title_id = player_title_id;
+    });
+    let _ = coop.sync_social_profile(&state.fs, state.player_id, info, role_show_list, None);
 }
 
 fn adjusted_modify_name_time() -> i64 {
@@ -91,6 +162,7 @@ pub fn handle_role_show_list_update_request(
     }
     state.player_components.basic.info.role_show_list = role_ids;
     save_basic_info(state)?;
+    sync_coop_profile(state);
     Ok(RoleShowListUpdateResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -109,6 +181,7 @@ pub fn handle_change_card_request(
     {
         state.player_components.basic.info.cur_card_id = req.CardId;
         save_basic_info(state)?;
+        sync_coop_profile(state);
     }
     Ok(ChangeCardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -141,6 +214,7 @@ pub fn handle_change_player_title_request(
     {
         state.player_components.basic.info.cur_player_title_id = req.PlayerTitleId;
         save_basic_info(state)?;
+        sync_coop_profile(state);
         let _ = state.conn.push_msg(
             DressPlayerTitleUpdateNotify::MSG_ID,
             &DressPlayerTitleUpdateNotify {
@@ -201,6 +275,7 @@ pub fn handle_modify_name_request(
     state.player_components.basic.info.attributes.name = trimmed.to_string();
     state.player_components.basic.info.last_modify_name_time = last_modify;
     save_basic_info(state)?;
+    sync_coop_profile(state);
 
     let name_bytes = state
         .player_components
@@ -247,6 +322,7 @@ pub fn handle_change_head_photo_request(
     {
         state.player_components.basic.info.attributes.head_photo = req.HeadPhotoId;
         save_basic_info(state)?;
+        sync_coop_profile(state);
         if let Some(coop) = state.coop_service.as_ref() {
             coop.notify_player_info_change(
                 state.player_id,
@@ -284,6 +360,7 @@ pub fn handle_modify_signature_request(
 
     state.player_components.basic.info.attributes.sign = trimmed.to_string();
     save_basic_info(state)?;
+    sync_coop_profile(state);
     let sig_bytes = state
         .player_components
         .basic
@@ -323,9 +400,16 @@ pub fn handle_birthday_init_request(
     req: BirthdayInitRequest,
 ) -> Result<BirthdayInitResponse, String> {
     if req.Birthday > 0 {
-        state.player_components.basic.info.birthday = req.Birthday;
+        let normalized = normalize_birthday_mmdd(req.Birthday);
+        if normalized <= 0 {
+            return Ok(BirthdayInitResponse {
+                ErrorCode: Some(ErrorCode::RequestParamError),
+            });
+        }
+        state.player_components.basic.info.birthday = normalized;
         state.player_components.basic.info.display_birthday = true;
         save_basic_info(state)?;
+        sync_coop_profile(state);
         let reward_year = state
             .player_components
             .progress
@@ -352,6 +436,7 @@ pub fn handle_birthday_show_set_request(
 ) -> Result<BirthdayShowSetResponse, String> {
     state.player_components.basic.info.display_birthday = req.DisPlay;
     save_basic_info(state)?;
+    sync_coop_profile(state);
     Ok(BirthdayShowSetResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

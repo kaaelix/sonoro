@@ -2,6 +2,22 @@ use serde::{Deserialize, Serialize};
 use sonoro_proto::enums::{PlayerAttrKey, PlayerAttrType};
 use sonoro_proto::pb::{PlayerAttr, PlayerAttrValueOneof};
 
+pub const DEFAULT_BACKGROUND_CARD_ID: i32 = 80_060_000;
+
+pub fn normalize_birthday_mmdd(raw: i32) -> i32 {
+    if raw <= 0 {
+        return 0;
+    }
+    let mmdd = if raw >= 10_000 { raw % 10_000 } else { raw };
+    let month = mmdd / 100;
+    let day = mmdd % 100;
+    if (1..=12).contains(&month) && (1..=31).contains(&day) {
+        mmdd
+    } else {
+        0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct BasicAttributes {
@@ -102,10 +118,10 @@ impl Default for BasicInfo {
             attributes: BasicAttributes::default(),
             role_show_list: Vec::new(),
             selected_main_role_id: 0,
-            cur_card_id: 0,
+            cur_card_id: DEFAULT_BACKGROUND_CARD_ID,
             cur_player_title_id: 0,
             last_modify_name_time: 0,
-            birthday: 20260407,
+            birthday: 407,
             display_birthday: true,
             energy_count: 240,
             last_renew_energy_time: 0,

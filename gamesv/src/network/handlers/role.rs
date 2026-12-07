@@ -951,6 +951,7 @@ pub fn handle_pb_up_level_skill_request(
             tracing::warn!("on_skill_unlock error: {err}");
         }
     }
+    super::achievement::sync_and_notify_achievements(state)?;
 
     Ok(PbUpLevelSkillResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1360,6 +1361,7 @@ pub fn handle_role_skill_quick_level_up_request(
             tracing::warn!("on_skill_unlock error: {err}");
         }
     }
+    super::achievement::sync_and_notify_achievements(state)?;
 
     let client_role = role_stats::to_client_role_info(
         &state.assets,
@@ -2341,6 +2343,7 @@ pub fn handle_pb_over_role_request(
         role_ids: Vec::new(),
     });
     refresh_role_in_state(state, req.RoleId)?;
+    super::achievement::sync_and_notify_achievements(state)?;
 
     Ok(PbOverRoleResponse {
         ErrorCode: Some(ErrorCode::Success),

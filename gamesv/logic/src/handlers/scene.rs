@@ -1394,20 +1394,16 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
             .DataLayers
             .retain(|&id| !crate::helpers::client_compat::is_v4_only_data_layer(id));
     }
-    scene_info.LoadedSubLevels = quest_comp
-        .info
-        .world
-        .loaded_sublevels
-        .iter()
-        .map(|s| s.as_bytes().to_vec())
-        .collect();
-    scene_info.HideSubLevels = quest_comp
-        .info
-        .world
-        .hidden_sublevels
-        .iter()
-        .map(|s| s.as_bytes().to_vec())
-        .collect();
+    scene_info.LoadedSubLevels = crate::helpers::quest_actions::filter_sublevels_for_instance(
+        Some(&instance_dungeon),
+        &quest_comp.info.world.loaded_sublevels,
+        &[],
+    );
+    scene_info.HideSubLevels = crate::helpers::quest_actions::filter_sublevels_for_instance(
+        Some(&instance_dungeon),
+        &quest_comp.info.world.hidden_sublevels,
+        &[],
+    );
     scene_info.AreaStates = env_info
         .area_states
         .iter()
