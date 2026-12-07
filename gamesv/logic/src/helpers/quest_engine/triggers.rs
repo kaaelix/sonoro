@@ -3154,6 +3154,13 @@ fn is_client_executable_bt_action<S: PushSink + ?Sized>(
     if name == "PlayFlow" {
         return is_play_flow_client_flow(ctx, act);
     }
+    if name == "SwitchSubLevels" {
+        return obj
+            .get("Params")
+            .and_then(Value::as_object)
+            .and_then(|p| json_str(p.get("Type")))
+            == Some("Preload");
+    }
     if name == "LeisureInteract" {
         return is_safe_bt_leisure_interact(act);
     }
@@ -3251,8 +3258,14 @@ pub fn first_bt_action_slice_end(actions: &[Value]) -> usize {
         return actions.len().saturating_sub(1);
     }
     for (idx, act) in actions[..actions.len() - 1].iter().enumerate() {
+        let is_standalone_fade_in = act
+            .as_object()
+            .and_then(|o| json_str(o.get("Name")))
+            == Some("FadeInScreen")
+            && crate::helpers::quest_types::wait_action_delay_ms(&actions[idx + 1]) <= 0;
         if crate::helpers::quest_types::wait_action_delay_ms(act) > 0
             || is_sync_play_flow_action(act)
+            || is_standalone_fade_in
             || crate::helpers::quest_types::switch_sub_levels_teleport_defer_ms(actions, idx) > 0
         {
             return idx;

@@ -37239,13 +37239,13 @@ fn audit_283_map1513_recall_sublevels_boss_level_and_trial_roles() {
             "SetPlayerPos after SwitchSubLevels must be deferred so geometry loads before TeleportNotify"
         );
 
-        let due_ms = now_millis() + 1_100;
+        let due_ms = now_millis() + 1_600;
         {
             let mut qctx = h.state.quest_context(&mut events);
             quest_engine::tree::on_timers_due(&mut qctx, due_ms).expect("on_timers_due");
         }
         let tp_later: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
-        assert_eq!(tp_later.len(), 1, "deferred SetPlayerPos must fire after 1s delay");
+        assert_eq!(tp_later.len(), 1, "deferred SetPlayerPos must fire after 1.5s delay");
         let pos = tp_later[0].Pos.as_ref().expect("TeleportNotify Pos");
         assert!((pos.X - 409.39).abs() < 0.1 && (pos.Y - -622.56).abs() < 0.1);
 
@@ -37518,6 +37518,610 @@ fn audit_283_map1513_recall_sublevels_boss_level_and_trial_roles() {
         );
     }
 }
+
+#[test]
+fn audit_284_map1513_do_interact_flow_gi_sublevel_and_quest_succeed_defer() {
+    use sonoro_gamesv_fs::quest_info::ActiveQuest;
+    use sonoro_gamesv_logic::events::FsmServerActionKind;
+    use sonoro_gamesv_logic::scene::now_millis;
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::GameCtxType;
+    use sonoro_proto::pb::{
+        CombatReceivePackNotify, FlowStartNotify, InstResultNotify, JoinSceneNotify,
+        LeaveLevelPlayNotify, LevelEventNotify, SceneSubLevelsChangedNotify, TeleportNotify,
+    };
+
+    let drain_all_decoded = |h: &mut TestHarness| -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                out.push((msg.header.message_id(), msg.payload));
+            }
+        }
+        out
+    };
+    let decode_of = |msgs: &[(u16, Vec<u8>)], msg_id: u16| -> Vec<Vec<u8>> {
+        msgs.iter()
+            .filter(|(id, _)| *id == msg_id)
+            .map(|(_, p)| p.clone())
+            .collect()
+    };
+
+    let mark_lp_predecessors = |h: &mut TestHarness, lp_id: i32, finished_ids: &[i32], active_ids: &[i32]| {
+        append_unique_int(
+            &mut h.state.player_components.quest.info.progress.entered_level_plays,
+            lp_id,
+        );
+        h.state.scene.as_mut().unwrap().sent_lp_bt_trees.insert(lp_id);
+        let pinfo = &mut h.state.player_components.progress.info;
+        pinfo.mark_claim(&format!("lp_bt:{lp_id}"));
+        for &nid in finished_ids {
+            pinfo.mark_claim(&format!("lp_node:{lp_id}:{nid}"));
+            pinfo.set_key_int(&format!("lp_node:{lp_id}:{nid}"), 1);
+            pinfo.set_key_int(&format!("lp_act:{lp_id}:{nid}"), 0);
+        }
+        for &nid in active_ids {
+            pinfo.set_key_int(&format!("lp_act:{lp_id}:{nid}"), 1);
+        }
+    };
+
+    // 1. Node 629 DoInteract -> sync PlayFlow(13, 7) blocks Node 655 SwitchSubLevels/SetPlayerPos,
+    //    then once Flow(13, 7) ends, 阶段变量 becomes 2, SceneSubLevelsChangedNotify includes 03 + GI,
+    //    and SwitchSubLevels(Directly) does NOT emit duplicate client LevelEventNotify.
+    {
+        let mut h = TestHarness::new("audit_284_node629_flow", Some(1513));
+        h.state.player_components.basic.info.attributes.sex = 1;
+        h.state.player_components.quest.info.world.loaded_sublevels = vec![
+            "/Game/Aki/Map/Level/Main/2_2_Katixiya/Art/Instance_Katixiya_02".to_string(),
+            "/Game/Aki/Map/Level/Main/2_2_Katixiya/Art/Instance_Katixiya_02_Light".to_string(),
+            "/Game/Aki/Map/Level/Main/2_2_Katixiya/Audio/Instance_katixiya_02_Audio".to_string(),
+        ];
+        mark_lp_predecessors(
+            &mut h,
+            145_000_000,
+            &[
+                612, 2, 618, 619, 587, 588, 589, 590, 119, 620, 6, 650, 624, 625, 626, 627, 628,
+                651, 653, 594, 595, 596, 652, 654,
+            ],
+            &[629, 622, 621],
+        );
+
+        let mut events = EventQueue::new();
+        let ent_003_nid = {
+            let mut sc = h.state.scene.take().unwrap();
+            let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+            for cfg in [145_750_003, 145_750_007] {
+                if sc.find_entity_net_id_by_config_id(cfg).is_none() {
+                    let _ = entity_cmd::spawn_with_location(
+                        &mut events,
+                        &mut sc,
+                        &h.state.fs,
+                        &h.state.assets,
+                        &mut sink,
+                        &h.state.player_components.basic,
+                        i64::from(cfg),
+                        None,
+                        None,
+                        Some(1513),
+                        None,
+                        true,
+                    );
+                }
+            }
+            let nid = sc
+                .find_entity_net_id_by_config_id(145_750_003)
+                .expect("145750003 net_id");
+            h.state.scene = Some(sc);
+            nid
+        };
+        let _ = h.drain_count();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx =
+                level_play::LevelPlayContext::from_quest_ctx(&mut qctx).expect("lp ctx");
+            assert!(
+                level_play::on_dynamic_interact(&mut lp_ctx, 145_000_000, 629, ent_003_nid)
+                    .expect("on_dynamic_interact 629")
+            );
+        }
+
+        let msgs_interact = drain_all_decoded(&mut h);
+        let flow_inc_id = decode_of(&msgs_interact, FlowStartNotify::MSG_ID)
+            .into_iter()
+            .filter_map(|p| FlowStartNotify::decode(&p).ok())
+            .find(|f| f.FlowId == 13 && f.StateId == 7)
+            .map(|f| f.FlowIncId)
+            .expect("Node 629 FinishActions must start Flow(13, 7)");
+        let sub_while_flow = decode_of(&msgs_interact, SceneSubLevelsChangedNotify::MSG_ID);
+        assert!(
+            sub_while_flow.is_empty(),
+            "Node 655 SwitchSubLevels must stay blocked while Flow(13, 7) is active: {sub_while_flow:?}"
+        );
+        let tp_while_flow = decode_of(&msgs_interact, TeleportNotify::MSG_ID);
+        assert!(
+            tp_while_flow.is_empty(),
+            "Node 655 SetPlayerPos must not teleport before Flow(13, 7) ends: {tp_while_flow:?}"
+        );
+        assert_ne!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .get_var_int("LpSelf:145000000:阶段变量"),
+            2,
+            "post-flow SetVar(阶段变量=2) must wait for Flow(13, 7) to end"
+        );
+
+        let _ = h.drain_count();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::events::on_flow_end(&mut qctx, flow_inc_id).expect("on_flow_end 13/7");
+        }
+        assert_eq!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .get_var_int("LpSelf:145000000:阶段变量"),
+            2,
+            "post-flow SetVar(阶段变量=2) must run once Flow(13, 7) ends"
+        );
+
+        let msgs_after_13_7 = drain_all_decoded(&mut h);
+        let sub_after: Vec<SceneSubLevelsChangedNotify> =
+            decode_of(&msgs_after_13_7, SceneSubLevelsChangedNotify::MSG_ID)
+                .into_iter()
+                .filter_map(|p| SceneSubLevelsChangedNotify::decode(&p).ok())
+                .collect();
+        assert_eq!(
+            sub_after.len(),
+            1,
+            "Node 655 must push SceneSubLevelsChangedNotify once Flow(13, 7) ends"
+        );
+        let loaded_strs: Vec<String> = sub_after[0]
+            .NewLoaded
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        let unloaded_strs: Vec<String> = sub_after[0]
+            .NewUnloaded
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect();
+        assert!(
+            loaded_strs.iter().any(|s| s.ends_with("Instance_Katixiya_03"))
+                && loaded_strs.iter().any(|s| s.ends_with("Instance_Katixiya_GI")),
+            "SceneSubLevelsChangedNotify NewLoaded must contain both 03 and GI: {loaded_strs:?}"
+        );
+        assert!(
+            unloaded_strs.iter().any(|s| s.ends_with("Instance_Katixiya_02")),
+            "SceneSubLevelsChangedNotify NewUnloaded must contain 02: {unloaded_strs:?}"
+        );
+
+        let lvl_events_after: Vec<LevelEventNotify> =
+            decode_of(&msgs_after_13_7, LevelEventNotify::MSG_ID)
+                .into_iter()
+                .filter_map(|p| LevelEventNotify::decode(&p).ok())
+                .collect();
+        assert!(
+            !lvl_events_after.iter().any(|ev| {
+                ev.StartIndex == 0
+                    && matches!(
+                        ev.GameCtx.as_ref().and_then(|g| g.CtxInfo.as_ref()),
+                        Some(sonoro_proto::pb::GameCtxPbCtxInfoOneof::ActionGroupNodeAction(ag))
+                            if ag.BehaviorTreeCtx.as_ref().is_some_and(|bt| bt.NodeId == 655)
+                    )
+            }),
+            "SwitchSubLevels(Directly) in Node 655 must NOT emit duplicate client LevelEventNotify: {lvl_events_after:?}"
+        );
+
+        let tp_immediate = decode_of(&msgs_after_13_7, TeleportNotify::MSG_ID);
+        assert!(
+            tp_immediate.is_empty(),
+            "Node 655 SetPlayerPos must be deferred 1500ms after SwitchSubLevels"
+        );
+        let due_ms = now_millis() + 1_600;
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::on_timers_due(&mut qctx, due_ms).expect("on_timers_due 655");
+        }
+        let tp_delayed: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+        assert_eq!(
+            tp_delayed.len(),
+            1,
+            "deferred Node 655 SetPlayerPos must fire after 1.5s delay"
+        );
+    }
+
+    // 2. Persistent Instance_Katixiya_GI is restored on notify_join_scene when missing from saved sublevels.
+    {
+        let mut h = TestHarness::new("audit_284_join_gi", Some(1513));
+        h.state.player_components.scene.last_scene_info.instance_id = 1513;
+        h.state.player_components.quest.info.world.loaded_sublevels = vec![
+            "/Game/Aki/Map/Level/Main/2_2_Katixiya/Art/Instance_Katixiya_02".to_string(),
+            "/Game/Aki/Map/Level/Main/2_2_Katixiya/Art/Instance_Katixiya_02_Light".to_string(),
+            "/Game/Aki/Map/Level/Main/2_2_Katixiya/Audio/Instance_katixiya_02_Audio".to_string(),
+        ];
+        let pid = h.state.player_id;
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            if !sc.instance.players.iter().any(|p| p.id == pid) {
+                sc.instance.players.push(ScenePlayer {
+                    id: pid,
+                    group_type: 1,
+                    location: [0.0; 3],
+                    rotation: [0.0; 3],
+                });
+            }
+        }
+        let _ = h.drain_count();
+        let mut events = EventQueue::new();
+        scene_logic::notify_join_scene(
+            None,
+            &mut events,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            pid,
+            &mut h.state.player_components.scene,
+            &h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.motor,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.map,
+            &h.state.player_components.quest,
+            &h.state.player_components.progress,
+            h.state.scene.as_mut().unwrap(),
+            &mut h.state.buff_timers,
+        )
+        .expect("notify_join_scene 1513");
+
+        let joins: Vec<JoinSceneNotify> = h.drain_decoded(JoinSceneNotify::MSG_ID);
+        assert_eq!(joins.len(), 1);
+        let join_sublevels = &joins[0]
+            .SceneInfo
+            .as_ref()
+            .expect("SceneInfo")
+            .LoadedSubLevels;
+        assert!(
+            join_sublevels.iter().any(|s| s.ends_with(b"Instance_Katixiya_GI"))
+                && join_sublevels.iter().any(|s| s.ends_with(b"Instance_Katixiya_02")),
+            "JoinSceneNotify must restore persistent Instance_Katixiya_GI alongside 02: {join_sublevels:?}"
+        );
+    }
+
+    // 3. LP 145000000 Node 647 FadeInScreen(1.0s) + Node 3 QuestSucceed PlayFlow(11, 19) -> FinishDungeon + TeleportDungeon(8).
+    {
+        let mut h = TestHarness::new("audit_284_phase2_end", Some(1513));
+        h.state.player_components.basic.info.attributes.sex = 1;
+        h.state.player_components.quest.info.active_quests.push(ActiveQuest {
+            quest_id: 145_000_005,
+            active_nodes: vec![128],
+            finished_nodes: vec![2, 3, 4, 5, 123],
+            killed_entities: Vec::new(),
+        });
+        mark_lp_predecessors(
+            &mut h,
+            145_000_000,
+            &[
+                612, 2, 618, 619, 587, 588, 589, 590, 119, 620, 6, 650, 624, 625, 626, 627, 628,
+                651, 653, 594, 595, 596, 652, 654, 629, 622, 621, 632, 633, 634, 635, 636, 655,
+            ],
+            &[647, 646, 631, 630],
+        );
+
+        let mut events = EventQueue::new();
+        {
+            let mut sc = h.state.scene.take().unwrap();
+            let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+            if sc.find_entity_net_id_by_config_id(145_750_000).is_none() {
+                entity_cmd::spawn_with_location(
+                    &mut events,
+                    &mut sc,
+                    &h.state.fs,
+                    &h.state.assets,
+                    &mut sink,
+                    &h.state.player_components.basic,
+                    145_750_000,
+                    None,
+                    None,
+                    Some(1513),
+                    None,
+                    true,
+                )
+                .expect("spawn boss 145750000");
+            }
+            h.state.scene = Some(sc);
+        }
+        let _ = h.drain_count();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx =
+                level_play::LevelPlayContext::from_quest_ctx(&mut qctx).expect("lp ctx");
+            assert!(
+                level_play::on_server_finish_level_play_condition(&mut lp_ctx, 145_000_000, 647)
+                    .expect("finish condition 647")
+            );
+        }
+
+        // Immediately after Node 647 completes: FadeInScreen LevelEventNotify sent (0..=0),
+        // Boss 145750000 is still alive, and Node 3 QuestSucceed / M0265 has NOT started yet.
+        let msgs_647 = drain_all_decoded(&mut h);
+        let lvl_now: Vec<LevelEventNotify> = decode_of(&msgs_647, LevelEventNotify::MSG_ID)
+            .into_iter()
+            .filter_map(|p| LevelEventNotify::decode(&p).ok())
+            .collect();
+        assert!(
+            lvl_now.iter().any(|ev| {
+                ev.StartIndex == 0
+                    && ev.EndIndex == 0
+                    && ev
+                        .GameCtx
+                        .as_ref()
+                        .and_then(|g| g.CtxType)
+                        == Some(GameCtxType::ChildQuestNodeFinishAction)
+            }),
+            "Node 647 must push FadeInScreen LevelEventNotify (0..=0): {lvl_now:?}"
+        );
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(145_750_000)
+                .is_some(),
+            "Boss 145750000 DestroyEntity must be deferred until FadeInScreen duration elapses"
+        );
+        assert!(
+            decode_of(&msgs_647, FlowStartNotify::MSG_ID).is_empty(),
+            "M0265 PlayFlow(11, 19) must not start before FadeInScreen completes"
+        );
+        assert!(
+            !h.state
+                .player_components
+                .quest
+                .info
+                .completed_level_plays
+                .contains(&145_000_000),
+            "LP 145000000 must not complete prematurely on Node 647"
+        );
+        assert!(
+            decode_of(&msgs_647, LeaveLevelPlayNotify::MSG_ID).is_empty()
+                && decode_of(&msgs_647, InstResultNotify::MSG_ID).is_empty()
+        );
+
+        // Advance past FadeInScreen(1.0s) + margin: Boss 145750000 is destroyed and M0265 Flow(11, 19) starts,
+        // while LP 145000000 remains uncompleted and Quest 145000005 stays on Node 128 until Flow(11, 19) ends.
+        let _ = h.drain_count();
+        let fade_due_ms = now_millis() + 1_600;
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::on_timers_due(&mut qctx, fade_due_ms)
+                .expect("on_timers_due after FadeInScreen");
+        }
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(145_750_000)
+                .is_none(),
+            "Boss 145750000 must be destroyed after FadeInScreen timer elapses"
+        );
+        let msgs_fade = drain_all_decoded(&mut h);
+        let m0265_flow_inc = decode_of(&msgs_fade, FlowStartNotify::MSG_ID)
+            .into_iter()
+            .filter_map(|p| FlowStartNotify::decode(&p).ok())
+            .find(|f| f.FlowId == 11 && f.StateId == 19)
+            .map(|f| f.FlowIncId)
+            .expect("Node 3 QuestSucceed must launch M0265 PlayFlow(11, 19)");
+        assert!(
+            !h.state
+                .player_components
+                .quest
+                .info
+                .completed_level_plays
+                .contains(&145_000_000),
+            "LP 145000000 must stay open until M0265 Flow(11, 19) ends"
+        );
+        assert!(
+            decode_of(&msgs_fade, LeaveLevelPlayNotify::MSG_ID).is_empty(),
+            "LeaveLevelPlayNotify must NOT fire while M0265 is playing"
+        );
+        assert!(
+            decode_of(&msgs_fade, InstResultNotify::MSG_ID).is_empty(),
+            "FinishDungeon / InstResultNotify must NOT fire while M0265 is playing"
+        );
+        let aq_during_flow = h
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(145_000_005)
+            .expect("Quest 145000005 active");
+        assert!(
+            aq_during_flow.active_nodes.contains(&128) && !aq_during_flow.active_nodes.contains(&129),
+            "Quest 145000005 must remain on Node 128 while M0265 is playing: {:?}",
+            aq_during_flow.active_nodes
+        );
+
+        // Ending M0265 runs FinishDungeon + TeleportDungeon(8), advances Quest 145000005 128 -> 129,
+        // and completes LP 145000000 with exactly one LeaveLevelPlayNotify.
+        let _ = h.drain_count();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::events::on_flow_end(&mut qctx, m0265_flow_inc)
+                .expect("on_flow_end M0265");
+        }
+        let msgs_end = drain_all_decoded(&mut h);
+        let inst_res: Vec<InstResultNotify> = decode_of(&msgs_end, InstResultNotify::MSG_ID)
+            .into_iter()
+            .filter_map(|p| InstResultNotify::decode(&p).ok())
+            .collect();
+        assert!(
+            inst_res.iter().any(|r| r.Id == 1513 && r.Succ),
+            "FinishDungeon(IsSuccess: true) must push InstResultNotify(1513, true): {inst_res:?}"
+        );
+        let aq_after = h
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(145_000_005)
+            .expect("Quest 145000005 active");
+        assert!(
+            aq_after.finished_nodes.contains(&128) && aq_after.active_nodes.contains(&129),
+            "Quest 145000005 must advance 128 -> 129 after M0265 ends: active={:?} finished={:?}",
+            aq_after.active_nodes,
+            aq_after.finished_nodes
+        );
+        assert_eq!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .pending_transition_instance_id,
+            Some(8),
+            "TeleportDungeon(8) must arm pending_transition_instance_id = Some(8)"
+        );
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .completed_level_plays
+                .contains(&145_000_000),
+            "LP 145000000 must complete after M0265 ends"
+        );
+        let leave_lp: Vec<LeaveLevelPlayNotify> = decode_of(&msgs_end, LeaveLevelPlayNotify::MSG_ID)
+            .into_iter()
+            .filter_map(|p| LeaveLevelPlayNotify::decode(&p).ok())
+            .filter(|l| l.Id == 145_000_000)
+            .collect();
+        assert_eq!(
+            leave_lp.len(),
+            1,
+            "LeaveLevelPlayNotify(145000000) must be pushed exactly once"
+        );
+    }
+
+    // 4. FSM ResetStatus / SetRageFull suppresses CombatReceivePackNotify before client EntityActiveRequest.
+    {
+        let mut h = TestHarness::new("audit_284_fsm_unactivated", Some(1513));
+        let mut events = EventQueue::new();
+        let boss_nid = {
+            let mut sc = h.state.scene.take().unwrap();
+            let mut sink = sonoro_gamesv_logic::sink::NoopSink;
+            if sc.find_entity_net_id_by_config_id(145_750_000).is_none() {
+                entity_cmd::spawn_with_location(
+                    &mut events,
+                    &mut sc,
+                    &h.state.fs,
+                    &h.state.assets,
+                    &mut sink,
+                    &h.state.player_components.basic,
+                    145_750_000,
+                    None,
+                    None,
+                    Some(1513),
+                    None,
+                    true,
+                )
+                .expect("spawn boss 145750000");
+            }
+            sc.client_tracks_entity_active = true;
+            let nid = sc
+                .find_entity_net_id_by_config_id(145_750_000)
+                .expect("boss nid");
+            assert!(
+                !sc.is_entity_client_ready(nid),
+                "newly spawned Monster must be unactivated while client_tracks_entity_active is true"
+            );
+            let rage_max_idx = EAttributeType::RageMax.to_i32() as usize;
+            let rage_idx = EAttributeType::Rage.to_i32() as usize;
+            let attr = sc.entity_mut(nid).unwrap().attribute.as_mut().expect("boss attr");
+            if attr.attributes[rage_max_idx].current <= 0 {
+                attr.attributes[rage_max_idx].base = 100;
+                attr.attributes[rage_max_idx].current = 100;
+            }
+            attr.attributes[rage_idx].base = 0;
+            attr.attributes[rage_idx].increment = 0;
+            attr.attributes[rage_idx].current = 50;
+            h.state.scene = Some(sc);
+            nid
+        };
+        let _ = h.drain_count();
+
+        let mut sc = h.state.scene.take().unwrap();
+        let handle = sc.entity_handle(boss_nid).expect("boss handle");
+        fsm_handler::handle_fsm_server_action(
+            handle,
+            &FsmServerActionKind::ResetStatus,
+            &mut sc,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut events,
+            &mut h.state.buff_timers,
+        );
+        let rage_idx = EAttributeType::Rage.to_i32() as usize;
+        let rage_max_idx = EAttributeType::RageMax.to_i32() as usize;
+        assert_eq!(
+            sc.entity(boss_nid).unwrap().attribute.as_ref().unwrap().attributes[rage_idx].current,
+            0,
+            "ResetStatus must still reset Rage in server memory when client entity is unactivated"
+        );
+        fsm_handler::handle_fsm_server_action(
+            handle,
+            &FsmServerActionKind::SetRageFull,
+            &mut sc,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut events,
+            &mut h.state.buff_timers,
+        );
+        let rage_max =
+            sc.entity(boss_nid).unwrap().attribute.as_ref().unwrap().attributes[rage_max_idx].current;
+        assert_eq!(
+            sc.entity(boss_nid).unwrap().attribute.as_ref().unwrap().attributes[rage_idx].current,
+            rage_max,
+            "SetRageFull must still update Rage in server memory when client entity is unactivated"
+        );
+        let packs_unactivated: Vec<CombatReceivePackNotify> =
+            h.drain_decoded(CombatReceivePackNotify::MSG_ID);
+        assert!(
+            packs_unactivated.is_empty(),
+            "CombatReceivePackNotify must be suppressed before EntityActiveRequest: {packs_unactivated:?}"
+        );
+
+        sc.mark_entity_client_activated(boss_nid);
+        sc.entity_mut(boss_nid).unwrap().attribute.as_mut().unwrap().attributes[rage_idx].current =
+            0;
+        fsm_handler::handle_fsm_server_action(
+            handle,
+            &FsmServerActionKind::SetRageFull,
+            &mut sc,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut events,
+            &mut h.state.buff_timers,
+        );
+        h.state.scene = Some(sc);
+        let packs_activated: Vec<CombatReceivePackNotify> =
+            h.drain_decoded(CombatReceivePackNotify::MSG_ID);
+        assert!(
+            !packs_activated.is_empty(),
+            "CombatReceivePackNotify must push once entity is client-activated"
+        );
+    }
+}
+
 
 
 

@@ -371,6 +371,7 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
     let mut cumulative_wait_ms = 0i64;
     let mut has_queued_wait_action = false;
     let mut has_explicit_wait = false;
+    let mut has_fade_in_wait = false;
 
     for (idx, act) in actions.iter().enumerate() {
         let can_defer = !callbacks.defer_flow_transition && ctx.scene.is_some();
@@ -386,6 +387,7 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
                     callbacks.bt_level_event.as_ref().map(|m| m.shifted(idx)),
                 );
             }
+            has_queued_wait_action = true;
             break;
         }
 
@@ -422,6 +424,7 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
                         .map(|m| m.shifted(idx + 1)),
                 );
             }
+            has_queued_wait_action = true;
             break;
         }
         let step_delay_ms = if explicit_wait_ms > 0 {
@@ -437,6 +440,9 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
                 if explicit_wait_ms > 0 {
                     has_explicit_wait = true;
                 }
+                if json_str(act.get("Name")) == Some("FadeInScreen") {
+                    has_fade_in_wait = true;
+                }
                 cumulative_wait_ms += step_delay_ms;
                 weather_defer = Some(WeatherDeferTarget::Wait(now_millis() + cumulative_wait_ms));
                 if !has_queued_wait_action {
@@ -444,7 +450,7 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
                 }
                 continue;
             }
-            if is_sync_flow {
+            if is_sync_flow || has_fade_in_wait {
                 if let Some(scene) = ctx.scene.as_deref_mut() {
                     scene.enqueue_wait_actions_with_meta(
                         due_ms,
@@ -456,6 +462,7 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
                         callbacks.bt_level_event.as_ref().map(|m| m.shifted(idx)),
                     );
                 }
+                has_queued_wait_action = true;
                 break;
             }
             if is_deferred_weather_action(act)
@@ -474,10 +481,6 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
                 }
                 continue;
             }
-        }
-
-        if is_sync_flow && installed_state_defer {
-            flush_deferred_entity_state_callbacks(ctx, callbacks)?;
         }
         if can_defer
             && !callbacks.force_destroy_entities
@@ -577,9 +580,23 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
             if explicit_wait_ms > 0 {
                 has_explicit_wait = true;
             }
+            if json_str(act.get("Name")) == Some("FadeInScreen") {
+                has_fade_in_wait = true;
+            }
             cumulative_wait_ms += step_delay_ms;
             weather_defer = Some(WeatherDeferTarget::Wait(now_millis() + cumulative_wait_ms));
         }
+    }
+    if !callbacks.defer_flow_transition
+        && has_fade_in_wait
+        && !has_queued_wait_action
+        && callbacks.bt_type == BtType::BtTypeLevelPlay
+        && quest_id > 0
+        && node_id > 0
+        && let Some(WeatherDeferTarget::Wait(due_ms)) = weather_defer
+        && let Some(scene) = ctx.scene.as_deref_mut()
+    {
+        scene.enqueue_bt_node_wait(due_ms, callbacks.bt_type, quest_id, node_id);
     }
     if installed_state_defer {
         flush_deferred_entity_state_callbacks(ctx, callbacks)?;
@@ -2254,6 +2271,33 @@ pub fn filter_sublevels_for_instance(
         .collect()
 }
 
+fn is_persistent_gi_sublevel(path: &str) -> bool {
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    let lower = leaf.to_ascii_lowercase();
+    lower.ends_with("_gi") || lower == "globalgi"
+}
+
+pub fn ensure_persistent_instance_sublevels(
+    inst: &sonoro_gamesv_data::tables::instance_dungeon::InstanceDungeon,
+    loaded_sublevels: &mut Vec<String>,
+    unload_levels: &[String],
+) -> bool {
+    if inst.InstType == 1 || inst.SubLevels.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for base_lvl in &inst.SubLevels {
+        if is_persistent_gi_sublevel(base_lvl)
+            && !unload_levels.iter().any(|u| u == base_lvl)
+            && !loaded_sublevels.iter().any(|s| s == base_lvl)
+        {
+            loaded_sublevels.push(base_lvl.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn apply_sub_level_change<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     load_levels: &[String],
@@ -2288,6 +2332,11 @@ pub fn apply_sub_level_change<S: PushSink + ?Sized>(
                 append_unique_str(&mut ctx.quest_comp.info.world.loaded_sublevels, base_lvl);
             }
         }
+        ensure_persistent_instance_sublevels(
+            inst_cfg,
+            &mut ctx.quest_comp.info.world.loaded_sublevels,
+            unload_levels,
+        );
     }
 
     let mut notify = SceneSubLevelsChangedNotify {
@@ -9179,6 +9228,9 @@ fn apply_finish_dungeon<S: PushSink + ?Sized>(
                 Reason: 1,
             },
         );
+        if is_success && inst_id != 8 {
+            crate::helpers::quest_engine::events::on_dungeon_event(ctx, inst_id, true)?;
+        }
     }
     Ok(())
 }

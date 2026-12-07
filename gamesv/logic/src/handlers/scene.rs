@@ -1394,11 +1394,29 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
             .DataLayers
             .retain(|&id| !crate::helpers::client_compat::is_v4_only_data_layer(id));
     }
-    scene_info.LoadedSubLevels = crate::helpers::quest_actions::filter_sublevels_for_instance(
+    let mut filtered_loaded = crate::helpers::quest_actions::filter_sublevels_for_instance(
         Some(&instance_dungeon),
         &quest_comp.info.world.loaded_sublevels,
         &[],
     );
+    if !filtered_loaded.is_empty()
+        && instance_dungeon.InstType != 1
+        && !instance_dungeon.SubLevels.is_empty()
+    {
+        let mut loaded_for_scene = quest_comp.info.world.loaded_sublevels.clone();
+        if crate::helpers::quest_actions::ensure_persistent_instance_sublevels(
+            &instance_dungeon,
+            &mut loaded_for_scene,
+            &[],
+        ) {
+            filtered_loaded = crate::helpers::quest_actions::filter_sublevels_for_instance(
+                Some(&instance_dungeon),
+                &loaded_for_scene,
+                &[],
+            );
+        }
+    }
+    scene_info.LoadedSubLevels = filtered_loaded;
     scene_info.HideSubLevels = crate::helpers::quest_actions::filter_sublevels_for_instance(
         Some(&instance_dungeon),
         &quest_comp.info.world.hidden_sublevels,

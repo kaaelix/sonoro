@@ -278,7 +278,8 @@ pub fn handle_fsm_wake_qctx<S: PushSink + ?Sized>(
             .and_then(|f| f.paralysis_active.then_some(f.paralysis_next_ms).flatten())
             .is_some_and(|next_ms| next_ms <= now_ms);
         if need_paralysis {
-            update_paralysis(&mut scene.entities[handle.index], now_ms, qctx.sink);
+            let notify_ready = scene.is_entity_client_ready(entity_id);
+            update_paralysis(&mut scene.entities[handle.index], now_ms, notify_ready, qctx.sink);
         }
 
         let scene_player_id = scene.player_id;
@@ -363,8 +364,9 @@ pub fn handle_fsm_server_action<S: PushSink + ?Sized>(
             scene.queue_fsm_sync(entity.net_id);
         }
         FsmServerActionKind::ResetStatus => {
+            let notify_ready = scene.is_entity_client_ready(entity.net_id);
             if let Some(attr) = scene.entities[handle.index].attribute.as_mut() {
-                reset_status_attributes(entity.net_id, attr, sink);
+                reset_status_attributes(entity.net_id, attr, notify_ready, sink);
             }
             let handles: Vec<i32> = scene.entities[handle.index]
                 .buffs
@@ -393,9 +395,10 @@ pub fn handle_fsm_server_action<S: PushSink + ?Sized>(
             scene.mark_fsm_dirty(entity.net_id, wake_reason::ATTRIBUTE | wake_reason::BUFF);
         }
         FsmServerActionKind::SetRageFull => {
+            let notify_ready = scene.is_entity_client_ready(entity.net_id);
             if let Some(attr) = scene.entities[handle.index].attribute.as_mut() {
                 let changed = set_rage_full_attributes(attr);
-                push_attribute_changes(entity.net_id, attr, &changed, sink);
+                push_attribute_changes(entity.net_id, attr, &changed, notify_ready, sink);
                 if !changed.is_empty() {
                     scene.mark_fsm_dirty(entity.net_id, wake_reason::ATTRIBUTE);
                 }
@@ -677,6 +680,7 @@ fn apply_instance_state(
 fn update_paralysis<S: PushSink + ?Sized>(
     storage: &mut crate::component::entity::EntityComponentStorage,
     now_ms: i64,
+    notify_ready: bool,
     sink: &mut S,
 ) {
     let Some(fsm) = storage.fsm.as_mut() else {
@@ -723,7 +727,7 @@ fn update_paralysis<S: PushSink + ?Sized>(
             ));
         }
     }
-    push_attribute_changes(storage.net_id, attr, &changed, sink);
+    push_attribute_changes(storage.net_id, attr, &changed, notify_ready, sink);
     if !changed.is_empty() {
         fsm.mark_dirty(wake_reason::ATTRIBUTE);
     }
@@ -742,6 +746,7 @@ fn scaled_paralysis_recovery(recover: i32, elapsed_ms: i64) -> i32 {
 fn reset_status_attributes<S: PushSink + ?Sized>(
     entity_id: i64,
     attr: &mut AttributeComponent,
+    notify_ready: bool,
     sink: &mut S,
 ) {
     let mut changed = Vec::new();
@@ -765,7 +770,7 @@ fn reset_status_attributes<S: PushSink + ?Sized>(
             desired,
         ));
     }
-    push_attribute_changes(entity_id, attr, &changed, sink);
+    push_attribute_changes(entity_id, attr, &changed, notify_ready, sink);
 }
 
 fn set_rage_full_attributes(attr: &mut AttributeComponent) -> Vec<EAttributeType> {
@@ -790,9 +795,10 @@ fn push_attribute_changes<S: PushSink + ?Sized>(
     entity_id: i64,
     attr: &AttributeComponent,
     changed: &[EAttributeType],
+    notify_ready: bool,
     sink: &mut S,
 ) {
-    if changed.is_empty() {
+    if !notify_ready || changed.is_empty() {
         return;
     }
     let mut data = Vec::new();

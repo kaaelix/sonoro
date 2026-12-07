@@ -479,7 +479,7 @@ pub fn repeater_cooldown_key(tree_id: i32, node_id: i32) -> i64 {
     (i64::from(tree_id) << 32) | (i64::from(node_id) & 0xffff_ffff)
 }
 
-pub const SUBLEVEL_SWITCH_TELEPORT_DELAY_MS: i64 = 1_000;
+pub const SUBLEVEL_SWITCH_TELEPORT_DELAY_MS: i64 = 1_500;
 
 pub fn switch_sub_levels_teleport_defer_ms(actions: &[Value], idx: usize) -> i64 {
     let Some(obj) = actions.get(idx).and_then(Value::as_object) else {

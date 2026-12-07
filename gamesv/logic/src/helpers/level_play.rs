@@ -2093,6 +2093,14 @@ fn step_level_play_node<S: PushSink + ?Sized>(
         if has_pending_wait_for_lp_node(ctx, lp_id, node.id) {
             return Ok(LpStepResult::Running);
         }
+        if node.node_type == "QuestSucceed"
+            && lp_succeed_should_finish_tree(ctx.progress_comp.as_deref(), lp_id, nodes, node.id)
+        {
+            if !defer_bt_notifies {
+                complete_level_play_inner(ctx, lp_id, false)?;
+            }
+            return Ok(LpStepResult::TreeEnded);
+        }
         return Ok(LpStepResult::Completed);
     }
     if *steps >= MAX_STEPS_PER_ADVANCE {
@@ -2224,6 +2232,29 @@ fn step_level_play_node<S: PushSink + ?Sized>(
             } else {
                 eligible_children
             };
+            if !is_parallel_all && eligible_children > 0 {
+                let ready_marked = nodes
+                    .iter()
+                    .filter(|c| {
+                        c.parent_id == node.id
+                            && c.node_type != "QuestFailed"
+                            && is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, c.id)
+                            && !has_pending_wait_for_lp_node(ctx, lp_id, c.id)
+                    })
+                    .count() as i32;
+                if ready_marked >= needed_sel {
+                    deactivate_lp_subtree(ctx, lp_id, nodes, node.id, push_updates, dirty_pc);
+                    finish_lp_non_child_node(
+                        ctx,
+                        lp_id,
+                        node,
+                        push_updates,
+                        dirty_pc,
+                        deferred_bt_vars.as_deref_mut(),
+                    );
+                    return Ok(LpStepResult::Completed);
+                }
+            }
             let mut finished_count = 0i32;
             let mut failed_count = 0i32;
             let mut total_children = 0i32;
@@ -2238,8 +2269,11 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                     total_children += 1;
                 }
                 if is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, child.id) {
-                    if !is_monitor {
+                    if !is_monitor && !has_pending_wait_for_lp_node(ctx, lp_id, child.id) {
                         finished_count += 1;
+                        if !is_parallel_all && finished_count >= needed_sel {
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -2263,7 +2297,7 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                         break;
                     }
                     LpStepResult::Completed => {
-                        if !is_monitor {
+                        if !is_monitor && !has_pending_wait_for_lp_node(ctx, lp_id, child.id) {
                             finished_count += 1;
                             if !is_parallel_all && finished_count >= needed_sel {
                                 break;
@@ -2410,6 +2444,9 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                 return Ok(LpStepResult::Completed);
             }
             if !defer_bt_notifies {
+                if has_pending_wait_for_lp_node(ctx, lp_id, node.id) {
+                    return Ok(LpStepResult::Running);
+                }
                 complete_level_play_inner(ctx, lp_id, false)?;
             }
             Ok(LpStepResult::TreeEnded)
@@ -3852,7 +3889,7 @@ fn execute_lp_quest_succeed_effects<S: PushSink + ?Sized>(
     {
         if push_notify {
             let mut qctx = ctx.as_quest_ctx();
-            let _ = quest_engine::push_bt_level_events_for_type(
+            let _ = quest_engine::triggers::push_bt_level_events_first_slice(
                 &mut qctx,
                 BtType::BtTypeLevelPlay,
                 level_play_id,
@@ -3863,7 +3900,14 @@ fn execute_lp_quest_succeed_effects<S: PushSink + ?Sized>(
         }
         if run_actions {
             let fa_val = Value::Array(acts.clone());
-            run_level_play_actions(ctx, level_play_id, node.id, Some(&fa_val), deferred_bt_vars);
+            run_level_play_actions_with_level_event_ctx(
+                ctx,
+                level_play_id,
+                node.id,
+                Some(&fa_val),
+                deferred_bt_vars,
+                push_notify.then_some(GameCtxType::SuccessNodeAction),
+            );
         }
     }
 }
@@ -4015,7 +4059,9 @@ fn complete_level_play_inner<S: PushSink + ?Sized>(
     if inst_id != 8 {
         quest_engine::events::on_dungeon_event(&mut qctx, inst_id, true)?;
     }
-    sync_passive_quest_level_plays_at_pos(ctx, current_player_pos(ctx))?;
+    if ctx.scene.pending_transition_instance_id.is_none() {
+        sync_passive_quest_level_plays_at_pos(ctx, current_player_pos(ctx))?;
+    }
     Ok(())
 }
 
@@ -7367,37 +7413,37 @@ pub fn on_flow_end_with_meta<S: PushSink + ?Sized>(
     };
     let mut dirty_pc = false;
     if node.node_type == "ChildQuest" {
-        let owner_eid = if owner_entity_id != 0 {
-            owner_entity_id
-        } else {
-            ctx.scene.active_flow_owner_entity_id
-        };
-        let cond_opt = quest_engine::get_child_condition_pub(&node.data);
-        let cond_type = cond_opt.and_then(|c| json_str(c.get("Type")));
-        if cond_type == Some("DoInteract") {
-            let _ = on_dynamic_interact(ctx, lp_id, node_id, owner_eid)?;
-            return Ok(());
-        }
-        if cond_type == Some("PlayFlow")
-            && !is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, node_id)
-        {
-            let matches_flow = if flow_id <= 0 {
-                true
-            } else if let Some(flow_obj) = cond_opt
-                .and_then(|c| c.get("Flow"))
-                .and_then(Value::as_object)
-            {
-                let cfg_name = json_str(flow_obj.get("FlowListName")).unwrap_or("");
-                let cfg_fid = json_int(flow_obj.get("FlowId")).unwrap_or(0);
-                let cfg_sid = json_int(flow_obj.get("StateId")).unwrap_or(0);
-                (flow_list_name.is_empty() || cfg_name.is_empty() || cfg_name == flow_list_name)
-                    && (cfg_fid <= 0 || cfg_fid == flow_id)
-                    && (state_id <= 0 || cfg_sid <= 0 || cfg_sid == state_id)
+        if !is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, node_id) {
+            let owner_eid = if owner_entity_id != 0 {
+                owner_entity_id
             } else {
-                false
+                ctx.scene.active_flow_owner_entity_id
             };
-            if matches_flow {
-                complete_lp_child_quest(ctx, lp_id, &node, true, &mut dirty_pc, None)?;
+            let cond_opt = quest_engine::get_child_condition_pub(&node.data);
+            let cond_type = cond_opt.and_then(|c| json_str(c.get("Type")));
+            if cond_type == Some("DoInteract") {
+                let _ = on_dynamic_interact(ctx, lp_id, node_id, owner_eid)?;
+                return Ok(());
+            }
+            if cond_type == Some("PlayFlow") {
+                let matches_flow = if flow_id <= 0 {
+                    true
+                } else if let Some(flow_obj) = cond_opt
+                    .and_then(|c| c.get("Flow"))
+                    .and_then(Value::as_object)
+                {
+                    let cfg_name = json_str(flow_obj.get("FlowListName")).unwrap_or("");
+                    let cfg_fid = json_int(flow_obj.get("FlowId")).unwrap_or(0);
+                    let cfg_sid = json_int(flow_obj.get("StateId")).unwrap_or(0);
+                    (flow_list_name.is_empty() || cfg_name.is_empty() || cfg_name == flow_list_name)
+                        && (cfg_fid <= 0 || cfg_fid == flow_id)
+                        && (state_id <= 0 || cfg_sid <= 0 || cfg_sid == state_id)
+                } else {
+                    false
+                };
+                if matches_flow {
+                    complete_lp_child_quest(ctx, lp_id, &node, true, &mut dirty_pc, None)?;
+                }
             }
         }
     } else if node.node_type == "Action" || node.node_type == "ActionWithResult" {
@@ -7430,6 +7476,14 @@ pub fn on_flow_end_with_meta<S: PushSink + ?Sized>(
             } else {
                 finish_lp_non_child_node(ctx, lp_id, &node, true, &mut dirty_pc, None);
             }
+        }
+    } else if node.node_type == "QuestSucceed" {
+        if has_pending_wait_for_lp_node(ctx, lp_id, node_id) {
+            return Ok(());
+        }
+        if lp_succeed_should_finish_tree(ctx.progress_comp.as_deref(), lp_id, &nodes, node_id) {
+            complete_level_play_inner(ctx, lp_id, false)?;
+            return Ok(());
         }
     } else {
         return Ok(());
