@@ -1,7 +1,8 @@
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_logic::component::player::PlayerProgressComponent;
+use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::helpers::condition::{self, EvalContext};
-use sonoro_gamesv_logic::helpers::{client_compat, energy, pb_kv};
+use sonoro_gamesv_logic::helpers::{client_compat, energy, pb_kv, quest_engine};
 use sonoro_gamesv_logic::sink::PushSink;
 use sonoro_proto::PbMessage;
 use sonoro_proto::enums::{
@@ -96,7 +97,8 @@ fn has_unsupported_build_activity(assets: &Assets, act_id: i32) -> bool {
     let Some(def) = assets.tables.activity.get_data_by_id(&act_id) else {
         return false;
     };
-    def.Type == ActivityType::ConsumptiveActivity as i32
+    def.Type == ActivityType::Parkour as i32
+        || def.Type == ActivityType::ConsumptiveActivity as i32
         || def.Type == ActivityType::CircumFluence as i32
         || def.Type == ActivityType::FirstPersonParkour as i32
         || def.Type == ActivityType::PhotoFight as i32
@@ -135,6 +137,176 @@ pub fn is_activity_unlocked(
         return true;
     }
     condition::eval_condition_group(cond_ctx, def.PreConditionGroupId)
+}
+
+pub fn activity_story_meta(assets: &Assets, act_id: i32) -> (i32, Vec<i32>) {
+    let raw_rows = assets.raw_json_cached("Activity");
+    let Some(obj) = raw_rows
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| {
+            o.get("Id")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok())
+                == Some(act_id)
+        })
+    else {
+        return (0, Vec::new());
+    };
+    let pre_open_cond = obj
+        .get("PreOpenCondition")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let guide_quests = obj
+        .get("PreShowGuideQuest")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+                .filter(|&q| q > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    (pre_open_cond, guide_quests)
+}
+
+pub fn resolve_activity_unlock_state(
+    cond_ctx_opt: Option<&EvalContext<'_>>,
+    assets: &Assets,
+    act_id: i32,
+) -> (bool, bool) {
+    let Some(cond_ctx) = cond_ctx_opt else {
+        return (true, false);
+    };
+    let Some(def) = assets.tables.activity.get_data_by_id(&act_id) else {
+        return (true, false);
+    };
+    let (pre_open_cond, guide_quests) = activity_story_meta(assets, act_id);
+    let already_pre_opened = cond_ctx
+        .progress_comp
+        .is_some_and(|pc| pc.info.has_claim(&format!("act:preopen:{act_id}")))
+        || cond_ctx
+            .quest_comp
+            .info
+            .progress
+            .opened_activities
+            .contains(&act_id);
+    let already_has_guide_quest = guide_quests.iter().any(|&qid| {
+        qid > 0
+            && (cond_ctx.quest_comp.info.has_active_quest(qid)
+                || cond_ctx.quest_comp.info.has_finished_quest(qid))
+    });
+    let cond_met = def.PreConditionGroupId <= 0
+        || condition::eval_condition_group(cond_ctx, def.PreConditionGroupId);
+    if already_pre_opened || already_has_guide_quest || cond_met {
+        return (true, false);
+    }
+    if (def.OpenType == 1 || def.OpenType == 2) && !guide_quests.is_empty() {
+        if pre_open_cond > 0 && condition::eval_condition_group(cond_ctx, pre_open_cond) {
+            return (false, true);
+        }
+        return (false, false);
+    }
+    (true, false)
+}
+
+pub fn activate_activity_guide_quests(
+    state: &mut State,
+    events: &mut EventQueue,
+    act_id: i32,
+) -> Result<bool, String> {
+    let (_, guide_quests) = activity_story_meta(&state.assets, act_id);
+    let mut added_opened = false;
+    if act_id > 0
+        && !state
+            .player_components
+            .quest
+            .info
+            .progress
+            .opened_activities
+            .contains(&act_id)
+    {
+        state
+            .player_components
+            .quest
+            .info
+            .progress
+            .opened_activities
+            .push(act_id);
+        added_opened = true;
+    }
+
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
+    let to_activate: Vec<i32> = guide_quests
+        .into_iter()
+        .filter(|&qid| {
+            qid > 0
+                && !(pre_4_0 && client_compat::is_v4_only_quest(qid))
+                && !state.player_components.quest.info.has_active_quest(qid)
+                && !state.player_components.quest.info.has_finished_quest(qid)
+                && state.assets.quest_nodes.has_owner(qid)
+        })
+        .collect();
+
+    let mut activated_any = false;
+    if !to_activate.is_empty() {
+        let mut qctx = state.quest_context(events);
+        for qid in to_activate {
+            if quest_engine::tree::activate_quest(&mut qctx, qid, true)
+                .map_err(|e| e.to_string())?
+            {
+                activated_any = true;
+            }
+        }
+        if activated_any {
+            quest_engine::tree::finalize_progression(&mut qctx).map_err(|e| e.to_string())?;
+        }
+    }
+
+    if added_opened && !activated_any {
+        state
+            .player_components
+            .quest
+            .save(&state.fs)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(activated_any)
+}
+
+fn activate_unlocked_story_activities(state: &mut State, activities: &[ActivityData]) {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
+    let mut to_activate = Vec::new();
+    for act in activities {
+        if !act.IsUnlock {
+            continue;
+        }
+        let Some(def) = state.assets.tables.activity.get_data_by_id(&act.Id) else {
+            continue;
+        };
+        if def.OpenType != 1 && def.OpenType != 2 {
+            continue;
+        }
+        let (_, guide_quests) = activity_story_meta(&state.assets, act.Id);
+        let needs_activation = guide_quests.into_iter().any(|qid| {
+            qid > 0
+                && !(pre_4_0 && client_compat::is_v4_only_quest(qid))
+                && !state.player_components.quest.info.has_active_quest(qid)
+                && !state.player_components.quest.info.has_finished_quest(qid)
+                && state.assets.quest_nodes.has_owner(qid)
+        });
+        if needs_activation {
+            to_activate.push(act.Id);
+        }
+    }
+    if to_activate.is_empty() {
+        return;
+    }
+    let mut events = EventQueue::new();
+    for act_id in to_activate {
+        let _ = activate_activity_guide_quests(state, &mut events, act_id);
+    }
+    super::super::connection::drain_event_queue_best_effort(&mut events, state);
 }
 
 pub fn build_activity_entry(
@@ -673,9 +845,16 @@ pub fn build_activity_list(
         } else {
             ActivityOpenType::TimeLimited
         };
-        if let Some(entry) =
-            build_activity_entry_with_open_type(def.Id, def.Type, now_s, true, open_type, act_data)
-        {
+        let (is_unlock, is_pre_open) = resolve_activity_unlock_state(cond_ctx, assets, def.Id);
+        if let Some(mut entry) = build_activity_entry_with_open_type(
+            def.Id,
+            def.Type,
+            now_s,
+            is_unlock,
+            open_type,
+            act_data,
+        ) {
+            entry.IsPreOpen = is_pre_open;
             activities.push(entry);
         }
     }
@@ -690,7 +869,9 @@ pub fn normalize_activity_list(
 ) {
     activities.retain(|act| is_activity_unlocked(Some(cond_ctx), assets, act.Id));
     for act in activities.iter_mut() {
-        act.IsUnlock = true;
+        let (is_unlock, is_pre_open) = resolve_activity_unlock_state(Some(cond_ctx), assets, act.Id);
+        act.IsUnlock = is_unlock;
+        act.IsPreOpen = is_pre_open;
         if assets
             .tables
             .activity
@@ -772,8 +953,11 @@ pub fn on_activity_request(
             && !resp.payload.is_empty()
             && let Ok(mut decoded) = ActivityResponse::decode(&resp.payload)
         {
-            let cond_ctx = state.eval_context();
-            normalize_activity_list(&state.assets, &cond_ctx, &mut decoded.Activities);
+            {
+                let cond_ctx = state.eval_context();
+                normalize_activity_list(&state.assets, &cond_ctx, &mut decoded.Activities);
+            }
+            activate_unlocked_story_activities(state, &decoded.Activities);
             state
                 .conn
                 .respond_with_msg_id(rpc_id, ActivityResponse::MSG_ID, &decoded)
@@ -785,12 +969,15 @@ pub fn on_activity_request(
         }
     }
 
-    let cond_ctx = state.eval_context();
-    let activities = build_activity_list(
-        &state.assets,
-        &state.player_components.progress,
-        Some(&cond_ctx),
-    );
+    let activities = {
+        let cond_ctx = state.eval_context();
+        build_activity_list(
+            &state.assets,
+            &state.player_components.progress,
+            Some(&cond_ctx),
+        )
+    };
+    activate_unlocked_story_activities(state, &activities);
     state
         .conn
         .respond_with_msg_id(

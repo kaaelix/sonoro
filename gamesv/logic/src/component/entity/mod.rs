@@ -14,6 +14,7 @@ use sonoro_gamesv_data::tables::entity_components::components::Components;
 use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
 use sonoro_gamesv_fs::file_util::load_zon;
 use sonoro_gamesv_fs::progress_info::ProgressInfo;
+use sonoro_gamesv_fs::quest_info::QuestInfo;
 use sonoro_proto::enums::{
     BlackboardParamType, DirectionType, EAttributeType, TemplateSpawnerType,
 };
@@ -316,13 +317,81 @@ fn json_to_var_define(
             })
         }
         "Float" => {
-            let fv = val.as_f64().unwrap_or(0.0) as f32;
+            let fv = progress_info
+                .and_then(|pi| {
+                    pi.dynamic
+                        .strs
+                        .iter()
+                        .find(|e| e.key == ov_key)
+                        .and_then(|e| e.val.parse::<f32>().ok())
+                })
+                .or_else(|| val.as_f64().map(|f| f as f32))
+                .unwrap_or(0.0);
             Some(VarDefinePb {
                 VarType: 3,
                 Value: Some(VarDefinePbValueOneof::Float(fv)),
             })
         }
         _ => None,
+    }
+}
+
+/// Hydrates `entity_vars` from `quest_info`'s `"Entity:{cfg_id}:{name}"` entries when
+/// `progress_info` has no explicit `"ent_var:{cfg_id}:{name}"` override yet.
+pub fn apply_quest_info_entity_vars(
+    storage: &mut EntityComponentStorage,
+    quest_info: &QuestInfo,
+    progress_info: Option<&ProgressInfo>,
+) {
+    let cfg_id = storage.config.config_id;
+    let Some(vars) = storage.world_item.entity_vars.as_mut() else {
+        return;
+    };
+    if cfg_id <= 0 {
+        return;
+    }
+    for (var_name_bytes, var_def) in vars.iter_mut() {
+        let Ok(var_name) = std::str::from_utf8(var_name_bytes) else {
+            continue;
+        };
+        let ov_key = format!("ent_var:{cfg_id}:{var_name}");
+        let has_progress_ov = progress_info.is_some_and(|pi| match var_def.VarType {
+            0 | 1 => pi.dynamic.ints.iter().any(|e| e.key == ov_key),
+            2 | 3 => pi.dynamic.strs.iter().any(|e| e.key == ov_key),
+            _ => false,
+        });
+        if has_progress_ov {
+            continue;
+        }
+        let qkey = format!("Entity:{cfg_id}:{var_name}");
+        if !quest_info.has_var(&qkey) {
+            continue;
+        }
+        match var_def.VarType {
+            0 => {
+                let b = quest_info.get_var_bool(&qkey) || quest_info.get_var_int(&qkey) != 0;
+                var_def.Value = Some(VarDefinePbValueOneof::Boolean(b));
+            }
+            1 => {
+                let iv = i64::from(quest_info.get_var_int(&qkey));
+                var_def.Value = Some(VarDefinePbValueOneof::Int(iv));
+            }
+            2 => {
+                let s = quest_info.get_var_str(&qkey);
+                var_def.Value = Some(VarDefinePbValueOneof::String(s.as_bytes().to_vec()));
+            }
+            3 => {
+                let s = quest_info.get_var_str(&qkey);
+                let fv = if !s.is_empty() {
+                    s.parse::<f32>()
+                        .unwrap_or(quest_info.get_var_int(&qkey) as f32)
+                } else {
+                    quest_info.get_var_int(&qkey) as f32
+                };
+                var_def.Value = Some(VarDefinePbValueOneof::Float(fv));
+            }
+            _ => {}
+        }
     }
 }
 

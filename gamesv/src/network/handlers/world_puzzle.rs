@@ -1375,6 +1375,7 @@ fn collect_self_event_component_actions(
                         if let Some(arr) = cb.get("Actions").and_then(Value::as_array) {
                             actions.extend(arr.iter().cloned());
                         }
+                        break;
                     }
                 }
             }

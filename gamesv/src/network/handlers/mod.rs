@@ -9642,7 +9642,7 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::TrapDefenseUseItemResponse,
             events_major::handle_trap_defense_use_item_request
         ),
-        pb::ActivityFirstReadRequest::MSG_ID => req_noev!(
+        pb::ActivityFirstReadRequest::MSG_ID => req_ev!(
             state,
             rpc_id,
             msg_id,
@@ -9651,7 +9651,7 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::ActivityFirstReadResponse,
             events_misc::handle_activity_first_read_request
         ),
-        pb::ActivityPreOpenRequest::MSG_ID => req_noev!(
+        pb::ActivityPreOpenRequest::MSG_ID => req_ev!(
             state,
             rpc_id,
             msg_id,

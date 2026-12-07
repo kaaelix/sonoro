@@ -25,7 +25,8 @@ use sonoro_proto::pb::{
     EnableFBParam, EnableFunctionInfo, EnableNearbyTrackingNotify, EnableSystemFuncInfo,
     EntityAddBubbleNotify, EntityAddDynamicInteractNotify, EntityCommonTagNotify, EntityCtxPb,
     EntityPosResetNotify, EntityRemoveBubbleNotify, EntityRemoveDynamicInteractNotify,
-    EntityRemoveInfo, EntityRemoveNotify, EntityStateReadyNotify, FlowActionCtxPb,
+    EntityRemoveInfo, EntityRemoveNotify, EntityStateReadyNotify, EntityVarUpdateNotify,
+    FlowActionCtxPb,
     FlowShowEntityNotify, FuncOpenUpdateNotify, Function, GameCtxPb, GameCtxPbCtxInfoOneof,
     GameplayCueNotify, GravityFlipUpdateTypeNotify, GuideCondDoneNotify, IllustratedEntry,
     IllustratedUnlockNotify, InstanceTimer, InstanceTimerNotify, InstResultNotify, InstSettleNotify,
@@ -216,6 +217,116 @@ fn flush_deferred_entity_state_callbacks<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn has_scene_actor_ref_component(assets: &Assets, map_id: i32, cfg_id: i32) -> bool {
+    use sonoro_gamesv_data::tables::entity_components::extra::ExtraKind;
+    let Some(cfg) = assets.find_level_entity(map_id, i64::from(cfg_id)) else {
+        return false;
+    };
+    cfg.ComponentsData.has_extra(ExtraKind::SceneActorRefComponent)
+        || assets
+            .find_template_config(&cfg.BlueprintType)
+            .is_some_and(|tpl| {
+                tpl.ComponentsData
+                    .has_extra(ExtraKind::SceneActorRefComponent)
+            })
+}
+
+fn collect_state_change_cfg_ids(
+    scene_opt: Option<&Scene>,
+    self_cfg_id: i32,
+    act: &Value,
+    out: &mut Vec<i32>,
+) {
+    let Some(obj) = act.as_object() else {
+        return;
+    };
+    let Some(name) = json_str(obj.get("Name")) else {
+        return;
+    };
+    let Some(params) = obj.get("Params").and_then(Value::as_object) else {
+        return;
+    };
+    let resolve_self = || {
+        (self_cfg_id > 0).then_some(self_cfg_id).or_else(|| {
+            scene_opt.and_then(|s| {
+                let owner_nid = s.active_flow_owner_entity_id;
+                (owner_nid != 0)
+                    .then(|| s.entity(owner_nid).map(|e| e.config.config_id))
+                    .flatten()
+                    .filter(|&id| id > 0)
+            })
+        })
+    };
+    match name {
+        "ChangeEntityState" => {
+            if let Some(eid) = json_int(params.get("EntityId")).filter(|&id| id > 0)
+                && !out.contains(&eid)
+            {
+                out.push(eid);
+            }
+            for eid in parse_int_list(params.get("EntityIds")) {
+                if eid > 0 && !out.contains(&eid) {
+                    out.push(eid);
+                }
+            }
+        }
+        "ChangeSelfEntityState" => {
+            if let Some(eid) = resolve_self()
+                && !out.contains(&eid)
+            {
+                out.push(eid);
+            }
+        }
+        "ToggleAirWall" => {
+            if let Some(eid) = json_int(params.get("EntityId"))
+                .filter(|&id| id > 0)
+                .or_else(resolve_self)
+                && !out.contains(&eid)
+            {
+                out.push(eid);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_destroy_target_cfg_ids(
+    scene_opt: Option<&Scene>,
+    self_cfg_id: i32,
+    act: &Value,
+) -> Option<Vec<i32>> {
+    let obj = act.as_object()?;
+    let name = json_str(obj.get("Name"))?;
+    match name {
+        "DestroyEntity" => {
+            let params = obj.get("Params").and_then(Value::as_object)?;
+            let mut ids = Vec::new();
+            if let Some(eid) = json_int(params.get("EntityId")).filter(|&id| id > 0) {
+                ids.push(eid);
+            }
+            for eid in parse_int_list(params.get("EntityIds")) {
+                if eid > 0 && !ids.contains(&eid) {
+                    ids.push(eid);
+                }
+            }
+            Some(ids)
+        }
+        "DestroySelf" => {
+            let cid = (self_cfg_id > 0).then_some(self_cfg_id).or_else(|| {
+                scene_opt.and_then(|s| {
+                    let owner_nid = s.active_flow_owner_entity_id;
+                    (owner_nid != 0)
+                        .then(|| s.find_config_id_by_net_id(owner_nid))
+                        .flatten()
+                        .filter(|&id| id > 0)
+                })
+            })?;
+            Some(vec![cid])
+        }
+        _ => None,
+    }
+}
+
 pub fn execute_action_list<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     callbacks: &mut ActionCallbacks<'_, S>,
@@ -238,6 +349,7 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
             false
         };
     let _state_cb_guard = EntityStateCbDeferGuard(installed_state_defer);
+    let mut state_changed_cfg_ids: Vec<i32> = Vec::new();
     let mut weather_defer: Option<WeatherDeferTarget> = None;
     let mut cumulative_wait_ms = 0i64;
     let mut has_queued_wait_action = false;
@@ -341,6 +453,63 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
         if is_sync_flow && installed_state_defer {
             flush_deferred_entity_state_callbacks(ctx, callbacks)?;
         }
+        if can_defer
+            && !callbacks.force_destroy_entities
+            && !state_changed_cfg_ids.is_empty()
+            && let Some(destroy_ids) =
+                collect_destroy_target_cfg_ids(ctx.scene.as_deref(), callbacks.self_entity_config_id, act)
+        {
+            let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+            let mut deferred_ids = Vec::new();
+            let mut immediate_ids = Vec::new();
+            for eid in destroy_ids {
+                let is_spawned = ctx
+                    .scene
+                    .as_deref()
+                    .is_some_and(|s| s.find_entity_net_id_by_config_id(eid).is_some());
+                if state_changed_cfg_ids.contains(&eid)
+                    && is_spawned
+                    && has_scene_actor_ref_component(ctx.assets, map_id, eid)
+                {
+                    deferred_ids.push(eid);
+                } else {
+                    immediate_ids.push(eid);
+                }
+            }
+            if !deferred_ids.is_empty() {
+                if !immediate_ids.is_empty() {
+                    destroy_config_ids_with_remove_type(
+                        ctx,
+                        &immediate_ids,
+                        callbacks.force_destroy_entities,
+                    )?;
+                }
+                clear_active_air_passages(ctx, Some(&deferred_ids))?;
+                reset_trigger_counts_for_config_ids(ctx, &deferred_ids)?;
+                for &eid in &deferred_ids {
+                    let multi_map = is_multi_map_entity(ctx.assets, i64::from(eid));
+                    ctx.quest_comp
+                        .info
+                        .set_entity_hidden_in_map(map_id, eid, multi_map);
+                }
+                let due_ms = now_millis().saturating_add(200);
+                let defer_act = serde_json::json!({
+                    "Name": "DestroyEntity",
+                    "Params": { "EntityIds": deferred_ids },
+                });
+                if let Some(scene) = ctx.scene.as_deref_mut() {
+                    scene.enqueue_wait_actions(
+                        due_ms,
+                        callbacks.bt_type,
+                        quest_id,
+                        node_id,
+                        callbacks.self_entity_config_id,
+                        vec![defer_act],
+                    );
+                }
+                continue;
+            }
+        }
         let teleport_follows = json_str(act.get("Name")) == Some("SwitchDataLayers")
             && actions[idx + 1..].iter().any(|next_act| {
                 matches!(
@@ -356,6 +525,12 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
             apply_data_layer_change_with_notify(ctx, &load_layers, &unload_layers, false)?;
         } else {
             execute_action(ctx, callbacks, quest_id, node_id, act)?;
+            collect_state_change_cfg_ids(
+                ctx.scene.as_deref(),
+                callbacks.self_entity_config_id,
+                act,
+                &mut state_changed_cfg_ids,
+            );
         }
 
         if is_sync_flow && let Some(scene) = ctx.scene.as_deref() {
@@ -5726,6 +5901,124 @@ pub fn apply_quest_rollback_teleport<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn resolve_target_entity_var_cfg_id<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    callbacks: &ActionCallbacks<'_, S>,
+    owner_id: i32,
+    var_obj: &Map<String, Value>,
+) -> Option<i32> {
+    let src = json_str(var_obj.get("Source")).unwrap_or("Self");
+    if src == "Other" {
+        if json_str(var_obj.get("RefType")).unwrap_or("Entity") == "Entity" {
+            return json_int(var_obj.get("RefId")).filter(|&id| id > 0);
+        }
+        return None;
+    }
+    if src == "Self" && owner_id <= 0 {
+        if callbacks.self_entity_config_id > 0 {
+            return Some(callbacks.self_entity_config_id);
+        }
+        return ctx
+            .scene
+            .as_deref()
+            .and_then(|sc| {
+                (sc.active_flow_owner_entity_id != 0)
+                    .then(|| sc.entity(sc.active_flow_owner_entity_id).map(|e| e.config.config_id))
+                    .flatten()
+            })
+            .filter(|&id| id > 0);
+    }
+    None
+}
+
+fn persist_and_emit_entity_var<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    target_cfg_id: i32,
+    var_name: &str,
+    var_define: &VarDefinePb,
+) {
+    if target_cfg_id <= 0 || var_name.is_empty() {
+        return;
+    }
+    if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        let ov_key = format!("ent_var:{target_cfg_id}:{var_name}");
+        match &var_define.Value {
+            Some(VarDefinePbValueOneof::Boolean(b)) => {
+                pc.info.set_key_int(&ov_key, i64::from(*b));
+            }
+            Some(VarDefinePbValueOneof::Int(iv)) => {
+                pc.info.set_key_int(&ov_key, *iv);
+            }
+            Some(VarDefinePbValueOneof::String(bytes)) => {
+                pc.info.set_key_str(&ov_key, &String::from_utf8_lossy(bytes));
+            }
+            Some(VarDefinePbValueOneof::Float(fv)) => {
+                pc.info.set_key_str(&ov_key, &fv.to_string());
+            }
+            _ => {}
+        }
+        let _ = pc.save(ctx.fs);
+    }
+    let Some(scene) = ctx.scene.as_deref() else {
+        return;
+    };
+    let should_spawn = scene.find_entity_net_id_by_config_id(target_cfg_id).is_none()
+        && ctx
+            .assets
+            .find_level_entity(scene.instance_id, i64::from(target_cfg_id))
+            .is_some_and(|lcfg| {
+                let is_var_mgr = ctx
+                    .assets
+                    .find_blueprint_config(&lcfg.BlueprintType)
+                    .is_some_and(|bp| {
+                        bp.EntityType
+                            == sonoro_gamesv_data::tables::blueprint_config::EntityType::VarManager
+                    });
+                let has_pinned_var_comp = lcfg
+                    .ComponentsData
+                    .VarComponent
+                    .as_ref()
+                    .is_some_and(|vc| !vc.Disabled.unwrap_or(false) && !vc.Vars.is_empty())
+                    && lcfg
+                        .ComponentsData
+                        .BaseInfoComponent
+                        .as_ref()
+                        .and_then(|bi| bi.NotAllowHidedByTargetRange)
+                        == Some(true);
+                is_var_mgr || has_pinned_var_comp
+            });
+    if should_spawn {
+        ensure_quest_entity_spawned(ctx, target_cfg_id);
+    }
+    let Some(scene) = ctx.scene.as_deref_mut() else {
+        return;
+    };
+    let net_ids: Vec<i64> = scene
+        .entities
+        .iter()
+        .filter(|s| s.config.config_id == target_cfg_id)
+        .map(|s| s.net_id)
+        .collect();
+    let var_key = var_name.as_bytes().to_vec();
+    for net_id in net_ids {
+        if let Some(storage) = scene.entity_mut(net_id) {
+            storage
+                .world_item
+                .entity_vars
+                .get_or_insert_with(BTreeMap::new)
+                .insert(var_key.clone(), var_define.clone());
+        }
+        ctx.sink.push(
+            EntityVarUpdateNotify::MSG_ID,
+            &EntityVarUpdateNotify {
+                EntityId: net_id,
+                VarName: var_key.clone(),
+                VarDefine: Some(var_define.clone()),
+            },
+        );
+    }
+}
+
 fn emit_var_changed<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     callbacks: &mut ActionCallbacks<'_, S>,
@@ -5733,7 +6026,11 @@ fn emit_var_changed<S: PushSink + ?Sized>(
     var_name: &str,
     var_define: VarDefinePb,
     is_global: bool,
+    target_entity_cfg_id: Option<i32>,
 ) -> io::Result<()> {
+    if let Some(target_cfg_id) = target_entity_cfg_id {
+        persist_and_emit_entity_var(ctx, target_cfg_id, var_name, &var_define);
+    }
     if is_global {
         let mut entries = BTreeMap::new();
         entries.insert(var_name.as_bytes().to_vec(), var_define.clone());
@@ -5742,7 +6039,7 @@ fn emit_var_changed<S: PushSink + ?Sized>(
             &PlayerVarNotify { VarInfos: entries },
         );
     }
-    if owner_id > 0 {
+    if owner_id > 0 && target_entity_cfg_id.is_none() {
         if let Some(deferred) = callbacks.deferred_bt_vars.as_deref_mut() {
             deferred.push(DeferredBtVar {
                 bt_type: callbacks.bt_type,
@@ -5837,6 +6134,7 @@ fn resolve_var_write_keys<S: PushSink + ?Sized>(
     (store_key, mirror_key, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_set_var_int_and_emit<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     callbacks: &mut ActionCallbacks<'_, S>,
@@ -5846,6 +6144,7 @@ fn write_set_var_int_and_emit<S: PushSink + ?Sized>(
     iv: i32,
     raw_i64: i64,
     is_global: bool,
+    target_entity_cfg_id: Option<i32>,
 ) -> io::Result<()> {
     ctx.quest_comp.info.set_var_int(store_key, iv);
     if !ctx.quest_comp.info.get_var_str(store_key).is_empty() {
@@ -5869,6 +6168,7 @@ fn write_set_var_int_and_emit<S: PushSink + ?Sized>(
             Value: Some(VarDefinePbValueOneof::Int(raw_i64)),
         },
         is_global,
+        target_entity_cfg_id,
     )
 }
 
@@ -5881,6 +6181,7 @@ fn write_set_var_float_and_emit<S: PushSink + ?Sized>(
     store_key: &str,
     f: f64,
     is_global: bool,
+    target_entity_cfg_id: Option<i32>,
 ) -> io::Result<()> {
     let f = if f.is_finite() { f } else { 0.0 };
     let iv = f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
@@ -5908,6 +6209,7 @@ fn write_set_var_float_and_emit<S: PushSink + ?Sized>(
             Value: Some(VarDefinePbValueOneof::Float(f as f32)),
         },
         is_global,
+        target_entity_cfg_id,
     )
 }
 
@@ -5931,6 +6233,7 @@ fn apply_set_var<S: PushSink + ?Sized>(
     };
 
     let left_is_float = json_str(left.get("Type")) == Some("Float");
+    let target_entity_cfg_id = resolve_target_entity_var_cfg_id(ctx, callbacks, owner_id, left);
     let (store_key, mirror_key, is_global) =
         resolve_var_write_keys(ctx, callbacks, owner_id, left, base_name);
 
@@ -5956,6 +6259,7 @@ fn apply_set_var<S: PushSink + ?Sized>(
                         Value: Some(VarDefinePbValueOneof::Boolean(*b)),
                     },
                     is_global,
+                    target_entity_cfg_id,
                 )?;
             }
             Value::Number(n) => {
@@ -5968,7 +6272,15 @@ fn apply_set_var<S: PushSink + ?Sized>(
                         }
                     }
                     write_set_var_int_and_emit(
-                        ctx, callbacks, owner_id, base_name, &store_key, iv, i, is_global,
+                        ctx,
+                        callbacks,
+                        owner_id,
+                        base_name,
+                        &store_key,
+                        iv,
+                        i,
+                        is_global,
+                        target_entity_cfg_id,
                     )?;
                 } else if let Some(f) = n.as_f64() {
                     if let Some(mk) = &mirror_key {
@@ -5978,7 +6290,14 @@ fn apply_set_var<S: PushSink + ?Sized>(
                         ctx.quest_comp.info.set_var_str(mk, &f.to_string());
                     }
                     write_set_var_float_and_emit(
-                        ctx, callbacks, owner_id, base_name, &store_key, f, is_global,
+                        ctx,
+                        callbacks,
+                        owner_id,
+                        base_name,
+                        &store_key,
+                        f,
+                        is_global,
+                        target_entity_cfg_id,
                     )?;
                 }
             }
@@ -6000,6 +6319,7 @@ fn apply_set_var<S: PushSink + ?Sized>(
                         Value: Some(VarDefinePbValueOneof::String(s.as_bytes().to_vec())),
                     },
                     is_global,
+                    target_entity_cfg_id,
                 )?;
             }
             _ => {}
@@ -6018,7 +6338,14 @@ fn apply_set_var<S: PushSink + ?Sized>(
                 ctx.quest_comp.info.set_var_str(mk, &f.to_string());
             }
             write_set_var_float_and_emit(
-                ctx, callbacks, owner_id, base_name, &store_key, val_f, is_global,
+                ctx,
+                callbacks,
+                owner_id,
+                base_name,
+                &store_key,
+                val_f,
+                is_global,
+                target_entity_cfg_id,
             )?;
         } else {
             let iv = val_f.round() as i32;
@@ -6037,6 +6364,7 @@ fn apply_set_var<S: PushSink + ?Sized>(
                 iv,
                 i64::from(iv),
                 is_global,
+                target_entity_cfg_id,
             )?;
         }
     } else if let Some(src_name) = resolve_var_name(right) {
@@ -6089,6 +6417,7 @@ fn apply_set_var<S: PushSink + ?Sized>(
                     Value: Some(VarDefinePbValueOneof::String(sv.into_bytes())),
                 },
                 is_global,
+                target_entity_cfg_id,
             )?;
         } else if left_is_float || src_type == "Float" {
             let eval_ctx = ctx.make_eval_context_for_bt(callbacks.bt_type, owner_id);
@@ -6100,7 +6429,14 @@ fn apply_set_var<S: PushSink + ?Sized>(
                 ctx.quest_comp.info.set_var_str(mk, &f.to_string());
             }
             write_set_var_float_and_emit(
-                ctx, callbacks, owner_id, base_name, &store_key, fv, is_global,
+                ctx,
+                callbacks,
+                owner_id,
+                base_name,
+                &store_key,
+                fv,
+                is_global,
+                target_entity_cfg_id,
             )?;
         } else {
             let iv = resolve_var_int_for_bt(ctx, callbacks.bt_type, owner_id, Some(right_val));
@@ -6119,6 +6455,7 @@ fn apply_set_var<S: PushSink + ?Sized>(
                 iv,
                 i64::from(iv),
                 is_global,
+                target_entity_cfg_id,
             )?;
         }
     }
@@ -6137,6 +6474,7 @@ fn apply_calculate_var<S: PushSink + ?Sized>(
     let Some(base_name) = resolve_var_name(res_obj) else {
         return Ok(());
     };
+    let target_entity_cfg_id = resolve_target_entity_var_cfg_id(ctx, callbacks, owner_id, res_obj);
     let (store_key, mirror_key, is_global) =
         resolve_var_write_keys(ctx, callbacks, owner_id, res_obj, base_name);
 
@@ -6170,7 +6508,14 @@ fn apply_calculate_var<S: PushSink + ?Sized>(
             ctx.quest_comp.info.set_var_str(mk, &f.to_string());
         }
         return write_set_var_float_and_emit(
-            ctx, callbacks, owner_id, base_name, &store_key, out_f, is_global,
+            ctx,
+            callbacks,
+            owner_id,
+            base_name,
+            &store_key,
+            out_f,
+            is_global,
+            target_entity_cfg_id,
         );
     }
 
@@ -6199,6 +6544,7 @@ fn apply_calculate_var<S: PushSink + ?Sized>(
         out,
         i64::from(out),
         is_global,
+        target_entity_cfg_id,
     )
 }
 
@@ -6455,17 +6801,74 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
 
     {
         let pi_opt = ctx.progress_comp.as_deref().map(|p| p.info.clone());
-        let scene = ctx.scene.as_deref_mut().expect("checked");
-        prologue_quest::spawn_quest_entity_with_progress(
-            ctx.events,
-            scene,
-            ctx.fs,
-            ctx.assets,
-            ctx.sink,
-            ctx.basic_comp,
-            pi_opt.as_ref(),
-            i64::from(entity_config_id),
-        );
+        let default_pi = sonoro_gamesv_fs::progress_info::ProgressInfo::default();
+        let cfg_opt = ctx.scene.as_deref().and_then(|s| {
+            ctx.assets
+                .find_level_entity(s.instance_id, i64::from(entity_config_id))
+        });
+        let spawned_deferred = if let (Some(cfg), Some(pos)) = (
+            cfg_opt.as_ref(),
+            cfg_opt.as_ref().and_then(|c| asset_indexes::entity_world_pos(c)),
+        ) && ctx
+            .scene
+            .as_deref()
+            .is_some_and(|s| s.debug_spawn_route(i64::from(entity_config_id)).is_none())
+        {
+            let scene = ctx.scene.as_deref_mut().expect("checked");
+            if let Ok(Some(handle)) = crate::commands::entity::spawn_with_location_and_progress(
+                ctx.events,
+                scene,
+                ctx.fs,
+                ctx.assets,
+                ctx.sink,
+                ctx.basic_comp,
+                i64::from(entity_config_id),
+                None,
+                None,
+                Some(cfg.MapId),
+                Some(pos),
+                true,
+                pi_opt.as_ref().unwrap_or(&default_pi),
+                false,
+                true,
+            ) {
+                if let Some(storage) = scene.entity_mut(handle.net_id) {
+                    crate::component::entity::apply_quest_info_entity_vars(
+                        storage,
+                        &ctx.quest_comp.info,
+                        pi_opt.as_ref(),
+                    );
+                }
+                let _ = scene.save_entity(ctx.fs, handle);
+                let _ = crate::commands::entity::publish_world_spawn(
+                    scene,
+                    ctx.fs,
+                    ctx.assets,
+                    ctx.sink,
+                    handle,
+                    i64::from(entity_config_id),
+                    cfg.MapId,
+                );
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !spawned_deferred {
+            let scene = ctx.scene.as_deref_mut().expect("checked");
+            prologue_quest::spawn_quest_entity_with_progress(
+                ctx.events,
+                scene,
+                ctx.fs,
+                ctx.assets,
+                ctx.sink,
+                ctx.basic_comp,
+                pi_opt.as_ref(),
+                i64::from(entity_config_id),
+            );
+        }
     }
 
     if is_shown
@@ -8761,6 +9164,7 @@ fn apply_random_var<S: PushSink + ?Sized>(
     };
     let src = json_str(rv.get("Source")).unwrap_or("Self");
     let is_global = src == "Global";
+    let target_entity_cfg_id = resolve_target_entity_var_cfg_id(ctx, callbacks, owner_id, rv);
     let store_key = if !is_global {
         scoped_var_key_with_bt(ctx.scene.as_deref(), callbacks.bt_type, owner_id, rv, base_name)
             .unwrap_or_else(|| base_name.to_string())
@@ -8791,6 +9195,7 @@ fn apply_random_var<S: PushSink + ?Sized>(
             Value: Some(VarDefinePbValueOneof::Int(i64::from(chosen))),
         },
         is_global,
+        target_entity_cfg_id,
     )
 }
 
@@ -10510,6 +10915,14 @@ fn apply_vehicle_waterfall_climbing<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     params: &Map<String, Value>,
 ) -> io::Result<()> {
+    let spline_id = json_int(params.get("SplineEntityId")).unwrap_or(0);
+    if spline_id > 0
+        && let Some(scene) = ctx.scene.as_deref_mut()
+        && let Some(end_pos) =
+            resolve_quest_spline_end_pos(ctx.assets, scene.instance_id, i64::from(spline_id))
+    {
+        scene.last_waterfall_spline_end = Some((end_pos, crate::scene::now_millis()));
+    }
     let Some(cg) = params.get("ChangeGravity").and_then(Value::as_object) else {
         return Ok(());
     };
@@ -10878,9 +11291,24 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                     .filter(|s| s.vehicle.is_some_and(|v| v.occupied))
                     .map(|s| (s.config.config_id, s.net_id))
                     .collect();
+                let occupied_nids: Vec<i64> =
+                    occupied_vehicles.iter().map(|&(_, nid)| nid).collect();
                 for (cfg_id, net_id) in occupied_vehicles {
                     persist_quest_entity_position(ctx, cfg_id, net_id, pos)?;
                     push_entity_moved(ctx.sink, ctx.scene.as_deref(), net_id, pos, None);
+                }
+                if !occupied_nids.is_empty()
+                    && let Some(scene) = ctx.scene.as_deref_mut()
+                {
+                    for ent in &mut scene.entities {
+                        if ent
+                            .npc_drive_vehicle
+                            .is_some_and(|nd| occupied_nids.contains(&nd.vehicle_entity_id))
+                            && let Some(pos_comp) = ent.position.as_mut()
+                        {
+                            pos_comp.location = pos;
+                        }
+                    }
                 }
                 let inst_id = ctx.scene.as_deref().expect("checked").instance_id;
                 push_teleport_notify(

@@ -1644,6 +1644,11 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
             if config_id > 0
                 && let Some(storage) = scene.entity_mut(net_id)
             {
+                crate::component::entity::apply_quest_info_entity_vars(
+                    storage,
+                    &quest_comp.info,
+                    Some(&progress_comp.info),
+                );
                 quest_actions::sync_entity_lock_tag(
                     assets,
                     &quest_comp.info,
@@ -2462,12 +2467,14 @@ fn has_active_saved_barrier_state(
 }
 
 /// Entities that can never be evicted in any scene regardless of distance: players, followers,
-/// summons, occupied or non-level vehicles, and dynamic non-level entities.
+/// summons, NPC passengers riding a vehicle, occupied or non-level vehicles, and dynamic
+/// non-level entities.
 fn is_permanently_pinned_world_entity(s: &EntityComponentStorage) -> bool {
     if s.player_id.is_some()
         || s.follower.is_some()
         || s.summoner.is_some()
         || s.concomitant.is_some()
+        || s.npc_drive_vehicle.is_some()
         || s.vehicle.as_ref().is_some_and(|v| v.occupied)
         || (s.vehicle.is_some() && s.config.config_type != ConfigType::Level)
     {
@@ -2498,6 +2505,7 @@ fn is_kept_world_entity(
 ) -> bool {
     if s.player_id.is_some()
         || s.follower.is_some()
+        || s.npc_drive_vehicle.is_some()
         || s.vehicle.as_ref().is_some_and(|v| v.occupied)
         || (s.vehicle.is_some() && s.config.config_type != ConfigType::Level)
         || s.summoner.is_some()
@@ -2884,6 +2892,7 @@ pub fn is_priority_world_entity(assets: &Assets, cfg: &LevelEntityConfig) -> boo
             | BpEntityType::TuningStand
             | BpEntityType::TurntableController
             | BpEntityType::VacuumCleaner
+            | BpEntityType::VarManager
             | BpEntityType::VehicleNpc
             | BpEntityType::VehicleSceneItem
             | BpEntityType::VisionTreasureBox
@@ -4081,6 +4090,11 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     );
                 }
                 if let Some(storage) = scene.entity_mut(net_id) {
+                    crate::component::entity::apply_quest_info_entity_vars(
+                        storage,
+                        &quest_comp.info,
+                        Some(&progress_comp.info),
+                    );
                     quest_actions::sync_entity_lock_tag(
                         assets,
                         &quest_comp.info,

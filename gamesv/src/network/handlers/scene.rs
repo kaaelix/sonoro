@@ -1142,10 +1142,13 @@ pub fn handle_move_package_push(
                 }
             }
 
+            let next_rot_opt = last_move_replay
+                .Rotation
+                .as_ref()
+                .map(|rot| [rot.Roll, rot.Pitch, rot.Yaw]);
             if let Some(pos_comp) = scene.entities[eidx].position.as_mut() {
                 pos_comp.location = next_location;
-                if let Some(rot) = last_move_replay.Rotation.as_ref() {
-                    let r = [rot.Roll, rot.Pitch, rot.Yaw];
+                if let Some(r) = next_rot_opt {
                     pos_comp.rotation = r;
                     if controlled {
                         for player in &mut scene.instance.players {
@@ -1156,20 +1159,63 @@ pub fn handle_move_package_push(
                     }
                 }
             }
-            if is_direct_control {
-                for (vidx, ent) in scene.entities.iter_mut().enumerate() {
-                    if vidx == eidx {
-                        continue;
+            if controlled {
+                let mut moved_veh_nids: Vec<i64> = Vec::new();
+                if is_occupied_player_vehicle {
+                    moved_veh_nids.push(data.EntityId);
+                }
+                if is_direct_control {
+                    for (vidx, ent) in scene.entities.iter_mut().enumerate() {
+                        if vidx == eidx {
+                            continue;
+                        }
+                        let matches_veh = (ent.vehicle.as_ref().is_some_and(|v| v.occupied)
+                            || (cur_veh_cid > 0
+                                && i64::from(ent.config.config_id) == cur_veh_cid))
+                            && ent.player_id.is_none_or(|pid| pid == sender_id);
+                        if matches_veh {
+                            moved_veh_nids.push(ent.net_id);
+                            if !moving_entities.iter().any(|m| m.EntityId == ent.net_id)
+                                && let Some(vpos) = ent.position.as_mut()
+                            {
+                                vpos.location = next_location;
+                                if let Some(r) = next_rot_opt {
+                                    vpos.rotation = r;
+                                }
+                            }
+                        }
                     }
-                    let matches_veh = (ent.vehicle.as_ref().is_some_and(|v| v.occupied)
-                        || (cur_veh_cid > 0
-                            && i64::from(ent.config.config_id) == cur_veh_cid))
-                        && ent.player_id.is_none_or(|pid| pid == sender_id);
-                    if matches_veh
-                        && !moving_entities.iter().any(|m| m.EntityId == ent.net_id)
-                        && let Some(vpos) = ent.position.as_mut()
-                    {
-                        vpos.location = next_location;
+                }
+                if is_occupied_player_vehicle {
+                    for (pidx, ent) in scene.entities.iter_mut().enumerate() {
+                        if pidx == eidx {
+                            continue;
+                        }
+                        if ent.direct_control
+                            && ent.player_id == Some(sender_id)
+                            && !moving_entities.iter().any(|m| m.EntityId == ent.net_id)
+                            && let Some(ppos) = ent.position.as_mut()
+                        {
+                            ppos.location = next_location;
+                            if let Some(r) = next_rot_opt {
+                                ppos.rotation = r;
+                            }
+                        }
+                    }
+                }
+                if !moved_veh_nids.is_empty() {
+                    for ent in &mut scene.entities {
+                        if ent
+                            .npc_drive_vehicle
+                            .is_some_and(|nd| moved_veh_nids.contains(&nd.vehicle_entity_id))
+                            && !moving_entities.iter().any(|m| m.EntityId == ent.net_id)
+                            && let Some(npos) = ent.position.as_mut()
+                        {
+                            npos.location = next_location;
+                            if let Some(r) = next_rot_opt {
+                                npos.rotation = r;
+                            }
+                        }
                     }
                 }
             }

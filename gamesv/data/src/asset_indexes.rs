@@ -378,6 +378,14 @@ pub fn is_spawnable_item_config(cfg: &LevelEntityConfig, entity_type: EntityType
         }
         return true;
     }
+    if cfg
+        .ComponentsData
+        .VarComponent
+        .as_ref()
+        .is_some_and(|vc| !vc.Disabled.unwrap_or(false) && !vc.Vars.is_empty())
+    {
+        return true;
+    }
     if cfg.BlueprintType == "Gameplay365" {
         return true;
     }
@@ -413,7 +421,6 @@ pub fn is_spawnable_item_config(cfg: &LevelEntityConfig, entity_type: EntityType
             | EntityType::StreamingSourcePoint
             | EntityType::TemplateEntitySpawner
             | EntityType::TimeScheduleManagerEntity
-            | EntityType::VarManager
             | EntityType::WuWaGoEntity
     )
 }
@@ -587,7 +594,11 @@ fn build_level_entity_indexes_from_db(
                 | EntityType::FlowerPollutionManager
                 | EntityType::Furniture
                 | EntityType::Slots
-                | EntityType::SpawnPasserbyNpc => true,
+                | EntityType::SpawnPasserbyNpc
+                | EntityType::VarManager => true,
+                EntityType::RenderSpecifiedRange2 => {
+                    r.blueprint_type == "branch2.3_39_Dungeon_Zanni_ProtectiveShield"
+                }
                 EntityType::RefreshGroup => r.blueprint_type == "Gameplay365",
                 EntityType::Chair | EntityType::Chair2 => {
                     !r.is_client_flag && r.blueprint_type != "MonsterChair"
@@ -1413,5 +1424,45 @@ mod tests {
             level_play_data: &lps,
         });
         assert_eq!(indexes.non_spawnable_enter_lps, vec![0]);
+    }
+
+    #[test]
+    fn spawnable_item_config_allows_var_manager_and_active_var_component() {
+        let bare_var_mgr = LevelEntityConfig {
+            Id: 169_800_000,
+            EntityId: 169_800_000,
+            BlueprintType: "Gameplay_Branch1.1_3".to_string(),
+            MapId: 903,
+            AreaId: 1,
+            ..Default::default()
+        };
+        assert!(is_spawnable_item_config(
+            &bare_var_mgr,
+            EntityType::VarManager
+        ));
+        assert!(!is_spawnable_item_config(
+            &bare_var_mgr,
+            EntityType::RenderSpecifiedRange2
+        ));
+
+        let shield_with_vars: LevelEntityConfig = serde_json::from_str(
+            r#"{
+                "Id": 160800243,
+                "EntityId": 160800243,
+                "BlueprintType": "branch2.3_39_Dungeon_Zanni_ProtectiveShield",
+                "MapId": 1013,
+                "AreaId": 1,
+                "ComponentsData": {
+                    "VarComponent": {
+                        "Vars": [{"Type": "Boolean", "Name": "TestFlag", "Value": false}]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(is_spawnable_item_config(
+            &shield_with_vars,
+            EntityType::RenderSpecifiedRange2
+        ));
     }
 }

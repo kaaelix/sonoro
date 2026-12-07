@@ -24,7 +24,8 @@ use crate::helpers::morale::{self, DEFAULT_KEEP_ITEM_ID, DEFAULT_TEMP_ITEM_ID};
 use crate::helpers::prologue_quest;
 use crate::helpers::quest_actions;
 use crate::helpers::quest_types::{
-    QuestContext, json_bool, json_i64, json_int, json_str, parse_int_list, resolve_var_name,
+    QuestContext, json_bool, json_float, json_i64, json_int, json_str, parse_int_list,
+    resolve_var_name,
 };
 use crate::helpers::reward;
 use crate::scene::now_millis;
@@ -3286,6 +3287,44 @@ fn has_reach_target_geometry(cond: &Map<String, Value>, node_data: &Value) -> bo
             .is_some_and(|a| !a.is_empty())
 }
 
+fn matches_recent_waterfall_exit_reach_area<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    quest_id: i32,
+    node_data: &Value,
+    cond: &Map<String, Value>,
+) -> bool {
+    let Some((end_pos, ts_ms)) = ctx
+        .scene
+        .as_deref()
+        .and_then(|scene| scene.last_waterfall_spline_end)
+    else {
+        return false;
+    };
+    if now_millis() - ts_ms > 20_000 {
+        return false;
+    }
+    if matches_reach_area(ctx, quest_id, node_data, cond, end_pos) {
+        return true;
+    }
+    let range = json_float(cond.get("Range")).unwrap_or(1000.0).max(600.0);
+    let max_dist = range + 1500.0;
+    let max_dist2 = max_dist * max_dist;
+    for key in ["Pos", "Center"] {
+        if let Some(Value::Object(pt)) = cond.get(key)
+            && let (Some(tx), Some(ty)) = (json_float(pt.get("X")), json_float(pt.get("Y")))
+        {
+            let tz = json_float(pt.get("Z")).unwrap_or(end_pos[2]);
+            let dx = end_pos[0] - tx;
+            let dy = end_pos[1] - ty;
+            let dz = end_pos[2] - tz;
+            if dx * dx + dy * dy + dz * dz <= max_dist2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn submit_node_inner<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     owner_id: i32,
@@ -3349,6 +3388,7 @@ fn submit_node_inner<S: PushSink + ?Sized>(
                     .map(|_| [0.0, 0.0, 0.0])
             })
             && !matches_reach_area(ctx, quest_id, &node.data, cond, pos)
+            && !matches_recent_waterfall_exit_reach_area(ctx, quest_id, &node.data, cond)
         {
             return Ok(ErrorCode::ErrPreCondition);
         }

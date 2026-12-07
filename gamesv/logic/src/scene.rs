@@ -376,6 +376,7 @@ pub struct Scene {
     pub login_rollback_gravity: Option<[f32; 3]>,
     pub login_pos_rolled_back: bool,
     pub login_dismounted_vehicle: bool,
+    pub last_waterfall_spline_end: Option<([f32; 3], i64)>,
 }
 
 impl Scene {
@@ -513,6 +514,7 @@ impl Scene {
             login_rollback_gravity: None,
             login_pos_rolled_back: false,
             login_dismounted_vehicle: false,
+            last_waterfall_spline_end: None,
         }
     }
 

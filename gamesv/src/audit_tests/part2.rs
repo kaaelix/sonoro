@@ -2288,7 +2288,8 @@ fn audit_111_clock_weather_collect_lock_reset_point_and_filter_parity() {
         false
     ));
     assert!(is_spawnable_item_config(&var_mgr, BpEntityType::Monitor));
-    assert!(!is_spawnable_item_config(&var_mgr, BpEntityType::VarManager));
+    assert!(is_spawnable_item_config(&var_mgr, BpEntityType::VarManager));
+    assert!(!is_spawnable_item_config(&var_mgr, BpEntityType::Position));
 
     h.state.player_components.quest.info.env.time_locked = true;
     h.state.player_components.quest.info.env.time_lock_hour = 20;
@@ -10033,13 +10034,27 @@ fn audit_225_event_slot_dreamlink_self_var_fade_and_cross_map_node() {
     h.state.scene = Some(
         sonoro_gamesv_logic::scene::Scene::init(&h.state.fs, 1, 904).expect("scene 904"),
     );
-    let tree_map904 = quest_engine::triggers::build_tree_info(
+    let tree_map904_after_24 = quest_engine::triggers::build_tree_info(
         &h.state.quest_context(&mut events),
         &aq_snapshot,
     );
     assert!(
-        tree_map904.Nodes.contains_key(&42),
-        "node 42 should still appear inside its matching Dungeon 904"
+        !tree_map904_after_24.Nodes.contains_key(&42),
+        "once node 24 finishes and Blackboard.DungeonId resets to 8, finished node 42 must be omitted"
+    );
+    let aq_in_904 = {
+        let mut aq = aq_snapshot.clone();
+        aq.active_nodes = vec![210];
+        aq.finished_nodes = vec![12, 42];
+        aq
+    };
+    let tree_map904_in_24 = quest_engine::triggers::build_tree_info(
+        &h.state.quest_context(&mut events),
+        &aq_in_904,
+    );
+    assert!(
+        tree_map904_in_24.Nodes.contains_key(&42),
+        "node 42 should still appear inside its matching Dungeon 904 while node 24 is active"
     );
 }
 
@@ -34546,6 +34561,1141 @@ fn audit_276_avinoleum_waterfall_qte_passive_quest_level_play_monitor() {
         );
     }
 }
+
+#[test]
+fn audit_277_npc_passenger_pinned_and_synced_with_vehicle_movement() {
+    use serde_json::json;
+    use sonoro_gamesv_logic::component::entity::small::NpcDriveVehicleComponent;
+    use sonoro_proto::pb::{
+        MovePackagePush, MoveReplaySample, MovingEntityData, Vector, VehicleRequest,
+    };
+
+    let start_pos = [-33.0_f32, -66698.38, 55821.59];
+    let mut h = TestHarness::new("audit_277_npc_passenger_pin_sync", Some(903));
+    let mut events = EventQueue::new();
+
+    let role_nid = 110_410_i64;
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = start_pos;
+        } else {
+            sc.instance.players.push(ScenePlayer {
+                id: h.state.player_id,
+                group_type: 0,
+                location: start_pos,
+                rotation: [0.0, 0.0, 0.0],
+            });
+        }
+        let mut role_storage = EntityComponentStorage::new(
+            role_nid,
+            ConfigComponent {
+                camp: 1,
+                config_id: 1102,
+                entity_type: EntityType::Player,
+                config_type: ConfigType::Character,
+                state: EntityState::Default,
+            },
+        );
+        role_storage.position = Some(PositionComponent {
+            location: start_pos,
+            rotation: [0.0, 0.0, 0.0],
+        });
+        role_storage.direct_control = true;
+        role_storage.player_id = Some(h.state.player_id);
+        let r_ent = sc.spawn_with_net_id(role_nid, role_storage).unwrap();
+        sc.formation_info.cur_formation = 0;
+        sc.formation_info.formations[0].cur_role = 1102;
+        sc.formation_info.formations[0].roles[0] = Some(FormationRole {
+            role_id: 1102,
+            entity_id: r_ent.net_id,
+            ..Default::default()
+        });
+    }
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_awakened(&mut qctx, 145_750_043);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 145_750_043);
+        quest_actions::ensure_quest_entity_awakened(&mut qctx, 145_750_095);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 145_750_095);
+    }
+    let sc = h.state.scene.as_ref().unwrap();
+    let boat_nid = sc
+        .find_entity_net_id_by_config_id(145_750_043)
+        .expect("Gondola 145750043 spawned");
+    let npc_nid = sc
+        .find_entity_net_id_by_config_id(145_750_095)
+        .expect("Cartethyia NPC 145750095 spawned");
+
+    let ride_resp = scene::handle_vehicle_request(
+        &mut h.state,
+        &mut events,
+        VehicleRequest {
+            EntityId: boat_nid,
+            IsGetOn: true,
+            SeatId: 0,
+            ExitType: None,
+            ClientPredicted: true,
+            ..Default::default()
+        },
+    )
+    .expect("board Gondola 145750043");
+    assert_eq!(ride_resp.ErrorCode, Some(ErrorCode::Success));
+
+    h.state
+        .scene
+        .as_mut()
+        .unwrap()
+        .entity_mut(npc_nid)
+        .unwrap()
+        .npc_drive_vehicle = Some(NpcDriveVehicleComponent {
+        vehicle_entity_id: boat_nid,
+        seat: 1,
+    });
+
+    // Move occupied Gondola 600m away (> AOI eviction radius); MovePackagePush only carries boat_nid.
+    let far_pos = [start_pos[0] + 60_000.0, start_pos[1], start_pos[2]];
+    scene::handle_move_package_push(
+        &mut h.state,
+        &mut events,
+        MovePackagePush {
+            MovingEntities: vec![MovingEntityData {
+                EntityId: boat_nid,
+                MoveInfos: vec![MoveReplaySample {
+                    Location: Some(Vector {
+                        X: far_pos[0],
+                        Y: far_pos[1],
+                        Z: far_pos[2],
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("far boat MovePackagePush");
+
+    {
+        let sc = h.state.scene.as_ref().unwrap();
+        assert_eq!(
+            sc.entity(npc_nid).and_then(|e| e.position).map(|p| p.location),
+            Some(far_pos),
+            "NPC passenger position must sync with occupied vehicle MovePackagePush"
+        );
+        assert_eq!(
+            sc.entity(role_nid).and_then(|e| e.position).map(|p| p.location),
+            Some(far_pos),
+            "driver player role position must sync with occupied vehicle MovePackagePush"
+        );
+    }
+
+    // Trigger AOI eviction pass: NPC passenger must stay pinned and NOT be evicted.
+    {
+        let pid = h.state.player_id;
+        let mut rt = h.state.as_runtime(
+            &mut events,
+            Some(crate::network::handlers::activity::push_activity_update_notify),
+        );
+        sonoro_gamesv_logic::handlers::dispatch_event(
+            &mut rt,
+            Event::SpatialSpawnsCheck { player_id: pid },
+        )
+        .expect("SpatialSpawnsCheck");
+    }
+    assert!(
+        h.state.scene.as_ref().unwrap().entity(npc_nid).is_some(),
+        "NPC passenger riding an occupied vehicle must not be evicted by AOI"
+    );
+
+    // VehicleTeleport must also move the riding NPC passenger's server position.
+    let tp_pos = [65_000.0_f32, 37_000.0, 55_700.0];
+    let tp_actions = [json!({
+        "Name": "VehicleTeleport",
+        "Params": {
+            "Pos": { "X": tp_pos[0], "Y": tp_pos[1], "Z": tp_pos[2] }
+        }
+    })];
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = sonoro_gamesv_logic::helpers::quest_types::ActionCallbacks::default();
+        quest_actions::execute_action_list(&mut qctx, &mut cbs, 145_000_005, 1, &tp_actions)
+            .expect("VehicleTeleport");
+    }
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(npc_nid)
+            .and_then(|e| e.position)
+            .map(|p| p.location),
+        Some(tp_pos),
+        "NPC passenger position must sync on VehicleTeleport"
+    );
+}
+
+#[test]
+fn audit_277_var_manager_spawns_persists_and_pushes_entity_var_update_notify() {
+    use serde_json::json;
+    use sonoro_gamesv_logic::helpers::condition::eval_compare_var_condition;
+    use sonoro_proto::pb::{
+        BtVarUpdateNotify, EntityAddNotify, EntityVarUpdateNotify, VarDefinePbValueOneof,
+    };
+
+    let mut h = TestHarness::new("audit_277_var_manager_sync", Some(903));
+    let mut events = EventQueue::new();
+
+    // 1. VarManager 169800000 (Map 903) and Zanni shield 160800243 (Map 1013) must be spawnable.
+    assert!(
+        h.state
+            .assets
+            .indexes
+            .is_spawnable_level_entity(903, 169_800_000),
+        "VarManager 169800000 on Map 903 must be spawnable in AssetIndexes"
+    );
+    assert!(
+        h.state
+            .assets
+            .indexes
+            .is_spawnable_level_entity(1013, 160_800_243),
+        "branch2.3_39_Dungeon_Zanni_ProtectiveShield 160800243 on Map 1013 must be spawnable"
+    );
+    let vm_cfg = h
+        .state
+        .assets
+        .find_level_entity(903, 169_800_000)
+        .expect("169800000 config on Map 903");
+    assert!(
+        !scene_logic::is_blocked_world_entity_config(
+            &h.state.assets,
+            &h.state.player_components.quest.info,
+            903,
+            &vm_cfg,
+            false,
+            false,
+        ),
+        "VarManager 169800000 must not be blocked by world spawn filter"
+    );
+
+    // 2. Spawn 169800000 and test SetVar (Bool/Int/Float/String), CalculateVar, and RandomVar.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 169_800_000);
+    }
+    let vm_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(169_800_000)
+        .expect("VarManager 169800000 spawned in scene");
+    let _ = h.drain_count();
+
+    let actions = vec![
+        json!({
+            "Name": "SetVar",
+            "Params": {
+                "VarLeft": { "Type": "Boolean", "Source": "Other", "RefType": "Entity", "RefId": 169800000, "Name": "传送门3是否可交互" },
+                "VarRight": { "Value": true }
+            }
+        }),
+        json!({
+            "Name": "SetVar",
+            "Params": {
+                "VarLeft": { "Type": "Int", "Source": "Other", "RefType": "Entity", "RefId": 169800000, "Name": "TestInt" },
+                "VarRight": { "Value": 10 }
+            }
+        }),
+        json!({
+            "Name": "CalculateVar",
+            "Params": {
+                "Op": "Add",
+                "Var1": { "Type": "Int", "Source": "Other", "RefType": "Entity", "RefId": 169800000, "Name": "TestInt" },
+                "Var2": { "Type": "Int", "Source": "Constant", "Value": 5 },
+                "Result": { "Type": "Int", "Source": "Other", "RefType": "Entity", "RefId": 169800000, "Name": "TestInt" }
+            }
+        }),
+        json!({
+            "Name": "SetVar",
+            "Params": {
+                "VarLeft": { "Type": "Float", "Source": "Other", "RefType": "Entity", "RefId": 169800000, "Name": "TestFloat" },
+                "VarRight": { "Value": 2.5 }
+            }
+        }),
+        json!({
+            "Name": "SetVar",
+            "Params": {
+                "VarLeft": { "Type": "String", "Source": "Other", "RefType": "Entity", "RefId": 169800000, "Name": "TestStr" },
+                "VarRight": { "Value": "ok" }
+            }
+        }),
+        json!({
+            "Name": "RandomVar",
+            "Params": {
+                "Result": { "Type": "Int", "Source": "Other", "RefType": "Entity", "RefId": 169800000, "Name": "TestRand" },
+                "RightVar": { "Value": 4 }
+            }
+        }),
+    ];
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = sonoro_gamesv_logic::helpers::quest_types::ActionCallbacks::default();
+        quest_actions::execute_action_list(&mut qctx, &mut cbs, 145_000_005, 1, &actions)
+            .expect("SetVar/CalculateVar/RandomVar");
+    }
+
+    let mut var_updates: Vec<EntityVarUpdateNotify> = Vec::new();
+    let mut bt_updates: Vec<BtVarUpdateNotify> = Vec::new();
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() < 3 {
+            continue;
+        }
+        if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+            let mid = msg.header.message_id();
+            if mid == EntityVarUpdateNotify::MSG_ID
+                && let Ok(n) =
+                    <EntityVarUpdateNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+            {
+                var_updates.push(n);
+            } else if mid == BtVarUpdateNotify::MSG_ID
+                && let Ok(b) = <BtVarUpdateNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+            {
+                bt_updates.push(b);
+            }
+        }
+    }
+    assert!(
+        bt_updates.is_empty(),
+        "Entity-targeted var writes must not emit BtVarUpdateNotify: {bt_updates:?}"
+    );
+    assert!(
+        var_updates.iter().any(|n| {
+            n.EntityId == vm_nid
+                && n.VarName == "传送门3是否可交互".as_bytes()
+                && matches!(
+                    n.VarDefine.as_ref().and_then(|v| v.Value.as_ref()),
+                    Some(VarDefinePbValueOneof::Boolean(true))
+                )
+        }),
+        "must push EntityVarUpdateNotify(true) for Door of Unity var: {var_updates:?}"
+    );
+    assert!(
+        var_updates.iter().any(|n| {
+            n.EntityId == vm_nid
+                && n.VarName == b"TestInt"
+                && matches!(
+                    n.VarDefine.as_ref().and_then(|v| v.Value.as_ref()),
+                    Some(VarDefinePbValueOneof::Int(15))
+                )
+        }),
+        "CalculateVar must push EntityVarUpdateNotify(15): {var_updates:?}"
+    );
+    assert!(
+        var_updates.iter().any(|n| {
+            n.EntityId == vm_nid
+                && n.VarName == b"TestRand"
+                && matches!(
+                    n.VarDefine.as_ref().and_then(|v| v.Value.as_ref()),
+                    Some(VarDefinePbValueOneof::Int(v)) if (0..4).contains(v)
+                )
+        }),
+        "RandomVar must push EntityVarUpdateNotify: {var_updates:?}"
+    );
+
+    let pinfo = &h.state.player_components.progress.info;
+    assert_eq!(
+        pinfo
+            .dynamic
+            .ints
+            .iter()
+            .find(|e| e.key == "ent_var:169800000:传送门3是否可交互")
+            .map(|e| e.val),
+        Some(1)
+    );
+    assert_eq!(pinfo.get_key_str("ent_var:169800000:TestStr"), "ok");
+    assert!(!pinfo.get_key_str("ent_var:169800000:TestFloat").is_empty());
+
+    // Condition evaluation must stay consistent with persisted ent_var even without quest.info.
+    h.state.player_components.quest.info.vars.clear();
+    let cmp_bool: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+        r#"{
+            "Compare": "Eq",
+            "Var1": {"Type": "Boolean", "Source": "Other", "RefType": "Entity", "RefId": 169800000, "Name": "传送门3是否可交互"},
+            "Var2": {"Type": "Boolean", "Source": "Constant", "Value": true}
+        }"#,
+    )
+    .unwrap();
+    let cmp_float: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+        r#"{
+            "Compare": "Eq",
+            "Var1": {"Type": "Float", "Source": "Other", "RefType": "Entity", "RefId": 169800000, "Name": "TestFloat"},
+            "Var2": {"Type": "Float", "Source": "Constant", "Value": 2.5}
+        }"#,
+    )
+    .unwrap();
+    let cmp_str: serde_json::Map<String, serde_json::Value> = serde_json::from_str(
+        r#"{
+            "Compare": "Eq",
+            "Var1": {"Type": "String", "Source": "Other", "RefType": "Entity", "RefId": 169800000, "Name": "TestStr"},
+            "Var2": {"Type": "String", "Source": "Constant", "Value": "ok"}
+        }"#,
+    )
+    .unwrap();
+    assert!(eval_compare_var_condition(&h.state.eval_context(), &cmp_bool));
+    assert!(eval_compare_var_condition(&h.state.eval_context(), &cmp_float));
+    assert!(eval_compare_var_condition(&h.state.eval_context(), &cmp_str));
+
+    // 3. Legacy quest_info save hydration: existing save only has Entity:169800000:* in quest_info.
+    let mut h_legacy = TestHarness::new("audit_277_legacy_entity_var", Some(903));
+    h_legacy
+        .state
+        .player_components
+        .quest
+        .info
+        .set_var_bool("Entity:169800000:传送门3是否可交互", true);
+    let _ = h_legacy.drain_count();
+    {
+        let mut qctx = h_legacy.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 169_800_000);
+    }
+    let adds: Vec<EntityAddNotify> = h_legacy.drain_decoded(EntityAddNotify::MSG_ID);
+    let add_pb = adds
+        .iter()
+        .flat_map(|a| a.EntityPbs.iter())
+        .find(|pb| pb.ConfigId == 169_800_000)
+        .expect("EntityAddNotify for 169800000");
+    let has_hydrated_true = add_pb.ComponentPbs.iter().any(|cpb| {
+        if let Some(sonoro_proto::pb::EntityComponentPbComponentPbOneof::EntityVarComponentPb(vc)) =
+            cpb.ComponentPb.as_ref()
+        {
+            vc.Vars.get("传送门3是否可交互".as_bytes())
+                .and_then(|v| v.Value.as_ref())
+                == Some(&VarDefinePbValueOneof::Boolean(true))
+        } else {
+            false
+        }
+    });
+    assert!(
+        has_hydrated_true,
+        "legacy quest_info Entity:169800000:传送门3是否可交互=true must hydrate before EntityAddNotify"
+    );
+}
+
+#[test]
+fn audit_277_cross_map_finished_do_interact_omitted_from_tree_info() {
+    let mut h = TestHarness::new("audit_277_cross_map_finished_interact", Some(903));
+    let mut events = EventQueue::new();
+
+    // Node 218 in Quest 145000005 (DungeonId = 8) is DoInteract on 145000239 (Map 903 only).
+    // 1. Exact login state (active=[], finished=[3, 218]): Node 4 is not active, so Blackboard.DungeonId == 8 -> omit 218.
+    let aq_finished_no_node4 = {
+        let aq = h
+            .state
+            .player_components
+            .quest
+            .info
+            .get_or_add_active_quest(145_000_005);
+        aq.active_nodes = Vec::new();
+        aq.finished_nodes = vec![3, 218];
+        aq.clone()
+    };
+    let tree_finished_no_node4 = quest_engine::triggers::build_tree_info(
+        &h.state.quest_context(&mut events),
+        &aq_finished_no_node4,
+    );
+    assert!(
+        !tree_finished_no_node4.Nodes.contains_key(&218),
+        "finished DoInteract node 218 must be omitted when Blackboard.DungeonId == 8"
+    );
+
+    // 2. While Day 2 (Node 4, DungeonId = 903 < 218) is active via Node 96: Blackboard.DungeonId == 903 -> safe to include.
+    let aq_finished_with_node4 = {
+        let aq = h
+            .state
+            .player_components
+            .quest
+            .info
+            .get_or_add_active_quest(145_000_005);
+        aq.active_nodes = vec![96];
+        aq.finished_nodes = vec![3, 218];
+        aq.clone()
+    };
+    let tree_finished_with_node4 = quest_engine::triggers::build_tree_info(
+        &h.state.quest_context(&mut events),
+        &aq_finished_with_node4,
+    );
+    assert!(
+        tree_finished_with_node4.Nodes.contains_key(&218),
+        "finished DoInteract node 218 may appear when active Node 4 sets Blackboard.DungeonId == 903"
+    );
+
+    // 3. When active, node 218 must still be present in tree_info.
+    let aq_active = {
+        let aq = h
+            .state
+            .player_components
+            .quest
+            .info
+            .get_or_add_active_quest(145_000_005);
+        aq.active_nodes = vec![218];
+        aq.finished_nodes = Vec::new();
+        aq.clone()
+    };
+    let tree_active = quest_engine::triggers::build_tree_info(
+        &h.state.quest_context(&mut events),
+        &aq_active,
+    );
+    assert!(
+        tree_active.Nodes.contains_key(&218),
+        "active DoInteract node 218 must still appear in TreeInfo"
+    );
+}
+
+#[test]
+fn audit_277_deferred_destroy_after_change_entity_state_on_scene_actor_ref() {
+    use serde_json::json;
+    use sonoro_proto::pb::{EntityCommonTagNotify, EntityRemoveNotify};
+
+    let mut h = TestHarness::new("audit_277_defer_destroy_scene_actor_ref", Some(903));
+    let mut events = EventQueue::new();
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_awakened(&mut qctx, 169_750_735);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 169_750_735);
+    }
+    let ref_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(169_750_735)
+        .expect("SceneActorRef entity 169750735 spawned");
+    let _ = h.drain_count();
+
+    let acts = vec![
+        json!({
+            "Name": "ChangeEntityState",
+            "Params": { "Type": "Directly", "EntityId": 169750735, "State": "关卡.Common.状态.常态" }
+        }),
+        json!({
+            "Name": "DestroyEntity",
+            "Params": { "EntityIds": [169750735] }
+        }),
+    ];
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = sonoro_gamesv_logic::helpers::quest_types::ActionCallbacks::default();
+        quest_actions::execute_action_list(&mut qctx, &mut cbs, 145_000_005, 5, &acts)
+            .expect("ChangeEntityState + DestroyEntity");
+    }
+
+    let mut tag_notifs: Vec<EntityCommonTagNotify> = Vec::new();
+    let mut rem_immediate: Vec<EntityRemoveNotify> = Vec::new();
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() < 3 {
+            continue;
+        }
+        if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+            let mid = msg.header.message_id();
+            if mid == EntityCommonTagNotify::MSG_ID
+                && let Ok(n) =
+                    <EntityCommonTagNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+            {
+                tag_notifs.push(n);
+            } else if mid == EntityRemoveNotify::MSG_ID
+                && let Ok(r) =
+                    <EntityRemoveNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+            {
+                rem_immediate.push(r);
+            }
+        }
+    }
+    assert!(
+        tag_notifs.iter().any(|n| n.Id == ref_nid),
+        "ChangeEntityState tag update must still be sent immediately"
+    );
+    assert!(
+        rem_immediate.is_empty(),
+        "EntityRemoveNotify must be deferred after same-slice ChangeEntityState on SceneActorRef entity: {rem_immediate:?}"
+    );
+    assert!(
+        h.state.scene.as_ref().unwrap().entity(ref_nid).is_some(),
+        "entity must remain alive in scene during 200ms grace window"
+    );
+    let mm = quest_actions::is_multi_map_entity(&h.state.assets, 169_750_735);
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_hidden_in_map(903, 169_750_735, mm),
+        "quest.info must mark 169750735 hidden immediately"
+    );
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .pending_deferred_actions
+            .len(),
+        1,
+        "must enqueue 1 deferred DestroyEntity wait action"
+    );
+
+    // Advance past 200ms grace window and fire due wait timers.
+    let future_ms = sonoro_gamesv_logic::scene::now_millis() + 300;
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::on_timers_due(&mut qctx, future_ms).expect("on_timers_due");
+    }
+    let rem_after: Vec<EntityRemoveNotify> = h.drain_decoded(EntityRemoveNotify::MSG_ID);
+    assert!(
+        rem_after
+            .iter()
+            .flat_map(|n| n.RemoveInfos.iter())
+            .any(|info| info.EntityId == ref_nid),
+        "EntityRemoveNotify must be emitted once deferred DestroyEntity timer fires: {rem_after:?}"
+    );
+    assert!(
+        h.state.scene.as_ref().unwrap().entity(ref_nid).is_none(),
+        "entity must be removed from scene after deferred DestroyEntity fires"
+    );
+}
+
+#[test]
+fn audit_278_door_of_unity_var_manager_cell_and_proximity_trigger() {
+    use sonoro_gamesv_data::asset_indexes::SpatialCellKey;
+    use sonoro_proto::pb::EntityCommonTagNotify;
+
+    let mut h = TestHarness::new("audit_278_door_of_unity", Some(903));
+    let mut events = EventQueue::new();
+
+    // 1. VarManager 169800000 (Gameplay_Branch1.1_3 at (65410, 37020, 55600)) must be indexed in cell (13, 7), NOT (0, 0).
+    let idx_1698 = h
+        .state
+        .assets
+        .indexes
+        .level_entity_idx(903, 169_800_000)
+        .expect("169800000 index in Map 903");
+    let cell_13_7 = h.state.assets.indexes.spawnables_by_map_cell.get(SpatialCellKey {
+        map_id: 903,
+        cell_x: 13,
+        cell_y: 7,
+    });
+    assert!(
+        cell_13_7.contains(&idx_1698),
+        "169800000 must be indexed into spatial cell (13, 7)"
+    );
+    let cell_0_0 = h.state.assets.indexes.spawnables_by_map_cell.get(SpatialCellKey {
+        map_id: 903,
+        cell_x: 0,
+        cell_y: 0,
+    });
+    assert!(
+        !cell_0_0.contains(&idx_1698),
+        "169800000 must NOT fall back to spatial cell (0, 0)"
+    );
+
+    // 2. Merged VarComponent on 169800000 must NOT inherit Disabled=true from Gameplay_Branch1.1_3 template.
+    let lcfg_1698 = h
+        .state
+        .assets
+        .find_level_entity(903, 169_800_000)
+        .expect("169800000 config");
+    let mut merged_1698 = lcfg_1698.ComponentsData.clone();
+    if let Some(tpl) = h
+        .state
+        .assets
+        .find_template_config(&lcfg_1698.BlueprintType)
+    {
+        tpl.ComponentsData.merge_into(&mut merged_1698);
+    }
+    let var_comp = merged_1698
+        .VarComponent
+        .as_ref()
+        .expect("merged VarComponent on 169800000");
+    assert_ne!(
+        var_comp.Disabled,
+        Some(true),
+        "169800000 VarComponent with Vars must not inherit template Disabled: true"
+    );
+    assert!(
+        var_comp.Vars.iter().any(|v| v.Name == "传送门3是否可交互"),
+        "169800000 VarComponent must keep 传送门3是否可交互"
+    );
+
+    // 3. Replicate exact Door of Unity state: 169750498 in 常态, Entity:169800000:传送门3是否可交互 = true.
+    let player_near = [65_166.7_f32, 37_199.7, 55_836.9];
+    let mm_498 = quest_actions::is_multi_map_entity(&h.state.assets, 169_750_498);
+    h.state.player_components.quest.info.set_entity_state_in_map(
+        903,
+        169_750_498,
+        "关卡.Common.状态.常态",
+        mm_498,
+    );
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_var_bool("Entity:169800000:传送门3是否可交互", true);
+
+    {
+        let mut sc = h.state.scene.take().unwrap();
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+        sc.deferred_join_sync_pending = false;
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = player_near;
+        } else {
+            sc.instance.players.push(ScenePlayer {
+                id: h.state.player_id,
+                group_type: 0,
+                location: player_near,
+                rotation: [0.0, 0.0, 0.0],
+            });
+        }
+        scene_logic::handle_spatial_spawns_check(
+            player_near,
+            &mut events,
+            &mut sc,
+            Some(&mut h.state.player_components.scene),
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut h.state.player_components.basic,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.map,
+            &mut h.state.player_components.quest,
+            Some(&mut h.state.player_components.guide),
+            Some(&mut h.state.player_components.mail),
+            &mut h.state.player_components.progress,
+            &mut h.state.player_components.role,
+            None,
+        )
+        .expect("spawn nearby entities near 169750498");
+        h.state.scene = Some(sc);
+    }
+
+    let sc_ref = h.state.scene.as_ref().unwrap();
+    let nid_1698 = sc_ref
+        .find_entity_net_id_by_config_id(169_800_000)
+        .expect("VarManager 169800000 must spawn near 169750498");
+    assert!(sc_ref.entity(nid_1698).is_some());
+    let nid_498 = sc_ref
+        .find_entity_net_id_by_config_id(169_750_498)
+        .expect("Door of Unity 169750498 must spawn");
+    let _ = h.drain_count();
+
+    // Server-side trigger sweep must transition 169750498 -> 激活 when player is inside its sphere.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::evaluate_preload_range_triggers(&mut qctx, player_near)
+            .expect("enter range sweep");
+    }
+    let tag_notifs: Vec<EntityCommonTagNotify> =
+        h.drain_decoded(EntityCommonTagNotify::MSG_ID);
+    assert!(
+        tag_notifs.iter().any(|n| n.Id == nid_498),
+        "server sweep must emit EntityCommonTagNotify for 169750498: {tag_notifs:?}"
+    );
+    let active_tag = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "关卡.Common.状态.激活",
+    )
+    .expect("active tag");
+    let default_tag = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "关卡.Common.状态.常态",
+    )
+    .expect("default tag");
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(nid_498)
+            .and_then(|e| e.state_tag)
+            .map(|s| s.state_tag_id),
+        Some(active_tag),
+        "169750498 must transition to 激活 inside 1200cm sphere"
+    );
+
+    // 169750498's full InteractComponent condition (CompareEntitySelfState + CompareVar(169800000)) must now pass.
+    let lcfg_498 = h
+        .state
+        .assets
+        .find_level_entity(903, 169_750_498)
+        .expect("169750498 config");
+    let ic_498 = lcfg_498
+        .ComponentsData
+        .InteractComponent
+        .as_ref()
+        .expect("169750498 InteractComponent");
+    let mut ectx = h.state.eval_context();
+    ectx.self_entity_config_id = 169_750_498;
+    assert!(
+        eval_single_inline_condition(
+            &ectx,
+            ic_498.Options[0]
+                .Condition
+                .as_ref()
+                .expect("169750498 option Condition")
+        ),
+        "169750498 InteractComponent option condition must pass once active & 169800000 var is true"
+    );
+
+    // Hysteresis: ExitConfig ExtraRange=800 means at 1500cm from (65226.27, 37323.57, 56053.68) it stays 激活, and at 2200cm reverts to 常态.
+    let mid_pos = [65_226.27 + 1500.0, 37_323.57, 56_053.68];
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::evaluate_preload_range_triggers(&mut qctx, mid_pos)
+            .expect("hysteresis stay sweep");
+    }
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(nid_498)
+            .and_then(|e| e.state_tag)
+            .map(|s| s.state_tag_id),
+        Some(active_tag),
+        "169750498 must remain 激活 within ExtraRange=800 hysteresis band"
+    );
+
+    let far_pos = [65_226.27 + 2200.0, 37_323.57, 56_053.68];
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::evaluate_preload_range_triggers(&mut qctx, far_pos)
+            .expect("exit range sweep");
+    }
+    assert_eq!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(nid_498)
+            .and_then(|e| e.state_tag)
+            .map(|s| s.state_tag_id),
+        Some(default_tag),
+        "169750498 must revert to 常态 beyond Radius+ExtraRange"
+    );
+
+    // Object-only Match.Categories trigger (130800010 in Map 8) must NOT fire from evaluate_preload_range_triggers.
+    let mut h8 = TestHarness::new("audit_278_obj_only_trig", Some(8));
+    let mut ev8 = EventQueue::new();
+    {
+        let mut sc8 = h8.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut ev8,
+            &mut sc8,
+            &h8.state.fs,
+            &h8.state.assets,
+            &mut h8.state.conn,
+            &h8.state.player_components.basic,
+            130_800_010,
+            None,
+            None,
+        )
+        .expect("spawn 130800010");
+        sc8.scene_loading_finished = true;
+        sc8.join_scene_pushed = true;
+        sc8.deferred_join_sync_pending = false;
+        h8.state.scene = Some(sc8);
+    }
+    let nid_130 = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(130_800_010)
+        .expect("130800010 nid");
+    let pos_130 = h8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(nid_130)
+        .and_then(|e| e.position.map(|p| p.location))
+        .expect("130800010 pos");
+    {
+        let mut qctx8 = h8.state.quest_context(&mut ev8);
+        quest_engine::triggers::evaluate_preload_range_triggers(&mut qctx8, pos_130)
+            .expect("sweep 130800010");
+    }
+    assert!(
+        !h8.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .player_range_states
+            .get(&nid_130)
+            .is_some_and(|st| st.in_range || st.enter_fired),
+        "object-only Match.Categories trigger 130800010 must not fire from player sweep"
+    );
+}
+
+#[test]
+fn audit_278_ship_tower_parkour_and_story_event_minigames() {
+    use sonoro_gamesv_logic::helpers::client_compat;
+    use sonoro_proto::enums::{ActivityOpenType, ActivityType};
+    use sonoro_proto::pb::{
+        ActivityFirstReadRequest, ActivityPreOpenRequest, ActivityUpdateNotify,
+        SlashAndTowerInfoRequest,
+    };
+
+    let mut h = TestHarness::new("audit_278_minigames", Some(8));
+    let pid = h.state.player_id;
+    struct CompatGuard(i32);
+    impl Drop for CompatGuard {
+        fn drop(&mut self) {
+            sonoro_gamesv_logic::helpers::client_compat::clear_player_compat(self.0);
+        }
+    }
+    let _guard = CompatGuard(pid);
+    let mut events = EventQueue::new();
+
+    // 1. ShipTower (Whimpering Wastes) returns 12 stages (6 Season 0 + 6 cur_season) for both 3.8 and 4.0.
+    client_compat::set_player_pre_4_0(pid, true);
+    let resp_3_8 = endgame::handle_slash_and_tower_info_request(
+        &mut h.state,
+        SlashAndTowerInfoRequest::default(),
+    )
+    .expect("slash info 3.8");
+    let ids_3_8: Vec<i32> = resp_3_8.SlashLevelPlayInfo.iter().map(|s| s.Id).collect();
+    assert_eq!(
+        ids_3_8,
+        vec![1, 2, 3, 1004, 1005, 1006, 151, 152, 153, 154, 155, 156],
+        "3.8 SlashAndTowerInfoResponse must return 12 stages ending with Season 25"
+    );
+
+    client_compat::set_player_pre_4_0(pid, false);
+    let resp_4_0 = endgame::handle_slash_and_tower_info_request(
+        &mut h.state,
+        SlashAndTowerInfoRequest::default(),
+    )
+    .expect("slash info 4.0");
+    let ids_4_0: Vec<i32> = resp_4_0.SlashLevelPlayInfo.iter().map(|s| s.Id).collect();
+    assert_eq!(
+        ids_4_0,
+        vec![1, 2, 3, 1004, 1005, 1006, 157, 158, 159, 160, 161, 162],
+        "4.0 SlashAndTowerInfoResponse must return 12 stages ending with Season 26"
+    );
+
+    // 2. ActivityType::Parkour (100) must be filtered out due to missing 3.8 UiItem_ActivityParkour prefab.
+    assert!(
+        !activity::is_activity_unlocked(None, &h.state.assets, 100),
+        "broken ActivityType::Parkour (100) must be filtered"
+    );
+    let acts_none =
+        activity::build_activity_list(&h.state.assets, &h.state.player_components.progress, None);
+    assert!(
+        !acts_none
+            .iter()
+            .any(|a| a.Id == 100 || a.Type == Some(ActivityType::Parkour)),
+        "Parkour 100 must not appear in build_activity_list"
+    );
+
+    // 3. Story-linked permanent events: 104800001 (Ciaccona) has PreCondition=145000005, PreOpen=114000029, GuideQuest=[165000003].
+    h.state.player_components.basic.info.attributes.level = 30;
+    h.state.player_components.quest.info.unlock_system(10053);
+    h.state.player_components.quest.info.finish_quest(114_000_029);
+    let ectx = h.state.eval_context();
+    assert_eq!(
+        activity::resolve_activity_unlock_state(Some(&ectx), &h.state.assets, 104_800_001),
+        (false, true),
+        "104800001 with 114000029 done & 145000005 unfinished must report IsUnlock=false, IsPreOpen=true"
+    );
+
+    let _ = h.drain_count();
+    let pre_open_resp = events_misc::handle_activity_pre_open_request(
+        &mut h.state,
+        &mut events,
+        ActivityPreOpenRequest {
+            ActivityId: 104_800_001,
+        },
+    )
+    .expect("pre open 104800001");
+    assert_eq!(pre_open_resp.ErrorCode, Some(ErrorCode::Success));
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("act:preopen:104800001")
+    );
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .has_active_quest(165_000_003)
+            || h.state
+                .player_components
+                .quest
+                .info
+                .has_finished_quest(165_000_003),
+        "ActivityPreOpenRequest must activate Ciaccona PreShowGuideQuest 165000003"
+    );
+    let act_notifs: Vec<ActivityUpdateNotify> =
+        h.drain_decoded(ActivityUpdateNotify::MSG_ID);
+    let ciaccona_after = act_notifs
+        .iter()
+        .flat_map(|n| n.Activities.iter())
+        .find(|a| a.Id == 104_800_001)
+        .expect("ActivityUpdateNotify must contain 104800001");
+    assert!(ciaccona_after.IsUnlock);
+    assert!(!ciaccona_after.IsPreOpen);
+    assert_eq!(
+        ciaccona_after.ActivityOpenType,
+        Some(ActivityOpenType::Permanent)
+    );
+
+    // 4. Already-unlocked permanent activity 102600001 (CheckLevel 17, GuideQuest=[139000039]) activates guide quest on first read.
+    let first_read = events_misc::handle_activity_first_read_request(
+        &mut h.state,
+        &mut events,
+        ActivityFirstReadRequest {
+            ActivityId: 102_600_001,
+        },
+    )
+    .expect("first read 102600001");
+    assert_eq!(first_read.ErrorCode, Some(ErrorCode::Success));
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .has_active_quest(139_000_039)
+            || h.state
+                .player_components
+                .quest
+                .info
+                .has_finished_quest(139_000_039),
+        "unlocked 102600001 first read must activate PreShowGuideQuest 139000039"
+    );
+}
+
+#[test]
+fn audit_278_waterfall_qte_single_callback_and_node_284_exit() {
+    use sonoro_proto::pb::{EntitySendEventRequest, SubmitNodeRequest};
+
+    let top_pos = [6610.8_f32, -56177.4, 55795.4];
+    let mut h = TestHarness::new("audit_278_waterfall_exit", Some(903));
+    let mut events = EventQueue::new();
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = top_pos;
+        } else {
+            sc.instance.players.push(ScenePlayer {
+                id: h.state.player_id,
+                group_type: 0,
+                location: top_pos,
+                rotation: [0.0, 0.0, 0.0],
+            });
+        }
+    }
+    h.state
+        .player_components
+        .quest
+        .info
+        .finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_awakened(&mut qctx, 109_750_156);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 109_750_156);
+    }
+    let qte_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(109_750_156)
+        .expect("109750156 spawned");
+    let _ = h.drain_count();
+
+    // 1. LevelQteSuccess on 109750156 must NOT also run FailureCallback (both share SendSelfEvent="LevelQteSuccess").
+    let qte_resp = world_puzzle::handle_entity_send_event_request(
+        &mut h.state,
+        EntitySendEventRequest {
+            EntityId: qte_nid,
+            EventKey: b"LevelQteSuccess".to_vec(),
+        },
+    )
+    .expect("109750156 LevelQteSuccess");
+    assert_eq!(qte_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("qte:result:1020002"),
+        1,
+        "109750156 SuccessCallback must not be overwritten to 0 by FailureCallback"
+    );
+
+    let (end_pos, _) = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .last_waterfall_spline_end
+        .expect("VehicleWaterfallClimbing must record spline 109750157 endpoint");
+    let dx = end_pos[0] - 8557.2;
+    let dy = end_pos[1] - (-56176.5);
+    let dz = end_pos[2] - 50110.7;
+    assert!(
+        (dx * dx + dy * dy + dz * dz).sqrt() < 5.0,
+        "spline 109750157 endpoint mismatch: got {end_pos:?}"
+    );
+
+    // 2. Quest 145000005 Node 284 ReachArea submit while position sync still lags at waterfall top must succeed.
+    h.state
+        .player_components
+        .quest
+        .info
+        .get_or_add_active_quest(145_000_005)
+        .mark_node_active(284);
+    let submit_resp = quest::handle_submit_node_request(
+        &mut h.state,
+        &mut events,
+        SubmitNodeRequest {
+            TreeOwnerId: 145_000_005,
+            TreeIncId: bt_tree_inc_id(BtType::BtTypeQuest, 145_000_005),
+            NodeId: 284,
+        },
+    )
+    .expect("submit node 284 during waterfall exit");
+    assert_eq!(
+        submit_resp.ErrorId,
+        Some(ErrorCode::Success),
+        "Node 284 ReachArea must accept waterfall 109750157 exit without ErrPreCondition"
+    );
+    let aq_145 = h
+        .state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(145_000_005)
+        .expect("quest 145000005 active");
+    assert!(
+        aq_145.is_node_finished(284),
+        "Node 284 must be completed after SubmitNodeRequest"
+    );
+}
+
+
 
 
 

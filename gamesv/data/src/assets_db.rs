@@ -596,23 +596,36 @@ impl AssetsDb {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = guard.conn.prepare_cached(
-            "SELECT idx, entity_id, map_id, COALESCE(cell_x, 0), COALESCE(cell_y, 0), spawnable, area_id, in_sleep, is_hidden, blueprint_type, COALESCE(json_extract(data, '$.ComponentsData.BaseInfoComponent.IsClientEntityFlag'), 0) FROM level_entities ORDER BY idx",
+            "SELECT idx, entity_id, map_id, cell_x, cell_y, \
+             CASE WHEN cell_x IS NULL OR cell_y IS NULL THEN CAST(json_extract(data, '$.Transform[0].X') AS REAL) ELSE NULL END, \
+             CASE WHEN cell_x IS NULL OR cell_y IS NULL THEN CAST(json_extract(data, '$.Transform[0].Y') AS REAL) ELSE NULL END, \
+             spawnable, area_id, in_sleep, is_hidden, blueprint_type, \
+             COALESCE(json_extract(data, '$.ComponentsData.BaseInfoComponent.IsClientEntityFlag'), 0) \
+             FROM level_entities ORDER BY idx",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::with_capacity(220_000);
         while let Some(row) = rows.next()? {
+            let raw_x: Option<f64> = row.get(5)?;
+            let raw_y: Option<f64> = row.get(6)?;
+            let cell_x = row
+                .get::<_, Option<i32>>(3)?
+                .unwrap_or_else(|| raw_x.map_or(0, |x| (x / 500_000.0).floor() as i32));
+            let cell_y = row
+                .get::<_, Option<i32>>(4)?
+                .unwrap_or_else(|| raw_y.map_or(0, |y| (y / 500_000.0).floor() as i32));
             out.push(LevelEntityIndexRow {
                 idx: row.get::<_, u32>(0)?,
                 entity_id: row.get(1)?,
                 map_id: row.get(2)?,
-                cell_x: row.get(3)?,
-                cell_y: row.get(4)?,
-                spawnable: row.get::<_, i32>(5)? != 0,
-                area_id: row.get(6)?,
-                in_sleep: row.get::<_, i32>(7)? != 0,
-                is_hidden: row.get::<_, i32>(8)? != 0,
-                blueprint_type: row.get::<_, String>(9)?,
-                is_client_flag: row.get::<_, i32>(10)? != 0,
+                cell_x,
+                cell_y,
+                spawnable: row.get::<_, i32>(7)? != 0,
+                area_id: row.get(8)?,
+                in_sleep: row.get::<_, i32>(9)? != 0,
+                is_hidden: row.get::<_, i32>(10)? != 0,
+                blueprint_type: row.get::<_, String>(11)?,
+                is_client_flag: row.get::<_, i32>(12)? != 0,
             });
         }
         Ok(out)

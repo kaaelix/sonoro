@@ -173,15 +173,57 @@ pub fn handle_slash_and_tower_info_request(
     _req: SlashAndTowerInfoRequest,
 ) -> Result<SlashAndTowerInfoResponse, String> {
     let now_s = energy::now_seconds();
-    let rows = state.assets.reward_index.get_rows("SlashAndTowerCfg");
     let pc = &state.player_components.progress.info;
     let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
-    let mut plays = Vec::new();
-    for row in rows.iter() {
-        let id = row.key as i32;
+
+    let mut cur_season = 1i32;
+    let mut zero_by_order: BTreeMap<i32, Vec<(i32, i32)>> = BTreeMap::new();
+    let mut season_stages: BTreeMap<i32, Vec<(i32, i32)>> = BTreeMap::new();
+    let raw_rows = state.assets.raw_json_cached("SlashAndTowerCfg");
+    for row in raw_rows.iter() {
+        let id = json_i32(row, "Id");
         if id <= 0 || (pre_4_0 && client_compat::is_v4_only_slash_tower(id)) {
             continue;
         }
+        let season = json_i32(row, "Season");
+        let order_idx = json_i32(row, "OrderIndex");
+        let season_ver = json_i32(row, "SeasonVersion");
+        if season == 0 {
+            zero_by_order
+                .entry(order_idx)
+                .or_default()
+                .push((id, season_ver));
+        } else {
+            cur_season = cur_season.max(season);
+            season_stages
+                .entry(season)
+                .or_default()
+                .push((order_idx, id));
+        }
+    }
+
+    let mut selected_ids = Vec::with_capacity(12);
+    for (_order_idx, candidates) in zero_by_order {
+        if candidates.len() == 1 {
+            selected_ids.push(candidates[0].0);
+        } else if let Some(&(id, _)) = candidates
+            .iter()
+            .filter(|&&(_, ver)| ver <= cur_season)
+            .max_by_key(|&&(id, ver)| (ver, id))
+            .or_else(|| candidates.iter().min_by_key(|&&(id, ver)| (ver, id)))
+        {
+            selected_ids.push(id);
+        }
+    }
+    if let Some(mut cur_rows) = season_stages.remove(&cur_season) {
+        cur_rows.sort_unstable();
+        for (_, id) in cur_rows {
+            selected_ids.push(id);
+        }
+    }
+
+    let mut plays = Vec::with_capacity(selected_ids.len());
+    for id in selected_ids {
         let s1 = pc.get_key_int(&format!("slash:s1:{id}")) as i32;
         let s2 = pc.get_key_int(&format!("slash:s2:{id}")) as i32;
         plays.push(SlashLevelPlayInfo {

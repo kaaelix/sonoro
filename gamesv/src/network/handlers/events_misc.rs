@@ -164,6 +164,7 @@ fn claim_one(
 
 pub fn handle_activity_first_read_request(
     state: &mut State,
+    events: &mut EventQueue,
     req: ActivityFirstReadRequest,
 ) -> Result<ActivityFirstReadResponse, String> {
     pb_kv::persist_claim(
@@ -172,6 +173,15 @@ pub fn handle_activity_first_read_request(
         &format!("act_read:{}", req.ActivityId),
     )
     .map_err(|e| e.to_string())?;
+    let is_unlocked = super::activity::resolve_activity_unlock_state(
+        Some(&state.eval_context()),
+        &state.assets,
+        req.ActivityId,
+    )
+    .0;
+    if is_unlocked {
+        super::activity::activate_activity_guide_quests(state, events, req.ActivityId)?;
+    }
     Ok(ActivityFirstReadResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -179,6 +189,7 @@ pub fn handle_activity_first_read_request(
 
 pub fn handle_activity_pre_open_request(
     state: &mut State,
+    events: &mut EventQueue,
     req: ActivityPreOpenRequest,
 ) -> Result<ActivityPreOpenResponse, String> {
     pb_kv::persist_claim(
@@ -187,6 +198,19 @@ pub fn handle_activity_pre_open_request(
         &format!("act:preopen:{}", req.ActivityId),
     )
     .map_err(|e| e.to_string())?;
+    super::activity::activate_activity_guide_quests(state, events, req.ActivityId)?;
+    super::activity::push_activity_update_notify(
+        &mut state.conn,
+        &state.assets,
+        &state.player_components.progress,
+        &state.player_components.basic,
+        &state.player_components.echo,
+        &state.player_components.inventory,
+        &state.player_components.map,
+        &state.player_components.quest,
+        Some(&state.player_components.role),
+        state.player_id,
+    );
     Ok(ActivityPreOpenResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

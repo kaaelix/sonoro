@@ -389,7 +389,12 @@ impl MergeFields for super::spline::SplineComponent {
 
 impl MergeFields for super::var::VarComponent {
     fn merge_fields_from(&mut self, template: &Self) {
-        if self.Disabled.is_none() { self.Disabled = template.Disabled.clone(); }
+        if self.Vars.is_empty() && !template.Vars.is_empty() {
+            self.Vars = template.Vars.clone();
+        }
+        if self.Disabled.is_none() && self.Vars.is_empty() {
+            self.Disabled = template.Disabled.clone();
+        }
     }
 }
 

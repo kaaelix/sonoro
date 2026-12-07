@@ -874,10 +874,60 @@ pub fn trigger_has_teleport_action(trig: &TriggerComponent) -> bool {
     false
 }
 
+fn action_list_has_change_self_state(val: &Value) -> bool {
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    arr.iter().any(|act| {
+        act.as_object()
+            .and_then(|o| o.get("Name"))
+            .and_then(Value::as_str)
+            == Some("ChangeSelfEntityState")
+    })
+}
+
+fn trigger_is_reversible_self_state(trig: &TriggerComponent) -> bool {
+    action_list_has_change_self_state(&trig.Actions)
+        && matches!(
+            &trig.ExitConfig,
+            Value::Object(exit_obj)
+                if exit_obj
+                    .get("Actions")
+                    .is_some_and(action_list_has_change_self_state)
+        )
+}
+
+fn trigger_match_allows_player(trig: &TriggerComponent) -> bool {
+    let Some(Value::Object(m)) = trig.Match.as_ref() else {
+        return true;
+    };
+    if let Some(only_player) = m.get("OnlyPlayer").and_then(Value::as_bool) {
+        return only_player;
+    }
+    let has_cats = m
+        .get("Categories")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_eids = m
+        .get("EntityIds")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    !has_cats && !has_eids
+}
+
+fn trigger_exit_extra_range(trig: &TriggerComponent) -> f32 {
+    trig.ExitConfig
+        .get("ExtraRange")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0) as f32
+}
+
 /// Evaluates `TriggerComponent` + `RangeComponent` entities whose actions handle `Preload`,
-/// `RemovePreloadResource`, or teleport recovery (`SetPlayerPos`/`ServerSetPlayerPos`/
-/// `TeleportToLatestResetPoint`). Clients skip `PlayerAccessRangeRequest` when `bReqServer` is false,
-/// so the server drives enter/leave transitions from player position.
+/// `RemovePreloadResource`, teleport recovery (`SetPlayerPos`/`ServerSetPlayerPos`/
+/// `TeleportToLatestResetPoint`), or reversible proximity `ChangeSelfEntityState` doors/portals.
+/// Clients skip `PlayerAccessRangeRequest` when `bReqServer` is false, so the server drives
+/// enter/leave transitions from player position.
 pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     pos: [f32; 3],
@@ -937,10 +987,12 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
         };
         let is_preload = trigger_has_preload_action(trig);
         let is_teleport = trigger_has_teleport_action(trig);
-        if trig.Disabled.unwrap_or(false) || (!is_preload && !is_teleport) {
+        let is_rev_state =
+            !is_preload && !is_teleport && trigger_is_reversible_self_state(trig) && trigger_match_allows_player(trig);
+        if trig.Disabled.unwrap_or(false) || (!is_preload && !is_teleport && !is_rev_state) {
             continue;
         }
-        if is_teleport && !is_preload {
+        if (is_teleport && !is_preload) || is_rev_state {
             let is_volume = components
                 .RangeComponent
                 .as_ref()
@@ -957,19 +1009,27 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
                 continue;
             }
         }
+        let was_in_range = ctx
+            .scene
+            .as_deref()
+            .and_then(|sc| sc.player_range_states.get(&net_id))
+            .is_some_and(|st| st.in_range);
+        let extra = if was_in_range && is_rev_state {
+            trigger_exit_extra_range(trig)
+        } else {
+            0.0
+        };
         let inside = visible
             && components
                 .RangeComponent
                 .as_ref()
                 .and_then(|rc| rc.Shape.as_ref())
                 .is_some_and(|sh| {
-                    condition::is_pos_inside_range_shape(pos, ent_pos, ent_rot, sh, 0.0, 0.0)
+                    condition::is_pos_inside_range_shape_with_extra(pos, ent_pos, ent_rot, sh, 0.0, 0.0, extra)
                 });
-        let was_in_range = ctx
-            .scene
-            .as_deref()
-            .and_then(|sc| sc.player_range_states.get(&net_id))
-            .is_some_and(|st| st.in_range);
+        if is_rev_state && loading {
+            continue;
+        }
         if is_teleport
             && !is_preload
             && (loading || active_flow != 0 || now_ms < immune_until)
@@ -1939,6 +1999,55 @@ fn is_cross_map_finished_child_node<S: PushSink + ?Sized>(
     })
 }
 
+fn is_mismatched_blackboard_finished_interact_node<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    node: &NodeEntry,
+    bb_map_id: Option<i32>,
+) -> bool {
+    let Some(bmap) = bb_map_id else {
+        return false;
+    };
+    let Some(cond) = get_child_condition(&node.data) else {
+        return false;
+    };
+    if json_str(cond.get("Type")) != Some("DoInteract") {
+        return false;
+    }
+    cond.get("AddOptions")
+        .and_then(Value::as_array)
+        .is_some_and(|opts| {
+            opts.iter().any(|opt| {
+                json_int(opt.get("EntityId")).is_some_and(|eid| {
+                    eid > 0 && ctx.assets.find_level_entity(bmap, i64::from(eid)).is_none()
+                })
+            })
+        })
+}
+
+fn effective_blackboard_map_id_at(
+    assets: &Assets,
+    quest_dungeon_id: Option<i32>,
+    dungeon_events: &[(i32, bool, i32)],
+    target_fid: i32,
+) -> Option<i32> {
+    let orig_did = quest_dungeon_id?;
+    let mut cur_did = orig_did;
+    let mut change_nid = 0i32;
+    for &(nid, is_active, did) in dungeon_events {
+        if nid >= target_fid {
+            break;
+        }
+        if is_active {
+            cur_did = did;
+            change_nid = nid;
+        } else if change_nid == 0 || change_nid == nid {
+            cur_did = orig_did;
+            change_nid = 0;
+        }
+    }
+    Some(assets.resolve_map_config_id(cur_did))
+}
+
 pub(crate) fn child_quest_timer_type(cond: &Map<String, Value>) -> &str {
     json_str(cond.get("TimerType"))
         .filter(|s| !s.is_empty())
@@ -2036,8 +2145,13 @@ fn should_skip_untracked_disable_online_ancestor<S: PushSink + ?Sized>(
     quest_id: i32,
     node_opt: Option<&NodeEntry>,
 ) -> bool {
-    let in_overworld = ctx.scene.as_deref().is_none_or(|s| s.instance_id == 8);
-    if !in_overworld || quest_id == ctx.quest_comp.info.tracked_quest_id {
+    let cur_inst = ctx
+        .scene
+        .as_deref()
+        .map(|s| s.instance_id)
+        .or_else(|| ctx.scene_comp.as_deref().map(|sc| sc.last_scene_info.instance_id))
+        .unwrap_or(8);
+    if cur_inst != 8 || quest_id == ctx.quest_comp.info.tracked_quest_id {
         return false;
     }
     node_opt.is_some_and(|n| n.node_type != "ChildQuest" && node_disables_online(n))
@@ -2053,6 +2167,17 @@ pub fn build_tree_info<S: PushSink + ?Sized>(
         .get_owner_nodes(aq.quest_id)
         .unwrap_or_default();
     let ancestors = collect_active_ancestors(&nodes, &aq.active_nodes, &aq.finished_nodes);
+    let kept_ancestors: Vec<i32> = ancestors
+        .iter()
+        .copied()
+        .filter(|&aid| {
+            !should_skip_untracked_disable_online_ancestor(
+                ctx,
+                aq.quest_id,
+                find_node_by_id(&nodes, aid),
+            )
+        })
+        .collect();
 
     let mut tree_nodes = BTreeMap::new();
     let mut timer_infos = Vec::new();
@@ -2065,6 +2190,51 @@ pub fn build_tree_info<S: PushSink + ?Sized>(
         .or_else(|| ctx.scene_comp.as_deref().map(|sc| sc.last_scene_info.instance_id))
         .unwrap_or(8);
     let cur_map = ctx.assets.resolve_map_config_id(cur_inst);
+    let quest_dungeon_id = ctx
+        .assets
+        .tables
+        .quest_data
+        .get_data_by_id(&aq.quest_id)
+        .map(|q| q.Data.DungeonId)
+        .filter(|&did| did > 0);
+
+    let mut dungeon_events: Vec<(i32, bool, i32)> = Vec::new();
+    let mut event_seen = HashSet::new();
+    for &fnid in &aq.finished_nodes {
+        if !event_seen.insert(fnid) {
+            continue;
+        }
+        if !ancestors.contains(&fnid)
+            && let Some(n) = find_node_by_id(&nodes, fnid)
+            && n.node_type != "ChildQuest"
+            && let Some(did) = json_int(n.data.get("DungeonId")).filter(|&d| d > 0)
+        {
+            dungeon_events.push((fnid, false, did));
+        }
+    }
+    for &aid in &kept_ancestors {
+        if !event_seen.insert(aid) {
+            continue;
+        }
+        if let Some(n) = find_node_by_id(&nodes, aid)
+            && n.node_type != "ChildQuest"
+            && let Some(did) = json_int(n.data.get("DungeonId")).filter(|&d| d > 0)
+        {
+            dungeon_events.push((aid, true, did));
+        }
+    }
+    for &nid in &aq.active_nodes {
+        if !event_seen.insert(nid) {
+            continue;
+        }
+        if let Some(n) = find_node_by_id(&nodes, nid)
+            && n.node_type != "ChildQuest"
+            && let Some(did) = json_int(n.data.get("DungeonId")).filter(|&d| d > 0)
+        {
+            dungeon_events.push((nid, true, did));
+        }
+    }
+    dungeon_events.sort_by_key(|&(nid, _, _)| nid);
 
     for &fid in &aq.finished_nodes {
         if !seen.insert(fid) {
@@ -2074,7 +2244,19 @@ pub fn build_tree_info<S: PushSink + ?Sized>(
         let is_child = node_opt.is_some_and(|n| n.node_type == "ChildQuest");
         if is_child
             && !ancestors.contains(&fid)
-            && node_opt.is_some_and(|n| is_cross_map_finished_child_node(ctx, &nodes, n, cur_inst, cur_map))
+            && node_opt.is_some_and(|n| {
+                is_cross_map_finished_child_node(ctx, &nodes, n, cur_inst, cur_map)
+                    || is_mismatched_blackboard_finished_interact_node(
+                        ctx,
+                        n,
+                        effective_blackboard_map_id_at(
+                            ctx.assets,
+                            quest_dungeon_id,
+                            &dungeon_events,
+                            fid,
+                        ),
+                    )
+            })
         {
             continue;
         }
@@ -2092,11 +2274,8 @@ pub fn build_tree_info<S: PushSink + ?Sized>(
         );
     }
 
-    for aid in ancestors {
+    for aid in kept_ancestors {
         if !seen.insert(aid) {
-            continue;
-        }
-        if should_skip_untracked_disable_online_ancestor(ctx, aq.quest_id, find_node_by_id(&nodes, aid)) {
             continue;
         }
         tree_nodes.insert(

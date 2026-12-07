@@ -5018,25 +5018,30 @@ pub fn eval_system_var(ctx: &EvalContext<'_>, var_obj: &Map<String, Value>) -> O
     }
 }
 
+fn resolve_entity_var_ref_id(ctx: &EvalContext<'_>, obj: &Map<String, Value>) -> Option<i64> {
+    let src = get_param_str(obj, "Source")?;
+    if src == "Other" {
+        if get_param_str(obj, "RefType")? != "Entity" {
+            return None;
+        }
+        return match obj.get("RefId")? {
+            Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+            _ => None,
+        }
+        .filter(|&id| id > 0);
+    }
+    if src == "Self" && ctx.self_entity_config_id > 0 {
+        return Some(i64::from(ctx.self_entity_config_id));
+    }
+    None
+}
+
 pub(crate) fn lookup_entity_config_var(
     ctx: &EvalContext<'_>,
     obj: &Map<String, Value>,
     name: &str,
 ) -> Option<Value> {
-    let src = get_param_str(obj, "Source")?;
-    let ref_id = if src == "Other" {
-        if get_param_str(obj, "RefType")? != "Entity" {
-            return None;
-        }
-        match obj.get("RefId")? {
-            Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))?,
-            _ => return None,
-        }
-    } else if src == "Self" && ctx.self_entity_config_id > 0 {
-        i64::from(ctx.self_entity_config_id)
-    } else {
-        return None;
-    };
+    let ref_id = resolve_entity_var_ref_id(ctx, obj)?;
     let assets = ctx.assets?;
     let map_id = ctx
         .scene
@@ -5073,6 +5078,12 @@ fn resolve_var_str(ctx: &EvalContext<'_>, var_opt: Option<&Value>) -> Option<Str
         let pval = pc.info.get_key_str(&format!("var:{name}"));
         if !pval.is_empty() {
             return Some(pval.to_string());
+        }
+    }
+    if let (Some(ref_id), Some(pc)) = (resolve_entity_var_ref_id(ctx, v), ctx.progress_comp) {
+        let ov_key = format!("ent_var:{ref_id}:{name}");
+        if let Some(entry) = pc.info.dynamic.strs.iter().find(|e| e.key == ov_key) {
+            return Some(entry.val.clone());
         }
     }
     if let Some(init_val) = lookup_entity_config_var(ctx, v, name)
@@ -5130,6 +5141,19 @@ pub fn resolve_var_float(ctx: &EvalContext<'_>, var_opt: Option<&Value>) -> f64 
                 return (entry.val as f64) / 1000.0;
             }
             return entry.val as f64;
+        }
+    }
+    if let (Some(ref_id), Some(pc)) = (resolve_entity_var_ref_id(ctx, v), ctx.progress_comp) {
+        let ov_key = format!("ent_var:{ref_id}:{name}");
+        if let Some(f) = pc
+            .info
+            .dynamic
+            .strs
+            .iter()
+            .find(|e| e.key == ov_key)
+            .and_then(|e| e.val.parse::<f64>().ok())
+        {
+            return f;
         }
     }
     if let Some(init_val) = lookup_entity_config_var(ctx, v, name) {
@@ -5204,6 +5228,15 @@ fn resolve_var_value(ctx: &EvalContext<'_>, var_opt: Option<&Value>) -> i32 {
     {
         let gk = format!("var:{name}");
         if let Some(entry) = pc.info.dynamic.ints.iter().find(|e| e.key == gk) {
+            return entry.val.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        }
+    }
+    if let (Some(ref_id), Some(pc)) = (resolve_entity_var_ref_id(ctx, v), ctx.progress_comp) {
+        let ov_key = format!("ent_var:{ref_id}:{name}");
+        if let Some(entry) = pc.info.dynamic.ints.iter().find(|e| e.key == ov_key) {
+            if is_bool {
+                return i32::from(entry.val != 0);
+            }
             return entry.val.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         }
     }
