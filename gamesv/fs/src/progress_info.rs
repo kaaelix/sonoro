@@ -263,12 +263,105 @@ pub struct StrPair {
     pub val: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "DynamicBucketRaw")]
 pub struct DynamicBucket {
     pub ints: Vec<StrInt>,
     pub strs: Vec<StrPair>,
     pub claims: Vec<String>,
+    #[serde(skip)]
+    int_pos: std::collections::HashMap<String, usize>,
+    #[serde(skip)]
+    claim_set: std::collections::HashSet<String>,
+    #[serde(skip)]
+    int_synced: bool,
+    #[serde(skip)]
+    claim_synced: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct DynamicBucketRaw {
+    ints: Vec<StrInt>,
+    strs: Vec<StrPair>,
+    claims: Vec<String>,
+}
+
+impl Default for DynamicBucket {
+    fn default() -> Self {
+        Self {
+            ints: Vec::new(),
+            strs: Vec::new(),
+            claims: Vec::new(),
+            int_pos: std::collections::HashMap::new(),
+            claim_set: std::collections::HashSet::new(),
+            int_synced: true,
+            claim_synced: true,
+        }
+    }
+}
+
+impl PartialEq for DynamicBucket {
+    fn eq(&self, other: &Self) -> bool {
+        self.ints == other.ints && self.strs == other.strs && self.claims == other.claims
+    }
+}
+
+impl Eq for DynamicBucket {}
+
+impl From<DynamicBucketRaw> for DynamicBucket {
+    fn from(raw: DynamicBucketRaw) -> Self {
+        let mut bucket = Self {
+            ints: raw.ints,
+            strs: raw.strs,
+            claims: raw.claims,
+            int_pos: std::collections::HashMap::new(),
+            claim_set: std::collections::HashSet::new(),
+            int_synced: false,
+            claim_synced: false,
+        };
+        bucket.rebuild_int_index();
+        bucket.rebuild_claim_index();
+        bucket
+    }
+}
+
+impl DynamicBucket {
+    fn rebuild_int_index(&mut self) {
+        self.int_pos.clear();
+        self.int_pos.reserve(self.ints.len());
+        let mut no_dupes = true;
+        for (idx, entry) in self.ints.iter().enumerate() {
+            if self.int_pos.contains_key(&entry.key) {
+                no_dupes = false;
+            } else {
+                self.int_pos.insert(entry.key.clone(), idx);
+            }
+        }
+        self.int_synced = no_dupes;
+    }
+
+    fn rebuild_claim_index(&mut self) {
+        self.claim_set.clear();
+        self.claim_set.reserve(self.claims.len());
+        let mut no_dupes = true;
+        for c in &self.claims {
+            if !self.claim_set.insert(c.clone()) {
+                no_dupes = false;
+            }
+        }
+        self.claim_synced = no_dupes;
+    }
+
+    #[inline]
+    fn int_index_ready(&self) -> bool {
+        self.int_synced && self.int_pos.len() == self.ints.len()
+    }
+
+    #[inline]
+    fn claim_index_ready(&self) -> bool {
+        self.claim_synced && self.claim_set.len() == self.claims.len()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -518,6 +611,14 @@ impl ProgressInfo {
     }
 
     pub fn get_key_int(&self, key: &str) -> i64 {
+        if self.dynamic.int_index_ready() {
+            return self
+                .dynamic
+                .int_pos
+                .get(key)
+                .and_then(|&idx| self.dynamic.ints.get(idx))
+                .map_or(0, |e| e.val);
+        }
         self.dynamic
             .ints
             .iter()
@@ -529,14 +630,40 @@ impl ProgressInfo {
         if key.is_empty() {
             return;
         }
-        if let Some(e) = self.dynamic.ints.iter_mut().find(|e| e.key == key) {
+        if !self.dynamic.int_index_ready() {
+            self.dynamic.rebuild_int_index();
+        }
+        if let Some(&idx) = self.dynamic.int_pos.get(key)
+            && let Some(e) = self.dynamic.ints.get_mut(idx)
+            && e.key == key
+        {
             e.val = val;
             return;
         }
+        if let Some(e) = self.dynamic.ints.iter_mut().find(|e| e.key == key) {
+            e.val = val;
+            self.dynamic.rebuild_int_index();
+            return;
+        }
+        let idx = self.dynamic.ints.len();
         self.dynamic.ints.push(StrInt {
             key: key.to_string(),
             val,
         });
+        if self.dynamic.int_synced {
+            self.dynamic.int_pos.insert(key.to_string(), idx);
+        }
+    }
+
+    pub fn retain_key_ints(&mut self, mut f: impl FnMut(&StrInt) -> bool) -> bool {
+        let before = self.dynamic.ints.len();
+        self.dynamic.ints.retain(|e| f(e));
+        if self.dynamic.ints.len() != before {
+            self.dynamic.rebuild_int_index();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn add_key_int(&mut self, key: &str, delta: i64) -> i64 {
@@ -568,6 +695,9 @@ impl ProgressInfo {
     }
 
     pub fn has_claim(&self, key: &str) -> bool {
+        if self.dynamic.claim_index_ready() {
+            return self.dynamic.claim_set.contains(key);
+        }
         self.dynamic.claims.iter().any(|c| c == key)
     }
 
@@ -575,14 +705,39 @@ impl ProgressInfo {
         if key.is_empty() || self.has_claim(key) {
             return false;
         }
-        self.dynamic.claims.push(key.to_string());
+        if !self.dynamic.claim_index_ready() {
+            self.dynamic.rebuild_claim_index();
+        }
+        let owned = key.to_string();
+        if self.dynamic.claim_synced {
+            self.dynamic.claim_set.insert(owned.clone());
+        }
+        self.dynamic.claims.push(owned);
         true
     }
 
     pub fn remove_claim(&mut self, key: &str) -> bool {
         let before = self.dynamic.claims.len();
         self.dynamic.claims.retain(|c| c != key);
-        self.dynamic.claims.len() != before
+        if self.dynamic.claims.len() != before {
+            if self.dynamic.claim_synced {
+                self.dynamic.claim_set.remove(key);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn retain_claims(&mut self, mut f: impl FnMut(&String) -> bool) -> bool {
+        let before = self.dynamic.claims.len();
+        self.dynamic.claims.retain(|c| f(c));
+        if self.dynamic.claims.len() != before {
+            self.dynamic.rebuild_claim_index();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn count_claims_prefix(&self, prefix: &str) -> i32 {
@@ -624,5 +779,34 @@ mod tests {
         assert_eq!(info.get_daily_counter(15, 1), 2);
         assert!(info.claim_cdkey("WUTHERINGGIFT"));
         assert!(!info.claim_cdkey("WUTHERINGGIFT"));
+    }
+
+    #[test]
+    fn dynamic_bucket_indexes_roundtrip_retain_and_dedupe_safely() {
+        let mut info = ProgressInfo::default();
+        info.set_key_int("lp_act:223800002:12", 1);
+        info.set_key_int("lp_act:223800002:13", 0);
+        assert!(info.mark_claim("lp_node:223800002:1"));
+        assert!(!info.mark_claim("lp_node:223800002:1"));
+
+        let raw = crate::file_util::serialize_zon(&info).unwrap();
+        let mut roundtrip: ProgressInfo = crate::file_util::parse_zon(&raw).unwrap();
+        assert_eq!(roundtrip, info);
+        assert_eq!(roundtrip.get_key_int("lp_act:223800002:12"), 1);
+        assert!(roundtrip.has_claim("lp_node:223800002:1"));
+
+        roundtrip.set_key_int("lp_act:223800002:12", 2);
+        assert_eq!(roundtrip.get_key_int("lp_act:223800002:12"), 2);
+        assert!(roundtrip.retain_key_ints(|kv| kv.key != "lp_act:223800002:12"));
+        assert_eq!(roundtrip.get_key_int("lp_act:223800002:12"), 0);
+        assert!(roundtrip.retain_claims(|c| c != "lp_node:223800002:1"));
+        assert!(!roundtrip.has_claim("lp_node:223800002:1"));
+
+        // Direct fallback safety if an external caller ever retains the underlying Vec directly.
+        roundtrip.set_key_int("raw_a", 7);
+        roundtrip.set_key_int("raw_b", 9);
+        roundtrip.dynamic.ints.retain(|kv| kv.key != "raw_a");
+        assert_eq!(roundtrip.get_key_int("raw_a"), 0);
+        assert_eq!(roundtrip.get_key_int("raw_b"), 9);
     }
 }

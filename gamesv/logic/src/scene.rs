@@ -1521,7 +1521,7 @@ impl Scene {
     }
 
     pub fn mark_client_teleport_in_flight(&mut self, now_ms: i64) {
-        self.client_teleport_in_flight_until_ms = Some(now_ms.saturating_add(15_000));
+        self.client_teleport_in_flight_until_ms = Some(now_ms.saturating_add(25_000));
     }
 
     pub fn clear_client_teleport_in_flight(&mut self) {

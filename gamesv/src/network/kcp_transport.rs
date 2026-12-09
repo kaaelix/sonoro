@@ -335,8 +335,8 @@ impl Session {
         kcp.stream = true;
         let _ = kcp.set_mtu(1000);
         kcp.dead_link = 60;
-        kcp.set_nodelay(2, 5, 1, true);
-        kcp.rx_minrto = 25;
+        kcp.set_nodelay(2, 10, 2, true);
+        kcp.rx_minrto = 50;
         kcp.set_wnd_size(512, 512);
         Self {
             handle,
@@ -527,6 +527,7 @@ impl Registry {
             }
         }
 
+        session.kcp.advance_clock(session.elapsed_ms(now_ms));
         if session.kcp.input(bytes).is_err() {
             self.mark_closing(conv_id, CloseReason::InvalidKcpPacket);
             return false;
@@ -1028,5 +1029,78 @@ mod tests {
 
         handles[0].mark_authenticated();
         assert!(registry.can_accept_pre_auth(ip1));
+    }
+
+    #[test]
+    fn session_kcp_tuning_absorbs_single_out_of_order_ack_without_retransmit() {
+        let notify = Arc::new(Notify::new());
+        let addr: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let ch = ConnectionHandle::open(1, addr, notify);
+        let mut server = Session::new(Arc::new(ch.handle), ch.outbound_rx, 1_000);
+        let mut peer = Kcp::new(1);
+        peer.stream = true;
+        let _ = peer.set_mtu(1000);
+        peer.set_nodelay(2, 10, 2, true);
+        peer.rx_minrto = 50;
+        peer.set_wnd_size(512, 512);
+
+        // Send 2 full-segment messages from server and deliver them out-of-order to peer.
+        assert!(server.kcp.send(&[0xAA; 950]).is_ok());
+        assert!(server.kcp.send(&[0xBB; 950]).is_ok());
+        server.kcp.advance_clock(10);
+        let mut wire = Vec::new();
+        server.kcp.flush(&mut |pkt: &[u8]| wire.push(pkt.to_vec()));
+        assert_eq!(wire.len(), 2);
+
+        // Peer receives only the second segment first and ACKs sn=1 while sn=0 is delayed.
+        peer.advance_clock(100);
+        peer.input(&wire[1]).unwrap();
+        let mut ack_wire = Vec::new();
+        peer.flush(&mut |pkt: &[u8]| ack_wire.push(pkt.to_vec()));
+        assert!(!ack_wire.is_empty());
+
+        // Server processes the single out-of-order ACK after clock advance; fastresend=2 must NOT fast-retransmit sn=0.
+        server.kcp.advance_clock(190);
+        for pkt in &ack_wire {
+            server.kcp.input(pkt).unwrap();
+        }
+        let mut retransmits = Vec::new();
+        server.kcp.flush(&mut |pkt: &[u8]| retransmits.push(pkt.to_vec()));
+        assert!(
+            retransmits.is_empty(),
+            "single out-of-order ACK must not trigger spurious fast retransmit"
+        );
+    }
+
+    #[test]
+    fn session_input_clock_advance_measures_true_rtt() {
+        let notify = Arc::new(Notify::new());
+        let addr: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let ch = ConnectionHandle::open(2, addr, notify);
+        let mut server = Session::new(Arc::new(ch.handle), ch.outbound_rx, 10_000);
+        let mut peer = Kcp::new(2);
+        peer.stream = true;
+        let _ = peer.set_mtu(1000);
+        peer.set_wnd_size(512, 512);
+
+        assert!(server.kcp.send(b"ping").is_ok());
+        server.kcp.advance_clock(server.elapsed_ms(10_010));
+        let mut wire = Vec::new();
+        server.kcp.flush(&mut |pkt: &[u8]| wire.push(pkt.to_vec()));
+
+        peer.advance_clock(10);
+        for pkt in &wire {
+            peer.input(pkt).unwrap();
+        }
+        let mut ack_wire = Vec::new();
+        peer.flush(&mut |pkt: &[u8]| ack_wire.push(pkt.to_vec()));
+
+        // Mirror `Registry::input`: advance_clock before input at 100ms later.
+        let now_ms = 10_110;
+        server.kcp.advance_clock(server.elapsed_ms(now_ms));
+        for pkt in &ack_wire {
+            server.kcp.input(pkt).unwrap();
+        }
+        assert_eq!(server.kcp.rx_srtt, 100);
     }
 }

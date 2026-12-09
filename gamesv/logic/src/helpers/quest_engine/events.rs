@@ -779,20 +779,31 @@ pub fn on_player_move<S: PushSink + ?Sized>(
 
     let active_snapshot = snapshot_active_quest_ids(ctx);
     for qid in active_snapshot {
-        let Some(aq) = ctx.quest_comp.info.find_active_quest(qid).cloned() else {
-            continue;
+        let active_nids: Vec<i32> = match ctx.quest_comp.info.find_active_quest(qid) {
+            Some(aq) if !aq.active_nodes.is_empty() => aq.active_nodes.clone(),
+            _ => continue,
         };
         let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
             continue;
         };
-        for &nid in &aq.active_nodes {
-            let Some(node) = find_node_by_id(&nodes, nid).cloned() else {
+        for nid in active_nids {
+            let Some(node_ref) = find_node_by_id(&nodes, nid) else {
                 continue;
             };
+            let Some(cond_ref) = get_child_condition(&node_ref.data) else {
+                continue;
+            };
+            let ctype = json_str(cond_ref.get("Type")).unwrap_or("");
+            if !matches!(
+                ctype,
+                "ReachArea" | "CheckConditionGroup" | "CheckClientConditionGroup"
+            ) {
+                continue;
+            }
+            let node = node_ref.clone();
             let Some(cond) = get_child_condition(&node.data) else {
                 continue;
             };
-            let ctype = json_str(cond.get("Type")).unwrap_or("");
             if ctype == "ReachArea" && matches_reach_area(ctx, qid, &node.data, cond, pos) {
                 complete_child_quest(ctx, qid, &nodes, &node)?;
                 progressed = true;
@@ -1637,6 +1648,14 @@ pub fn on_entity_hit<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn check_entity_state_cond_mentions(cond: &Map<String, Value>, cfg_id: i32) -> bool {
+    if cfg_id <= 0 {
+        return true;
+    }
+    let eid = json_int(cond.get("EntityId")).unwrap_or(0);
+    eid == 0 || eid == cfg_id
+}
+
 pub fn on_entity_state_changed<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     entity_config_id: i32,
@@ -1645,26 +1664,41 @@ pub fn on_entity_state_changed<S: PushSink + ?Sized>(
     let mut progressed = extend_fail_timers_on_entity_state(ctx, entity_config_id, state_name);
 
     let active_snapshot = snapshot_active_quest_ids(ctx);
+    let is_tag_only = state_name.is_empty();
     for qid in active_snapshot {
-        let Some(aq) = ctx.quest_comp.info.find_active_quest(qid).cloned() else {
-            continue;
+        let active_nids: Vec<i32> = match ctx.quest_comp.info.find_active_quest(qid) {
+            Some(aq) if !aq.active_nodes.is_empty() => aq.active_nodes.clone(),
+            _ => continue,
         };
         let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
             continue;
         };
-        for &nid in &aq.active_nodes {
-            let Some(node) = find_node_by_id(&nodes, nid).cloned() else {
+        for nid in active_nids {
+            let Some(node_ref) = find_node_by_id(&nodes, nid) else {
                 continue;
             };
+            let Some(cond_ref) = get_child_condition(&node_ref.data) else {
+                continue;
+            };
+            let ctype = json_str(cond_ref.get("Type")).unwrap_or("");
+            let interesting = matches!(
+                ctype,
+                "CheckEntityState" | "ListenToEvent" | "DetectCombatState2" | "WaitBattleCondition"
+            ) || (is_tag_only && ctype == "WaitCondition");
+            if !interesting {
+                continue;
+            }
+            let node = node_ref.clone();
             let Some(cond) = get_child_condition(&node.data) else {
                 continue;
             };
-            let ctype = json_str(cond.get("Type")).unwrap_or("");
             if ctype == "CheckEntityState" {
                 if super::triggers::is_check_entity_state_satisfied(ctx, cond) {
                     complete_child_quest(ctx, qid, &nodes, &node)?;
                     progressed = true;
-                } else if let Some(aq_cur) = ctx.quest_comp.info.find_active_quest(qid).cloned() {
+                } else if check_entity_state_cond_mentions(cond, entity_config_id)
+                    && let Some(aq_cur) = ctx.quest_comp.info.find_active_quest(qid).cloned()
+                {
                     push_node_progress_notify(ctx, &aq_cur, &node);
                 }
             } else if ctype == "ListenToEvent"
@@ -1691,31 +1725,36 @@ pub fn on_entity_state_changed<S: PushSink + ?Sized>(
             {
                 complete_child_quest(ctx, qid, &nodes, &node)?;
                 progressed = true;
+            } else if is_tag_only && ctype == "WaitCondition" {
+                let eval_ctx = ctx.make_eval_context_for_quest(qid);
+                if condition::eval_inline_condition_block(&eval_ctx, &Value::Object(cond.clone()))
+                {
+                    complete_child_quest(ctx, qid, &nodes, &node)?;
+                    progressed = true;
+                }
             }
         }
     }
 
-    if refresh_available_quests(ctx, true)? {
-        progressed = true;
-    }
-    if recheck_pending_conditions(ctx)? {
-        progressed = true;
-    }
-    if check_active_quest_failed_monitors(ctx, None)? {
-        progressed = true;
-    }
-
-    if progressed {
-        finalize_progression(ctx)?;
-    }
-
+    let mut listener_fired = false;
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
         level_play::on_entity_state_changed(&mut lp_ctx, entity_config_id, state_name)?;
-        reevaluate_condition_listeners(ctx)?;
+        listener_fired = reevaluate_condition_listeners(ctx)?;
     }
     let eg_changed = evaluate_entity_group_triggers_for_member(ctx, entity_config_id)?;
     let tg_changed = evaluate_target_gear_groups_for_member(ctx, entity_config_id)?;
-    if eg_changed || tg_changed {
+    if !is_tag_only || progressed || listener_fired || eg_changed || tg_changed {
+        if refresh_available_quests(ctx, true)? {
+            progressed = true;
+        }
+        if recheck_pending_conditions(ctx)? {
+            progressed = true;
+        }
+        if check_active_quest_failed_monitors(ctx, None)? {
+            progressed = true;
+        }
+    }
+    if progressed || listener_fired || eg_changed || tg_changed {
         finalize_progression(ctx)?;
     }
     Ok(())
@@ -2201,7 +2240,7 @@ pub fn on_item_gained<S: PushSink + ?Sized>(
         finalize_progression(ctx)?;
     }
     reevaluate_in_range_triggers(ctx)?;
-    reevaluate_condition_listeners(ctx)?;
+    let _ = reevaluate_condition_listeners(ctx)?;
     Ok(())
 }
 
@@ -5315,7 +5354,7 @@ pub fn on_condition_state_changed<S: PushSink + ?Sized>(
         finalize_progression(ctx)?;
     }
     reevaluate_in_range_triggers(ctx)?;
-    reevaluate_condition_listeners(ctx)?;
+    let _ = reevaluate_condition_listeners(ctx)?;
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
         level_play::on_condition_state_changed(&mut lp_ctx)?;
     }

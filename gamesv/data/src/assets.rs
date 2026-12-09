@@ -519,6 +519,26 @@ impl Assets {
             .get_or_init(|| self.parse_raw_vec_cached("QuestTreeNode"))
     }
 
+    pub fn quest_tree_index(&self) -> &crate::gameplay_tables::QuestTreeIndex {
+        self.gameplay_cache.quest_tree_index.get_or_init(|| {
+            let nodes = self.quest_tree_nodes();
+            let mut main_by_quest: HashMap<i32, Vec<usize>> = HashMap::new();
+            let mut by_id = HashMap::with_capacity(nodes.len());
+            for (idx, tn) in nodes.iter().enumerate() {
+                by_id.insert(tn.Id, idx);
+                if tn.QuestType == 1 {
+                    for &qid in &tn.QuestArray {
+                        main_by_quest.entry(qid).or_default().push(idx);
+                    }
+                }
+            }
+            crate::gameplay_tables::QuestTreeIndex {
+                main_by_quest,
+                by_id,
+            }
+        })
+    }
+
     pub fn short_messages(&self) -> &[crate::gameplay_tables::ShortMessageEntry] {
         self.gameplay_cache
             .short_messages

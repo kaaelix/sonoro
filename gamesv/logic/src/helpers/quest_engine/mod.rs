@@ -458,15 +458,10 @@ fn reenter_save_blocks_after_login<S: PushSink + ?Sized>(
         return Ok(());
     }
     if let Some(progress) = ctx.progress_comp.as_deref_mut() {
-        let mut stale_cleaned = false;
-        let before_claims = progress.info.dynamic.claims.len();
-        progress.info.dynamic.claims.retain(|c| {
+        let mut stale_cleaned = progress.info.retain_claims(|c| {
             !(c.starts_with("ent_self_ev:")
                 && (c.ends_with(":LevelQteSuccess") || c.ends_with(":LevelQteFailure")))
         });
-        if progress.info.dynamic.claims.len() != before_claims {
-            stale_cleaned = true;
-        }
         for kv in &mut progress.info.dynamic.ints {
             if kv.key.starts_with("ent_self_ev:")
                 && (kv.key.ends_with(":LevelQteSuccess") || kv.key.ends_with(":LevelQteFailure"))

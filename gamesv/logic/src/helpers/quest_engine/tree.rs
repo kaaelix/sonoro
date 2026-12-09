@@ -735,17 +735,61 @@ fn refresh_available_quests_pass<S: PushSink + ?Sized>(
 ) -> io::Result<bool> {
     let prologue_done = ctx.quest_comp.info.has_finished_quest(PROLOGUE_QUEST_ID);
     let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
+    let finished_set: std::collections::HashSet<i32> = ctx
+        .quest_comp
+        .info
+        .finished_quests
+        .iter()
+        .copied()
+        .collect();
+    let active_set: std::collections::HashSet<i32> = ctx
+        .quest_comp
+        .info
+        .active_quests
+        .iter()
+        .map(|aq| aq.quest_id)
+        .collect();
+    let mut activity_open_cache: std::collections::HashMap<i32, bool> =
+        std::collections::HashMap::new();
     let mut eligible_ids = Vec::new();
     let eval_ctx = ctx.make_eval_context();
     for q in &ctx.assets.tables.quest_data.items {
         let d = &q.Data;
+        if d.Id <= 0 || d.Type == 100 {
+            continue;
+        }
+        if !matches!(
+            d.DistributeType.as_str(),
+            "System" | "Passive" | "Activity"
+        ) {
+            continue;
+        }
         if pre_4_0 && crate::helpers::client_compat::is_v4_only_quest(d.Id) {
             continue;
         }
         if !prologue_done && d.Id != PROLOGUE_QUEST_ID {
             continue;
         }
-        if !is_eligible_quest(ctx, d, true) {
+        if finished_set.contains(&d.Id) || active_set.contains(&d.Id) {
+            continue;
+        }
+        let activity_open_opt = if d.DistributeType == "Activity" && d.ActivityId > 0 {
+            Some(
+                *activity_open_cache
+                    .entry(d.ActivityId)
+                    .or_insert_with(|| condition::is_activity_open(&eval_ctx, d.ActivityId)),
+            )
+        } else {
+            None
+        };
+        if !is_eligible_quest_with_sets(
+            ctx,
+            d,
+            true,
+            Some(&finished_set),
+            Some(&active_set),
+            activity_open_opt,
+        ) {
             continue;
         }
         if !condition::eval_quest_provide_conditions(&eval_ctx, d.ProvideType.as_ref()) {
@@ -777,6 +821,17 @@ pub fn is_eligible_quest<S: PushSink + ?Sized>(
     d: &QuestDataEntry,
     auto_only: bool,
 ) -> bool {
+    is_eligible_quest_with_sets(ctx, d, auto_only, None, None, None)
+}
+
+fn is_eligible_quest_with_sets<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    d: &QuestDataEntry,
+    auto_only: bool,
+    finished_set: Option<&std::collections::HashSet<i32>>,
+    active_set: Option<&std::collections::HashSet<i32>>,
+    cached_activity_open: Option<bool>,
+) -> bool {
     if d.Id <= 0 || d.Type == 100 {
         return false;
     }
@@ -786,10 +841,14 @@ pub fn is_eligible_quest<S: PushSink + ?Sized>(
     {
         return false;
     }
-    if ctx.quest_comp.info.has_finished_quest(d.Id)
-        || ctx.quest_comp.info.has_active_quest(d.Id)
-        || !ctx.assets.quest_nodes.has_owner(d.Id)
-    {
+    let already_done_or_active = match (finished_set, active_set) {
+        (Some(fs), Some(acs)) => fs.contains(&d.Id) || acs.contains(&d.Id),
+        _ => {
+            ctx.quest_comp.info.has_finished_quest(d.Id)
+                || ctx.quest_comp.info.has_active_quest(d.Id)
+        }
+    };
+    if already_done_or_active || !ctx.assets.quest_nodes.has_owner(d.Id) {
         return false;
     }
 
@@ -807,7 +866,8 @@ pub fn is_eligible_quest<S: PushSink + ?Sized>(
         let is_passive = d.DistributeType == "Passive";
         let is_activity = d.DistributeType == "Activity"
             && (d.ActivityId == 0
-                || condition::is_activity_open(&ctx.make_eval_context(), d.ActivityId));
+                || cached_activity_open
+                    .unwrap_or_else(|| condition::is_activity_open(&ctx.make_eval_context(), d.ActivityId)));
         if !is_sys && !is_passive && !is_activity {
             return false;
         }
@@ -858,32 +918,34 @@ pub fn is_eligible_quest<S: PushSink + ?Sized>(
                 return false;
             }
         }
-        if d.Type == 1 && !main_story_tree_pre_nodes_satisfied(ctx, d.Id) {
+        if d.Type == 1
+            && !main_story_tree_pre_nodes_satisfied_with_finished(ctx, d.Id, finished_set)
+        {
             return false;
         }
     }
     true
 }
 
-fn main_story_tree_pre_nodes_satisfied<S: PushSink + ?Sized>(
+fn main_story_tree_pre_nodes_satisfied_with_finished<S: PushSink + ?Sized>(
     ctx: &QuestContext<'_, S>,
     quest_id: i32,
+    finished_set: Option<&std::collections::HashSet<i32>>,
 ) -> bool {
     let tree_nodes = ctx.assets.quest_tree_nodes();
-    let matching: Vec<_> = tree_nodes
-        .iter()
-        .filter(|tn| tn.QuestType == 1 && tn.QuestArray.contains(&quest_id))
-        .collect();
-    if matching.is_empty() {
+    let tree_idx = ctx.assets.quest_tree_index();
+    let Some(matching_indices) = tree_idx.main_by_quest.get(&quest_id) else {
         return true;
-    }
+    };
     // Some chapters duplicate the same QuestArray onto a wrapper node (e.g. 110070 -> 112000);
     // unlock once at least one tree node for this quest has all external prerequisites finished.
-    matching.iter().any(|tn| {
+    matching_indices.iter().any(|&idx| {
+        let tn = &tree_nodes[idx];
         tn.PreNode.iter().all(|&pre_id| {
-            let Some(pre_tn) = tree_nodes.iter().find(|n| n.Id == pre_id) else {
+            let Some(&pre_idx) = tree_idx.by_id.get(&pre_id) else {
                 return true;
             };
+            let pre_tn = &tree_nodes[pre_idx];
             let reqs: &[i32] = if !pre_tn.CompleteQuestID.is_empty() {
                 &pre_tn.CompleteQuestID
             } else if let Some(last_q) = pre_tn.QuestArray.last() {
@@ -894,8 +956,10 @@ fn main_story_tree_pre_nodes_satisfied<S: PushSink + ?Sized>(
             if reqs.is_empty() || pre_tn.QuestArray.contains(&quest_id) {
                 return true;
             }
-            reqs.iter()
-                .all(|&req_q| ctx.quest_comp.info.has_finished_quest(req_q))
+            reqs.iter().all(|&req_q| match finished_set {
+                Some(fs) => fs.contains(&req_q),
+                None => ctx.quest_comp.info.has_finished_quest(req_q),
+            })
         })
     })
 }
@@ -3865,6 +3929,9 @@ fn extend_fail_timers_on_entity_state_in_queue(
     entity_config_id: i32,
     state_name: &str,
 ) -> Vec<(i32, i32, String, i64)> {
+    if timers.entries().is_empty() {
+        return Vec::new();
+    }
     let mut extended = Vec::new();
     let items: Vec<QuestTimerEntry> = timers.entries().to_vec();
     for entry in items {

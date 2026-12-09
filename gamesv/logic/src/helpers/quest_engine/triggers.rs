@@ -734,21 +734,45 @@ pub fn is_server_auto_interact() -> bool {
 
 pub fn reevaluate_condition_listeners<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let Some(_guard) = BoolResetGuard::acquire(&EVALUATING_CONDITION_LISTENERS) else {
-        return Ok(());
+        return Ok(false);
     };
+    let has_cl_idx = ctx.assets.indexes.has_condition_listener_index;
     let (instance_id, snaps): (i32, Vec<(i64, i32)>) = match ctx.scene.as_deref() {
-        Some(scene) if !scene.entities.is_empty() => (
-            scene.instance_id,
-            scene
-                .entities
-                .iter()
-                .filter_map(|s| (s.config.config_id > 0).then_some((s.net_id, s.config.config_id)))
-                .collect(),
-        ),
-        _ => return Ok(()),
+        Some(scene) if !scene.entities.is_empty() => {
+            let resolved_map_id = ctx.assets.resolve_map_config_id(scene.instance_id);
+            (
+                scene.instance_id,
+                scene
+                    .entities
+                    .iter()
+                    .filter_map(|s| {
+                        let cfg_id = s.config.config_id;
+                        if cfg_id <= 0 {
+                            return None;
+                        }
+                        if has_cl_idx
+                            && !ctx.assets.indexes.condition_listener_entities.contains(
+                                &sonoro_gamesv_data::asset_indexes::MapEntityKey {
+                                    map_id: resolved_map_id,
+                                    entity_id: i64::from(cfg_id),
+                                },
+                            )
+                        {
+                            return None;
+                        }
+                        Some((s.net_id, cfg_id))
+                    })
+                    .collect(),
+            )
+        }
+        _ => return Ok(false),
     };
+    if snaps.is_empty() {
+        return Ok(false);
+    }
+    let mut fired_any = false;
 
     for (net_id, cfg_id) in snaps {
         let Some(lcfg) = ctx.assets.find_level_entity(instance_id, i64::from(cfg_id)) else {
@@ -813,6 +837,7 @@ pub fn reevaluate_condition_listeners<S: PushSink + ?Sized>(
                     acts,
                 );
                 execute_entity_actions(ctx, net_id, cfg_id, acts)?;
+                fired_any = true;
                 let mut reset_keys = Vec::new();
                 collect_reset_self_event_keys(cond_val, &mut reset_keys);
                 if !reset_keys.is_empty() {
@@ -846,7 +871,7 @@ pub fn reevaluate_condition_listeners<S: PushSink + ?Sized>(
             }
         }
     }
-    Ok(())
+    Ok(fired_any)
 }
 
 fn collect_reset_self_event_keys(cond_val: &Value, out: &mut Vec<String>) {
@@ -870,6 +895,25 @@ fn collect_reset_self_event_keys(cond_val: &Value, out: &mut Vec<String>) {
         for item in items {
             collect_reset_self_event_keys(item, out);
         }
+    }
+}
+
+fn resolve_merged_component<'a, T>(
+    local: Option<&'a T>,
+    template: Option<&'a T>,
+) -> Option<std::borrow::Cow<'a, T>>
+where
+    T: sonoro_gamesv_data::tables::entity_components::components::MergeFields,
+{
+    match (local, template) {
+        (Some(l), Some(t)) => {
+            let mut merged = l.clone();
+            merged.merge_fields_from(t);
+            Some(std::borrow::Cow::Owned(merged))
+        }
+        (Some(l), None) => Some(std::borrow::Cow::Borrowed(l)),
+        (None, Some(t)) => Some(std::borrow::Cow::Borrowed(t)),
+        (None, None) => None,
     }
 }
 
@@ -911,11 +955,20 @@ pub fn check_auto_interact_triggers<S: PushSink + ?Sized>(
         let Some(lcfg) = ctx.assets.find_level_entity(instance_id, i64::from(cfg_id)) else {
             continue;
         };
-        let mut components = lcfg.ComponentsData.clone();
-        if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
-            tpl.ComponentsData.merge_into(&mut components);
+        if lcfg.ComponentsData.InteractComponent.is_none() && lcfg.BlueprintType.is_empty() {
+            continue;
         }
-        let Some(ic) = components.InteractComponent.as_ref() else {
+        let tpl_opt = if lcfg.BlueprintType.is_empty() {
+            None
+        } else {
+            ctx.assets.find_template_config(&lcfg.BlueprintType)
+        };
+        let Some(ic) = resolve_merged_component(
+            lcfg.ComponentsData.InteractComponent.as_ref(),
+            tpl_opt
+                .as_deref()
+                .and_then(|t| t.ComponentsData.InteractComponent.as_ref()),
+        ) else {
             continue;
         };
         let is_auto = ic.DoIntactType.as_deref() == Some("Auto")
@@ -1150,13 +1203,23 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
         let Some(lcfg) = ctx.assets.find_level_entity(instance_id, i64::from(cfg_id)) else {
             continue;
         };
-        let mut components = lcfg.ComponentsData.clone();
-        if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
-            tpl.ComponentsData.merge_into(&mut components);
+        if lcfg.ComponentsData.TriggerComponent.is_none() && lcfg.BlueprintType.is_empty() {
+            continue;
         }
-        let Some(trig) = components.TriggerComponent.as_ref() else {
+        let tpl_opt = if lcfg.BlueprintType.is_empty() {
+            None
+        } else {
+            ctx.assets.find_template_config(&lcfg.BlueprintType)
+        };
+        let Some(trig) = resolve_merged_component(
+            lcfg.ComponentsData.TriggerComponent.as_ref(),
+            tpl_opt
+                .as_deref()
+                .and_then(|t| t.ComponentsData.TriggerComponent.as_ref()),
+        ) else {
             continue;
         };
+        let trig = trig.as_ref();
         let is_preload = trigger_has_preload_action(trig);
         let is_teleport = trigger_has_teleport_action(trig);
         let is_rev_state =
@@ -1164,11 +1227,10 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
         if trig.Disabled.unwrap_or(false) || (!is_preload && !is_teleport && !is_rev_state) {
             continue;
         }
+        let range_shape = ctx.assets.merged_entity_range_shape(&lcfg);
         if (is_teleport && !is_preload) || is_rev_state {
-            let is_volume = components
-                .RangeComponent
+            let is_volume = range_shape
                 .as_ref()
-                .and_then(|rc| rc.Shape.as_ref())
                 .and_then(|sh| sh.Type.as_deref())
                 == Some("Volume");
             if is_volume {
@@ -1192,25 +1254,17 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
             0.0
         };
         let inside_enter = visible
-            && components
-                .RangeComponent
-                .as_ref()
-                .and_then(|rc| rc.Shape.as_ref())
-                .is_some_and(|sh| {
-                    condition::is_pos_inside_range_shape_with_extra(
-                        pos, ent_pos, ent_rot, sh, 0.0, 0.0, 0.0,
-                    )
-                });
+            && range_shape.as_ref().is_some_and(|sh| {
+                condition::is_pos_inside_range_shape_with_extra(
+                    pos, ent_pos, ent_rot, sh, 0.0, 0.0, 0.0,
+                )
+            });
         let inside = if extra > 0.0 && !inside_enter && visible {
-            components
-                .RangeComponent
-                .as_ref()
-                .and_then(|rc| rc.Shape.as_ref())
-                .is_some_and(|sh| {
-                    condition::is_pos_inside_range_shape_with_extra(
-                        pos, ent_pos, ent_rot, sh, 0.0, 0.0, extra,
-                    )
-                })
+            range_shape.as_ref().is_some_and(|sh| {
+                condition::is_pos_inside_range_shape_with_extra(
+                    pos, ent_pos, ent_rot, sh, 0.0, 0.0, extra,
+                )
+            })
         } else {
             inside_enter
         };
@@ -6066,5 +6120,38 @@ mod tests {
         assert_eq!(json_int(matched.get("EntityId")), Some(122000891));
         assert!(find_do_interact_option_by_guid(cond_obj, "missing").is_none());
         assert!(find_do_interact_option_by_guid(cond_obj, "").is_none());
+    }
+
+    #[test]
+    fn resolve_merged_component_borrows_single_side_and_merges_override() {
+        use sonoro_gamesv_data::tables::entity_components::interact::InteractComponent;
+
+        assert!(resolve_merged_component::<InteractComponent>(None, None).is_none());
+
+        let local = InteractComponent {
+            DoIntactType: Some("Auto".to_string()),
+            Range: Some(250),
+            ..Default::default()
+        };
+        let tpl = InteractComponent {
+            DoIntactType: Some("Click".to_string()),
+            Disabled: Some(false),
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            resolve_merged_component(Some(&local), None),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
+        assert!(matches!(
+            resolve_merged_component(None, Some(&tpl)),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
+        let merged = resolve_merged_component(Some(&local), Some(&tpl))
+            .expect("merged component should exist");
+        assert!(matches!(merged, std::borrow::Cow::Owned(_)));
+        assert_eq!(merged.DoIntactType.as_deref(), Some("Auto"));
+        assert_eq!(merged.Range, Some(250));
+        assert_eq!(merged.Disabled, Some(false));
     }
 }

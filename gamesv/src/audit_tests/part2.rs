@@ -44254,14 +44254,19 @@ fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
         );
     }
 
-    // 3. Node 6 FinishActions: AwakeEntity([146850278]) must stay deferred while SetPlayerPos teleport
-    //    is in flight and while async dialog PlayFlow("剧情_2_4_七丘主线_副本玩法_上", 3, 1) is open,
-    //    then spawn immediately on FlowEndRequest (or after bounded 8s fallback timeout).
-    for test_fallback_timeout in [false, true] {
-        let mut h3 = TestHarness::new("audit_lp146_n6_qte_defer", Some(8));
+    // 3. Node 6 FinishActions: LevelD HUD flow PlayFlow("剧情_2_4_七丘主线_副本玩法_上", 3, 1) must NOT block
+    //    QTE 146850278 once teleport finishes; mixed AwakeEntity([11]) must spawn all 16 non-QTE Track 1 objects,
+    //    146850305, 146850309, Node 11 143850102/146850260, and player buffs immediately while only QTEs defer;
+    //    and a blocking LevelC ShowTalk flow DOES defer QTE until FlowEndRequest or 8s fallback timeout.
+    {
+        let mut h3 = TestHarness::new("audit_lp146_n6_qte_split_and_leveld", Some(8));
         let pid3 = h3.state.player_id;
         let mut ev3 = EventQueue::new();
         {
+            use sonoro_gamesv_logic::component::entity::EntityComponentStorage;
+            use sonoro_gamesv_logic::component::entity::small::{
+                ConfigComponent, ConfigType, EntityState, EntityType,
+            };
             let sc = h3.state.scene.as_mut().unwrap();
             sc.scene_loading_finished = true;
             let n6_pos = [1_207_930.88, 1_162_657.38, 1_469.81];
@@ -44276,6 +44281,17 @@ fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
                     rotation: [0.0; 3],
                 });
             }
+            let storage = EntityComponentStorage::new(
+                0,
+                ConfigComponent {
+                    camp: 0,
+                    config_id: 1501,
+                    config_type: ConfigType::Character,
+                    entity_type: EntityType::Player,
+                    state: EntityState::Default,
+                },
+            );
+            let _ = sc.spawn(storage);
         }
         let lp_nodes = h3
             .state
@@ -44298,11 +44314,10 @@ fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
                 .expect("execute Node 6 FinishActions");
         }
         let flow_starts: Vec<FlowStartNotify> = h3.drain_decoded(FlowStartNotify::MSG_ID);
-        let dlg_flow = flow_starts
-            .iter()
-            .find(|f| f.FlowId == 3 && f.StateId == 1)
-            .expect("Node 6 must start async Flow(3, 1)");
-        let dlg_inc_id = dlg_flow.FlowIncId;
+        assert!(
+            flow_starts.iter().any(|f| f.FlowId == 3 && f.StateId == 1),
+            "Node 6 must start async LevelD Flow(3, 1)"
+        );
         assert!(
             h3.state
                 .scene
@@ -44319,29 +44334,149 @@ fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
             let far = sonoro_gamesv_logic::scene::now_millis() + 6_000;
             quest_engine::tree::on_timers_due(&mut qctx, far).expect("Wait(5) due");
         }
-        // Advance Wait(8) while teleport is STILL in flight and async dialog is STILL active.
+        // Advance Wait(8) while teleport is STILL in flight: QTEs defer, while all non-QTE Track 1 entities wake.
         {
             let mut qctx = h3.state.quest_context(&mut ev3);
             let past_wait8 = sonoro_gamesv_logic::scene::now_millis() + 10_000;
             quest_engine::tree::on_timers_due(&mut qctx, past_wait8).expect("Wait(8) due");
         }
-        assert!(
-            h3.state
-                .scene
-                .as_ref()
-                .unwrap()
-                .find_entity_net_id_by_config_id(146_850_278)
-                .is_none(),
-            "QTE 146850278 must defer while teleport and dialog are still active"
-        );
+        {
+            let sc = h3.state.scene.as_ref().unwrap();
+            assert!(
+                sc.find_entity_net_id_by_config_id(146_850_278).is_none()
+                    && sc.find_entity_net_id_by_config_id(146_850_059).is_none(),
+                "QTEs 146850278/146850059 must defer while teleport is in flight"
+            );
+            for cid in [146_850_027, 146_850_223, 146_850_225, 146_850_305, 146_850_309] {
+                assert!(
+                    sc.find_entity_net_id_by_config_id(cid).is_some(),
+                    "Non-QTE Track 1 object {cid} must spawn immediately even while teleport is in flight"
+                );
+            }
+        }
+        // Node 11 tail actions while teleport is STILL in flight: 143850102 + 146850260 + buffs must run immediately,
+        // while QTE 146850368 defers cleanly.
+        let n11_tail: Vec<_> = lp_nodes
+            .iter()
+            .find(|n| n.id == 11)
+            .and_then(|n| n.data.get("Actions"))
+            .and_then(|v| v.as_array())
+            .expect("Node 11 Actions")[1..]
+            .to_vec();
+        {
+            let mut qctx = h3.state.quest_context(&mut ev3);
+            let mut cbs = quest_engine::action_callbacks();
+            cbs.bt_type = BtType::BtTypeLevelPlay;
+            quest_actions::execute_action_list(&mut qctx, &mut cbs, 146_850_003, 11, &n11_tail)
+                .expect("execute Node 11 tail while teleport in flight");
+        }
+        {
+            let sc = h3.state.scene.as_ref().unwrap();
+            assert!(
+                sc.find_entity_net_id_by_config_id(143_850_102).is_some()
+                    && sc.find_entity_net_id_by_config_id(146_850_260).is_some(),
+                "Node 11 non-QTE entities 143850102 & 146850260 must spawn immediately during teleport"
+            );
+            assert!(
+                sc.find_entity_net_id_by_config_id(146_850_368).is_none(),
+                "Node 11 QTE 146850368 must still defer during teleport"
+            );
+            assert!(
+                ev3.drain_all().any(|ev| matches!(
+                    ev,
+                    sonoro_gamesv_logic::events::Event::BuffAddition { buffs, .. }
+                        if buffs.iter().any(|b| b.id == 64_001_8022)
+                            && buffs.iter().any(|b| b.id == 64_001_8020)
+                )),
+                "Node 11 buffs [640018022, 640018020] must apply immediately without stalling on QTE 146850368"
+            );
+        }
 
-        // TeleportFinishRequest clears teleport-in-flight, yet async dialog is STILL open -> still deferred!
+        // TeleportFinishRequest arrives while LevelD Flow(3, 1) is still open -> QTEs spawn at once (LevelD is non-blocking!).
         teleport::handle_teleport_finish_request(
             &mut h3.state,
             &mut ev3,
             TeleportFinishRequest::default(),
         )
         .expect("TeleportFinishRequest");
+        {
+            let sc = h3.state.scene.as_ref().unwrap();
+            assert!(
+                sc.find_entity_net_id_by_config_id(146_850_278).is_some()
+                    && sc.find_entity_net_id_by_config_id(146_850_059).is_some()
+                    && sc.find_entity_net_id_by_config_id(146_850_368).is_some(),
+                "LevelD HUD voiceover must NOT block deferred QTEs once TeleportFinishRequest completes"
+            );
+        }
+    }
+
+    for test_fallback_timeout in [false, true] {
+        let mut h3 = TestHarness::new("audit_lp146_n6_qte_blocking_dialog_defer", Some(8));
+        let pid3 = h3.state.player_id;
+        let mut ev3 = EventQueue::new();
+        {
+            use sonoro_gamesv_logic::component::entity::EntityComponentStorage;
+            use sonoro_gamesv_logic::component::entity::small::{
+                ConfigComponent, ConfigType, EntityState, EntityType,
+            };
+            let sc = h3.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = true;
+            let p_pos = [1_207_930.88, 1_162_657.38, 1_469.81];
+            if let Some(p0) = sc.instance.players.first_mut() {
+                p0.id = pid3;
+                p0.location = p_pos;
+            } else {
+                sc.instance.players.push(ScenePlayer {
+                    id: pid3,
+                    group_type: 1,
+                    location: p_pos,
+                    rotation: [0.0; 3],
+                });
+            }
+            let storage = EntityComponentStorage::new(
+                0,
+                ConfigComponent {
+                    camp: 0,
+                    config_id: 1501,
+                    config_type: ConfigType::Character,
+                    entity_type: EntityType::Player,
+                    state: EntityState::Default,
+                },
+            );
+            let _ = sc.spawn(storage);
+        }
+        let blocking_flow_act = serde_json::json!({
+            "Name": "PlayFlow",
+            "Async": true,
+            "Params": {
+                "FlowListName": "剧情_1.0活动",
+                "FlowId": 1,
+                "StateId": 1
+            }
+        });
+        let awake_qte_act = serde_json::json!({
+            "Name": "AwakeEntity",
+            "Params": { "EntityIds": [146_850_278] }
+        });
+        {
+            let mut qctx = h3.state.quest_context(&mut ev3);
+            let mut cbs = quest_engine::action_callbacks();
+            cbs.bt_type = BtType::BtTypeLevelPlay;
+            quest_actions::execute_action_list(
+                &mut qctx,
+                &mut cbs,
+                146_850_003,
+                6,
+                &[blocking_flow_act, awake_qte_act],
+            )
+            .expect("blocking ShowTalk flow + AwakeEntity QTE");
+        }
+        let flow_starts: Vec<FlowStartNotify> = h3.drain_decoded(FlowStartNotify::MSG_ID);
+        let dlg_inc_id = flow_starts
+            .iter()
+            .find(|f| f.FlowId == 1 && f.StateId == 1)
+            .expect("blocking LevelC ShowTalk flow must start")
+            .FlowIncId;
         assert!(
             h3.state
                 .scene
@@ -44349,9 +44484,8 @@ fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
                 .unwrap()
                 .find_entity_net_id_by_config_id(146_850_278)
                 .is_none(),
-            "QTE 146850278 must wait for async dialog FlowEndRequest after TeleportFinishRequest"
+            "QTE 146850278 must defer while blocking LevelC ShowTalk dialog is active"
         );
-
         if !test_fallback_timeout {
             flow::handle_flow_end_request(
                 &mut h3.state,
@@ -44362,7 +44496,7 @@ fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
                     ..Default::default()
                 },
             )
-            .expect("FlowEndRequest for dialog");
+            .expect("FlowEndRequest for blocking dialog");
         } else {
             let mut qctx = h3.state.quest_context(&mut ev3);
             let past_cap = sonoro_gamesv_logic::scene::now_millis() + 10_000;
@@ -44375,7 +44509,7 @@ fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
                 .unwrap()
                 .find_entity_net_id_by_config_id(146_850_278)
                 .is_some(),
-            "QTE 146850278 must spawn once dialog ends or fallback timeout expires (fallback={test_fallback_timeout})"
+            "QTE 146850278 must spawn once blocking dialog ends or 8s fallback timeout expires (fallback={test_fallback_timeout})"
         );
     }
 
@@ -44485,17 +44619,112 @@ fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
             "Node 70 timeout rollback must re-activate Node 6 from SaveBlock Node 8"
         );
     }
+
+    // 5. Cold-login mid-run recovery for LP 146850003 (e.g. account 597938510):
+    //    When Node 6 finished and challenge progressed inside SaveBlock Node 8 (DisableRollbackWhileReconnect=true)
+    //    with stale lp_state=0, transient QTE claims (`ent_self_ev:62:LevelQteSuccess`, `qte:result:900018`),
+    //    and stale Track 2 hidden entities, cold login must roll LP 146850003 back to Node 8 (146850499 / Node 6),
+    //    repair lp_state=2, clear QTE/hidden state, and preserve outer Quest 125000125 Node 125.
+    {
+        use sonoro_proto::pb::SceneLoadingFinishRequest;
+
+        let mut h5 = TestHarness::new("audit_lp146_mid_run_cold_login_recovery", Some(8));
+        let pid5 = h5.state.player_id;
+        let mut ev5 = EventQueue::new();
+        {
+            let sc = h5.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = false;
+            let p_pos = [1_207_196.25, 1_164_551.375, 2_828.818];
+            if let Some(p0) = sc.instance.players.first_mut() {
+                p0.id = pid5;
+                p0.location = p_pos;
+            } else {
+                sc.instance.players.push(ScenePlayer {
+                    id: pid5,
+                    group_type: 1,
+                    location: p_pos,
+                    rotation: [0.0; 3],
+                });
+            }
+            let qi = &mut h5.state.player_components.quest.info;
+            qi.finish_quest(PROLOGUE_QUEST_ID);
+            qi.progress.entered_level_plays.push(146_850_003);
+            qi.set_entity_hidden_in_map(8, 146_850_412, false);
+            qi.set_entity_hidden_in_map(8, 146_850_380, true);
+            let pi = &mut h5.state.player_components.progress.info;
+            pi.set_key_int("lp_state:146850003", 0);
+            pi.mark_claim("lp_bt:146850003");
+            pi.mark_claim("lp_save_entered:146850003:8");
+            pi.mark_claim("lp_node:146850003:6");
+            pi.set_key_int("lp_act:146850003:1", 1);
+            pi.set_key_int("lp_act:146850003:8", 1);
+            pi.set_key_int("lp_act:146850003:9", 1);
+            pi.set_key_int("lp_act:146850003:12", 1);
+            pi.mark_claim("ent_self_ev:62:LevelQteSuccess");
+            pi.mark_claim("ent_evt:62:LevelQteSuccess");
+            pi.mark_claim("ent_self_ev:146850278:LevelQteSuccess");
+            pi.set_key_int("qte:result:900018", 1);
+        }
+        quest_engine::sync_on_login(&mut h5.state.quest_context(&mut ev5))
+            .expect("cold login pre-load sync");
+        let has_n8_rollback = h5
+            .state
+            .player_components
+            .quest
+            .login_restore
+            .pos_rollback_candidates
+            .iter()
+            .any(|rb| rb.range_entity_id == 146_850_515 && rb.position_entity_id == 146_850_499);
+        assert!(
+            has_n8_rollback,
+            "mid-run cold login must queue Node 8 PosRollback (146850515 -> 146850499) for JoinScene"
+        );
+        crate::network::handlers::scene::handle_scene_loading_finish_request(
+            &mut h5.state,
+            &mut ev5,
+            SceneLoadingFinishRequest::default(),
+        )
+        .expect("SceneLoadingFinish");
+
+        let pi = &h5.state.player_components.progress.info;
+        assert_eq!(
+            pi.get_key_int("lp_state:146850003"),
+            2,
+            "cold login sync must repair stale lp_state:146850003=0 to 2"
+        );
+        assert_eq!(
+            pi.get_key_int("lp_act:146850003:6"),
+            1,
+            "mid-run cold login must roll LP 146850003 back to Node 6 inside SaveBlock 8"
+        );
+        assert!(
+            !pi.has_claim("lp_node:146850003:6") && pi.get_key_int("lp_act:146850003:12") == 0,
+            "mid-run cold login must clear finished Node 6 and downstream active Node 12"
+        );
+        assert!(
+            !pi.has_claim("ent_self_ev:62:LevelQteSuccess"),
+            "mid-run cold login rollback must clear stale transient net_id claim ent_self_ev:62:LevelQteSuccess"
+        );
+        assert!(
+            !pi.has_claim("ent_evt:62:LevelQteSuccess"),
+            "mid-run cold login rollback must clear stale transient net_id claim ent_evt:62:LevelQteSuccess"
+        );
+        assert!(
+            !pi.has_claim("ent_self_ev:146850278:LevelQteSuccess"),
+            "mid-run cold login rollback must clear stale QTE config_id claim ent_self_ev:146850278:LevelQteSuccess"
+        );
+        assert!(
+            !pi.dynamic.ints.iter().any(|e| e.key == "qte:result:900018"),
+            "mid-run cold login rollback must clear stale qte:result:900018"
+        );
+        let wi = &h5.state.player_components.quest.info.world;
+        assert!(
+            !wi.hidden_entities.contains(&146_850_412)
+                && !wi
+                    .scoped_hidden_entities
+                    .iter()
+                    .any(|r| r.map_id == 8 && r.entity_id == 146_850_380),
+            "LP 146850003 rollback must unhide Track 2 entities stuck in hidden_entities / scoped_hidden_entities"
+        );
+    }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-

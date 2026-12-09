@@ -91,7 +91,7 @@ pub fn clear_scoped_world_pos(
             keys
         })
         .collect();
-    info.dynamic.ints.retain(|e| !prefixes.contains(&e.key));
+    info.retain_key_ints(|e| !prefixes.contains(&e.key));
 }
 
 pub fn clear_entity_motion_and_hook_progress(
@@ -158,11 +158,9 @@ pub fn clear_entity_motion_and_hook_progress(
         false
     };
 
-    let prev_i = info.dynamic.ints.len();
-    let prev_c = info.dynamic.claims.len();
-    info.dynamic.ints.retain(|e| !matches_key(&e.key));
-    info.dynamic.claims.retain(|c| !matches_key(c));
-    info.dynamic.ints.len() != prev_i || info.dynamic.claims.len() != prev_c
+    let changed_i = info.retain_key_ints(|e| !matches_key(&e.key));
+    let changed_c = info.retain_claims(|c| !matches_key(c));
+    changed_i || changed_c
 }
 
 pub fn clear_scoped_lift_progress(
@@ -184,7 +182,7 @@ pub fn clear_scoped_lift_progress(
             keys.push(format!("{prefix}:{cfg_id}"));
         }
     }
-    info.dynamic.ints.retain(|e| !keys.contains(&e.key));
+    info.retain_key_ints(|e| !keys.contains(&e.key));
 }
 
 pub fn resolve_initial_lift_floor(assets: &Assets, map_id: i32, cfg_id: i64) -> Option<i32> {

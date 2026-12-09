@@ -108,6 +108,36 @@ pub struct EntityQuickMeta {
     pub spawnable: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NonSpawnableEnterSpec {
+    pub lp_idx: u32,
+    pub lp_id: i32,
+    pub instance_id: i32,
+    pub pos: [f32; 3],
+    pub enter_r_sq: f32,
+    pub z_up: f32,
+    pub z_down: f32,
+}
+
+impl NonSpawnableEnterSpec {
+    #[inline]
+    pub fn contains_pos(&self, p: [f32; 3]) -> bool {
+        let dx = p[0] - self.pos[0];
+        let dy = p[1] - self.pos[1];
+        if dx * dx + dy * dy > self.enter_r_sq {
+            return false;
+        }
+        let dz = p[2] - self.pos[2];
+        if self.z_up > 0.0 || self.z_down > 0.0 {
+            if (self.z_up > 0.0 && dz > self.z_up) || (self.z_down > 0.0 && dz < -self.z_down) {
+                return false;
+            }
+            return true;
+        }
+        dx * dx + dy * dy + dz * dz <= self.enter_r_sq
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EntityGroupSpec {
     pub group_entity_id: i64,
@@ -134,6 +164,16 @@ pub struct AssetIndexes {
     pub level_plays_by_ref_entity: SpanTable<i32>,
     pub level_plays_by_reward_entity: SpanTable<i32>,
     pub non_spawnable_enter_lps: Vec<u32>,
+    pub non_spawnable_enter_by_map: HashMap<i32, Vec<NonSpawnableEnterSpec>>,
+    pub non_spawnable_enter_fallback_lps: Vec<u32>,
+    pub has_non_spawnable_map_index: bool,
+    pub condition_listener_entities: HashSet<MapEntityKey>,
+    pub has_condition_listener_index: bool,
+    pub non_spawnable_enter_entity_pos: HashMap<MapEntityKey, [f32; 3]>,
+    pub recall_lp_ids: HashSet<i32>,
+    pub recall_dungeon_ids: HashSet<i32>,
+    pub recall_lp_dungeons: HashSet<(i32, i32)>,
+    pub has_recall_index: bool,
     pub blueprint_by_type: HashMap<String, u32>,
     pub template_by_type: HashMap<String, u32>,
     pub entity_groups_by_member: HashMap<MapEntityKey, Vec<EntityGroupSpec>>,
@@ -156,6 +196,12 @@ impl AssetIndexes {
             tables.instance_dungeon.as_slice(),
             &mut out,
         );
+        build_recall_indexes(tables.recall_config.as_slice(), &mut out);
+        build_non_spawnable_enter_map_index(
+            tables.level_play_data.as_slice(),
+            tables.instance_dungeon.as_slice(),
+            &mut out,
+        );
         out
     }
 
@@ -171,6 +217,27 @@ impl AssetIndexes {
             &mut out,
         );
         build_level_play_indexes(tables.level_play_data.as_slice(), &mut out);
+        build_recall_indexes(tables.recall_config.as_slice(), &mut out);
+        let lp_slice = tables.level_play_data.as_slice();
+        let wanted_pos_ids: HashSet<i64> = out
+            .non_spawnable_enter_lps
+            .iter()
+            .filter_map(|&idx| lp_slice.get(idx as usize))
+            .map(|lp| i64::from(lp.Data.LevelPlayEntityId))
+            .filter(|&eid| eid > 0)
+            .collect();
+        if let Ok((listeners, positions)) = db.query_entity_listener_and_positions(&wanted_pos_ids) {
+            out.condition_listener_entities = listeners
+                .into_iter()
+                .map(|(map_id, entity_id)| MapEntityKey { map_id, entity_id })
+                .collect();
+            out.has_condition_listener_index = true;
+            out.non_spawnable_enter_entity_pos = positions
+                .into_iter()
+                .map(|((map_id, entity_id), pos)| (MapEntityKey { map_id, entity_id }, pos))
+                .collect();
+        }
+        build_non_spawnable_enter_map_index(lp_slice, tables.instance_dungeon.as_slice(), &mut out);
         if let Ok(fids) = db.query_action_opened_function_ids() {
             out.action_opened_functions.extend(fids);
         }
@@ -190,6 +257,26 @@ impl AssetIndexes {
         build_teleporter_index(inputs.teleporters, &mut out);
         build_teleporter_area_index(inputs.teleporters, &[], &mut out);
         build_level_play_indexes(inputs.level_play_data, &mut out);
+        let wanted_pos_ids: HashSet<i64> = out
+            .non_spawnable_enter_lps
+            .iter()
+            .filter_map(|&idx| inputs.level_play_data.get(idx as usize))
+            .map(|lp| i64::from(lp.Data.LevelPlayEntityId))
+            .filter(|&eid| eid > 0)
+            .collect();
+        for cfg in inputs.level_entity_configs {
+            if wanted_pos_ids.contains(&cfg.EntityId)
+                && let Some(pos) = entity_world_pos(cfg)
+            {
+                out.non_spawnable_enter_entity_pos
+                    .entry(MapEntityKey {
+                        map_id: cfg.MapId,
+                        entity_id: cfg.EntityId,
+                    })
+                    .or_insert(pos);
+            }
+        }
+        build_non_spawnable_enter_map_index(inputs.level_play_data, &[], &mut out);
         out
     }
 
@@ -921,6 +1008,7 @@ fn build_level_entity_indexes(
     templates: &[TemplateConfig],
     out: &mut AssetIndexes,
 ) {
+    out.has_condition_listener_index = true;
     out.entity_by_map_pair.reserve(items.len());
     out.entity_meta_by_idx
         .resize(items.len(), EntityQuickMeta::default());
@@ -971,6 +1059,14 @@ fn build_level_entity_indexes(
             .template_by_type
             .get(&cfg.BlueprintType)
             .and_then(|&ti| templates.get(ti as usize));
+        if cfg.ComponentsData.ConditionListenerComponent.is_some()
+            || tpl_opt.is_some_and(|t| t.ComponentsData.ConditionListenerComponent.is_some())
+        {
+            out.condition_listener_entities.insert(MapEntityKey {
+                map_id: cfg.MapId,
+                entity_id: cfg.EntityId,
+            });
+        }
         if let Some(merged) = merge_target_gear_group(cfg, tpl_opt) {
             register_target_gear_group_spec(
                 cfg.MapId,
@@ -1137,6 +1233,83 @@ fn build_level_play_indexes(items: &[LevelPlayData], out: &mut AssetIndexes) {
     out.level_plays_by_ref_entity = SpanTable::from_pairs(ref_pairs);
     out.level_plays_by_reward_entity = SpanTable::from_pairs(reward_pairs);
     out.non_spawnable_enter_lps = non_spawnable_enter;
+}
+
+fn build_recall_indexes(recall_items: &[crate::inline_tables::RecallConfig], out: &mut AssetIndexes) {
+    out.has_recall_index = true;
+    for rc in recall_items {
+        for &lpid in &rc.LevelPlayIds {
+            out.recall_lp_ids.insert(lpid);
+            for &did in &rc.DungeonIds {
+                out.recall_lp_dungeons.insert((lpid, did));
+            }
+        }
+        for &did in &rc.DungeonIds {
+            out.recall_dungeon_ids.insert(did);
+        }
+    }
+}
+
+fn build_non_spawnable_enter_map_index(
+    lp_items: &[LevelPlayData],
+    instance_dungeons: &[InstanceDungeon],
+    out: &mut AssetIndexes,
+) {
+    out.has_non_spawnable_map_index = true;
+    out.non_spawnable_enter_by_map.clear();
+    out.non_spawnable_enter_fallback_lps.clear();
+
+    let inst_map: HashMap<i32, i32> = instance_dungeons
+        .iter()
+        .filter(|d| d.Id > 0 && d.MapConfigId > 0)
+        .map(|d| (d.Id, d.MapConfigId))
+        .collect();
+
+    for &lp_idx in &out.non_spawnable_enter_lps {
+        let Some(lp) = lp_items.get(lp_idx as usize) else {
+            continue;
+        };
+        let is_recall = lp.Data.Key.contains("回顾_")
+            || (out.has_recall_index && out.recall_lp_ids.contains(&lp.LevelPlayId));
+        let expected_inst = if lp.Data.InstanceId != 0 {
+            lp.Data.InstanceId
+        } else {
+            lp.Data.LevelId
+        };
+        if is_recall || lp.LevelPlayId <= 0 || lp.Data.LevelId == 100 || expected_inst <= 0 {
+            out.non_spawnable_enter_fallback_lps.push(lp_idx);
+            continue;
+        }
+        let resolved_map = inst_map.get(&expected_inst).copied().unwrap_or(expected_inst);
+        if expected_inst == 8 && lp.Data.LevelId > 0 && lp.Data.LevelId != resolved_map {
+            continue;
+        }
+        let Some(&pos) = out.non_spawnable_enter_entity_pos.get(&MapEntityKey {
+            map_id: resolved_map,
+            entity_id: i64::from(lp.Data.LevelPlayEntityId),
+        }) else {
+            out.non_spawnable_enter_fallback_lps.push(lp_idx);
+            continue;
+        };
+        let enter_r = lp.Data.EnterRadius as f32;
+        let (z_up, z_down) = lp
+            .Data
+            .LevelPlayZaxis
+            .as_ref()
+            .map_or((0.0, 0.0), |z| (z.Up, z.Down));
+        out.non_spawnable_enter_by_map
+            .entry(resolved_map)
+            .or_default()
+            .push(NonSpawnableEnterSpec {
+                lp_idx,
+                lp_id: lp.LevelPlayId,
+                instance_id: lp.Data.InstanceId,
+                pos,
+                enter_r_sq: enter_r * enter_r,
+                z_up,
+                z_down,
+            });
+    }
 }
 
 #[cfg(test)]
@@ -1464,5 +1637,72 @@ mod tests {
             &shield_with_vars,
             EntityType::RenderSpecifiedRange2
         ));
+    }
+
+    #[test]
+    fn indexes_condition_listener_and_non_spawnable_enter_spatial_entries() {
+        let entity_payload = r#"[
+          {
+            "Id": 1,
+            "EntityId": 700001,
+            "MapId": 8,
+            "BlueprintType": "Gameplay_Blank",
+            "Name": "listener_ent",
+            "InSleep": false,
+            "IsHidden": false,
+            "AreaId": 1,
+            "IsScaleEnabled": false,
+            "Transform": [{"X": 10000.0, "Y": 20000.0, "Z": 300.0}],
+            "ComponentsData": {
+              "ConditionListenerComponent": {"Listeners": []}
+            }
+          },
+          {
+            "Id": 2,
+            "EntityId": 700002,
+            "MapId": 8,
+            "BlueprintType": "Gameplay_Blank",
+            "Name": "plain_ent",
+            "InSleep": false,
+            "IsHidden": false,
+            "AreaId": 1,
+            "IsScaleEnabled": false,
+            "Transform": [{"X": 50000.0, "Y": 20000.0, "Z": 300.0}],
+            "ComponentsData": {}
+          }
+        ]"#;
+        let entities: Vec<LevelEntityConfig> = serde_json::from_str(entity_payload).unwrap();
+        let lps = vec![LevelPlayData {
+            LevelPlayId: 900001,
+            Data: DataEntry {
+                Id: 900001,
+                LevelId: 8,
+                InstanceId: 8,
+                Type: "Challenge".to_string(),
+                LevelPlayEntityId: 700002,
+                EnterRadius: 2000,
+                ..Default::default()
+            },
+        }];
+        let indexes = AssetIndexes::from_slices(Inputs {
+            level_entity_configs: &entities,
+            blueprint_configs: &[],
+            template_configs: &[],
+            teleporters: &[],
+            level_play_data: &lps,
+        });
+        assert!(indexes.has_condition_listener_index);
+        assert!(indexes.condition_listener_entities.contains(&MapEntityKey {
+            map_id: 8,
+            entity_id: 700001,
+        }));
+        assert!(!indexes.condition_listener_entities.contains(&MapEntityKey {
+            map_id: 8,
+            entity_id: 700002,
+        }));
+        let specs = indexes.non_spawnable_enter_by_map.get(&8).unwrap();
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].contains_pos([500.0, 200.0, 3.0]));
+        assert!(!specs[0].contains_pos([3000.0, 200.0, 3.0]));
     }
 }

@@ -631,6 +631,70 @@ impl AssetsDb {
         Ok(out)
     }
 
+    /// Queries `(map_id, entity_id)` pairs that have `ConditionListenerComponent` (directly or via
+    /// template) and extracts world `[x, y, z]` positions for `wanted_pos_entity_ids` in a single
+    /// startup scan so runtime trigger/move paths avoid per-step SQLite reads and full JSON parses.
+    pub fn query_entity_listener_and_positions(
+        &self,
+        wanted_pos_entity_ids: &HashSet<i64>,
+    ) -> Result<(Vec<(i32, i64)>, HashMap<(i32, i64), [f32; 3]>), SqliteError> {
+        #[allow(non_snake_case)]
+        #[derive(serde::Deserialize)]
+        struct TransformOnly {
+            #[serde(default)]
+            Transform: Vec<crate::tables::level_entity_config::Vector>,
+        }
+
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut tpl_stmt = guard.conn.prepare_cached(
+            "SELECT blueprint_type, data FROM template_configs",
+        )?;
+        let mut tpl_rows = tpl_stmt.query([])?;
+        let mut tpl_cl_bps = HashSet::new();
+        while let Some(row) = tpl_rows.next()? {
+            let bp: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            if !bp.is_empty() && raw.contains("\"ConditionListenerComponent\"") {
+                tpl_cl_bps.insert(bp);
+            }
+        }
+        drop(tpl_rows);
+
+        let mut listeners = Vec::new();
+        let mut positions: HashMap<(i32, i64), [f32; 3]> =
+            HashMap::with_capacity(wanted_pos_entity_ids.len());
+        let mut stmt = guard.conn.prepare_cached(
+            "SELECT map_id, entity_id, blueprint_type, data FROM level_entities",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let map_id: i32 = row.get(0)?;
+            let entity_id: i64 = row.get(1)?;
+            let bp: String = row.get(2)?;
+            let raw: String = row.get(3)?;
+            if raw.contains("\"ConditionListenerComponent\"")
+                || (!bp.is_empty() && tpl_cl_bps.contains(&bp))
+            {
+                listeners.push((map_id, entity_id));
+            }
+            if wanted_pos_entity_ids.contains(&entity_id)
+                && let Ok(parsed) = serde_json::from_str::<TransformOnly>(&raw)
+                && let Some(v) = parsed.Transform.first()
+            {
+                let x = v.X / 100.0;
+                let y = v.Y / 100.0;
+                let z = v.Z / 100.0;
+                if x.is_finite() && y.is_finite() && z.is_finite() {
+                    positions.entry((map_id, entity_id)).or_insert([x, y, z]);
+                }
+            }
+        }
+        Ok((listeners, positions))
+    }
+
     fn query_kv_int<T: DeserializeOwned>(
         cache: &mut RingCache<i32, T>,
         conn: &Connection,

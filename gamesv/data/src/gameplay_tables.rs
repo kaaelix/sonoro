@@ -401,9 +401,16 @@ pub struct ShortMessageEntry {
     pub ListenQuestId: i32,
 }
 
+#[derive(Debug, Default)]
+pub struct QuestTreeIndex {
+    pub main_by_quest: std::collections::HashMap<i32, Vec<usize>>,
+    pub by_id: std::collections::HashMap<i32, usize>,
+}
+
 #[derive(Default)]
 pub struct GameplayTableCache {
     pub quest_tree_nodes: OnceLock<Vec<QuestTreeNodeEntry>>,
+    pub quest_tree_index: OnceLock<QuestTreeIndex>,
     pub short_messages: OnceLock<Vec<ShortMessageEntry>>,
     pub direct_train_activities: OnceLock<Vec<DirectTrainActivityEntry>>,
     pub direct_train_main: OnceLock<Vec<DirectTrainMainEntry>>,

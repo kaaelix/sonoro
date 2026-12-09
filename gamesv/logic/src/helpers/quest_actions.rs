@@ -567,61 +567,74 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
             && explicit_wait_ms <= 0
             && sublevel_defer_ms <= 0
             && let Some(map_id) = ctx.scene.as_deref().map(|s| s.instance_id)
-            && action_awakens_qte_entity(ctx.assets, map_id, act)
+            && let Some((non_qte_ids, qte_ids)) =
+                split_awake_entity_qte_ids(ctx.assets, map_id, act)
         {
             let now_ms = now_millis();
-            if ctx
+            let teleport_in_flight = ctx
                 .scene
                 .as_deref()
-                .is_some_and(|s| s.is_client_teleport_in_flight(now_ms))
-            {
-                if let Some(scene) = ctx.scene.as_deref_mut() {
-                    let until_ms = scene
-                        .client_teleport_in_flight_until_ms
-                        .unwrap_or_else(|| now_ms.saturating_add(15_000));
-                    scene.enqueue_post_teleport_actions_with_meta(
-                        until_ms,
-                        callbacks.bt_type,
-                        quest_id,
-                        node_id,
-                        callbacks.self_entity_config_id,
-                        actions[idx..].to_vec(),
-                        callbacks.bt_level_event.as_ref().map(|m| m.shifted(idx)),
-                    );
-                }
-                has_queued_wait_action = true;
-                break;
-            }
-            let matching_flow_inc_id = ctx.scene.as_deref().and_then(|s| {
-                s.async_flows.iter().rev().find_map(|af| {
-                    (af.bt_type == callbacks.bt_type
-                        && af.quest_id == quest_id
-                        && af.node_id == node_id
-                        && !af.qte_defer_timed_out
-                        && flow_has_dialogue_or_cutscene(
-                            ctx.assets,
-                            &af.flow_list_name,
-                            af.flow_id,
-                            af.state_id,
-                        ))
-                    .then_some(af.inc_id)
+                .is_some_and(|s| s.is_client_teleport_in_flight(now_ms));
+            let matching_flow_inc_id = if teleport_in_flight {
+                None
+            } else {
+                ctx.scene.as_deref().and_then(|s| {
+                    s.async_flows.iter().rev().find_map(|af| {
+                        (af.bt_type == callbacks.bt_type
+                            && af.quest_id == quest_id
+                            && af.node_id == node_id
+                            && !af.qte_defer_timed_out
+                            && flow_has_dialogue_or_cutscene(
+                                ctx.assets,
+                                &af.flow_list_name,
+                                af.flow_id,
+                                af.state_id,
+                            ))
+                        .then_some(af.inc_id)
+                    })
                 })
-            });
-            if let Some(af_inc_id) = matching_flow_inc_id {
+            };
+            if teleport_in_flight || matching_flow_inc_id.is_some() {
+                if !non_qte_ids.is_empty() {
+                    let non_qte_act = serde_json::json!({
+                        "Name": "AwakeEntity",
+                        "Params": { "EntityIds": non_qte_ids }
+                    });
+                    execute_action(ctx, callbacks, quest_id, node_id, &non_qte_act)?;
+                }
+                let qte_only_act = serde_json::json!({
+                    "Name": "AwakeEntity",
+                    "Params": { "EntityIds": qte_ids }
+                });
                 if let Some(scene) = ctx.scene.as_deref_mut() {
-                    scene.enqueue_post_flow_or_timeout_actions_with_meta(
-                        af_inc_id,
-                        now_ms.saturating_add(8_000),
-                        callbacks.bt_type,
-                        quest_id,
-                        node_id,
-                        callbacks.self_entity_config_id,
-                        actions[idx..].to_vec(),
-                        callbacks.bt_level_event.as_ref().map(|m| m.shifted(idx)),
-                    );
+                    if teleport_in_flight {
+                        let until_ms = scene
+                            .client_teleport_in_flight_until_ms
+                            .unwrap_or_else(|| now_ms.saturating_add(25_000));
+                        scene.enqueue_post_teleport_actions_with_meta(
+                            until_ms,
+                            callbacks.bt_type,
+                            quest_id,
+                            node_id,
+                            callbacks.self_entity_config_id,
+                            vec![qte_only_act],
+                            None,
+                        );
+                    } else if let Some(af_inc_id) = matching_flow_inc_id {
+                        scene.enqueue_post_flow_or_timeout_actions_with_meta(
+                            af_inc_id,
+                            now_ms.saturating_add(8_000),
+                            callbacks.bt_type,
+                            quest_id,
+                            node_id,
+                            callbacks.self_entity_config_id,
+                            vec![qte_only_act],
+                            None,
+                        );
+                    }
                 }
                 has_queued_wait_action = true;
-                break;
+                continue;
             }
         }
         if (explicit_wait_ms > 0 || sublevel_defer_ms > 0) && idx + 1 < actions.len() {
@@ -8101,16 +8114,17 @@ pub fn is_qte_entity(assets: &Assets, lcfg: &LevelEntityConfig) -> bool {
         .is_some_and(|tpl| has_qte(&tpl.ComponentsData))
 }
 
-fn action_awakens_qte_entity(assets: &Assets, map_id: i32, act: &Value) -> bool {
-    let Some(obj) = act.as_object() else {
-        return false;
-    };
+/// Splits an `AwakeEntity` action into `(non_qte_ids, qte_ids)` when it awakens at least one QTE entity.
+fn split_awake_entity_qte_ids(
+    assets: &Assets,
+    map_id: i32,
+    act: &Value,
+) -> Option<(Vec<i32>, Vec<i32>)> {
+    let obj = act.as_object()?;
     if json_str(obj.get("Name")) != Some("AwakeEntity") {
-        return false;
+        return None;
     }
-    let Some(params) = obj.get("Params").and_then(Value::as_object) else {
-        return false;
-    };
+    let params = obj.get("Params").and_then(Value::as_object)?;
     let mut ids = Vec::new();
     if let Some(eid) = json_int(params.get("EntityId"))
         && eid > 0
@@ -8122,11 +8136,25 @@ fn action_awakens_qte_entity(assets: &Assets, map_id: i32, act: &Value) -> bool 
             ids.push(eid);
         }
     }
-    ids.into_iter().any(|eid| {
-        assets
+    let mut non_qte_ids = Vec::new();
+    let mut qte_ids = Vec::new();
+    for eid in ids {
+        if assets
             .find_level_entity(map_id, i64::from(eid))
             .is_some_and(|cfg| is_qte_entity(assets, &cfg))
-    })
+        {
+            qte_ids.push(eid);
+        } else {
+            non_qte_ids.push(eid);
+        }
+    }
+    (!qte_ids.is_empty()).then_some((non_qte_ids, qte_ids))
+}
+
+/// Returns true if `act` is an `AwakeEntity` action whose target IDs are all QTE entities.
+pub fn action_awakens_only_qte_entities(assets: &Assets, map_id: i32, act: &Value) -> bool {
+    split_awake_entity_qte_ids(assets, map_id, act)
+        .is_some_and(|(non_qte_ids, qte_ids)| non_qte_ids.is_empty() && !qte_ids.is_empty())
 }
 
 fn flow_has_dialogue_or_cutscene(
@@ -8141,12 +8169,29 @@ fn flow_has_dialogue_or_cutscene(
     let Some(Value::Array(acts)) = state_val.get("Actions") else {
         return false;
     };
-    acts.iter().any(|act| {
+    if acts.iter().any(|act| {
         !is_action_disabled(act)
             && matches!(
                 act.get("Name").and_then(Value::as_str),
-                Some("ShowTalk" | "PlayMovie" | "PlaySequence")
+                Some("PlayMovie" | "PlaySequence")
             )
+    }) {
+        return true;
+    }
+    let is_hud_level_d = acts.iter().any(|act| {
+        !is_action_disabled(act)
+            && act.get("Name").and_then(Value::as_str) == Some("SetPlotMode")
+            && act
+                .get("Params")
+                .and_then(|p| p.get("Mode"))
+                .and_then(Value::as_str)
+                == Some("LevelD")
+    });
+    if is_hud_level_d {
+        return false;
+    }
+    acts.iter().any(|act| {
+        !is_action_disabled(act) && act.get("Name").and_then(Value::as_str) == Some("ShowTalk")
     })
 }
 
@@ -8319,7 +8364,12 @@ fn collect_trigger_hook_point_ids(val: &Value, out: &mut Vec<i32>) {
     }
 }
 
-fn collect_awakened_qte_hook_ids(assets: &Assets, map_id: i32, cfg_id: i32, out: &mut Vec<i32>) {
+fn visit_entity_qte_configs(
+    assets: &Assets,
+    map_id: i32,
+    cfg_id: i32,
+    mut f: impl FnMut(&Value),
+) {
     use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind};
     let Some(lcfg) = assets.find_level_entity(map_id, i64::from(cfg_id)) else {
         return;
@@ -8328,15 +8378,51 @@ fn collect_awakened_qte_hook_ids(assets: &Assets, map_id: i32, cfg_id: i32, out:
         lcfg.ComponentsData.find_extra_entry(ExtraKind::LevelQteComponent)
         && let Some(cfg) = qte.QteConfig.as_ref()
     {
-        collect_trigger_hook_point_ids(cfg, out);
+        f(cfg);
     }
     if let Some(tpl) = assets.find_template_config(&lcfg.BlueprintType)
         && let Some(ExtraEntry::LevelQteComponent(qte)) =
             tpl.ComponentsData.find_extra_entry(ExtraKind::LevelQteComponent)
         && let Some(cfg) = qte.QteConfig.as_ref()
     {
-        collect_trigger_hook_point_ids(cfg, out);
+        f(cfg);
     }
+}
+
+fn collect_awakened_qte_hook_ids(assets: &Assets, map_id: i32, cfg_id: i32, out: &mut Vec<i32>) {
+    visit_entity_qte_configs(assets, map_id, cfg_id, |cfg| {
+        collect_trigger_hook_point_ids(cfg, out);
+    });
+}
+
+/// Collects configured `QteId` values and `SendSelfEvent` keys from a QTE entity's `LevelQteComponent`.
+pub fn collect_entity_qte_ids_and_events(
+    assets: &Assets,
+    map_id: i32,
+    cfg_id: i32,
+    qte_ids: &mut Vec<i64>,
+    qte_events: &mut Vec<String>,
+) {
+    visit_entity_qte_configs(assets, map_id, cfg_id, |qcfg| {
+        let qid = qcfg.get("QteId").and_then(Value::as_i64).unwrap_or(1);
+        if qid > 0 && !qte_ids.contains(&qid) {
+            qte_ids.push(qid);
+        }
+        for (cb_key, default_ev) in [
+            ("SuccessCallback", "LevelQteSuccess"),
+            ("FailureCallback", "LevelQteFailure"),
+        ] {
+            if let Some(cb) = qcfg.get(cb_key) {
+                let ev_name = cb
+                    .get("SendSelfEvent")
+                    .and_then(Value::as_str)
+                    .unwrap_or(default_ev);
+                if !qte_events.iter().any(|s| s == ev_name) {
+                    qte_events.push(ev_name.to_owned());
+                }
+            }
+        }
+    });
 }
 
 fn apply_awake_entity<S: PushSink + ?Sized>(
@@ -9330,14 +9416,10 @@ fn apply_reset_level_play_action<S: PushSink + ?Sized>(
                     || k == awake_key
                     || k == claim_key
             };
-            let before = pc.info.dynamic.claims.len();
-            pc.info.dynamic.claims.retain(|k| !matches_reset_key(k));
-            if pc.info.dynamic.claims.len() != before {
+            if pc.info.retain_claims(|k| !matches_reset_key(k)) {
                 dirty_p = true;
             }
-            let before_ints = pc.info.dynamic.ints.len();
-            pc.info.dynamic.ints.retain(|kv| !matches_reset_key(&kv.key));
-            if pc.info.dynamic.ints.len() != before_ints {
+            if pc.info.retain_key_ints(|kv| !matches_reset_key(&kv.key)) {
                 dirty_p = true;
             }
         }

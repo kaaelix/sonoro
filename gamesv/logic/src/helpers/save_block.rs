@@ -298,6 +298,23 @@ pub fn plan_login_discard_with_extra(
     )
 }
 
+/// Computes save-block discard unconditionally (ignoring `DisableRollbackWhileReconnect`) for mid-run LevelPlay recovery.
+pub fn plan_force_login_discard_with_extra(
+    nodes: &[NodeEntry],
+    active_nodes: &[i32],
+    finished_nodes: &[i32],
+    extra_paused_nodes: &[i32],
+) -> Discard {
+    plan_discard_filtered(
+        nodes,
+        active_nodes,
+        finished_nodes,
+        extra_paused_nodes,
+        |_| true,
+        false,
+    )
+}
+
 /// Computes save blocks that must roll back when switching online/co-op mode.
 pub fn plan_switch_online_mode_discard(
     nodes: &[NodeEntry],
