@@ -106,6 +106,7 @@ pub enum Event {
         location: Option<[f32; 3]>,
         rotation: Option<[f32; 3]>,
         pending_flow: Option<PendingFlow>,
+        transition_option: Option<sonoro_proto::pb::TransitionOptionPb>,
     },
     SceneSwitch {
         player_id: i32,

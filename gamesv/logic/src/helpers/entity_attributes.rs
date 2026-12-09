@@ -101,6 +101,7 @@ fn fallback_monster_level(world_level: i32) -> Option<i32> {
 fn effective_level(
     area_table: &Table<Area, i32>,
     components: &Components,
+    is_dungeon: bool,
     dungeon_entity_level: i32,
     area_id: i32,
     world_level: i32,
@@ -123,7 +124,7 @@ fn effective_level(
         .unwrap_or(0);
     if world_bonus_type != 1
         && let Some(level) = explicit_level
-        && !(level == 1 && world_bonus_id > 0)
+        && !(is_dungeon && level == 1 && world_bonus_id > 0)
     {
         return level;
     }
@@ -230,11 +231,15 @@ pub fn create_combat_attributes(
     let instance_dungeon = (instance_id > 0 && instance_id != 8)
         .then(|| assets.tables.instance_dungeon.get_data_by_id(&instance_id))
         .flatten();
+    let is_dungeon = instance_dungeon
+        .as_deref()
+        .is_some_and(|d| d.InstType != 1);
     let dungeon_entity_level = instance_dungeon.as_deref().map_or(0, |d| d.EntityLevel);
     let dungeon_curve_id = instance_dungeon.as_deref().map_or(0, |d| d.CurveId);
     let level = effective_level(
         &assets.tables.area,
         components,
+        is_dungeon,
         dungeon_entity_level,
         area_id,
         world_level,

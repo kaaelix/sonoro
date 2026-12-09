@@ -141,6 +141,7 @@
   .star{margin-right:7px;font-weight:700}
   .star.s5{color:var(--star5)}
   .star.s4{color:var(--star4)}
+  .btn-on{background:var(--signal);border-color:var(--signal);color:#14181e;font-weight:700}
   @media (hover:hover){.item-row:hover{background:var(--surface)}}
 
   pre{margin:12px 0 0;padding:11px 13px;max-height:260px;overflow:auto;background:var(--field);border:1px solid var(--line);border-radius:3px;font:12.5px/1.6 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere}
@@ -201,6 +202,7 @@
     <div class="brand"><b>SonoroServer</b><span>GM Control panel</span></div>
     <nav class="nav" role="tablist" aria-label="Sections">
       <button class="tab active" role="tab" aria-selected="true"  data-tab="currency" onclick="showTab('currency')">Currencies &amp; world</button>
+      <button class="tab"        role="tab" aria-selected="false" data-tab="combat"   onclick="showTab('combat')">Combat &amp; cheats</button>
       <button class="tab"        role="tab" aria-selected="false" data-tab="roles"    onclick="showTab('roles')">Characters &amp; level</button>
       <button class="tab"        role="tab" aria-selected="false" data-tab="items"    onclick="showTab('items')">Items &amp; weapons</button>
       <button class="tab"        role="tab" aria-selected="false" data-tab="echo"     onclick="showTab('echo')">Echo forge</button>
@@ -260,8 +262,8 @@
                   <button class="sm" onclick="giveItem(50002,50)">+50 Radiant Tide</button>
                   <button class="sm" onclick="giveItem(50005,50)">+50 Forging Tide</button>
                   <button class="sm" onclick="giveItem(50001,50)">+50 Lustrous Tide</button>
-                  <button class="sm" onclick="giveItem(5,240)">+240 Waveplate</button>
-                  <button class="sm" onclick="giveItem(50006,50)">+50 Solvent</button>
+                  <button class="sm" onclick="exec('refill_energy',{int_a:2400})">Max 2400 Waveplate</button>
+                  <button class="sm" onclick="giveItem(10800,50)">+50 Crystal Solvent</button>
                 </div>
               </div>
             </div>
@@ -269,7 +271,7 @@
 
           <div class="col">
             <div class="sec">
-              <h2>Union level, world &amp; map</h2>
+              <h2>Union level, world &amp; unlocks</h2>
               <div class="field">
                 <label for="inUnionLv">Union level (1-80)</label>
                 <div class="ctl">
@@ -290,18 +292,26 @@
                 <div class="stack">
                   <button onclick="exec('unlock_tp',{})">Unlock teleporters &amp; map</button>
                   <button onclick="exec('unlock_func',{})">Unlock all features</button>
+                  <button onclick="exec('calabash_max',{})">Max Data Bank (5★ Echoes)</button>
+                </div>
+                <div class="stack">
+                  <button onclick="exec('unlock_skins',{})">Unlock all skins</button>
+                  <button onclick="exec('unlock_recipes',{})">Unlock all recipes</button>
+                  <button onclick="exec('unlock_all_achievements',{})">Unlock all achievements</button>
                 </div>
                 <div class="stack">
                   <button class="primary" onclick="exec('repair_account',{})">Repair account (fix skipped quests &amp; roles)</button>
                 </div>
                 <div class="stack" style="margin-bottom:0">
-                  <button onclick="giveBundle()">Give upgrade materials</button>
+                  <button onclick="giveExpBundle()">EXP &amp; Echo Bundle</button>
+                  <button onclick="giveMatBundle()">Forgery &amp; Boss Bundle</button>
+                  <button onclick="giveCoreBundle()">Cores &amp; Rings Bundle</button>
                 </div>
               </div>
             </div>
 
             <div class="sec">
-              <h2>Grant any currency</h2>
+              <h2>Grant any currency or material</h2>
               <div class="field">
                 <label for="curId">Item</label>
                 <select id="curId" class="wide-sel">
@@ -310,16 +320,32 @@
                   <option value="4">4 - Lunite</option>
                   <option value="1">1 - Union EXP</option>
                   <option value="5">5 - Waveplate (Stamina)</option>
-                  <option value="6">6 - Crystalwave Plate</option>
+                  <option value="6">6 - Waveplate Crystal</option>
+                  <option value="10800">10800 - Crystal Solvent</option>
                   <option value="50002">50002 - Radiant Tide (Featured Resonator)</option>
                   <option value="50005">50005 - Forging Tide (Featured Weapon)</option>
                   <option value="50001">50001 - Lustrous Tide (Standard)</option>
-                  <option value="50006">50006 - Crystal Solvent</option>
-                  <option value="50013">50013 - Afterglow Coral</option>
-                  <option value="43010004">43010004 - Premium Resonance Potion (EXP)</option>
+                  <option value="50004">50004 - Afterglow Coral</option>
+                  <option value="50003">50003 - Oscillated Coral</option>
+                  <option value="43010004">43010004 - Premium Resonance Potion (Role EXP)</option>
                   <option value="43020004">43020004 - Premium Energy Core (Weapon EXP)</option>
-                  <option value="41400014">41400014 - Premium Sealed Tube (Echo EXP)</option>
-                  <option value="42500014">42500014 - Premium Tuner</option>
+                  <option value="36000004">36000004 - Premium Sealed Tube (Echo EXP)</option>
+                  <option value="36000014">36000014 - Premium Tuner</option>
+                  <option value="41100014">41100014 - FF Whisperin Core</option>
+                  <option value="41100024">41100024 - FF Howler Core</option>
+                  <option value="41100034">41100034 - Tailored Ring</option>
+                  <option value="41100044">41100044 - FF Polygon Core</option>
+                  <option value="41100054">41100054 - FF Tidal Residuum</option>
+                  <option value="43020014">43020014 - Heterized Metallic Drip (Broadblade)</option>
+                  <option value="43020024">43020024 - Flawless Phlogiston (Pistols)</option>
+                  <option value="43020034">43020034 - Presto Helix (Rectifier)</option>
+                  <option value="43020044">43020044 - Waveworn Residue 239 (Sword)</option>
+                  <option value="43020054">43020054 - Cadence Blossom (Gauntlets)</option>
+                  <option value="41400094">41400094 - Monument Bell (Weekly Boss)</option>
+                  <option value="41400114">41400114 - Unending Destruction (Weekly Boss)</option>
+                  <option value="41400124">41400124 - Dreamless Feather (Weekly Boss)</option>
+                  <option value="41400144">41400144 - Sentinel's Dagger (Weekly Boss)</option>
+                  <option value="41400204">41400204 - When Irises Bloom (Weekly Boss)</option>
                 </select>
               </div>
               <div class="field" style="margin-bottom:0">
@@ -340,11 +366,80 @@
         </div>
       </section>
 
-      <!-- TAB 2: ROLES & STATS -->
+      <!-- TAB 2: COMBAT & CHEATS -->
+      <section id="pane-combat" class="pane">
+        <div class="cols">
+          <div class="sec">
+            <h2>Combat &amp; gacha toggles</h2>
+            <p class="hint">Server-native 3.8 combat modifiers. Highlighted buttons indicate currently active cheats on your live session.</p>
+            <div class="stack">
+              <button id="btnGod" onclick="exec('god_mode',{target_str:'toggle'})">God Mode: OFF</button>
+              <button id="btnOhk" onclick="exec('one_hit_kill',{target_str:'toggle'})">One-Hit Kill: OFF</button>
+              <button id="btnNoCd" onclick="exec('no_cd',{target_str:'toggle'})">No Skill Cooldown: OFF</button>
+              <button id="btnStamina" onclick="exec('inf_stamina',{target_str:'toggle'})">Infinite Stamina: OFF</button>
+              <button id="btnGacha5" onclick="exec('gacha_5star',{target_str:'toggle'})">100% 5★ Gacha: OFF</button>
+            </div>
+            <div class="group">
+              <div class="field" style="margin-bottom:0">
+                <span class="lbl">Instant combat actions</span>
+                <div class="ctl grid-btns">
+                  <button class="primary" onclick="exec('heal_team',{})">Heal &amp; Revive Team</button>
+                  <button class="primary" onclick="exec('full_energy',{})">Fill Resonance &amp; Forte</button>
+                  <button class="danger" onclick="exec('kill_all',{})">Kill All Nearby Enemies</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="sec">
+            <h2>Multipliers &amp; team overdrive</h2>
+            <div class="field">
+              <span class="lbl">Damage multiplier</span>
+              <div class="ctl grid-btns">
+                <button class="sm" data-dmg="1" onclick="exec('damage_mult',{int_a:1})">1x</button>
+                <button class="sm" data-dmg="3" onclick="exec('damage_mult',{int_a:3})">3x</button>
+                <button class="sm" data-dmg="5" onclick="exec('damage_mult',{int_a:5})">5x</button>
+                <button class="sm" data-dmg="10" onclick="exec('damage_mult',{int_a:10})">10x</button>
+                <button class="sm" data-dmg="50" onclick="exec('damage_mult',{int_a:50})">50x</button>
+                <button class="sm" data-dmg="100" onclick="exec('damage_mult',{int_a:100})">100x</button>
+              </div>
+            </div>
+            <div class="field">
+              <span class="lbl">Movement speed</span>
+              <div class="ctl grid-btns">
+                <button class="sm" data-spd="100" onclick="exec('speed_mult',{int_a:100})">100%</button>
+                <button class="sm" data-spd="150" onclick="exec('speed_mult',{int_a:150})">150%</button>
+                <button class="sm" data-spd="200" onclick="exec('speed_mult',{int_a:200})">200%</button>
+                <button class="sm" data-spd="300" onclick="exec('speed_mult',{int_a:300})">300%</button>
+                <button class="sm" data-spd="500" onclick="exec('speed_mult',{int_a:500})">500%</button>
+              </div>
+            </div>
+            <div class="field">
+              <span class="lbl">Attack / cast speed</span>
+              <div class="ctl grid-btns">
+                <button class="sm" data-aspd="100" onclick="exec('atk_speed',{int_a:100})">100%</button>
+                <button class="sm" data-aspd="130" onclick="exec('atk_speed',{int_a:130})">130%</button>
+                <button class="sm" data-aspd="160" onclick="exec('atk_speed',{int_a:160})">160%</button>
+                <button class="sm" data-aspd="200" onclick="exec('atk_speed',{int_a:200})">200%</button>
+              </div>
+            </div>
+            <div class="field" style="margin-bottom:0">
+              <span class="lbl">Team stat boost</span>
+              <div class="ctl grid-btns">
+                <button class="sm" data-boost="0" onclick="exec('stat_boost',{int_a:0})">Off</button>
+                <button class="sm" data-boost="1" onclick="exec('stat_boost',{int_a:1})">Strong (+10k ATK / 100% CR)</button>
+                <button class="sm" data-boost="2" onclick="exec('stat_boost',{int_a:2})">Extreme (+50k ATK / 500% CD)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: ROLES & STATS -->
       <section id="pane-roles" class="pane">
         <div class="cols">
           <div class="sec">
-            <h2>Level, chain &amp; combat</h2>
+            <h2>Level, chain, weapons &amp; echoes</h2>
             <div class="field">
               <label for="roleScope">Apply to</label>
               <div class="ctl">
@@ -372,22 +467,32 @@
               </div>
             </div>
             <div class="field">
-              <span class="lbl">Weapon</span>
-              <div class="ctl"><button onclick="exec('weapon_max',{target_str:'equipped',int_a:90,int_b:5})">Max equipped weapon (Lv 90, R5)</button></div>
+              <span class="lbl">Weapons</span>
+              <div class="ctl grid-btns">
+                <button class="sm" onclick="exec('weapon_max',{target_str:'equipped',int_a:90,int_b:5})">Max equipped (Lv 90 R5)</button>
+                <button class="sm" onclick="exec('weapon_max',{target_str:'all',int_a:90,int_b:5})">Max ALL owned (Lv 90 R5)</button>
+                <button class="sm primary" onclick="exec('give_all_weapons',{int_a:5,int_b:90,int_c:5})">Grant all 5★ weapons</button>
+                <button class="sm" onclick="exec('give_all_weapons',{int_a:4,int_b:90,int_c:5})">Grant all 4★+ weapons</button>
+              </div>
+            </div>
+            <div class="field">
+              <span class="lbl">Echoes</span>
+              <div class="ctl"><button onclick="exec('echo_max_all',{})">Max ALL owned Echoes (Lv 25 + Substats)</button></div>
             </div>
             <div class="group">
               <div class="field">
-                <span class="lbl">Combat</span>
+                <span class="lbl">Combat quick actions</span>
                 <div class="ctl">
-                  <button onclick="exec('heal_team',{})">Heal &amp; revive team</button>
-                  <button onclick="exec('reset_cd',{})">Reset skill cooldowns</button>
+                  <button onclick="exec('heal_team',{})">Heal &amp; revive</button>
+                  <button onclick="exec('full_energy',{})">Full energy</button>
+                  <button onclick="exec('reset_cd',{})">Reset CD + energy</button>
                 </div>
               </div>
               <div class="field" style="margin-bottom:0">
-                <span class="lbl">Character switch</span>
+                <span class="lbl">Skill cooldowns</span>
                 <div class="ctl">
-                  <button onclick="exec('no_cd_mode',{int_a:2})">No cooldown</button>
-                  <button onclick="exec('no_cd_mode',{int_a:0})">Normal</button>
+                  <button onclick="exec('no_cd',{flag:true})">No cooldown ON</button>
+                  <button onclick="exec('no_cd',{flag:false})">Normal OFF</button>
                 </div>
               </div>
             </div>
@@ -422,51 +527,129 @@
         </div>
       </section>
 
-      <!-- TAB 3: ITEMS & WEAPONS -->
+      <!-- TAB 4: ITEMS & WEAPONS -->
       <section id="pane-items" class="pane">
         <div class="cols">
           <div class="sec">
-            <h2>Grant by ID</h2>
-            <p class="hint">Look up IDs in the catalog.</p>
-            <div class="field"><label for="freeItemId">Item ID</label><input class="num" id="freeItemId" type="number" placeholder="e.g. 21010016"></div>
+            <h2>Grant by ID &amp; quick packs</h2>
+            <p class="hint">Select any item or weapon from the English catalog, or grant directly by ID.</p>
+            <div class="field"><label for="freeItemId">Item ID</label><input class="num" id="freeItemId" type="number" placeholder="e.g. 21010074"></div>
             <div class="field"><label for="freeItemCnt">Count</label><input class="num" id="freeItemCnt" type="number" value="1"></div>
-            <div class="indent" style="margin-bottom:0"><button class="primary" onclick="giveItem(+$('freeItemId').value, +$('freeItemCnt').value)">Send</button></div>
+            <div class="indent"><button class="primary" onclick="giveItem(+$('freeItemId').value, +$('freeItemCnt').value)">Send</button></div>
+            <div class="group">
+              <div class="stack" style="margin-bottom:0">
+                <button class="primary" onclick="exec('give_all_weapons',{int_a:5,int_b:90,int_c:5})">Grant ALL 5★ Weapons (Lv 90 R5)</button>
+                <button onclick="exec('give_all_weapons',{int_a:4,int_b:90,int_c:5})">Grant ALL 4★+ Weapons</button>
+              </div>
+            </div>
           </div>
 
           <div class="sec">
-            <h2>Catalog</h2>
-            <div class="stack" style="margin-bottom:0">
-              <input id="itemSearch" class="grow" placeholder="Filter by item ID or type" oninput="debounceCatalog('items')">
+            <h2>English catalog (items &amp; weapons)</h2>
+            <div class="stack">
+              <input id="itemSearch" class="grow" placeholder="Search weapon or item by English name or ID" oninput="debounceCatalog(currentCatalogKind)">
+              <select id="itemTypeFilter" aria-label="Item category" onchange="loadCatalog('items')">
+                <option value="">All items</option>
+                <option value="0">Currency / EXP (0)</option>
+                <option value="4">Materials &amp; Food (4)</option>
+                <option value="5">Quest Items (5)</option>
+                <option value="6">Recipes / Blueprints (6)</option>
+                <option value="7">Cosmetics / Skins (7)</option>
+                <option value="9">Tides / Bundles (9)</option>
+              </select>
               <button onclick="loadCatalog('items')">Search items</button>
-              <button onclick="loadCatalog('weapons')">List weapons (4★, 5★)</button>
+            </div>
+            <div class="stack" style="margin-bottom:0">
+              <select id="weaponTypeFilter" aria-label="Weapon filter" onchange="loadCatalog('weapons')">
+                <option value="">All weapons</option>
+                <option value="50">5★ Weapons only</option>
+                <option value="40">4★ &amp; 5★ Weapons</option>
+                <option value="1">Broadblade</option>
+                <option value="2">Sword</option>
+                <option value="3">Pistols</option>
+                <option value="4">Gauntlets</option>
+                <option value="5">Rectifier</option>
+              </select>
+              <button class="primary" onclick="loadCatalog('weapons')">List weapons</button>
             </div>
             <div class="list" id="itemCatList">
-              <div class="empty">Nothing loaded yet.</div>
+              <div class="empty">Loading catalog...</div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- TAB 4: ECHO FORGE -->
+      <!-- TAB 5: ECHO FORGE -->
       <section id="pane-echo" class="pane">
         <div class="cols">
           <div class="sec">
-            <h2>Custom echo</h2>
-            <p class="hint">Spawns a 5★, Lv 25 echo with max stats.<br>Format: echo &lt;id&gt; &lt;sonata&gt; &lt;main stat&gt; &lt;substats...&gt;<br>Main stat: cr, cd, atk%, atk, hp%, hp, def%, def, er, aero, glacio, fusion, electro, spectro, havoc, heal</p>
+            <h2>Custom Echo builder (5★)</h2>
+            <p class="hint">Pick an Echo on the right (or enter an ID), choose Sonata &amp; stats, and spawn directly at 5★.</p>
+            <div class="field">
+              <label for="echoBuilderId">Echo ID</label>
+              <div class="ctl">
+                <input class="num" id="echoBuilderId" type="number" value="60000395" oninput="syncEchoCmd()" style="width:120px">
+                <span id="echoBuilderName" class="muted">Crownless</span>
+              </div>
+            </div>
+            <div class="field">
+              <label for="echoBuilderSonata">Sonata effect</label>
+              <select id="echoBuilderSonata" class="wide-sel" onchange="syncEchoCmd()">
+                <option value="1">1 - Freezing Frost</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="echoBuilderMain">Main stat</label>
+              <select id="echoBuilderMain" class="wide-sel" onchange="syncEchoCmd()">
+                <option value="cr">Crit Rate (cr)</option>
+                <option value="cd">Crit DMG (cd)</option>
+                <option value="atk%">ATK% (atk%)</option>
+                <option value="hp%">HP% (hp%)</option>
+                <option value="def%">DEF% (def%)</option>
+                <option value="er">Energy Regen (er)</option>
+                <option value="heal">Healing Bonus (heal)</option>
+                <option value="glacio">Glacio DMG (glacio)</option>
+                <option value="fusion">Fusion DMG (fusion)</option>
+                <option value="electro">Electro DMG (electro)</option>
+                <option value="aero">Aero DMG (aero)</option>
+                <option value="spectro">Spectro DMG (spectro)</option>
+                <option value="havoc">Havoc DMG (havoc)</option>
+              </select>
+            </div>
+            <div class="field">
+              <span class="lbl">Substats (1-4 + tier)</span>
+              <div class="ctl" style="flex-direction:column;align-items:stretch;gap:6px">
+                <div class="stack" style="margin:0"><select id="echoSub0" class="grow" onchange="syncEchoCmd()"></select><select id="echoTier0" onchange="syncEchoCmd()"></select></div>
+                <div class="stack" style="margin:0"><select id="echoSub1" class="grow" onchange="syncEchoCmd()"></select><select id="echoTier1" onchange="syncEchoCmd()"></select></div>
+                <div class="stack" style="margin:0"><select id="echoSub2" class="grow" onchange="syncEchoCmd()"></select><select id="echoTier2" onchange="syncEchoCmd()"></select></div>
+                <div class="stack" style="margin:0"><select id="echoSub3" class="grow" onchange="syncEchoCmd()"></select><select id="echoTier3" onchange="syncEchoCmd()"></select></div>
+                <div class="stack" style="margin:0"><select id="echoSub4" class="grow" onchange="syncEchoCmd()"></select><select id="echoTier4" onchange="syncEchoCmd()"></select></div>
+              </div>
+            </div>
+            <div class="stack">
+              <input id="echoCmdInput" class="grow" value="echo 60000395 1 cr cr 8 cd 8 atk% 8 er 8 atk 8">
+              <button class="primary" onclick="runCmd($('echoCmdInput').value)">Spawn Custom Echo</button>
+            </div>
             <div class="stack" style="margin-bottom:0">
-              <input id="echoCmdInput" class="grow" value="echo 60000395 1 cr cd atk% er hp%" placeholder="echo [id] [sonata] [main: cr|cd|atk%|hp%|def%|er|aero..] [substats..]" style="flex-basis:100%">
-              <button class="primary" onclick="runCmd($('echoCmdInput').value)">Spawn echo</button>
+              <button onclick="exec('echo_max_all',{})">Max ALL owned Echoes (Lv 25 + Substats)</button>
             </div>
           </div>
 
           <div class="sec">
             <h2>Echo catalog</h2>
             <div class="stack" style="margin-bottom:0">
-              <input id="echoSearch" class="grow" placeholder="Filter by echo ItemId, MonsterId or rarity" oninput="debounceCatalog('echoes')">
+              <input id="echoSearch" class="grow" placeholder="Search Echo by name, Sonata, or ID" oninput="debounceCatalog('echoes')">
+              <select id="echoRarityFilter" aria-label="Echo cost" onchange="loadCatalog('echoes')">
+                <option value="">All 5★ Echoes</option>
+                <option value="2">Cost 4 Overlord (2)</option>
+                <option value="3">Cost 4 Calamity (3)</option>
+                <option value="1">Cost 3 Elite (1)</option>
+                <option value="0">Cost 1 Common (0)</option>
+              </select>
               <button onclick="loadCatalog('echoes')">List echoes</button>
             </div>
             <div class="list" id="echoCatList">
-              <div class="empty">Nothing loaded yet.</div>
+              <div class="empty">Loading echoes...</div>
             </div>
           </div>
         </div>
@@ -551,9 +734,40 @@
               </div>
             </div>
             <div class="field">
-              <span class="lbl">Teleport</span>
+              <span class="lbl">Resonance Nexus teleports</span>
+              <div class="ctl grid-btns">
+                <button class="sm" onclick="exec('teleport_tp',{int_a:300301})">Jinzhou City</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:300404})">Central Plains</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:300509})">Desorock Highland</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:300601})">Gorges of Spirits</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:300701})">Wuming Bay</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:300901})">Norfall Barrens</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:301001})">Whining Aix's Mire</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:301201})">Mt. Firmament</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:301301})">Black Shores</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:301302})">Tethys' Deep</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:390048})">Ragunna City</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:390001})">Averardo Vault</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:390012})">Whisperwind Haven</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:390043})">Penitent's End</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:390402})">Septimont</button>
+                <button class="sm" onclick="exec('teleport_tp',{int_a:390606})">Lahai-Roi Startorch</button>
+              </div>
+            </div>
+            <div class="field">
+              <span class="lbl">Custom coords (X,Y,Z)</span>
+              <div class="ctl">
+                <input class="num" id="tpPosX" type="number" placeholder="X" style="width:92px">
+                <input class="num" id="tpPosY" type="number" placeholder="Y" style="width:92px">
+                <input class="num" id="tpPosZ" type="number" placeholder="Z" style="width:92px">
+                <button onclick="exec('teleport_pos',{target_str:$('tpPosX').value+','+$('tpPosY').value+','+$('tpPosZ').value})">Teleport</button>
+              </div>
+            </div>
+            <div class="field">
+              <span class="lbl">World transfer</span>
               <div class="ctl grid-btns">
                 <button class="sm" onclick="runCmd('map 8')">Solaris-3 (8)</button>
+                <button class="sm" onclick="runCmd('map 906')">Lahai-Roi (906)</button>
               </div>
             </div>
             <div class="field" style="margin-bottom:0">
@@ -567,9 +781,16 @@
           </div>
 
           <div class="sec">
-            <h2>Console</h2>
+            <h2>Boss spawner &amp; raw console</h2>
+            <div class="stack">
+              <input id="bossSearch" class="grow" placeholder="Search boss name (e.g. Crownless, Fleurdelys)" oninput="debounceCatalog('bosses')">
+              <button onclick="loadCatalog('bosses')">List bosses</button>
+            </div>
+            <div class="list" id="bossCatList" style="max-height:200px;margin-bottom:12px">
+              <div class="empty">Loading bosses...</div>
+            </div>
             <div class="stack" style="margin-bottom:0">
-              <input id="rawCmd" class="grow" placeholder="e.g. help, spawn 21000010 80 1" onkeydown="if(event.key==='Enter')runCmd($('rawCmd').value)">
+              <input id="rawCmd" class="grow" placeholder="e.g. help, god, ohk, nocd, kill_all, spawn 21000010 80 1" onkeydown="if(event.key==='Enter')runCmd($('rawCmd').value)">
               <button class="primary" onclick="runCmd($('rawCmd').value)">Run</button>
               <button onclick="runCmd('help')">Help</button>
             </div>
@@ -593,6 +814,9 @@ let isAdmin = !!adminKey;
 let maskUid = localStorage.getItem('gm_mask_uid') !== '0';
 let currentState = null;
 let roleCatCache = null;
+let echoCatCache = [];
+let sonataCatCache = null;
+let currentCatalogKind = 'weapons';
 let catTimer = null;
 let prevVals = null, prevUid = null;
 
@@ -627,6 +851,13 @@ function showTab(name){
   document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('active', p.id==='pane-'+name));
   if(name==='quest' && $('questCatList').dataset.loaded!=='1') loadCatalog('quests');
   if(name==='roles' && !roleCatCache) loadCatalog('roles');
+  if(name==='items' && $('itemCatList').dataset.loaded!=='1') loadCatalog('weapons');
+  if(name==='echo' && $('echoCatList').dataset.loaded!=='1'){
+    initEchoBuilderOptions();
+    loadCatalog('sonatas');
+    loadCatalog('echoes');
+  }
+  if(name==='console' && $('bossCatList').dataset.loaded!=='1') loadCatalog('bosses');
 }
 
 let _kuroBridgeCbId = 0;
@@ -957,11 +1188,27 @@ function renderState(d){
   }
 
   $('stName').textContent = online ? `${d.name} (#${formatUid(d.uid)})` : '-';
-  $('stLv').textContent = online ? `${d.union_lv} / ${d.world_lv}` : '-';
+  $('stLv').textContent = online ? `${d.union_lv} / ${d.world_lv} · DB ${d.calabash_lv||1}` : '-';
   $('stAstrite').textContent = online ? Number(d.astrite).toLocaleString() : '-';
   $('stCredit').textContent = online ? Number(d.coin).toLocaleString() : '-';
   $('stEnergy').textContent = online ? `${d.energy} / +${d.store_energy}` : '-';
   $('stTp').textContent = online ? `${d.tp_unlocked}` : '-';
+
+  const setToggleBtn = (id, label, on) => {
+    const b = $(id);
+    if(!b) return;
+    b.classList.toggle('btn-on', !!on);
+    b.textContent = `${label}: ${on ? 'ON' : 'OFF'}`;
+  };
+  setToggleBtn('btnGod', 'God Mode', online && d.cheat_god_mode);
+  setToggleBtn('btnOhk', 'One-Hit Kill', online && d.cheat_one_hit_kill);
+  setToggleBtn('btnNoCd', 'No Skill Cooldown', online && d.cheat_no_cd);
+  setToggleBtn('btnStamina', 'Infinite Stamina', online && d.cheat_inf_stamina);
+  setToggleBtn('btnGacha5', '100% 5★ Gacha', online && d.gacha_always_5star);
+  document.querySelectorAll('[data-dmg]').forEach(b=>b.classList.toggle('btn-on', online && Number(b.dataset.dmg)===(d.cheat_damage_mult||1)));
+  document.querySelectorAll('[data-spd]').forEach(b=>b.classList.toggle('btn-on', online && Number(b.dataset.spd)===(d.cheat_speed_mult||100)));
+  document.querySelectorAll('[data-aspd]').forEach(b=>b.classList.toggle('btn-on', online && Number(b.dataset.aspd)===(d.cheat_atk_speed||100)));
+  document.querySelectorAll('[data-boost]').forEach(b=>b.classList.toggle('btn-on', online && Number(b.dataset.boost)===(d.cheat_stat_boost||0)));
 
   if(online){
     const cur = {astrite:Number(d.astrite), coin:Number(d.coin)};
@@ -1065,17 +1312,24 @@ const ROLE_NAMES = {
 };
 const ELEM_NAMES = {1:'Glacio',2:'Fusion',3:'Electro',4:'Aero',5:'Spectro',6:'Havoc'};
 const KNOWN_ITEMS = {
-  1:'Union EXP',2:'Shell Credit',3:'Astrite',4:'Lunite',5:'Waveplate',6:'Crystalwave Plate',
-  50001:'Lustrous Tide',50002:'Radiant Tide',50005:'Forging Tide',50006:'Crystal Solvent',50013:'Afterglow Coral',
+  1:'Union EXP',2:'Shell Credit',3:'Astrite',4:'Lunite',5:'Waveplate',6:'Waveplate Crystal',
+  10800:'Crystal Solvent',50001:'Lustrous Tide',50002:'Radiant Tide',50003:'Oscillated Coral',
+  50004:'Afterglow Coral',50005:'Forging Tide',
   41100011:'LF Whisperin Core',41100012:'MF Whisperin Core',41100013:'HF Whisperin Core',41100014:'FF Whisperin Core',
-  41200011:'LF Howler Core',41200012:'MF Howler Core',41200013:'HF Howler Core',41200014:'FF Howler Core',
-  41400014:'Premium Sealed Tube',42500014:'Premium Tuner',43010004:'Premium Resonance Potion',43020004:'Premium Energy Core'
+  41100021:'LF Howler Core',41100022:'MF Howler Core',41100023:'HF Howler Core',41100024:'FF Howler Core',
+  41100031:'Crude Ring',41100032:'Basic Ring',41100033:'Improved Ring',41100034:'Tailored Ring',
+  41100041:'LF Polygon Core',41100042:'MF Polygon Core',41100043:'HF Polygon Core',41100044:'FF Polygon Core',
+  41100051:'LF Tidal Residuum',41100052:'MF Tidal Residuum',41100053:'HF Tidal Residuum',41100054:'FF Tidal Residuum',
+  36000004:'Premium Sealed Tube',36000014:'Premium Tuner',43010004:'Premium Resonance Potion',43020004:'Premium Energy Core',
+  43020014:'Heterized Metallic Drip',43020024:'Flawless Phlogiston',43020034:'Presto Helix',43020044:'Waveworn Residue 239',43020054:'Cadence Blossom',
+  41400094:'Monument Bell',41400114:'Unending Destruction',41400124:'Dreamless Feather',41400144:"Sentinel's Dagger",41400204:'When Irises Bloom'
 };
 
 function roleLabel(r){
+  if(r.name) return r.name;
   if(ROLE_NAMES[r.id]) return ROLE_NAMES[r.id];
   const m = (r.abp||'').match(/ABP_Performance_([^_]+)_/);
-  return m ? m[1] : (r.name || ('Role '+r.id));
+  return m ? m[1] : ('Resonator '+r.id);
 }
 
 function grantCurrencyCustom(){
@@ -1096,8 +1350,16 @@ function grantCurrencyPreset(){
   runCmd('money');
 }
 
-function giveBundle(){
-  runCmd('give 43010004 200; give 43020004 200; give 41400014 200; give 42500014 500; give 41100014 200; give 41200014 200');
+function giveExpBundle(){
+  runCmd('give 43010004 200; give 43020004 200; give 36000004 200; give 36000014 500; give 10800 50');
+}
+
+function giveMatBundle(){
+  runCmd('give 43020014 100; give 43020024 100; give 43020034 100; give 43020044 100; give 43020054 100; give 41400094 30; give 41400114 30; give 41400124 30; give 41400144 30; give 41400204 30');
+}
+
+function giveCoreBundle(){
+  runCmd('give 41100014 200; give 41100024 200; give 41100034 200; give 41100044 200; give 41100054 200');
 }
 
 function roleTarget(){
@@ -1119,6 +1381,85 @@ function runCmd(cmd){
   exec('exec_cmd', {raw_cmd: cmd.trim()});
 }
 
+const SUBSTAT_OPTS = [
+  ['', 'None'],
+  ['cr', 'Crit Rate'],
+  ['cd', 'Crit DMG'],
+  ['atk%', 'ATK%'],
+  ['er', 'Energy Regen'],
+  ['atk', 'Flat ATK'],
+  ['skill', 'Skill DMG'],
+  ['basic', 'Basic ATK DMG'],
+  ['heavy', 'Heavy ATK DMG'],
+  ['lib', 'Liberation DMG'],
+  ['hp%', 'HP%'],
+  ['def%', 'DEF%'],
+  ['hp', 'Flat HP'],
+  ['def', 'Flat DEF']
+];
+const SUB_DEFAULTS = ['cr', 'cd', 'atk%', 'er', 'atk'];
+
+function initEchoBuilderOptions(){
+  if($('echoSub0').options.length > 0) return;
+  for(let i=0;i<5;i++){
+    const sub = $('echoSub'+i);
+    SUBSTAT_OPTS.forEach(([v, lbl])=>{
+      const o = document.createElement('option');
+      o.value = v; o.textContent = lbl;
+      sub.appendChild(o);
+    });
+    sub.value = SUB_DEFAULTS[i] || '';
+    const tier = $('echoTier'+i);
+    for(let t=8;t>=1;t--){
+      const o = document.createElement('option');
+      o.value = String(t);
+      o.textContent = t===8 ? 'Max (T8)' : 'T'+t;
+      tier.appendChild(o);
+    }
+    tier.value = '8';
+  }
+  syncEchoCmd();
+}
+
+function populateEchoSonatas(fetters, fetterNames){
+  const sel = $('echoBuilderSonata');
+  const prev = sel.value;
+  sel.innerHTML = '';
+  const list = (fetters && fetters.length) ? fetters : (sonataCatCache || [{id:1,name:'Freezing Frost'}]).map(s=>s.id);
+  list.forEach((fid, idx)=>{
+    const nm = (fetterNames && fetterNames[idx]) || (sonataCatCache && (sonataCatCache.find(s=>s.id===fid)||{}).name) || ('Sonata '+fid);
+    const o = document.createElement('option');
+    o.value = String(fid);
+    o.textContent = `${fid} - ${nm}`;
+    sel.appendChild(o);
+  });
+  if(Array.from(sel.options).some(o=>o.value===prev)) sel.value = prev;
+}
+
+function selectEchoInBuilder(idx){
+  const e = echoCatCache[idx];
+  if(!e) return;
+  initEchoBuilderOptions();
+  $('echoBuilderId').value = e.id;
+  $('echoBuilderName').textContent = e.name || ('Echo #'+e.id);
+  populateEchoSonatas(e.fetters, e.fetter_names);
+  syncEchoCmd();
+}
+
+function syncEchoCmd(){
+  const id = ($('echoBuilderId').value || '').trim() || '60000395';
+  const son = ($('echoBuilderSonata').value || '1').trim();
+  const main = ($('echoBuilderMain').value || 'cr').trim();
+  const subs = [];
+  for(let i=0;i<5;i++){
+    const s = $('echoSub'+i).value;
+    if(!s) continue;
+    const t = $('echoTier'+i).value || '8';
+    subs.push(s + ' ' + t);
+  }
+  $('echoCmdInput').value = ['echo', id, son, main, ...subs].join(' ');
+}
+
 function debounceCatalog(kind){
   clearTimeout(catTimer);
   catTimer = setTimeout(()=> loadCatalog(kind), 250);
@@ -1128,14 +1469,18 @@ async function loadCatalog(kind){
   let q = '';
   let t = '';
   if(kind==='quests'){ q = $('questSearch').value.trim(); t = $('questTypeFilter').value; }
-  else if(kind==='items' || kind==='weapons'){ q = $('itemSearch').value.trim(); }
-  else if(kind==='echoes'){ q = $('echoSearch').value.trim(); }
+  else if(kind==='items'){ currentCatalogKind = 'items'; q = $('itemSearch').value.trim(); t = $('itemTypeFilter').value; }
+  else if(kind==='weapons'){ currentCatalogKind = 'weapons'; q = $('itemSearch').value.trim(); t = $('weaponTypeFilter').value; }
+  else if(kind==='echoes'){ q = $('echoSearch').value.trim(); t = $('echoRarityFilter').value; }
+  else if(kind==='bosses'){ q = $('bossSearch').value.trim(); }
   try{
     const res = await apiJson(`/gm/catalog?kind=${encodeURIComponent(kind)}&q=${encodeURIComponent(q)}&type=${encodeURIComponent(t)}`);
     if(kind==='roles'){ roleCatCache = res.items || []; renderRoleCat(); }
     else if(kind==='quests'){ $('questCatList').dataset.loaded='1'; renderQuestCat(res.items || []); }
-    else if(kind==='items' || kind==='weapons'){ renderItemCat(res.items || [], kind); }
-    else if(kind==='echoes'){ renderEchoCat(res.items || []); }
+    else if(kind==='items' || kind==='weapons'){ $('itemCatList').dataset.loaded='1'; renderItemCat(res.items || [], kind); }
+    else if(kind==='sonatas'){ sonataCatCache = res.items || []; }
+    else if(kind==='echoes'){ $('echoCatList').dataset.loaded='1'; renderEchoCat(res.items || []); }
+    else if(kind==='bosses'){ $('bossCatList').dataset.loaded='1'; renderBossCat(res.items || []); }
   }catch(e){
     toast(`Couldn't load ${kind}.`, true);
   }
@@ -1193,11 +1538,11 @@ function renderItemCat(items, kind){
   if(items.length===0){ list.innerHTML='<div class="empty">No matches.</div>'; return; }
   items.forEach(it=>{
     const d = document.createElement('div');
-    const lbl = KNOWN_ITEMS[it.id] ? `${KNOWN_ITEMS[it.id]} (${it.id})` : `${it.kind || (kind==='weapons'?'Weapon':'Item')} #${it.id}`;
+    const lbl = it.name || KNOWN_ITEMS[it.id] || `${it.kind || (kind==='weapons'?'Weapon':'Item')} #${it.id}`;
     d.className = 'item-row';
-    d.innerHTML = `<div>${starTag(it.star)}<b>${esc(lbl)}</b> <span class="muted">${esc(it.kind||kind)}</span></div>
+    d.innerHTML = `<div>${starTag(it.star)}<b>${esc(lbl)}</b> <span class="muted">#${it.id} · ${esc(it.kind||kind)}</span></div>
       <div class="btns">
-        <button class="sm" onclick="$('freeItemId').value=${it.id};giveItem(${it.id},+$('freeItemCnt').value||1)">Custom</button>
+        <button class="sm" onclick="$('freeItemId').value=${it.id};giveItem(${it.id},+$('freeItemCnt').value||1)">Send</button>
         <button class="sm" onclick="$('freeItemId').value=${it.id};giveItem(${it.id},${kind==='weapons'?5:50})">${kind==='weapons'?'+5':'+50'}</button>
       </div>`;
     list.appendChild(d);
@@ -1205,14 +1550,34 @@ function renderItemCat(items, kind){
 }
 
 function renderEchoCat(items){
+  echoCatCache = items || [];
   const list = $('echoCatList');
   list.innerHTML = '';
-  if(items.length===0){ list.innerHTML='<div class="empty">No matches.</div>'; return; }
-  items.forEach(e=>{
+  if(echoCatCache.length===0){ list.innerHTML='<div class="empty">No matches.</div>'; return; }
+  echoCatCache.forEach((e, idx)=>{
+    const d = document.createElement('div');
+    const sonList = (e.fetter_names && e.fetter_names.length) ? e.fetter_names.join(', ') : (e.fetters||[]).join(', ');
+    d.className = 'item-row';
+    d.innerHTML = `<div>${starTag(e.star)}<b>${esc(e.name||('Echo #'+e.id))}</b> <span class="muted">${esc(e.cost_hint||'Echo')} · #${e.id}</span>
+        <div class="item-meta">Sonata: ${esc(sonList||'-')}</div>
+      </div>
+      <div class="btns">
+        <button class="sm" onclick="selectEchoInBuilder(${idx})">Select</button>
+        <button class="sm" onclick="const f=${(e.fetters&&e.fetters[0])||1}; runCmd('echo ${e.id} '+f+' cr cr 8 cd 8 atk% 8 er 8 atk 8')">Crit Echo</button>
+      </div>`;
+    list.appendChild(d);
+  });
+}
+
+function renderBossCat(items){
+  const list = $('bossCatList');
+  list.innerHTML = '';
+  if(!items || items.length===0){ list.innerHTML='<div class="empty">No matching bosses.</div>'; return; }
+  items.forEach(b=>{
     const d = document.createElement('div');
     d.className = 'item-row';
-    d.innerHTML = `<div>${starTag(e.star)}<b>${esc(e.cost_hint||'Echo')} #${e.id}</b> <span class="muted">Monster ${e.mon} · Sonata [${(e.fetters||[]).join(',')}]</span></div>
-      <div class="btns"><button class="sm" onclick="const f=${(e.fetters&&e.fetters[0])||1}; $('echoCmdInput').value='echo ${e.id} '+f+' cr cd atk% er atk'; runCmd($('echoCmdInput').value)">Spawn crit echo</button></div>`;
+    d.innerHTML = `<div><span class="tag">${esc(b.tier)}</span><b>${esc(b.name)}</b> <span class="muted">Entity ${b.entity_id} · Map ${b.map_id}</span></div>
+      <div class="btns"><button class="sm primary" onclick="exec('spawn_boss',{int_a:${b.entity_id},int_b:${b.map_id}})">Spawn Boss</button></div>`;
     list.appendChild(d);
   });
 }

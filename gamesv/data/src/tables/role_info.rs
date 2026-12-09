@@ -75,5 +75,7 @@ pub struct RoleInfo {
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub RoleGuide: i32,
     #[serde(default, deserialize_with = "super::de_null_default")]
+    pub MeshId: i32,
+    #[serde(default, deserialize_with = "super::de_null_default")]
     pub UiScenePerformanceABP: String,
 }

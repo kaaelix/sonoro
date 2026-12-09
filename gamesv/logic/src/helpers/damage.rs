@@ -913,6 +913,14 @@ pub fn damage_entity(
 
     let lock_floor = buff_helper::lock_hp_floor(&scene.entities[target_idx], assets);
 
+    if scene.cheat_god_mode
+        && damage.CalculateType != 1
+        && scene.entities[target_idx].config.entity_type == crate::component::entity::EntityType::Player
+    {
+        base_notify.ImmuneType = Some(EDamageImmune::Invincible);
+        return base_notify;
+    }
+
     if damage.CalculateType == 0 && damage.ImmuneType == 0 {
         let invincible_tag_id = Some(
             gameplay_tags::id_from_name(&assets.tables.gameplay_tag_remap, "功能.逻辑状态标识.无敌")
@@ -1033,11 +1041,23 @@ pub fn damage_entity(
         }
     } else {
         let raw_final = base_val * fluct;
-        let final_damage = if raw_final > 0.0 {
+        let mut final_damage = if raw_final > 0.0 {
             (raw_final.ceil() as i32).max(1)
         } else {
             0
         };
+        let attacker_is_player = scene.entity_handle(request.AttackerEntityId).is_some_and(|h| {
+            scene.entities[h.index].config.entity_type == crate::component::entity::EntityType::Player
+        });
+        let target_is_player = scene.entities[target_idx].config.entity_type
+            == crate::component::entity::EntityType::Player;
+        if attacker_is_player && !target_is_player {
+            if scene.cheat_one_hit_kill {
+                final_damage = before_hp.max(9_999_999);
+            } else if scene.cheat_damage_mult > 1 && final_damage > 0 {
+                final_damage = final_damage.saturating_mul(scene.cheat_damage_mult);
+            }
+        }
         reported_value = final_damage;
 
         if final_damage > 0 {
@@ -1183,5 +1203,182 @@ pub fn damage_entity(
         ChangeLife: change_life,
         ChangeWeakness: change_weakness,
         Bop: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::component::entity::fight_buff::FightBuffComponent;
+    use crate::component::entity::small::{ConfigComponent, ConfigType, EntityState};
+    use crate::component::entity::EntityType;
+    use sonoro_gamesv_data::data_tables::Table;
+    use sonoro_gamesv_data::tables::buff::Buff;
+    use sonoro_gamesv_fs::explore_tools_info::ExploreToolsInfo;
+    use sonoro_gamesv_fs::formation_info::FormationInfo;
+    use sonoro_gamesv_fs::scene_instance::SceneInstance;
+    use sonoro_proto::pb::FightBuffInformation;
+
+    fn make_unit_entity(net_id: i64, entity_type: EntityType, hp: i32, atk: i32) -> EntityComponentStorage {
+        let mut storage = EntityComponentStorage::new(
+            net_id,
+            ConfigComponent {
+                camp: 0,
+                config_id: net_id as i32,
+                config_type: ConfigType::Level,
+                entity_type,
+                state: EntityState::Default,
+            },
+        );
+        let mut props = vec![0; crate::component::entity::attribute::MAX_ATTR_LEN];
+        props[EAttributeType::LifeMax.to_i32() as usize] = hp;
+        props[EAttributeType::Life.to_i32() as usize] = hp;
+        props[EAttributeType::Atk.to_i32() as usize] = atk;
+        props[EAttributeType::Lv.to_i32() as usize] = 90;
+        storage.attribute = Some(AttributeComponent::create(&props));
+        storage.buffs = Some(FightBuffComponent::default());
+        storage
+    }
+
+    #[test]
+    fn god_mode_one_hit_kill_and_damage_mult_work_and_respect_lock_floor() {
+        let mut assets = Assets::default();
+        assets.tables.buff = Table::from_items(
+            vec![Buff {
+                Id: 999,
+                ExtraEffectID: 16,
+                ExtraEffectParametersGrow1: vec![1_000],
+                ..Default::default()
+            }],
+            |b| b.Id,
+        );
+
+        let mut scene = Scene::from_parts(
+            1,
+            8,
+            SceneInstance::default(),
+            FormationInfo::default(),
+            ExploreToolsInfo::default(),
+        );
+        let player_eid = scene
+            .spawn(make_unit_entity(101, EntityType::Player, 10_000, 1_000))
+            .net_id;
+        let mob_eid = scene
+            .spawn(make_unit_entity(201, EntityType::Monster, 10_000, 100))
+            .net_id;
+        let boss_locked_eid = scene
+            .spawn(make_unit_entity(202, EntityType::Monster, 10_000, 100))
+            .net_id;
+        if let Some(boss) = scene.entity_mut(boss_locked_eid)
+            && let Some(buffs) = boss.buffs.as_mut()
+        {
+            buffs.buffs.push(FightBuffInformation {
+                BuffId: 999,
+                HandleId: 1,
+                IsActive: true,
+                Level: 1,
+                ..Default::default()
+            });
+        }
+
+        let dmg_cfg = Damage {
+            Id: 1,
+            CalculateType: 0,
+            RateLv: vec![10_000],
+            ..Default::default()
+        };
+
+        // 1. God mode blocks incoming damage to Player.
+        scene.cheat_god_mode = true;
+        let mut pack = Vec::new();
+        let god_notify = damage_entity(
+            &mut pack,
+            &DamageExecuteRequest {
+                AttackerEntityId: mob_eid,
+                TargetEntityId: player_eid,
+                DamageId: 1,
+                SkillLevel: 1,
+                ..Default::default()
+            },
+            &dmg_cfg,
+            &assets,
+            &mut scene,
+            None,
+        );
+        assert_eq!(god_notify.ImmuneType, Some(EDamageImmune::Invincible));
+        assert_eq!(
+            attributes::get_attr_value(
+                scene.entity(player_eid).unwrap().attribute.as_ref().unwrap(),
+                EAttributeType::Life
+            ),
+            10_000
+        );
+
+        // 2. Damage multiplier scales damage 5x.
+        scene.cheat_damage_mult = 5;
+        let base_notify = damage_entity(
+            &mut pack,
+            &DamageExecuteRequest {
+                AttackerEntityId: player_eid,
+                TargetEntityId: mob_eid,
+                DamageId: 1,
+                SkillLevel: 1,
+                ..Default::default()
+            },
+            &dmg_cfg,
+            &assets,
+            &mut scene,
+            None,
+        );
+        assert!(!base_notify.KilledTarget);
+        assert!(base_notify.Damage >= 2_000);
+
+        // 3. One-hit kill eliminates unlocked monster, while locked boss stops at 10% floor (1000 HP).
+        scene.cheat_one_hit_kill = true;
+        let ohk_mob = damage_entity(
+            &mut pack,
+            &DamageExecuteRequest {
+                AttackerEntityId: player_eid,
+                TargetEntityId: mob_eid,
+                DamageId: 1,
+                SkillLevel: 1,
+                ..Default::default()
+            },
+            &dmg_cfg,
+            &assets,
+            &mut scene,
+            None,
+        );
+        assert!(ohk_mob.KilledTarget);
+        assert_eq!(
+            attributes::get_attr_value(
+                scene.entity(mob_eid).unwrap().attribute.as_ref().unwrap(),
+                EAttributeType::Life
+            ),
+            0
+        );
+
+        let ohk_boss = damage_entity(
+            &mut pack,
+            &DamageExecuteRequest {
+                AttackerEntityId: player_eid,
+                TargetEntityId: boss_locked_eid,
+                DamageId: 1,
+                SkillLevel: 1,
+                ..Default::default()
+            },
+            &dmg_cfg,
+            &assets,
+            &mut scene,
+            None,
+        );
+        assert!(!ohk_boss.KilledTarget);
+        assert_eq!(
+            attributes::get_attr_value(
+                scene.entity(boss_locked_eid).unwrap().attribute.as_ref().unwrap(),
+                EAttributeType::Life
+            ),
+            1_000
+        );
     }
 }

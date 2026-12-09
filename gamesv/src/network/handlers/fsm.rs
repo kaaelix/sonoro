@@ -501,9 +501,12 @@ fn apply_actor_visible(
         return;
     };
     scene.entities[handle.index].actor_visible = is_actor_visible;
-    if scene.entities[handle.index].config.entity_type
-        != sonoro_gamesv_logic::component::entity::small::EntityType::PlayerEntity
-    {
+    if !matches!(
+        scene.entities[handle.index].config.entity_type,
+        sonoro_gamesv_logic::component::entity::small::EntityType::PlayerEntity
+            | sonoro_gamesv_logic::component::entity::small::EntityType::Custom
+            | sonoro_gamesv_logic::component::entity::small::EntityType::ClientOnly
+    ) {
         push_combat_notify(
             pack,
             Some(CombatCommon {

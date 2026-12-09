@@ -948,6 +948,7 @@ fn push_roll_block_actions<S: PushSink + ?Sized>(
     }
     let mut cb = quest_engine::action_callbacks();
     cb.bt_type = bt_type;
+    cb.client_level_events_pushed = true;
     quest_actions::execute_action_list(ctx, &mut cb, owner_id, node_id, acts)?;
     Ok(())
 }

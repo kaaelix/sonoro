@@ -76,10 +76,8 @@ fn persist_role_hp(
         });
         if immediate_save
             && !state.player_components.role.is_trial_role(config_id)
-            && let Err(err) =
-                role_helper::save_role_info(&state.fs, &state.player_components.role, config_id)
         {
-            tracing::warn!(target: "damage", "save_role_info({config_id}) failed: {err}");
+            state.dirty_saves.mark_role_dirty(config_id);
         }
         return true;
     }
@@ -400,7 +398,7 @@ pub fn handle_fragile_change_request(
         };
         if changed {
             scene.mark_fsm_dirty(eid, wake_reason::ATTRIBUTE);
-            let _ = scene.save_entity_by_net_id(&state.fs, eid);
+            state.dirty_saves.mark_entity_dirty(eid);
         }
     }
     FragileChangeResponse {

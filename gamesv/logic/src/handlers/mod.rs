@@ -11,15 +11,29 @@ pub mod scene;
 pub mod tags;
 pub mod weapon;
 
+use std::cell::Cell;
 use std::io;
+
+thread_local! {
+    static BUFF_CONDITION_EVAL_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct BuffConditionDepthGuard;
+
+impl Drop for BuffConditionDepthGuard {
+    fn drop(&mut self) {
+        BUFF_CONDITION_EVAL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
 
 use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_data::Assets;
 
 use crate::component::player::{
-    PlayerBasicComponent, PlayerCosmeticComponent, PlayerEchoComponent, PlayerGuideComponent,
-    PlayerInventoryComponent, PlayerMailComponent, PlayerMapComponent, PlayerMotorComponent,
-    PlayerProgressComponent, PlayerQuestComponent, PlayerRoleComponent, PlayerSceneComponent,
+    PlayerBasicComponent, PlayerCosmeticComponent, PlayerEchoComponent, PlayerGachaComponent,
+    PlayerGuideComponent, PlayerInventoryComponent, PlayerMailComponent, PlayerMapComponent,
+    PlayerMotorComponent, PlayerMusicComponent, PlayerProgressComponent, PlayerQuestComponent,
+    PlayerRoleComponent, PlayerSaveRefs, PlayerSceneComponent, PlayerSettingsComponent,
     PlayerWeaponComponent,
 };
 use crate::event_queue::EventQueue;
@@ -47,15 +61,39 @@ pub struct PlayerRuntime<'a, S: PushSink + ?Sized> {
     pub echo_comp: &'a mut PlayerEchoComponent,
     pub cosmetic_comp: &'a mut PlayerCosmeticComponent,
     pub inventory_comp: &'a mut PlayerInventoryComponent,
+    pub gacha_comp: &'a mut PlayerGachaComponent,
     pub map_comp: &'a mut PlayerMapComponent,
+    pub music_comp: &'a mut PlayerMusicComponent,
     pub quest_comp: &'a mut PlayerQuestComponent,
     pub guide_comp: &'a mut PlayerGuideComponent,
     pub mail_comp: &'a mut PlayerMailComponent,
+    pub settings_comp: &'a mut PlayerSettingsComponent,
     pub progress_comp: &'a mut PlayerProgressComponent,
     pub activity_notify: Option<ActivityNotifyFn<S>>,
 }
 
 impl<'a, S: PushSink + ?Sized> PlayerRuntime<'a, S> {
+    pub fn save_refs(&self) -> PlayerSaveRefs<'_> {
+        PlayerSaveRefs {
+            basic: self.basic_comp,
+            role: self.role_comp,
+            weapon: self.weapon_comp,
+            echo: self.echo_comp,
+            cosmetic: self.cosmetic_comp,
+            inventory: self.inventory_comp,
+            gacha: self.gacha_comp,
+            guide: self.guide_comp,
+            map: self.map_comp,
+            music: self.music_comp,
+            quest: self.quest_comp,
+            mail: self.mail_comp,
+            scene: self.scene_comp,
+            motor: self.motor_comp,
+            settings: self.settings_comp,
+            progress: self.progress_comp,
+        }
+    }
+
     pub fn as_quest_ctx(&mut self) -> QuestContext<'_, S> {
         QuestContext {
             assets: self.assets,
@@ -74,6 +112,7 @@ impl<'a, S: PushSink + ?Sized> PlayerRuntime<'a, S> {
             guide_comp: Some(self.guide_comp),
             mail_comp: Some(self.mail_comp),
             progress_comp: Some(self.progress_comp),
+            dirty_saves: Some(self.dirty_saves),
             activity_notify: self.activity_notify,
         }
     }
@@ -141,6 +180,7 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                 rt.mail_comp,
                 rt.progress_comp,
                 rt.scene_comp.last_scene_info.instance_id,
+                rt.dirty_saves,
                 rt.activity_notify,
             )?;
         }
@@ -162,13 +202,15 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
             location,
             rotation,
             pending_flow,
+            transition_option,
             ..
         } => {
-            scene::on_initial_scene_join(
+            scene::on_initial_scene_join_with_transition(
                 (instance_id != 0).then_some(instance_id),
                 location,
                 rotation,
                 pending_flow,
+                transition_option,
                 rt.events,
                 rt.fs,
                 player_id,
@@ -190,7 +232,7 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                 rt.progress_comp.info.set_key_int("vehicle:seat", -1);
                 rt.progress_comp.info.set_key_int("motor:riding", 0);
                 rt.progress_comp.info.set_key_int("motor:entity_id", 0);
-                rt.progress_comp.save(rt.fs)?;
+                rt.dirty_saves.mark_progress_dirty();
             }
         }
         Event::SceneSwitch {
@@ -199,7 +241,7 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
             ..
         } => {
             if let Some(active_scene) = rt.scene.as_mut() {
-                scene::notify_join_scene(
+                scene::notify_join_scene_with_dirty(
                     pending_flow,
                     rt.events,
                     rt.fs,
@@ -218,6 +260,7 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                     rt.progress_comp,
                     active_scene,
                     rt.buff_timers,
+                    Some(rt.dirty_saves),
                 )?;
             }
         }
@@ -245,6 +288,7 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                 guide_comp: Some(rt.guide_comp),
                 mail_comp: Some(rt.mail_comp),
                 progress_comp: Some(rt.progress_comp),
+                dirty_saves: Some(rt.dirty_saves),
                 activity_notify: rt.activity_notify,
             };
             *qctx.events = events;
@@ -348,6 +392,28 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                 fsm::handle_fsm_buff_change(active_scene, entity);
             }
             save::on_buff_change(rt.dirty_saves, entity);
+            let should_eval_conditions = rt.scene.is_some()
+                && (!rt.quest_comp.info.active_quests.is_empty()
+                    || !rt.quest_comp.info.progress.entered_level_plays.is_empty())
+                && BUFF_CONDITION_EVAL_DEPTH.with(|d| d.get()) == 0
+                && crate::helpers::quest_engine::events::has_active_buff_or_tag_listener(
+                    rt.assets,
+                    &rt.quest_comp.info,
+                    Some(&rt.progress_comp.info),
+                );
+            if should_eval_conditions {
+                BUFF_CONDITION_EVAL_DEPTH.with(|d| d.set(d.get() + 1));
+                let _guard = BuffConditionDepthGuard;
+                let mut qctx = rt.as_quest_ctx();
+                if let Err(err) =
+                    crate::helpers::quest_engine::events::on_condition_state_changed(&mut qctx)
+                {
+                    tracing::warn!(
+                        target: "buff",
+                        "on_condition_state_changed after BuffChange failed: {err}"
+                    );
+                }
+            }
         }
         Event::BuffTimersDue { now_ms } => {
             if let Some(active_scene) = rt.scene.as_mut() {
@@ -381,6 +447,7 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                 guide_comp: Some(rt.guide_comp),
                 mail_comp: Some(rt.mail_comp),
                 progress_comp: Some(rt.progress_comp),
+                dirty_saves: Some(rt.dirty_saves),
                 activity_notify: rt.activity_notify,
             };
             fsm::handle_fsm_wake_qctx(now_ms, &mut qctx, buff_timers);
@@ -433,12 +500,29 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
             }
         }
         Event::DirtySavesDue { now_ms } => {
+            let comps = PlayerSaveRefs {
+                basic: rt.basic_comp,
+                role: rt.role_comp,
+                weapon: rt.weapon_comp,
+                echo: rt.echo_comp,
+                cosmetic: rt.cosmetic_comp,
+                inventory: rt.inventory_comp,
+                gacha: rt.gacha_comp,
+                guide: rt.guide_comp,
+                map: rt.map_comp,
+                music: rt.music_comp,
+                quest: rt.quest_comp,
+                mail: rt.mail_comp,
+                scene: rt.scene_comp,
+                motor: rt.motor_comp,
+                settings: rt.settings_comp,
+                progress: rt.progress_comp,
+            };
             save::on_dirty_saves_due(
                 now_ms,
                 rt.fs,
                 rt.dirty_saves,
-                rt.role_comp,
-                rt.weapon_comp,
+                comps,
                 rt.scene.as_mut(),
                 rt.buff_timers,
                 rt.assets,
@@ -492,6 +576,7 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                     Some(rt.mail_comp),
                     rt.progress_comp,
                     rt.role_comp,
+                    rt.dirty_saves,
                     rt.activity_notify,
                 )?;
                 let mut qctx = rt.as_quest_ctx();

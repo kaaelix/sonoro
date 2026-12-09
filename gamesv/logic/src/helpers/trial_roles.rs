@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_data::Assets;
+use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind};
 use sonoro_gamesv_fs::echo_info::{self, EchoInfo, Prop};
 use sonoro_gamesv_fs::formation_info::FormationRole;
 use sonoro_gamesv_fs::role_info::{Reson, RoleInfo, SkillNode};
@@ -9,9 +10,10 @@ use sonoro_gamesv_fs::special_item_incr::TRIAL_INCR_MIN;
 use sonoro_gamesv_fs::weapon_item::WeaponItem;
 use sonoro_proto::enums::{EAttributeType, ESceneRolesGroup, LivingStatus};
 use sonoro_proto::pb::{
-    EntityAddNotify, EntityPreloadNotify, EntityRemoveInfo, EntityRemoveNotify, FightRoleInfo,
-    FightRoleInfos, GroupFormation, PbGetRoleListNotify, SwitchSceneGroupNotify,
-    UpdateGroupFormationNotify, WillSwitchSceneGroupNotify,
+    CombatReceiveData, CombatReceivePackNotify, EntityAddNotify, EntityPreloadNotify,
+    EntityRemoveInfo, EntityRemoveNotify, FightRoleInfo, FightRoleInfos, GroupFormation,
+    PbGetRoleListNotify, SwitchSceneGroupNotify, UpdateGroupFormationNotify,
+    WillSwitchSceneGroupNotify,
 };
 use sonoro_proto::wire::PbEnum;
 
@@ -24,6 +26,7 @@ use crate::event_queue::EventQueue;
 use crate::events::{BuffAdditionEntry, Event};
 use crate::helpers::{entity_proto, role as role_helper, role_stats};
 use crate::scene::{Scene, now_millis};
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
 use crate::templates::role_entity_templates;
 
@@ -784,6 +787,35 @@ pub fn sync_formation_entities<S: PushSink + ?Sized>(
     target_role_ids: &[i32],
     desired_cur_role: i32,
 ) -> Result<(), &'static str> {
+    sync_formation_entities_with_dirty(
+        scene,
+        fs,
+        assets,
+        sink,
+        events,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        target_role_ids,
+        desired_cur_role,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sync_formation_entities_with_dirty<S: PushSink + ?Sized>(
+    scene: &mut Scene,
+    fs: &FileSystem,
+    assets: &Assets,
+    sink: &mut S,
+    events: &mut EventQueue,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
+    echo_comp: &PlayerEchoComponent,
+    target_role_ids: &[i32],
+    desired_cur_role: i32,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
+) -> Result<(), &'static str> {
     let cur_idx = scene.formation_info.cur_formation as usize;
     let old_roles = scene.formation_info.formations[cur_idx].roles.clone();
 
@@ -923,14 +955,15 @@ pub fn sync_formation_entities<S: PushSink + ?Sized>(
             continue;
         };
         if slot_snap.entity_id == -1 || !scene.net_id_map.contains_key(&slot_snap.entity_id) {
-            let _ = crate::helpers::role::ensure_role_weapon(
+            let _ = crate::helpers::role::ensure_role_weapon_with_dirty(
                 fs,
                 assets,
                 role_comp,
                 weapon_comp,
                 slot_snap.role_id,
+                dirty_saves.as_deref_mut(),
             );
-            let entity = role_entity_templates::create_role_entity(
+            let entity = role_entity_templates::create_role_entity_with_dirty(
                 fs,
                 scene,
                 scene.player_id,
@@ -940,6 +973,7 @@ pub fn sync_formation_entities<S: PushSink + ?Sized>(
                 echo_comp,
                 &instance_dungeon,
                 slot_snap.role_id,
+                dirty_saves.as_deref_mut(),
             )?;
             if let Some(slot) = scene.formation_info.formations[cur_idx].roles[slot_idx].as_mut() {
                 slot.entity_id = entity.net_id;
@@ -1032,7 +1066,11 @@ pub fn sync_formation_entities<S: PushSink + ?Sized>(
         },
     );
 
-    let _ = scene.save(fs);
+    if let Some(ds) = dirty_saves.as_deref_mut() {
+        ds.mark_scene_all_dirty();
+    } else {
+        let _ = scene.save(fs);
+    }
     events.enqueue(Event::UpdateFormations {
         player_id: scene.player_id,
         formation_id: scene.formation_info.cur_formation,
@@ -1125,6 +1163,59 @@ fn attach_battle_phantom_role_links(scene: &mut Scene, phantom_eid: i64) {
     }
 }
 
+fn push_phantom_group_switch<S: PushSink + ?Sized>(
+    scene: &mut Scene,
+    sink: &mut S,
+    fight_role_infos: Vec<FightRoleInfo>,
+    cur_role: i32,
+) {
+    let cur_idx = usize::try_from(scene.formation_info.cur_formation).unwrap_or(0);
+    let battle_eids: Vec<i64> = scene
+        .formation_info
+        .formations
+        .get(cur_idx)
+        .map(|f| f.roles.iter().flatten().map(|r| r.entity_id).collect())
+        .unwrap_or_default();
+    let mut vis_pack: Vec<CombatReceiveData> = Vec::new();
+    for eid in battle_eids {
+        if scene.entity(eid).is_some_and(|s| s.visible) {
+            let _ = scene.set_entity_visibility(eid, false, &mut vis_pack);
+        }
+    }
+    if !vis_pack.is_empty() {
+        sink.push(
+            CombatReceivePackNotify::MSG_ID,
+            &CombatReceivePackNotify { Data: vis_pack },
+        );
+    }
+    scene.set_phantom_cur_role(cur_role, None, crate::scene::now_millis());
+    let phantom = ESceneRolesGroup::Phantom.to_i32();
+    let phantom_group = FightRoleInfos {
+        GroupType: phantom,
+        FightRoleInfos: fight_role_infos,
+        CurRole: cur_role,
+        LivingStatus: Some(LivingStatus::Alive),
+        IsFixedLocation: false,
+    };
+    sink.push(
+        UpdateGroupFormationNotify::MSG_ID,
+        &UpdateGroupFormationNotify {
+            GroupFormation: vec![GroupFormation {
+                PlayerId: scene.player_id,
+                FightRoleInfos: vec![phantom_group],
+                CurrentGroupType: phantom,
+            }],
+        },
+    );
+    sink.push(
+        SwitchSceneGroupNotify::MSG_ID,
+        &SwitchSceneGroupNotify {
+            PlayerId: scene.player_id,
+            Group: phantom,
+        },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn setup_phantom_formation_group<S: PushSink + ?Sized>(
     scene: &mut Scene,
@@ -1146,12 +1237,66 @@ fn setup_phantom_formation_group<S: PushSink + ?Sized>(
     let Some(&cur_role) = role_ids.first() else {
         return Ok(());
     };
+    let append_buffs: Vec<BuffAdditionEntry> = append_buff_ids
+        .iter()
+        .filter(|&&id| id > 0)
+        .map(|&id| BuffAdditionEntry {
+            id,
+            stack_count: 1,
+            is_active: true,
+            ..Default::default()
+        })
+        .collect();
     if !scene.phantom_role_entity_ids.is_empty() {
         let same_roles = role_ids
             .iter()
             .all(|&rid| scene.phantom_role_entity_id(rid).is_some())
             && scene.phantom_role_entity_ids.len() == role_ids.len();
         if same_roles {
+            if !switch_to_phantom || scene.phantom_cur_role != 0 {
+                return Ok(());
+            }
+            let existing_ids = scene.phantom_role_entity_ids.clone();
+            let mut fight_role_infos = Vec::with_capacity(existing_ids.len());
+            let mut vis_pack: Vec<CombatReceiveData> = Vec::new();
+            for eid in existing_ids {
+                let Some(rid) = scene.entity(eid).map(|s| s.config.config_id) else {
+                    continue;
+                };
+                let should_vis = rid == cur_role;
+                if scene.entity(eid).is_some_and(|s| s.visible != should_vis) {
+                    let _ = scene.set_entity_visibility(eid, should_vis, &mut vis_pack);
+                }
+                for cid in concomitant_ids(scene, eid) {
+                    if scene.entity(cid).is_some_and(|s| s.visible != should_vis) {
+                        let _ = scene.set_entity_visibility(cid, should_vis, &mut vis_pack);
+                    }
+                }
+                if !append_buffs.is_empty()
+                    && let Some(handle) = scene.entity_handle(eid)
+                {
+                    events.enqueue(Event::BuffAddition {
+                        target: handle,
+                        instigator: handle,
+                        buffs: append_buffs.clone(),
+                    });
+                }
+                fight_role_infos.push(FightRoleInfo {
+                    RoleId: rid,
+                    EntityId: eid,
+                    OnStageWithoutControl: false,
+                });
+            }
+            if !vis_pack.is_empty() {
+                sink.push(
+                    CombatReceivePackNotify::MSG_ID,
+                    &CombatReceivePackNotify { Data: vis_pack },
+                );
+            }
+            if let Some(cur_phantom_eid) = scene.phantom_role_entity_ids.first().copied() {
+                attach_battle_phantom_role_links(scene, cur_phantom_eid);
+            }
+            push_phantom_group_switch(scene, sink, fight_role_infos, cur_role);
             return Ok(());
         }
         if scene.phantom_cur_role != 0 {
@@ -1263,31 +1408,7 @@ fn setup_phantom_formation_group<S: PushSink + ?Sized>(
         );
         return Ok(());
     }
-    let phantom = ESceneRolesGroup::Phantom.to_i32();
-    let phantom_group = FightRoleInfos {
-        GroupType: phantom,
-        FightRoleInfos: fight_role_infos,
-        CurRole: cur_role,
-        LivingStatus: Some(LivingStatus::Alive),
-        IsFixedLocation: false,
-    };
-    sink.push(
-        UpdateGroupFormationNotify::MSG_ID,
-        &UpdateGroupFormationNotify {
-            GroupFormation: vec![GroupFormation {
-                PlayerId: scene.player_id,
-                FightRoleInfos: vec![phantom_group],
-                CurrentGroupType: phantom,
-            }],
-        },
-    );
-    sink.push(
-        SwitchSceneGroupNotify::MSG_ID,
-        &SwitchSceneGroupNotify {
-            PlayerId: scene.player_id,
-            Group: phantom,
-        },
-    );
+    push_phantom_group_switch(scene, sink, fight_role_infos, cur_role);
     Ok(())
 }
 
@@ -1307,7 +1428,7 @@ pub fn change_phantom_formation<S: PushSink + ?Sized>(
     formation_id: i32,
     append_buff_ids: &[i64],
 ) -> Result<(), &'static str> {
-    if !scene.phantom_role_entity_ids.is_empty() {
+    if !scene.phantom_role_entity_ids.is_empty() && scene.phantom_cur_role != 0 {
         return Ok(());
     }
     setup_phantom_formation_group(
@@ -1323,6 +1444,81 @@ pub fn change_phantom_formation<S: PushSink + ?Sized>(
         append_buff_ids,
         true,
     )
+}
+
+pub const SLASH_HOOK_PHANTOM_FORMATION_ID: i32 = 22;
+
+fn is_direct_slash_hook_entity(assets: &Assets, map_id: i32, cfg_id: i64) -> bool {
+    let Some(level_cfg) = assets.find_level_entity(map_id, cfg_id) else {
+        return false;
+    };
+    is_direct_slash_hook_cfg(assets, &level_cfg)
+}
+
+fn is_direct_slash_hook_cfg(
+    assets: &Assets,
+    level_cfg: &sonoro_gamesv_data::tables::level_entity_config::LevelEntityConfig,
+) -> bool {
+    if let Some(ExtraEntry::HookLockPoint(hlp)) =
+        level_cfg.ComponentsData.find_extra_entry(ExtraKind::HookLockPoint)
+        && let Some(ty) = hlp.HookInteractConfig.as_ref().and_then(|c| c.Type.as_deref())
+    {
+        return matches!(ty, "SlashHook" | "ChargeSlashHook");
+    }
+    let Some(tpl) = assets.find_template_config(&level_cfg.BlueprintType) else {
+        return false;
+    };
+    let Some(ExtraEntry::HookLockPoint(hlp)) =
+        tpl.ComponentsData.find_extra_entry(ExtraKind::HookLockPoint)
+    else {
+        return false;
+    };
+    hlp.HookInteractConfig
+        .as_ref()
+        .and_then(|c| c.Type.as_deref())
+        .is_some_and(|ty| matches!(ty, "SlashHook" | "ChargeSlashHook"))
+}
+
+fn qte_value_references_slash_hook(assets: &Assets, map_id: i32, val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Object(obj) => {
+            if obj.get("Type").and_then(|v| v.as_str()) == Some("TriggerHookPointSkill")
+                && let Some(hid) = obj.get("HookEntityId").and_then(|v| v.as_i64())
+                && hid > 0
+                && is_direct_slash_hook_entity(assets, map_id, hid)
+            {
+                return true;
+            }
+            obj.values()
+                .any(|v| qte_value_references_slash_hook(assets, map_id, v))
+        }
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .any(|v| qte_value_references_slash_hook(assets, map_id, v)),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `cfg_id` has `HookInteractConfig.Type == "SlashHook"` (direct or
+/// template-inherited) or is a `LevelQteEntity` whose `QteConfig` triggers a `SlashHook`.
+pub fn entity_needs_slash_hook_phantom(assets: &Assets, map_id: i32, cfg_id: i64) -> bool {
+    if cfg_id <= 0 {
+        return false;
+    }
+    let Some(level_cfg) = assets.find_level_entity(map_id, cfg_id) else {
+        return false;
+    };
+    if is_direct_slash_hook_cfg(assets, &level_cfg) {
+        return true;
+    }
+    if let Some(ExtraEntry::LevelQteComponent(qte)) =
+        level_cfg.ComponentsData.find_extra_entry(ExtraKind::LevelQteComponent)
+        && let Some(cfg) = qte.QteConfig.as_ref()
+        && qte_value_references_slash_hook(assets, map_id, cfg)
+    {
+        return true;
+    }
+    false
 }
 
 /// Preloads a `PhantomFormation` (`PreloadPhantomCharacterForSkill`) as hidden role entities
@@ -1372,8 +1568,14 @@ fn cleanup_phantom_role_entities<S: PushSink + ?Sized>(
     clear_battle_phantom_role_links(scene);
     if std::mem::take(&mut scene.phantom_cur_role) > 0 {
         let battle_eid = scene.current_role_entity_id();
-        if let Some(s) = scene.entity_mut(battle_eid) {
-            s.visible = true;
+        let mut vis_pack: Vec<CombatReceiveData> = Vec::new();
+        if battle_eid > 0 && scene.set_entity_visibility(battle_eid, true, &mut vis_pack)
+            && !vis_pack.is_empty()
+        {
+            sink.push(
+                CombatReceivePackNotify::MSG_ID,
+                &CombatReceivePackNotify { Data: vis_pack },
+            );
         }
     }
     if switch_to_battle {
@@ -1438,6 +1640,12 @@ pub fn restore_phantom_formation<S: PushSink + ?Sized>(
     echo_comp: &mut PlayerEchoComponent,
     keep_trial_ids: &[i32],
 ) {
+    // Encounter prep actions (e.g. LevelPlay 143850005 Node 5 before a SlashHook QTE) invoke
+    // RestorePhantomFormation while already in the Battle group (`phantom_cur_role == 0`).
+    // Preserve preloaded skill phantoms in that state; explicit cleanup uses `unload_phantom_formation`.
+    if scene.phantom_cur_role == 0 {
+        return;
+    }
     cleanup_phantom_role_entities(
         scene,
         fs,

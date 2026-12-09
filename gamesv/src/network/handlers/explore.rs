@@ -46,11 +46,7 @@ pub fn handle_enter_area_request(
 ) -> Result<EnterAreaResponse, String> {
     if req.Id > 0 {
         if state.player_components.map.info.unlock_area(req.Id) {
-            state
-                .player_components
-                .map
-                .save(&state.fs)
-                .map_err(|e| e.to_string())?;
+            state.dirty_saves.mark_map_dirty();
         }
         if let Some(loc) = state
             .scene
@@ -72,6 +68,7 @@ pub fn handle_enter_area_request(
 fn sync_active_explore_skill_on_roles(
     conn: &mut crate::network::connection::Connection,
     fs: &sonoro_common::fs::FileSystem,
+    dirty_saves: &mut sonoro_gamesv_logic::schedulers::DirtySaveQueue,
     assets: &Assets,
     scene: &mut sonoro_gamesv_logic::scene::Scene,
     buff_timers: &mut sonoro_gamesv_logic::schedulers::BuffTimerScheduler,
@@ -126,9 +123,7 @@ fn sync_active_explore_skill_on_roles(
         buff_timers.ensure_entity_registered(scene, assets, net_id, now_ms);
         buff_timers.sync_entity_left_durations(scene, net_id, now_ms);
         if changed {
-            scene
-                .save_entity_by_net_id(fs, net_id)
-                .map_err(|e| e.to_string())?;
+            dirty_saves.mark_entity_dirty(net_id);
             conn.push(
                 VisionSkillChangeNotify::MSG_ID,
                 &VisionSkillChangeNotify {
@@ -195,6 +190,7 @@ pub fn handle_vision_explore_skill_set_request(
     let State {
         conn,
         fs,
+        dirty_saves,
         assets,
         scene: scene_opt,
         buff_timers,
@@ -211,6 +207,7 @@ pub fn handle_vision_explore_skill_set_request(
                 sync_active_explore_skill_on_roles(
                     conn,
                     fs,
+                    dirty_saves,
                     assets,
                     scene,
                     buff_timers,
@@ -229,7 +226,7 @@ pub fn handle_vision_explore_skill_set_request(
                 scene.explore_tools_info.active_trap_defense_skill = req.SkillId;
             }
         }
-        scene.save_persistent(fs).map_err(|e| e.to_string())?;
+        dirty_saves.mark_scene_persistent_dirty();
     }
 
     if req.SkillId != 0 {
@@ -260,6 +257,7 @@ pub fn handle_explore_skill_roulette_set_request(
     let State {
         conn,
         fs,
+        dirty_saves,
         assets,
         scene: scene_opt,
         buff_timers,
@@ -300,6 +298,7 @@ pub fn handle_explore_skill_roulette_set_request(
             sync_active_explore_skill_on_roles(
                 conn,
                 fs,
+                dirty_saves,
                 assets,
                 scene,
                 buff_timers,
@@ -311,7 +310,7 @@ pub fn handle_explore_skill_roulette_set_request(
             buff_timers.ensure_all_registered(scene, assets, now_ms);
             buff_timers.sync_all_left_durations(scene, now_ms);
         }
-        scene.save_persistent(fs).map_err(|e| e.to_string())?;
+        dirty_saves.mark_scene_persistent_dirty();
     }
 
     let tools = &scene.explore_tools_info;
@@ -922,11 +921,7 @@ pub fn handle_player_access_casket_request(
             .info
             .set_key_int(&format!("casket:player:{}", req.CasketEntityIncId), val);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let target_ids: Vec<i64> = if !req.AccessEntityIncIds.is_empty() {
         req.AccessEntityIncIds.clone()
@@ -967,11 +962,7 @@ pub fn handle_entity_access_casket_request(
             .info
             .set_key_int(&format!("casket:ent:{}", req.EntityIncId), val);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let target_ids: Vec<i64> = if !req.AccessEntityIncIds.is_empty() {
         req.AccessEntityIncIds.clone()
@@ -1002,11 +993,7 @@ pub fn handle_explore_entity_trace_request(
         .progress
         .info
         .set_key_int("explore:trace_area", i64::from(req.AreaId));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let mut eids = Vec::new();
     if req.ExploratoryDegree > 0 {
@@ -1079,11 +1066,7 @@ pub fn handle_morale_treasure_box_trace_request(
         .progress
         .info
         .set_key_int("morale:area_pos", i64::from(req.AreaPos));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let mut eids = Vec::new();
     for m in &state.assets.tables.map_mark.items {

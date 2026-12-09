@@ -222,8 +222,7 @@ pub fn handle_ph_ba_plan_save_use_plan_request(
     state: &mut State,
     req: PhBaPlanSaveUsePlanRequest,
 ) -> Result<PhBaPlanSaveUsePlanResponse, String> {
-    pb_kv::persist_opt_msg(
-        &state.fs,
+    pb_kv::persist_opt_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "phba:use_plan",
         req.UsePlan.as_ref(),
@@ -234,11 +233,7 @@ pub fn handle_ph_ba_plan_save_use_plan_request(
         .progress
         .info
         .mark_claim("phba_plan:saved");
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhBaPlanSaveUsePlanResponse {
         ErrorCode: Some(PH_BA_SUCCESS_CODE),
         SelfPlanCode: b"local-plan".to_vec(),
@@ -266,8 +261,7 @@ pub fn handle_ph_ba_plan_update_plan_request(
     state: &mut State,
     _req: PhBaPlanUpdatePlanRequest,
 ) -> Result<PhBaPlanUpdatePlanResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "phba_plan:updated",
     )
@@ -285,11 +279,7 @@ pub fn handle_ph_ba_plan_set_five_star_switch_request(
     let info = &mut state.player_components.progress.info;
     info.set_key_int("phba_plan:5star", i64::from(req.Open));
     info.add_key_int("phba_plan:5star_toggle", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhBaPlanSetFiveStarSwitchResponse {
         ErrorCode: Some(PH_BA_SUCCESS_CODE),
     })
@@ -304,11 +294,7 @@ pub fn handle_ph_ba_plan_set_plan_status_request(
         info.set_key_int(&format!("phba_plan:suit:{}", si.Suit), i64::from(si.Open));
     }
     info.add_key_int("phba_plan:status", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhBaPlanSetPlanStatusResponse {
         ErrorCode: Some(PH_BA_SUCCESS_CODE),
         TowPlanSame: true,
@@ -338,12 +324,7 @@ pub fn handle_ph_ba_plan_batch_oper_request(
             }
         }
     }
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_all_dirty();
     Ok(PhBaPlanBatchOperResponse {
         errCode: Some(ErrorCode::Success),
     })
@@ -365,8 +346,7 @@ pub fn handle_phantom_setting_batch_update_request(
             "phantom_mgr:lock"
         };
         let key = format!("{pfx}:{}", setting.Index);
-        pb_kv::save_msg(
-            &state.fs,
+        pb_kv::save_msg(&mut state.dirty_saves,
             &mut state.player_components.progress,
             &key,
             setting,
@@ -413,8 +393,7 @@ pub fn handle_phantom_manage_config_update_request(
             "phantom_mgr:lock"
         };
         let key = format!("{pfx}:{}", setting.Index);
-        pb_kv::save_msg(
-            &state.fs,
+        pb_kv::save_msg(&mut state.dirty_saves,
             &mut state.player_components.progress,
             &key,
             setting,
@@ -699,11 +678,7 @@ fn ensure_gm_sign_token(state: &mut State) -> Result<String, String> {
             .progress
             .info
             .set_key_str("gm:sign_token", &token);
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
 
     if db_path.exists()
@@ -726,8 +701,7 @@ pub fn handle_web_sign_request(
     state: &mut State,
     _req: WebSignRequest,
 ) -> Result<WebSignResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "web_sign:claimed",
     )
@@ -776,8 +750,7 @@ pub fn handle_private_chat_operate_request(
     req: PrivateChatOperateRequest,
 ) -> Result<PrivateChatOperateResponse, String> {
     let op = req.OperateType.map(|o| o as i64).unwrap_or(0);
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("chat:priv_op:{}", req.TargetPlayerId),
         op,
@@ -792,8 +765,7 @@ pub fn handle_entity_patrol_stop_request(
     state: &mut State,
     req: EntityPatrolStopRequest,
 ) -> Result<EntityPatrolStopResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("wp:patrol_stop:{}", req.EntityId),
     )
@@ -807,8 +779,7 @@ pub fn handle_giveback_info_request(
     state: &mut State,
     _req: GivebackInfoRequest,
 ) -> Result<GivebackInfoResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "giveback:viewed",
     )
@@ -1145,24 +1116,43 @@ pub fn handle_scene_block_split_player_need_block_push(
     Ok(())
 }
 
+fn is_auto_clearable_black_screen_reason(reason: &[u8]) -> bool {
+    reason.starts_with(b"SkipPlot_")
+        || reason == b"Plot_LastFadeEnd"
+        || reason.starts_with(b"FlowAction")
+        || reason == b"Flow_CheckLoading"
+        || reason == b"SequenceJumpToEnd"
+        || reason == b"LevelFlowFadeInScreen"
+        || reason == b"OpenBlackScreenWhenTeleportDungeon"
+        || reason.starts_with(b"SpecialTransitionPb_")
+}
+
 pub fn handle_black_screen_state_push(
     state: &mut State,
     push: BlackScreenStatePush,
 ) -> Result<(), String> {
     if let Some(scene) = state.scene.as_mut() {
-        scene.client_black_screen_open = push.IsOpen;
+        let now_ms = sonoro_gamesv_logic::scene::now_millis();
+        let auto_clearable =
+            push.IsOpen && is_auto_clearable_black_screen_reason(&push.BlackScreenReason);
+        if push.IsOpen {
+            scene.mark_client_black_screen_open(now_ms, auto_clearable);
+        } else {
+            scene.clear_client_black_screen_flags();
+        }
         if !push.IsOpen && push.BlackScreenReason.starts_with(b"SkipPlot_") {
             scene.clear_active_async_blocking_flow();
         }
-        if push.IsOpen
+        if auto_clearable
+            && !scene.client_black_screen_keep_after_tree_end
+            && now_ms >= scene.client_black_screen_min_hold_until_ms
             && !scene.has_any_active_blocking_flow()
             && !scene.has_pending_black_screen_transition()
             && !scene.is_scene_loading_or_transitioning()
-            && (push.BlackScreenReason.starts_with(b"SkipPlot_")
-                || push.BlackScreenReason == b"Plot_LastFadeEnd"
-                || push.BlackScreenReason.starts_with(b"FlowAction"))
+            && !scene.has_any_paused_action_node()
         {
-            scene.client_black_screen_open = false;
+            scene.clear_client_black_screen_flags();
+            scene.record_fade_out_pushed();
             let _ = state.conn.push_msg(
                 FlowServerSkipNotify::MSG_ID,
                 &FlowServerSkipNotify {
@@ -1179,8 +1169,7 @@ pub fn handle_advice_set_request(
     state: &mut State,
     req: AdviceSetRequest,
 ) -> Result<AdviceSetResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "advice:show",
         i64::from(req.IsShow),
@@ -1196,8 +1185,7 @@ pub fn handle_entity_follow_track_request(
     state: &mut State,
     req: EntityFollowTrackRequest,
 ) -> Result<EntityFollowTrackResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("wp:follow_track:{}", req.EntityId),
     )
@@ -1293,11 +1281,7 @@ pub fn handle_entity_follow_track_request(
             .progress
             .info
             .mark_claim(&format!("follow_track:rw:{reward_target}"));
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         let _ = reward::grant_drop_package(&mut rctx, reward_id, 1);
     }
@@ -1324,8 +1308,7 @@ pub fn handle_role_operate_self_bgm_request(
     state: &mut State,
     req: RoleOperateSelfBgmRequest,
 ) -> Result<RoleOperateSelfBgmResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("role_bgm:{}", req.RoleId),
         i64::from(req.IsOpen),
@@ -1392,11 +1375,7 @@ pub fn handle_cd_key_verify_request(
         .progress
         .info
         .claim_cdkey(&normalized);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let drop_id = table_drop.unwrap_or(0);
     let mut granted = false;
     if drop_id > 0 {
@@ -1443,11 +1422,7 @@ pub fn handle_drown_request(
         .progress
         .info
         .add_key_int("player:drown_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(DrownResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1460,12 +1435,13 @@ pub fn handle_drown_end_teleport_request(
     let mut events = EventQueue::new();
     let mut teleport_target: Option<(i32, [f32; 3], [f32; 3])> = None;
     if let Some(scene) = state.scene.as_mut() {
-        role_helper::revive_and_heal_formation(
+        role_helper::revive_and_heal_formation_with_dirty(
             &mut state.conn,
             scene,
             &mut state.player_components.role,
             &mut events,
             &state.fs,
+            Some(&mut state.dirty_saves),
         );
         let inst_id = scene.instance_id;
         let map_id = state.assets.resolve_map_config_id(inst_id);
@@ -1530,8 +1506,7 @@ pub fn handle_enter_view_direction_request(
     state: &mut State,
     _req: EnterViewDirectionRequest,
 ) -> Result<EnterViewDirectionResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "player:view_dir",
         1,
@@ -1546,8 +1521,7 @@ pub fn handle_exit_view_direction_request(
     state: &mut State,
     _req: ExitViewDirectionRequest,
 ) -> Result<ExitViewDirectionResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "player:view_dir",
         0,
@@ -1578,11 +1552,7 @@ pub fn handle_character_death_push(
         .progress
         .info
         .add_key_int("combat:char_death_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut events = EventQueue::new();
     if let Some(scene) = state.scene.as_mut() {
         let mut target_nid = scene.current_role_entity_id();
@@ -1647,7 +1617,7 @@ pub fn handle_character_death_push(
                     player_id: state.player_id,
                     role_id: cfg_id,
                 });
-                let _ = role_helper::save_role_info(&state.fs, &state.player_components.role, cfg_id);
+                state.dirty_saves.mark_role_dirty(cfg_id);
             }
             events.enqueue(Event::UpdateFormations {
                 player_id: state.player_id,
@@ -1713,11 +1683,7 @@ pub fn handle_enable_damage_record_request(
         .progress
         .info
         .set_key_int("combat:damage_record_seed", i64::from(req.DamageRandomSeed));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(EnableDamageRecordResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

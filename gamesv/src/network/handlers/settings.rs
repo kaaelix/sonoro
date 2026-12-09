@@ -13,7 +13,7 @@ pub fn handle_language_setting_update_request(
 ) -> Result<LanguageSettingUpdateResponse, String> {
     let pc = &mut state.player_components.progress;
     pc.info.set_key_int("setting:lang", i64::from(req.Language));
-    pc.save(&state.fs).map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(LanguageSettingUpdateResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -34,8 +34,7 @@ pub fn handle_input_setting_update_request(
     req: InputSettingUpdateRequest,
 ) -> Result<InputSettingUpdateResponse, String> {
     if let Some(ref data) = req.InputSettingData {
-        pb_kv::save_msg(
-            &state.fs,
+        pb_kv::save_msg(&mut state.dirty_saves,
             &mut state.player_components.progress,
             "setting:input_pb",
             data,

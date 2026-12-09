@@ -145,6 +145,7 @@ pub(crate) fn apply_current_formation_roles(
             player_components,
             scene: scene_opt,
             buff_timers,
+            dirty_saves,
             ..
         } = state;
         let scene = scene_opt
@@ -270,7 +271,7 @@ pub(crate) fn apply_current_formation_roles(
                 .is_some_and(|s| s.visible != should_visible)
                 && scene.set_entity_visibility(entity_id, should_visible, &mut vis_pack)
             {
-                let _ = scene.save_entity_by_net_id(fs, entity_id);
+                dirty_saves.mark_entity_dirty(entity_id);
             }
         }
         if !vis_pack.is_empty() {
@@ -385,7 +386,7 @@ pub(crate) fn apply_current_formation_roles(
 
         buff_timers.ensure_all_registered(scene, assets, now_ms);
         buff_timers.sync_all_left_durations(scene, now_ms);
-        scene.save_persistent(fs).map_err(|e| e.to_string())?;
+        dirty_saves.mark_scene_persistent_dirty();
         resolved_cur_role
     };
 
@@ -444,9 +445,9 @@ pub fn handle_update_formation_request(
     let mut non_current_updated = false;
     {
         let State {
-            fs,
             player_components,
             scene: scene_opt,
+            dirty_saves,
             ..
         } = state;
         let scene = scene_opt
@@ -477,7 +478,7 @@ pub fn handle_update_formation_request(
             non_current_updated = true;
         }
         if non_current_updated {
-            scene.save_persistent(fs).map_err(|e| e.to_string())?;
+            dirty_saves.mark_scene_persistent_dirty();
         }
     }
 
@@ -561,7 +562,7 @@ pub fn handle_rename_formation_request(
     }
     let idx = (req.FormationId - 1) as usize;
     scene.formation_info.formations[idx].name = Some(trimmed.to_string());
-    scene.save_persistent(&state.fs).map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_scene_persistent_dirty();
     events.enqueue(Event::UpdateFormations {
         player_id: state.player_id,
         formation_id: req.FormationId,

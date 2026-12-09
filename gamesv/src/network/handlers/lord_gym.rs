@@ -175,7 +175,7 @@ pub fn handle_lord_gym_read_request(
     }
     let pc = &mut state.player_components.progress;
     if ProgressInfo::append_unique_id(&mut pc.info.challenge.read_lord_gyms, req.LoadGymId) {
-        pc.save(&state.fs).map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(LordGymReadResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -211,11 +211,7 @@ pub fn handle_lord_gym_begin_request(
             .progress
             .info
             .set_key_str(&format!("lord_gym:roles:{}", gym.Id), &csv);
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
 
     if gym.PlayId > 0 {

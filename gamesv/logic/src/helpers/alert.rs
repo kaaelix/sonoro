@@ -81,7 +81,7 @@ fn sync_area_to_progress<S: PushSink + ?Sized>(
         dirty = true;
     }
     if dirty {
-        progress.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
     Ok(())
 }

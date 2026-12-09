@@ -51,11 +51,7 @@ pub fn handle_mail_read_request(
         .position(|m| m.id == req_id.as_ref())
     else {
         if pruned {
-            state
-                .player_components
-                .mail
-                .save(&state.fs)
-                .map_err(|e| e.to_string())?;
+            state.dirty_saves.mark_mail_dirty();
         }
         return Ok(MailReadResponse {
             ErrorCode: Some(ErrorCode::ErrMailNotExist),
@@ -77,11 +73,7 @@ pub fn handle_mail_read_request(
             entry.id.parse::<i32>().unwrap_or(0),
         )
     };
-    state
-        .player_components
-        .mail
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_mail_dirty();
     if mail_mid > 0 {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_mail_read(&mut qctx, mail_mid);
@@ -144,11 +136,7 @@ pub fn handle_mail_get_attachment_request(
             .map_err(|e| e.to_string())?;
     }
     if changed || pruned {
-        state
-            .player_components
-            .mail
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_mail_dirty();
         if changed {
             let notify = state.player_components.mail.info.to_proto_notify();
             let _ = state.conn.push_msg(MailInfosNotify::MSG_ID, &notify);
@@ -190,11 +178,7 @@ pub fn handle_mail_delete_request(
     mails.truncate(write_idx);
 
     if !deleted_ids.is_empty() || pruned {
-        state
-            .player_components
-            .mail
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_mail_dirty();
     }
 
     Ok(MailDeleteResponse {
@@ -232,11 +216,7 @@ pub fn handle_mail_favorite_request(
     let wire_state = entry.wire_state();
     let expiry_time = entry.expiry_time;
 
-    state
-        .player_components
-        .mail
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_mail_dirty();
 
     Ok(MailFavoriteResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -256,11 +236,7 @@ pub fn handle_mail_bind_request(
         .info
         .mark_claim("mail:bound")
     {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(MailBindResponse {})
 }
@@ -286,11 +262,7 @@ pub fn handle_mail_bind_reward_request(
         });
     }
     state.player_components.mail.info.bind_rewarded = true;
-    state
-        .player_components
-        .mail
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_mail_dirty();
     let mut rctx = state.reward_context();
     let _ = reward::grant_items(
         &mut rctx,

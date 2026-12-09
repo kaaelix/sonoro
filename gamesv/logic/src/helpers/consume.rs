@@ -62,6 +62,7 @@ pub fn has_costs(
 
 pub fn consume_costs<S: PushSink + ?Sized>(
     sink: &mut S,
+    mut dirty_saves: Option<&mut crate::schedulers::DirtySaveQueue>,
     fs: &FileSystem,
     basic_comp: &mut PlayerBasicComponent,
     inventory_comp: &mut PlayerInventoryComponent,
@@ -162,16 +163,24 @@ pub fn consume_costs<S: PushSink + ?Sized>(
     }
 
     if inv_dirty {
-        let inv_path = format!(
-            "player/{}/{}",
-            inventory_comp.player_id,
-            InventoryInfo::DATA_PATH
-        );
-        comp_util::save_struct(fs, &inventory_comp.info, &inv_path)?;
+        if let Some(ds) = dirty_saves.as_deref_mut() {
+            ds.mark_inventory_dirty();
+        } else {
+            let inv_path = format!(
+                "player/{}/{}",
+                inventory_comp.player_id,
+                InventoryInfo::DATA_PATH
+            );
+            comp_util::save_struct(fs, &inventory_comp.info, &inv_path)?;
+        }
     }
     if basic_dirty {
-        let basic_path = format!("player/{}/basic_info", basic_comp.player_id);
-        comp_util::save_struct(fs, &basic_comp.info, &basic_path)?;
+        if let Some(ds) = dirty_saves.as_deref_mut() {
+            ds.mark_basic_dirty();
+        } else {
+            let basic_path = format!("player/{}/basic_info", basic_comp.player_id);
+            comp_util::save_struct(fs, &basic_comp.info, &basic_path)?;
+        }
     }
 
     if !updated_items.is_empty() {

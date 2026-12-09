@@ -107,14 +107,10 @@ pub fn handle_favorite_music_motorcycle_update_request(
         .music
         .info
         .replace_favorite_music_ids(favorites);
-    state
-        .player_components
-        .music
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_music_dirty();
     if let Some(&first_fav) = state.player_components.music.info.favorite_music_ids.first() {
         let _ = pb_kv::persist_int(
-            &state.fs,
+            &mut state.dirty_saves,
             &mut state.player_components.progress,
             "music:cur_id",
             i64::from(first_fav),

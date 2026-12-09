@@ -17,10 +17,9 @@ use sonoro_proto::pb::{
 
 use super::State;
 
-fn save_basic_info(state: &State) -> Result<(), String> {
-    let path = format!("player/{}/basic_info", state.player_id);
-    let serialized = serialize_zon(&state.player_components.basic.info).map_err(|e| e.to_string())?;
-    state.fs.write_file(&path, &serialized).map_err(|e| e.to_string())
+fn save_basic_info(state: &mut State) -> Result<(), String> {
+    state.dirty_saves.mark_basic_dirty();
+    Ok(())
 }
 
 fn build_role_show_records(state: &State) -> Vec<RoleShowRecord> {
@@ -193,7 +192,7 @@ pub fn handle_read_card_request(
     req: ReadCardRequest,
 ) -> Result<ReadCardResponse, String> {
     let key = format!("profile:read_card:{}", req.CardId);
-    pb_kv::persist_claim(&state.fs, &mut state.player_components.progress, &key)
+    pb_kv::persist_claim(&mut state.dirty_saves, &mut state.player_components.progress, &key)
         .map_err(|e| e.to_string())?;
     Ok(ReadCardResponse {
         ErrorCode: Some(ErrorCode::Success),

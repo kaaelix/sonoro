@@ -12,6 +12,19 @@ pub struct RewardConfig {
     pub FirstRewardId: i32,
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub RewardEntityId: i32,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub RewardCompleteActions: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub FirstCompleteActions: Vec<serde_json::Value>,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct LevelPlayZaxisConfig {
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub Up: f32,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub Down: f32,
 }
 
 #[allow(non_snake_case)]
@@ -46,6 +59,20 @@ pub struct DataEntry {
     pub LeaveRadius: i32,
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub ExploratoryDegree: i32,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub AutoRestoreTreeAddedPlayerBuff: bool,
+    #[serde(default)]
+    pub LevelPlayZaxis: Option<LevelPlayZaxisConfig>,
+    #[serde(default)]
+    pub LevelPlayRefreshConfig: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub LevelPlayOpenActions: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub LevelPlayCloseActions: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub EnterInRangeActions: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub EscActionsAfterDungeonCompletion: Vec<serde_json::Value>,
     #[serde(default)]
     pub LevelPlayActive: Option<LevelPlayActiveConfig>,
     #[serde(default)]

@@ -5,9 +5,9 @@ use sonoro_gamesv_data::tables::calabash_level::CalabashLevel;
 use sonoro_gamesv_data::tables::phantom_item::PhantomItem as PhantomItemConfig;
 use sonoro_gamesv_fs::echo_info::{self, EchoInfo, ZigDefaultPrng};
 use sonoro_gamesv_fs::special_item_incr;
-use sonoro_gamesv_logic::component::comp_util;
 use sonoro_gamesv_logic::component::player::PlayerEchoComponent;
 use sonoro_gamesv_logic::helpers::{calabash, reward};
+use sonoro_gamesv_logic::schedulers::DirtySaveQueue;
 use sonoro_gamesv_logic::sink::PushSink;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
@@ -192,6 +192,7 @@ fn execute_refine(
         };
         let (incr_id, proto, discovery) = grant_refined_echo(
             &state.fs,
+            &mut state.dirty_saves,
             &state.assets,
             &mut state.player_components.echo,
             &produced,
@@ -224,6 +225,7 @@ fn execute_refine(
             ) {
                 let (extra_incr_id, extra_proto, extra_discovery) = grant_refined_echo(
                     &state.fs,
+                    &mut state.dirty_saves,
                     &state.assets,
                     &mut state.player_components.echo,
                     &extra_cfg,
@@ -283,12 +285,7 @@ fn execute_refine(
         .map_err(|e| e.to_string())?;
     }
     if calabash_dirty {
-        PlayerEchoComponent::save_calabash(
-            &state.fs,
-            state.player_id,
-            &state.player_components.echo.calabash_info,
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_echo_calabash_dirty();
         let notify = calabash::build_msg_notify(
             &state.assets,
             &state.player_components.basic,
@@ -304,6 +301,7 @@ fn execute_refine(
 
 fn grant_refined_echo(
     fs: &sonoro_common::fs::FileSystem,
+    dirty_saves: &mut DirtySaveQueue,
     assets: &Assets,
     echo_comp: &mut PlayerEchoComponent,
     cfg: &PhantomItemConfig,
@@ -315,14 +313,8 @@ fn grant_refined_echo(
     let incr_id = special_item_incr::next(fs, echo_comp.player_id).map_err(|e| e.to_string())?;
     let echo_item = echo_info::build_default_echo(assets, cfg, fetter);
     let proto = echo_item.to_proto(incr_id);
-    echo_comp.echo_map.insert(incr_id, echo_item.clone());
-    let e_path = format!(
-        "player/{}/{}/{}",
-        echo_comp.player_id,
-        EchoInfo::DATA_DIR,
-        incr_id
-    );
-    comp_util::save_struct(fs, &echo_item, &e_path).map_err(|e| e.to_string())?;
+    echo_comp.echo_map.insert(incr_id, echo_item);
+    dirty_saves.mark_echo_dirty(incr_id);
     let discovery = calabash::record_echo_discovery(assets, echo_comp, cfg.MonsterId, cfg.QualityId);
     Ok((incr_id, proto, discovery))
 }

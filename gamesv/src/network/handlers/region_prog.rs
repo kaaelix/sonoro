@@ -106,11 +106,7 @@ fn claim_ids(
         .map_err(|e| e.to_string())?;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(claimed)
 }
@@ -126,11 +122,7 @@ pub fn handle_infr_archive_read_request(
             .info
             .mark_claim(&format!("infr:arch:{id}"));
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(InfrArchiveReadResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -155,11 +147,7 @@ pub fn handle_infr_fire_notice_request(
         .progress
         .info
         .add_key_int("infr:fire_notice_ack", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut notices = Vec::new();
     if state.player_components.progress.info.get_key_int("infr:lvl") > 0 {
         notices.push(InfrNotice::default());
@@ -181,11 +169,7 @@ pub fn handle_infr_level_up_request(
         .progress
         .info
         .add_key_int("infr:exp", 100);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(InfrLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -195,8 +179,7 @@ pub fn handle_infr_manual_cancel_trace_road_request(
     state: &mut State,
     _req: InfrManualCancelTraceRoadRequest,
 ) -> Result<InfrManualCancelTraceRoadResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "infr:trace_road",
         0,
@@ -211,8 +194,7 @@ pub fn handle_infr_manual_switch_trace_road_request(
     state: &mut State,
     req: InfrManualSwitchTraceRoadRequest,
 ) -> Result<InfrManualSwitchTraceRoadResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "infr:trace_road",
         i64::from(req.RoadId),
@@ -247,11 +229,7 @@ pub fn handle_infr_road_build_request(
         .progress
         .info
         .add_key_int("infr:exp", 50);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(InfrRoadBuildResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -276,11 +254,7 @@ pub fn handle_infr_v2_level_up_request(
         .progress
         .info
         .add_key_int("infr2:lvl", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(InfrV2LevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -290,8 +264,7 @@ pub fn handle_infr_v2_manual_cancel_trace_tree_request(
     state: &mut State,
     _req: InfrV2ManualCancelTraceTreeRequest,
 ) -> Result<InfrV2ManualCancelTraceTreeResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "infr2:trace_tree",
         0,
@@ -306,8 +279,7 @@ pub fn handle_infr_v2_manual_switch_trace_tree_request(
     state: &mut State,
     req: InfrV2ManualSwitchTraceTreeRequest,
 ) -> Result<InfrV2ManualSwitchTraceTreeResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "infr2:trace_tree",
         i64::from(req.TreeId),
@@ -342,8 +314,7 @@ pub fn handle_infr_v2_tree_build_request(
     state: &mut State,
     req: InfrV2TreeBuildRequest,
 ) -> Result<InfrV2TreeBuildResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("infr2:tree:{}", req.Id),
     )
@@ -413,11 +384,7 @@ pub fn handle_solar_school_batch_sync_request(
             );
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(SolarSchoolBatchSyncResponse {
         ErrorCode: Some(ErrorCode::Success),
         FailedIndex: -1,
@@ -474,11 +441,7 @@ pub fn handle_solar_school_reach_ending_request(
             .info
             .mark_claim(&format!("solar:ending:{id}"));
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(SolarSchoolReachEndingResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -488,14 +451,19 @@ pub fn handle_solar_school_save_request(
     state: &mut State,
     req: SolarSchoolSaveRequest,
 ) -> Result<SolarSchoolSaveResponse, String> {
-    let pc = &mut state.player_components.progress;
+    let State {
+        dirty_saves,
+        player_components,
+        ..
+    } = state;
+    let pc = &mut player_components.progress;
     pc.info.set_key_int(
         &format!("solar:slot:{}", req.ActivityId),
         i64::from(req.LoadSourceSlotId),
     );
     if let Some(save_pb) = req.SavePb {
         pb_kv::save_msg(
-            &state.fs,
+            dirty_saves,
             pc,
             &format!("solar:save:{}", req.ActivityId),
             &save_pb,
@@ -503,7 +471,7 @@ pub fn handle_solar_school_save_request(
         .map_err(|e| e.to_string())?;
         if req.LoadSourceSlotId >= 0 {
             pb_kv::save_msg(
-                &state.fs,
+                dirty_saves,
                 pc,
                 &format!("solar:save:{}:{}", req.ActivityId, req.LoadSourceSlotId),
                 &save_pb,
@@ -511,7 +479,7 @@ pub fn handle_solar_school_save_request(
             .map_err(|e| e.to_string())?;
         }
     } else {
-        pc.save(&state.fs).map_err(|e| e.to_string())?;
+        dirty_saves.mark_progress_dirty();
     }
     let mut flows = Vec::new();
     let claims: Vec<String> = pc.info.dynamic.claims.clone();
@@ -537,7 +505,12 @@ pub fn handle_solar_school_set_flow_request(
     state: &mut State,
     req: SolarSchoolSetFlowRequest,
 ) -> Result<SolarSchoolSetFlowResponse, String> {
-    let pc = &mut state.player_components.progress;
+    let State {
+        dirty_saves,
+        player_components,
+        ..
+    } = state;
+    let pc = &mut player_components.progress;
     pc.info
         .mark_claim(&format!("solar:flow:{}", req.SolarSchoolFlowId));
     let fpk = format!("solar:flow_pb:{}", req.SolarSchoolFlowId);
@@ -558,7 +531,7 @@ pub fn handle_solar_school_set_flow_request(
         let cur = flow_pb.ReadPlotFlatBit[word_idx] as u64;
         flow_pb.ReadPlotFlatBit[word_idx] = (cur | (1u64 << bit_idx)) as i64;
     }
-    pb_kv::save_msg(&state.fs, pc, &fpk, &flow_pb).map_err(|e| e.to_string())?;
+    pb_kv::save_msg(dirty_saves, pc, &fpk, &flow_pb).map_err(|e| e.to_string())?;
     Ok(SolarSchoolSetFlowResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -607,11 +580,7 @@ pub fn handle_track_moon_build_flow_request(
         .progress
         .info
         .add_key_int(&format!("trackmoon:bld:{}", req.BuildingId), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(TrackMoonBuildFlowResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -679,11 +648,7 @@ pub fn handle_track_moon_illustrated_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     let out_ids: Vec<i32> = state
         .player_components
@@ -727,10 +692,15 @@ pub fn handle_track_moon_settle_request(
     state: &mut State,
     _req: TrackMoonSettleRequest,
 ) -> Result<TrackMoonSettleResponse, String> {
-    let pc = &mut state.player_components.progress;
+    let State {
+        dirty_saves,
+        player_components,
+        ..
+    } = state;
+    let pc = &mut player_components.progress;
     let cnt = pc.info.add_key_int("trackmoon:settle_cnt", 1) as i32;
     pc.info.add_key_int("trackmoon:popular", 10);
-    pc.save(&state.fs).map_err(|e| e.to_string())?;
+    dirty_saves.mark_progress_dirty();
     let entrust_do = pc.info.get_key_int("trackmoon:entrust_done").max(i64::from(cnt)) as i32;
     let wish_total = pc.info.get_key_int("trackmoon:wish").max(i64::from(cnt * 100)) as i32;
     let gold_total = pc.info.get_key_int("trackmoon:gold").max(i64::from(cnt * 1000)) as i32;
@@ -771,10 +741,15 @@ pub fn handle_start_recall_request(
     state: &mut State,
     req: StartRecallRequest,
 ) -> Result<StartRecallResponse, String> {
-    let pc = &mut state.player_components.progress;
+    let State {
+        dirty_saves,
+        player_components,
+        ..
+    } = state;
+    let pc = &mut player_components.progress;
     pc.info.set_key_int("recall:cur", i64::from(req.RecallId));
     pc.info.mark_claim(&format!("recall:started:{}", req.RecallId));
-    pc.save(&state.fs).map_err(|e| e.to_string())?;
+    dirty_saves.mark_progress_dirty();
     let saved_inst = pc
         .info
         .get_key_int(&format!("recall:inst:{}", req.RecallId))
@@ -836,8 +811,7 @@ pub fn handle_trace_recall_quest_request(
     } else {
         1
     };
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("recall:trace:{}", req.RecallQuestId),
         traced,
@@ -852,8 +826,7 @@ pub fn handle_recall_explore_skill_roulette_set_request(
     state: &mut State,
     req: RecallExploreSkillRouletteSetRequest,
 ) -> Result<RecallExploreSkillRouletteSetResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "recall:roulette",
         i64::from(req.ExtraItemId),
@@ -872,11 +845,7 @@ pub fn handle_recall_item_use_request(
         &format!("recall:item_used:{}", req.ItemId),
         i64::from(req.Count.max(1)),
     );
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RecallItemUseResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -886,8 +855,7 @@ pub fn handle_recall_quest_action_request(
     state: &mut State,
     req: RecallQuestActionRequest,
 ) -> Result<RecallQuestActionResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!(
             "recall:qact:{}:{}:{}",
@@ -904,8 +872,7 @@ pub fn handle_recall_quest_finish_action_request(
     state: &mut State,
     req: RecallQuestFinishActionRequest,
 ) -> Result<RecallQuestFinishActionResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!(
             "recall:qfin:{}:{}:{}",
@@ -934,11 +901,7 @@ pub fn handle_recall_quest_finish_action_end_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(RecallQuestFinishActionEndResponse {
         ErrorId: Some(ErrorCode::Success),
@@ -949,8 +912,7 @@ pub fn handle_recall_quest_npc_move_over_request(
     state: &mut State,
     req: RecallQuestNpcMoveOverRequest,
 ) -> Result<RecallQuestNpcMoveOverResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("recall:npcmove:{}", req.EntityId),
     )
@@ -964,8 +926,7 @@ pub fn handle_recall_quest_ready_for_give_up_request(
     state: &mut State,
     req: RecallQuestReadyForGiveUpRequest,
 ) -> Result<RecallQuestReadyForGiveUpResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("recall:giveup:{}", req.RecallQuestId),
     )
@@ -979,8 +940,7 @@ pub fn handle_recall_teleport_to_mark_id_request(
     state: &mut State,
     req: RecallTeleportToMarkIdRequest,
 ) -> Result<RecallTeleportToMarkIdResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "recall:tp_mark",
         i64::from(req.MarkId),
@@ -1064,11 +1024,7 @@ pub fn handle_road_book_full_reward_request(
         .info
         .mark_claim("roadbook:full")
     {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_items(
             &mut rctx,
@@ -1096,11 +1052,7 @@ pub fn handle_road_book_level_up_request(
         .progress
         .info
         .add_key_int("roadbook:lvl", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoadBookLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1138,11 +1090,7 @@ pub fn handle_realm_between_full_reward_request(
         .info
         .mark_claim("realmbetween:full")
     {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_items(
             &mut rctx,
@@ -1170,11 +1118,7 @@ pub fn handle_realm_between_level_up_request(
         .progress
         .info
         .add_key_int("realmbetween:lvl", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RealmBetweenLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1358,8 +1302,7 @@ pub fn handle_new_player_support_set_cur_use_trial_role_request(
         .progress
         .info
         .get_key_int("newbie:support_role") as i32;
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "newbie:support_role",
         i64::from(req.TrialRoleId),
@@ -1389,8 +1332,7 @@ pub fn handle_new_player_support_set_cur_use_trial_role_v2_request(
         .progress
         .info
         .get_key_int("newbie:support_role_v2") as i32;
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "newbie:support_role_v2",
         i64::from(req.TrialRoleId),
@@ -1418,7 +1360,7 @@ pub fn handle_new_player_support_trial_role_lv_up_request(
     let key = format!("newbie:support_role_lv:{}", req.TrialRoleId);
     let prev = state.player_components.progress.info.get_key_int(&key);
     let next_lv = (prev.max(1) + 10).min(90);
-    pb_kv::persist_int(&state.fs, &mut state.player_components.progress, &key, next_lv)
+    pb_kv::persist_int(&mut state.dirty_saves, &mut state.player_components.progress, &key, next_lv)
         .map_err(|e| e.to_string())?;
     let info = build_support_trial_role_info(
         &state.assets,
@@ -1440,7 +1382,7 @@ pub fn handle_new_player_support_trial_role_lv_up_v2_request(
     let key = format!("newbie:support_role_v2_lv:{}", req.TrialRoleId);
     let prev = state.player_components.progress.info.get_key_int(&key);
     let next_lv = (prev.max(1) + 10).min(90);
-    pb_kv::persist_int(&state.fs, &mut state.player_components.progress, &key, next_lv)
+    pb_kv::persist_int(&mut state.dirty_saves, &mut state.player_components.progress, &key, next_lv)
         .map_err(|e| e.to_string())?;
     let info = build_support_trial_role_info(
         &state.assets,
@@ -1532,8 +1474,7 @@ pub fn handle_newbie_carnival_switch_role_request(
     state: &mut State,
     req: NewbieCarnivalSwitchRoleRequest,
 ) -> Result<NewbieCarnivalSwitchRoleResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "newbie:carnival_role",
         i64::from(req.RoleId),
@@ -1568,8 +1509,7 @@ pub fn handle_through_train_request(
     state: &mut State,
     req: ThroughTrainRequest,
 ) -> Result<ThroughTrainResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("throughtrain:entered:{}", req.ActivityId),
     )
@@ -1583,8 +1523,7 @@ pub fn handle_through_train_finish_view_request(
     state: &mut State,
     req: ThroughTrainFinishViewRequest,
 ) -> Result<ThroughTrainFinishViewResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("through_train:{}", req.ActivityId),
     )

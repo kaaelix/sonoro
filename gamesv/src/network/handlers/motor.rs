@@ -610,11 +610,7 @@ pub fn handle_motor_use_scene_request(
         });
     }
     state.player_components.motor.info.scene_in_use = scene_cfg.Id;
-    state
-        .player_components
-        .motor
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_motor_dirty();
     Ok(MotorUseSceneResponse {
         ErrorCode: Some(ErrorCode::Success),
         SceneInUse: scene_cfg.Id,
@@ -633,7 +629,7 @@ pub fn handle_motor_create_request(
         .info
         .set_key_int("motor:created", val);
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "motor:summoned",
         val,
@@ -715,9 +711,9 @@ pub fn handle_change_vehicle_ride_sharing_request(
         .map_err(|e| e.to_string())?
     };
     if companion.created {
-        if let Some(scene) = state.scene.as_ref() {
-            let _ = scene.save_entity(&state.fs, companion.entity);
-            let _ = scene.save_entity(&state.fs, motor_entity);
+        if state.scene.is_some() {
+            state.dirty_saves.mark_entity_dirty(companion.entity.net_id);
+            state.dirty_saves.mark_entity_dirty(motor_entity.net_id);
         }
         push_entity_add_notify(state, companion.entity, now_ms);
     }
@@ -944,6 +940,7 @@ pub fn handle_motor_tech_level_up_request(
             }];
             let ok = consume::consume_costs(
                 &mut state.conn,
+                Some(&mut state.dirty_saves),
                 &state.fs,
                 &mut state.player_components.basic,
                 &mut state.player_components.inventory,
@@ -963,11 +960,7 @@ pub fn handle_motor_tech_level_up_request(
     node.level += 1;
     node.current = node.level;
     node.unlocked = true;
-    state
-        .player_components
-        .motor
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_motor_dirty();
 
     if let Some(scene) = state.scene.as_mut()
         && let Some(entity) = find_motor_entity(scene, &state.assets)
@@ -995,11 +988,7 @@ pub fn handle_motor_tech_tree_switch_request(
     req: MotorTechTreeSwitchRequest,
 ) -> Result<MotorTechTreeSwitchResponse, String> {
     state.player_components.motor.info.tree_in_use = req.TreeId;
-    state
-        .player_components
-        .motor
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_motor_dirty();
     if let Some(scene) = state.scene.as_mut()
         && let Some(entity) = find_motor_entity(scene, &state.assets)
     {
@@ -1027,11 +1016,7 @@ pub fn handle_motor_level_one_key_reward_request(
             }
         }
         state.player_components.motor.info.rewarded_max_level = max_lvl;
-        state
-            .player_components
-            .motor
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_motor_dirty();
     }
     Ok(MotorLevelOneKeyRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1092,11 +1077,7 @@ pub fn handle_motor_task_one_key_reward_request(
     }
 
     if let Some(tree_id) = updated_tree {
-        state
-            .player_components
-            .motor
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_motor_dirty();
         let tasks = build_motor_task_list_data(&state.player_components.motor, tree_id);
         let _ = state
             .conn
@@ -1122,11 +1103,7 @@ fn apply_motor_outlook_update(
     info.equipped_frame = frame;
     info.equipped_stickers = stickers;
     info.equipped_decorations = decorations;
-    state
-        .player_components
-        .motor
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_motor_dirty();
 
     let equipped = build_equipped_outlook(&state.player_components.motor);
     let _ = state.conn.push_msg(
@@ -1268,10 +1245,11 @@ pub fn handle_motor_outlook_create_preset_request(
     motor.info.next_preset_id += 1;
     let preset = make_preset(id, req.name, &equipped, motor.info.equipped_skin);
     motor.info.presets.push(preset);
-    motor.save(&state.fs).map_err(|e| e.to_string())?;
+    let preset_list = build_preset_list(motor);
+    state.dirty_saves.mark_motor_dirty();
     Ok(MotorOutlookCreatePresetResponse {
         ErrorCode: Some(ErrorCode::Success),
-        MotorOutlookPreset: Some(build_preset_list(motor)),
+        MotorOutlookPreset: Some(preset_list),
     })
 }
 
@@ -1287,10 +1265,11 @@ pub fn handle_motor_outlook_delete_preset_request(
         });
     };
     motor.info.presets.remove(pos);
-    motor.save(&state.fs).map_err(|e| e.to_string())?;
+    let preset_list = build_preset_list(motor);
+    state.dirty_saves.mark_motor_dirty();
     Ok(MotorOutlookDeletePresetResponse {
         ErrorCode: Some(ErrorCode::Success),
-        MotorOutlookPreset: Some(build_preset_list(motor)),
+        MotorOutlookPreset: Some(preset_list),
     })
 }
 
@@ -1318,10 +1297,11 @@ pub fn handle_motor_outlook_edit_preset_request(
         });
     };
     *preset = make_preset(plan.Id, plan.Mame, &equipped, motor.info.equipped_skin);
-    motor.save(&state.fs).map_err(|e| e.to_string())?;
+    let preset_list = build_preset_list(motor);
+    state.dirty_saves.mark_motor_dirty();
     Ok(MotorOutlookEditPresetResponse {
         ErrorCode: Some(ErrorCode::Success),
-        MotorOutlookPreset: Some(build_preset_list(motor)),
+        MotorOutlookPreset: Some(preset_list),
     })
 }
 
@@ -1357,7 +1337,7 @@ pub fn handle_motor_cycle_cruise_state_push(
     msg: MotorCycleCruiseStatePush,
 ) -> Result<(), String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "motor:cruise",
         i64::from(msg.IsStart),
@@ -1374,7 +1354,7 @@ pub fn handle_motor_is_enable_push(
     msg: MotorIsEnablePush,
 ) -> Result<(), String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "motor:enabled",
         i64::from(msg.IsEnable),
@@ -1391,7 +1371,7 @@ pub fn handle_motor_online_progress_report_push(
     msg: MotorOnlineProgressReportPush,
 ) -> Result<(), String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("motor:progress:{}", msg.InstId),
         i64::from(msg.Progress),
@@ -1405,7 +1385,7 @@ pub fn handle_motor_position_state_push(
     msg: MotorPositionStatePush,
 ) -> Result<(), String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("motor:pos_state:{}", msg.EntityId),
         i64::from(msg.PositionState),
@@ -1451,11 +1431,7 @@ pub fn handle_motor_summon_and_ride_push(
             tr.Rot.map(|r| r.Yaw),
         );
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut qctx = state.quest_context(events);
     let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
     Ok(())
@@ -1467,7 +1443,7 @@ pub fn handle_motor_fight_refresh_boss_push(
     msg: MotorFightRefreshBossPush,
 ) -> Result<(), String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("motor:boss_refresh:{}:{}", msg.SubLevelIndex, msg.WaveGroupIndex),
         i64::from(msg.RefreshId),
@@ -1483,7 +1459,7 @@ pub fn handle_motor_decal_motor_ip_request(
     req: MotorDecalMotorIpRequest,
 ) -> Result<MotorDecalMotorIpResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "motor:decal_ip",
         i64::from(req.ActivityId),
@@ -1554,11 +1530,7 @@ pub fn handle_motor_decal_task_request(
         .map_err(|e| e.to_string())?;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(MotorDecalTaskResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1594,11 +1566,7 @@ pub fn handle_motor_develop_task_reward_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(MotorDevelopTaskRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1664,11 +1632,7 @@ pub fn handle_motor_link_task_request(
         .map_err(|e| e.to_string())?;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(MotorLinkTaskResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1711,11 +1675,7 @@ pub fn handle_motor_parkour_level_reward_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(MotorParkourLevelRewardResponse {
         Error: Some(ErrorCode::Success),
@@ -1728,7 +1688,7 @@ pub fn handle_motor_slider_request(
 ) -> Result<MotorSliderResponse, String> {
     let itype = req.InteractType.map_or(0, |t| i64::from(t.to_i32()));
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("motor:slider:{}", req.EntityId),
         itype,
@@ -1754,11 +1714,7 @@ pub fn handle_motor_fight_enter_sub_level_request(
         }
         info.set_key_int("motor:fight_sub_lv", i64::from(req.SubLevelIndex));
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(MotorFightEnterSubLevelResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -1780,11 +1736,7 @@ pub fn handle_motor_fight_kill_request(
         if run_score > prev_best {
             info.set_key_int("motor_fight:best_score", run_score);
         }
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(MotorFightKillResponse {
         ErrCode: Some(ErrorCode::Success),
@@ -1837,11 +1789,7 @@ pub fn handle_motor_fight_one_key_reward_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(MotorFightOneKeyRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1855,11 +1803,7 @@ pub fn handle_motor_fight_player_dead_request(
     let info = &mut state.player_components.progress.info;
     info.add_key_int("motor:fight_deaths", 1);
     info.add_key_int("motor_fight:run_deaths", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(MotorFightPlayerDeadResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -1950,11 +1894,7 @@ pub fn handle_motor_fight_refresh_collection_request(
         .progress
         .info
         .add_key_int("motor:fight_col_refresh", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let drops = state
         .assets
         .reward_index
@@ -1982,11 +1922,7 @@ pub fn handle_motor_fight_refresh_next_wave_group_request(
         .progress
         .info
         .add_key_int("motor:fight_wave", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(MotorFightRefreshNextWaveGroupResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -1997,7 +1933,7 @@ pub fn handle_motor_fight_select_buff_gate_request(
     req: MotorFightSelectBuffGateRequest,
 ) -> Result<MotorFightSelectBuffGateResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "motor:fight_buff_gate",
         i64::from(req.BuffGateId),
@@ -2017,11 +1953,7 @@ pub fn handle_motor_fight_select_collection_request(
         .progress
         .info
         .add_key_int("motor:fight_col_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(MotorFightSelectCollectionResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -2108,7 +2040,7 @@ pub fn handle_motor_fight_settle_request(
     pc.info.set_key_int("motor_fight:run_kills", 0);
     pc.info.set_key_int("motor_fight:run_score", 0);
     pc.info.set_key_int("motor_fight:run_deaths", 0);
-    pc.save(&state.fs).map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     if is_first_clear {
         let mut rctx = state.reward_context();
@@ -2170,6 +2102,7 @@ pub fn handle_motor_fight_talent_up_request(
     if consume_count > 0 && cost_item_id > 0 {
         let ok = consume::consume_costs(
             &mut state.conn,
+            Some(&mut state.dirty_saves),
             &state.fs,
             &mut state.player_components.basic,
             &mut state.player_components.inventory,
@@ -2191,11 +2124,7 @@ pub fn handle_motor_fight_talent_up_request(
         info.set_key_int(&format!("mf:talent_use:{}", req.TalentId), 1);
         info.set_key_int(&format!("motor:fight_tal:{}", req.TalentId), 1);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let _ = state.conn.push_msg(
         MotorFightTalentTreeUpdateNotify::MSG_ID,
         &MotorFightTalentTreeUpdateNotify {

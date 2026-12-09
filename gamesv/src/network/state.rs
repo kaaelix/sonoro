@@ -82,6 +82,27 @@ impl PlayerComponentStorage {
             progress: PlayerProgressComponent::init(fs, player_id)?,
         })
     }
+
+    pub fn save_refs(&self) -> sonoro_gamesv_logic::component::player::PlayerSaveRefs<'_> {
+        sonoro_gamesv_logic::component::player::PlayerSaveRefs {
+            basic: &self.basic,
+            role: &self.role,
+            weapon: &self.weapon,
+            echo: &self.echo,
+            cosmetic: &self.cosmetic,
+            inventory: &self.inventory,
+            gacha: &self.gacha,
+            guide: &self.guide,
+            map: &self.map,
+            music: &self.music,
+            quest: &self.quest,
+            mail: &self.mail,
+            scene: &self.scene,
+            motor: &self.motor,
+            settings: &self.settings,
+            progress: &self.progress,
+        }
+    }
 }
 
 pub struct State {
@@ -121,28 +142,20 @@ impl State {
 
     pub fn cleanup(&mut self) {
         let now_ms = now_millis();
-        if let Some(scene) = self.scene.as_ref() {
-            if let Err(err) = scene.save_persistent(&self.fs) {
-                tracing::error!(
-                    "failed to save persistent scene state during session cleanup: {}",
-                    err
-                );
-            }
-            if let Err(err) = scene.save_last_scene(&self.player_components.scene, &self.fs) {
-                tracing::error!(
-                    "failed to save last scene during session cleanup: {}",
-                    err
-                );
-            }
+        if self.scene.is_some() {
+            self.dirty_saves.mark_scene_persistent(now_ms);
+            self.dirty_saves.mark_last_scene(now_ms);
         }
-        if let Err(err) = self.dirty_saves.flush_persistent(
+        if let Err(err) = self.dirty_saves.flush_all(
             &self.fs,
-            &self.player_components.role,
-            &self.player_components.weapon,
+            self.player_components.save_refs(),
+            self.scene.as_mut(),
+            &mut self.buff_timers,
+            &self.assets,
             now_ms,
         ) {
             tracing::error!(
-                "failed to flush persistent dirty saves during session cleanup: {}",
+                "failed to flush dirty saves during session cleanup: {}",
                 err
             );
         }
@@ -207,10 +220,13 @@ impl State {
             echo_comp: &mut self.player_components.echo,
             cosmetic_comp: &mut self.player_components.cosmetic,
             inventory_comp: &mut self.player_components.inventory,
+            gacha_comp: &mut self.player_components.gacha,
             map_comp: &mut self.player_components.map,
+            music_comp: &mut self.player_components.music,
             quest_comp: &mut self.player_components.quest,
             guide_comp: &mut self.player_components.guide,
             mail_comp: &mut self.player_components.mail,
+            settings_comp: &mut self.player_components.settings,
             progress_comp: &mut self.player_components.progress,
             activity_notify,
         }
@@ -234,6 +250,7 @@ impl State {
             guide_comp: Some(&mut self.player_components.guide),
             mail_comp: Some(&mut self.player_components.mail),
             progress_comp: Some(&mut self.player_components.progress),
+            dirty_saves: Some(&mut self.dirty_saves),
             activity_notify: Some(super::handlers::activity::push_activity_update_notify),
         }
     }
@@ -248,6 +265,7 @@ impl State {
             weapon_comp: &mut self.player_components.weapon,
             echo_comp: &mut self.player_components.echo,
             progress_comp: Some(&mut self.player_components.progress),
+            dirty_saves: Some(&mut self.dirty_saves),
         }
     }
 
@@ -260,6 +278,7 @@ impl State {
             inventory_comp: &mut self.player_components.inventory,
             weapon_comp: &mut self.player_components.weapon,
             echo_comp: &mut self.player_components.echo,
+            dirty_saves: Some(&mut self.dirty_saves),
         }
     }
 
@@ -284,13 +303,14 @@ impl State {
     }
 
     pub fn dismount_active_vehicle(&mut self) {
-        sonoro_gamesv_logic::helpers::role::dismount_active_vehicle(
+        sonoro_gamesv_logic::helpers::role::dismount_active_vehicle_with_dirty(
             &mut self.conn,
             self.scene.as_mut(),
             &mut self.player_components.progress,
             &self.assets,
             &self.fs,
             self.player_id,
+            Some(&mut self.dirty_saves),
         );
     }
 }

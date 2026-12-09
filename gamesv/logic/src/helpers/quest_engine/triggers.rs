@@ -24,6 +24,7 @@ use sonoro_proto::pb::{
     ActionGroupNodeActionCtxPb, BehaviorTreeCtxPb, BehaviorTreeInfoNotify,
     ChildQuestNodeEnterActionCtxPb, ChildQuestNodeFinishActionCtxPb, ChildQuestNodeInfo,
     ChildQuestNodeProgress, ChildQuestNodeProgressProgressOneof, CompleteInstProgress,
+    CompositionConditionEnterActionCtxPb, CompositionEnterActionCtxPb,
     DailyQuestStateNotify, DailyQuestUnlockAreaNotify, EntityAddDynamicInteractNotify,
     EntityAddNotify, EntityConditionListeningActionCtxPb, EntityCtxPb,
     EntityLeaveTriggerCtxPb, EntityRemoveDynamicInteractNotify, EntityRemoveInfo,
@@ -89,7 +90,18 @@ pub fn execute_actions<S: PushSink + ?Sized>(
     node_id: i32,
     actions: &[Value],
 ) -> io::Result<()> {
+    execute_actions_with_client_events(ctx, quest_id, node_id, actions, false)
+}
+
+pub fn execute_actions_with_client_events<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    quest_id: i32,
+    node_id: i32,
+    actions: &[Value],
+    client_level_events_pushed: bool,
+) -> io::Result<()> {
     let mut cbs = action_callbacks::<S>();
+    cbs.client_level_events_pushed = client_level_events_pushed;
     quest_actions::execute_action_list(ctx, &mut cbs, quest_id, node_id, actions)
 }
 
@@ -126,7 +138,7 @@ pub fn execute_entity_actions<S: PushSink + ?Sized>(
         scene.active_flow_owner_entity_id = prev_owner;
     }
     res?;
-    ctx.quest_comp.save(ctx.fs)?;
+    ctx.save_quest_dirty()?;
     Ok(())
 }
 
@@ -610,8 +622,8 @@ pub fn reevaluate_in_range_triggers<S: PushSink + ?Sized>(
             dirty = true;
         }
     }
-    if dirty && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
     Ok(())
 }
@@ -822,7 +834,7 @@ pub fn reevaluate_condition_listeners<S: PushSink + ?Sized>(
                             }
                         }
                         if cleared {
-                            pc.save(ctx.fs)?;
+                            ctx.save_progress_dirty()?;
                         }
                     }
                     if let Some(sc) = ctx.scene.as_deref_mut() {
@@ -1254,8 +1266,8 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
             }
         }
     }
-    if dirty && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
     Ok(())
 }
@@ -1335,11 +1347,7 @@ pub fn complete_guide_by_id<S: PushSink + ?Sized>(
     }
     if let Some(gc) = ctx.guide_comp.as_deref_mut() {
         gc.info.add_finished(guide_id);
-        comp_util::save_struct(
-            ctx.fs,
-            &gc.info,
-            &format!("player/{}/{}", gc.player_id, GuideInfo::DATA_PATH),
-        )?;
+        ctx.save_guide_dirty()?;
     }
     let _ = tree::complete_matching_child_quests(ctx, "Guide", "GuideGroupId", guide_id)?;
     Ok(())
@@ -1405,6 +1413,9 @@ pub fn is_sync_play_flow_action(act: &Value) -> bool {
 
 pub fn next_action_slice_end(items: &[Value], start_idx: usize) -> (usize, bool) {
     for (offset, act) in items[start_idx..].iter().enumerate() {
+        if quest_actions::is_action_disabled(act) {
+            continue;
+        }
         if is_sync_play_flow_action(act) {
             return (start_idx + offset, true);
         }
@@ -1621,12 +1632,14 @@ pub fn start_flow_params_bt<S: PushSink + ?Sized>(
     }
 
     let inc_id = ctx.quest_comp.info.alloc_flow_inc_id();
+    let free_move = is_free_movement_plot_mode(ctx.assets, flow_name, flow_id, state_id);
+    let is_blocking_plot = !free_move
+        || flow_manages_own_black_screen_fade(ctx.assets, flow_name, flow_id, state_id);
     if !is_async {
         let was_idle = ctx
             .scene
             .as_deref()
             .is_some_and(|s| s.active_flow_inc_id == 0);
-        let free_move = is_free_movement_plot_mode(ctx.assets, flow_name, flow_id, state_id);
         if let Some(scene) = ctx.scene.as_deref_mut() {
             scene.set_active_flow_for_bt(
                 inc_id,
@@ -1637,6 +1650,7 @@ pub fn start_flow_params_bt<S: PushSink + ?Sized>(
                 flow_id,
                 state_id,
             );
+            scene.active_flow_is_blocking_plot = is_blocking_plot;
             if was_idle && free_move {
                 scene.pre_flow_player_pos = None;
                 scene.pre_flow_player_gravity = None;
@@ -1644,8 +1658,6 @@ pub fn start_flow_params_bt<S: PushSink + ?Sized>(
             prepare_flow_state_entities(ctx, flow_name, flow_id, state_id);
         }
     } else {
-        let is_blocking_plot =
-            !is_free_movement_plot_mode(ctx.assets, flow_name, flow_id, state_id);
         if let Some(scene) = ctx.scene.as_deref_mut() {
             scene.record_async_flow(
                 inc_id,
@@ -1885,7 +1897,7 @@ pub fn ensure_plot_main_role<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>
         .as_ref()
         .map_or(-1, |r| r.entity_id);
 
-    let Ok(rover_entity) = role_entity_templates::create_role_entity(
+    let Ok(rover_entity) = role_entity_templates::create_role_entity_with_dirty(
         ctx.fs,
         scene,
         scene.player_id,
@@ -1895,6 +1907,7 @@ pub fn ensure_plot_main_role<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>
         ctx.echo_comp,
         &inst_dungeon,
         main_role_id,
+        ctx.dirty_saves.as_deref_mut(),
     ) else {
         return;
     };
@@ -2992,6 +3005,7 @@ const CLIENT_EXECUTABLE_BT_ACTIONS: &[&str] = &[
     "FireBulletEffect",
     "FocusOnMapMark",
     "FollowShooterLeisureInteract",
+    "GiantToggleModel",
     "GiantTriggerResponse",
     "GuestOperateUiAnimation",
     "GuideTrigger",
@@ -3046,12 +3060,14 @@ const CLIENT_EXECUTABLE_BT_ACTIONS: &[&str] = &[
     "SetActorVar",
     "SetAudioEnable",
     "SetBattleState",
+    "SetEntityClientVisible",
     "SetEntityClientVisibleSave",
     "SetNpcGroupPerform",
     "SetRegionConfig",
     "SetSkillButtonEffect",
     "SetSportsState",
     "SetSubScreenMode",
+    "SetTeleControl",
     "SetTimeScale",
     "SetWuYinQuState",
     "ShowTargetRange",
@@ -3062,12 +3078,12 @@ const CLIENT_EXECUTABLE_BT_ACTIONS: &[&str] = &[
     "StartMotorCruise",
     "StartRoadNetworkNavigation",
     "StopCameraLookAt",
+    "StopMotorCruise",
     "StopNewMoveWithSpline",
     "StopUiScreenEffect",
     "SwitchDataLayers",
     "SwitchSubLevels",
     "TakePlotPhoto",
-    "TeleportDungeon",
     "TetrisThrowBlock",
     "TetrisTriggerDelayFall",
     "ToggleAirWall",
@@ -3081,6 +3097,7 @@ const CLIENT_EXECUTABLE_BT_ACTIONS: &[&str] = &[
     "TriggerDeadeyeMode",
     "TriggerGamepadShake",
     "TriggerSpecificScanEffect",
+    "TriggerSystemRandomPlot",
     "UnlockEntity",
     "UsePhantomSkill",
     "VehicleEnterNpc",
@@ -3192,6 +3209,9 @@ fn is_client_executable_bt_action<S: PushSink + ?Sized>(
     ctx: &QuestContext<'_, S>,
     act: &Value,
 ) -> bool {
+    if quest_actions::is_action_disabled(act) {
+        return false;
+    }
     let Value::Object(obj) = act else {
         return false;
     };
@@ -3259,6 +3279,16 @@ fn build_bt_game_ctx(
     node_id: i32,
     ctx_type: GameCtxType,
 ) -> Option<GameCtxPb> {
+    build_bt_game_ctx_with_cond(bt_type, owner_id, node_id, ctx_type, None)
+}
+
+fn build_bt_game_ctx_with_cond(
+    bt_type: BtType,
+    owner_id: i32,
+    node_id: i32,
+    ctx_type: GameCtxType,
+    condition_index: Option<i32>,
+) -> Option<GameCtxPb> {
     let tree_inc_id = crate::helpers::quest_types::bt_tree_inc_id(bt_type, owner_id);
     let bt_ctx = BehaviorTreeCtxPb {
         IncId: tree_inc_id,
@@ -3292,6 +3322,19 @@ fn build_bt_game_ctx(
                 BehaviorTreeCtx: Some(bt_ctx),
             })
         }
+        GameCtxType::CompositionEnterAction => {
+            GameCtxPbCtxInfoOneof::CompositionEnterAction(CompositionEnterActionCtxPb {
+                BehaviorTreeCtx: Some(bt_ctx),
+            })
+        }
+        GameCtxType::CompositionConditionEnterAction => {
+            GameCtxPbCtxInfoOneof::CompositionConditionEnterAction(
+                CompositionConditionEnterActionCtxPb {
+                    BehaviorTreeCtx: Some(bt_ctx),
+                    ConditionIndex: condition_index.unwrap_or(0),
+                },
+            )
+        }
         _ => return None,
     };
     Some(GameCtxPb {
@@ -3305,11 +3348,18 @@ pub fn first_bt_action_slice_end(actions: &[Value]) -> usize {
         return actions.len().saturating_sub(1);
     }
     for (idx, act) in actions[..actions.len() - 1].iter().enumerate() {
+        if quest_actions::is_action_disabled(act) {
+            continue;
+        }
+        let next_non_disabled_is_wait = actions[idx + 1..]
+            .iter()
+            .find(|a| !quest_actions::is_action_disabled(a))
+            .is_some_and(|a| crate::helpers::quest_types::wait_action_delay_ms(a) > 0);
         let is_standalone_fade_in = act
             .as_object()
             .and_then(|o| json_str(o.get("Name")))
             == Some("FadeInScreen")
-            && crate::helpers::quest_types::wait_action_delay_ms(&actions[idx + 1]) <= 0;
+            && !next_non_disabled_is_wait;
         if crate::helpers::quest_types::wait_action_delay_ms(act) > 0
             || is_sync_play_flow_action(act)
             || is_standalone_fade_in
@@ -3365,7 +3415,16 @@ pub fn push_bt_level_events_for_type<S: PushSink + ?Sized>(
     let Some(game_ctx) = build_bt_game_ctx(bt_type, owner_id, node_id, ctx_type) else {
         return Ok(());
     };
-    push_level_event_ranges_with(ctx, owner_id, &game_ctx, actions, is_client_executable_bt_action);
+    let spans = collect_client_action_spans(ctx, actions, is_client_executable_bt_action);
+    if spans.is_empty() {
+        return Ok(());
+    }
+    let inc_id = ctx
+        .scene
+        .as_deref_mut()
+        .map(Scene::alloc_action_inc_id)
+        .unwrap_or(owner_id);
+    emit_level_event_spans(ctx, inc_id, &game_ctx, actions.len() as i32, &spans);
     Ok(())
 }
 
@@ -3380,6 +3439,31 @@ pub fn push_bt_level_events_for_slice<S: PushSink + ?Sized>(
     slice_start: usize,
     slice_end: usize,
 ) -> io::Result<()> {
+    push_bt_level_events_for_slice_with_cond(
+        ctx,
+        bt_type,
+        owner_id,
+        node_id,
+        ctx_type,
+        None,
+        full_actions,
+        slice_start,
+        slice_end,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn push_bt_level_events_for_slice_with_cond<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    bt_type: BtType,
+    owner_id: i32,
+    node_id: i32,
+    ctx_type: GameCtxType,
+    condition_index: Option<i32>,
+    full_actions: &[Value],
+    slice_start: usize,
+    slice_end: usize,
+) -> io::Result<()> {
     if full_actions.is_empty()
         || slice_start > slice_end
         || slice_end >= full_actions.len()
@@ -3387,7 +3471,9 @@ pub fn push_bt_level_events_for_slice<S: PushSink + ?Sized>(
     {
         return Ok(());
     }
-    let Some(game_ctx) = build_bt_game_ctx(bt_type, owner_id, node_id, ctx_type) else {
+    let Some(game_ctx) =
+        build_bt_game_ctx_with_cond(bt_type, owner_id, node_id, ctx_type, condition_index)
+    else {
         return Ok(());
     };
     let spans = collect_client_action_spans(
@@ -3395,11 +3481,19 @@ pub fn push_bt_level_events_for_slice<S: PushSink + ?Sized>(
         &full_actions[slice_start..=slice_end],
         is_client_executable_bt_action,
     );
+    if spans.is_empty() {
+        return Ok(());
+    }
     let shifted: Vec<(usize, usize)> = spans
         .into_iter()
         .map(|(s, e)| (s + slice_start, e + slice_start))
         .collect();
-    emit_level_event_spans(ctx, owner_id, &game_ctx, full_actions.len() as i32, &shifted);
+    let inc_id = ctx
+        .scene
+        .as_deref_mut()
+        .map(Scene::alloc_action_inc_id)
+        .unwrap_or(owner_id);
+    emit_level_event_spans(ctx, inc_id, &game_ctx, full_actions.len() as i32, &shifted);
     Ok(())
 }
 
@@ -3537,17 +3631,6 @@ fn emit_level_event_spans<S: PushSink + ?Sized>(
     }
 }
 
-fn push_level_event_ranges_with<S: PushSink + ?Sized>(
-    ctx: &mut QuestContext<'_, S>,
-    inc_id: i32,
-    game_ctx: &GameCtxPb,
-    actions: &[Value],
-    is_forwarded: fn(&QuestContext<'_, S>, &Value) -> bool,
-) {
-    let spans = collect_client_action_spans(ctx, actions, is_forwarded);
-    emit_level_event_spans(ctx, inc_id, game_ctx, actions.len() as i32, &spans);
-}
-
 pub fn push_bt_level_events_first_slice<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     bt_type: BtType,
@@ -3556,16 +3639,37 @@ pub fn push_bt_level_events_first_slice<S: PushSink + ?Sized>(
     ctx_type: GameCtxType,
     actions: &[Value],
 ) -> io::Result<()> {
-    if actions.is_empty() {
-        return Ok(());
-    }
-    let slice_end = first_bt_action_slice_end(actions);
-    push_bt_level_events_for_slice(
+    push_bt_level_events_first_slice_with_cond(
         ctx,
         bt_type,
         owner_id,
         node_id,
         ctx_type,
+        None,
+        actions,
+    )
+}
+
+pub fn push_bt_level_events_first_slice_with_cond<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    bt_type: BtType,
+    owner_id: i32,
+    node_id: i32,
+    ctx_type: GameCtxType,
+    condition_index: Option<i32>,
+    actions: &[Value],
+) -> io::Result<()> {
+    if actions.is_empty() {
+        return Ok(());
+    }
+    let slice_end = first_bt_action_slice_end(actions);
+    push_bt_level_events_for_slice_with_cond(
+        ctx,
+        bt_type,
+        owner_id,
+        node_id,
+        ctx_type,
+        condition_index,
         actions,
         0,
         slice_end,
@@ -4404,7 +4508,11 @@ pub fn mark_and_check_do_interact_complete<S: PushSink + ?Sized>(
     if target_eid > 0 {
         pc.info
             .mark_claim(&format!("interact_done:{quest_id}:{}:{target_eid}", node.id));
-        pc.save(ctx.fs)?;
+        if let Some(ds) = ctx.dirty_saves.as_deref_mut() {
+            ds.mark_progress_dirty();
+        } else {
+            pc.save(ctx.fs)?;
+        }
     }
 
     let mut all_done = true;
@@ -4562,7 +4670,7 @@ pub fn handle_interact_option<S: PushSink + ?Sized>(
             } else {
                 0
             };
-            let res = execute_actions(ctx, quest_id, node.id, acts);
+            let res = execute_actions_with_client_events(ctx, quest_id, node.id, acts, true);
             if let Some(scene) = ctx.scene.as_deref_mut() {
                 scene.active_flow_owner_entity_id = prev_owner;
             }
@@ -4653,8 +4761,7 @@ pub fn consume_hand_in_items<S: PushSink + ?Sized>(
     }
 
     if removed_any {
-        let path = format!("player/{}/{}", ctx.basic_comp.player_id, InventoryInfo::DATA_PATH);
-        crate::component::comp_util::save_struct(ctx.fs, &ctx.inventory_comp.info, &path)?;
+        ctx.save_inventory_dirty()?;
     }
     Ok(true)
 }
@@ -5906,7 +6013,32 @@ pub(super) fn should_auto_complete_child_quest_for_bt<S: PushSink + ?Sized>(
         | "CheckPlayerCanJoinActivity"
         | "CheckPlayerUseSkill"
         | "CheckRogueAbilitySelect"
-        | "CheckRoverRogueAbilitySelect" => {
+        | "CheckRoverRogueAbilitySelect"
+        | "CheckCurrentRole"
+        | "CheckEntitesExist"
+        | "CheckEntityHasBuff"
+        | "HasBuff"
+        | "CheckHookLockPoint"
+        | "CheckTeleControlState"
+        | "CheckEntityGravityDirection"
+        | "CheckIsTargetHoldElementalBox"
+        | "ComparePlayerMotionState"
+        | "ComparePlayerMotionState2"
+        | "CheckVehicleCondition"
+        | "CheckPlayerPosition"
+        | "CheckEntityPosition"
+        | "CheckNodeStatus"
+        | "CheckChildQuestStatus"
+        | "CheckInRange"
+        | "CheckInRangeProperly"
+        | "CheckDungeonFinish"
+        | "CompareDungeonId"
+        | "CheckDataLayer"
+        | "CheckInCombat"
+        | "CheckIsSupportedWalking"
+        | "CheckEntityLocked"
+        | "CompareLift"
+        | "CheckSystemState" => {
             let eval_ctx = ctx.make_eval_context_for_bt(bt_type, quest_id);
             condition::eval_single_inline_condition_obj(&eval_ctx, cond)
         }

@@ -63,12 +63,7 @@ pub fn handle_calabash_level_reward_request(
         .calabash_info
         .rewarded_levels
         .push(level);
-    PlayerEchoComponent::save_calabash(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.calabash_info,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_calabash_dirty();
 
     if cfg.RewardId > 0 {
         let mut rctx = state.reward_context();
@@ -144,12 +139,7 @@ pub fn handle_mul_calabash_level_reward_request(
     }
 
     if dirty {
-        PlayerEchoComponent::save_calabash(
-            &state.fs,
-            state.player_id,
-            &state.player_components.echo.calabash_info,
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_echo_calabash_dirty();
         let rewarded_levels = state
             .player_components
             .echo
@@ -180,11 +170,7 @@ pub fn handle_phantom_collect_receive_request(
 
     if state.player_components.progress.info.mark_claim(&key) {
         let _ = &ProgressInfo::append_unique_id;
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
 
         let mut granted = Vec::new();
         {

@@ -29,11 +29,7 @@ pub fn handle_camera_setting_modify_request(
         && let Some(param) = setting.CameraParam
     {
         state.player_components.settings.camera.from_proto(&param);
-        state
-            .player_components
-            .settings
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_settings_dirty();
     }
 
     Ok(CameraSettingModifyResponse {
@@ -48,7 +44,7 @@ pub fn handle_self_portrait_state_request(
     let op = req.State.unwrap_or(SelfPortraitOpState::SelfPortraitEnter);
     let pc = &mut state.player_components.progress;
     pc.info.set_key_int("camera:self_portrait", i64::from(op as i32));
-    pc.save(&state.fs).map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     if op == SelfPortraitOpState::SelfPortraitEnter {
         let gender = state.player_components.basic.info.attributes.sex;
@@ -111,7 +107,7 @@ pub fn handle_self_portrait_state_request(
                             }),
                         }));
                     }
-                    let _ = scene.save_persistent(&state.fs);
+                    state.dirty_saves.mark_scene_persistent_dirty();
                     notify = Some(SwitchRoleNotify {
                         transform,
                         PlayerId: player_id,

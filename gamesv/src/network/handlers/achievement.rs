@@ -24,11 +24,7 @@ pub fn sync_and_notify_achievements(state: &mut State) -> Result<(), String> {
         now_ts,
     );
     if res.dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         achievement::push_sync_notifications(
             &state.assets,
             &state.player_components.progress.info,
@@ -54,11 +50,7 @@ pub fn handle_achievement_info_request(
         now_ts,
     );
     if res.dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
 
     let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
@@ -184,11 +176,7 @@ pub fn handle_achievement_finish_request(
         req.Id,
         now_u32,
     ) {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(AchievementFinishResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -312,11 +300,7 @@ pub fn handle_achievement_receive_request(
             ..Default::default()
         });
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(AchievementReceiveResponse {
         ErrorCode: Some(ErrorCode::Success),
         ItemMap: out_items,
@@ -346,11 +330,7 @@ pub fn handle_mul_achievement_receive_request(
         }
     }
     if changed {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
 
     Ok(MulAchievementReceiveResponse {

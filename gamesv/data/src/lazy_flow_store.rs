@@ -460,7 +460,26 @@ pub fn flow_has_fast_fade_in(val: &Value) -> bool {
     false
 }
 
-/// Collects entity IDs that should be pre-awakened at flow start, stopping before
+/// Returns `true` when any enabled `SetPlotMode` action in the flow sets `DisableAutoFadeOut: true`.
+pub fn flow_has_disable_auto_fade_out(val: &Value) -> bool {
+    let Some(actions) = val.get("Actions").and_then(Value::as_array) else {
+        return false;
+    };
+    actions.iter().any(|act| {
+        let Some(obj) = act.as_object() else {
+            return false;
+        };
+        if obj.get("Disabled").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        obj.get("Name").and_then(Value::as_str) == Some("SetPlotMode")
+            && obj
+                .get("Params")
+                .and_then(|p| p.get("DisableAutoFadeOut"))
+                .and_then(Value::as_bool)
+                == Some(true)
+    })
+}
 /// the first cutscene/dialogue/blocking boundary so post-cutscene entities (such as
 /// a playable vehicle replacing a cutscene dummy) are not spawned prematurely.
 pub fn collect_initial_awake_entity_ids(val: &Value, out: &mut Vec<i32>) {

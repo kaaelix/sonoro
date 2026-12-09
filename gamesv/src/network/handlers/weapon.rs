@@ -28,15 +28,6 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-fn save_weapon_immediate(
-    fs: &sonoro_common::fs::FileSystem,
-    player_id: i32,
-    incr_id: i32,
-    weapon: &WeaponItem,
-) -> Result<(), String> {
-    let path = format!("player/{player_id}/{}/{incr_id}", WeaponItem::DATA_DIR);
-    comp_util::save_struct(fs, weapon, &path).map_err(|e| e.to_string())
-}
 
 fn find_weapon_breach_entry(
     assets: &Assets,
@@ -61,7 +52,7 @@ fn sync_weapon_passive_buffs(
     now_ms_val: i64,
 ) -> bool {
     let State {
-        fs,
+        dirty_saves,
         conn,
         assets,
         scene: scene_opt,
@@ -145,7 +136,7 @@ fn sync_weapon_passive_buffs(
     if !changed {
         return false;
     }
-    let _ = scene.save_entity_by_net_id(fs, net_id);
+    dirty_saves.mark_entity_dirty(net_id);
     scene.mark_fsm_dirty(net_id, wake_reason::BUFF);
     true
 }
@@ -341,13 +332,15 @@ pub fn handle_weapon_level_up_request(
         let ok = {
             let State {
                 conn,
+                dirty_saves,
                 fs,
                 player_components,
                 ..
             } = state;
             consume::consume_costs(
-                conn,
-                fs,
+                    conn,
+                    Some(dirty_saves),
+                    fs,
                 &mut player_components.basic,
                 &mut player_components.inventory,
                 &costs,
@@ -432,11 +425,9 @@ pub fn handle_weapon_level_up_request(
             .expect("checked above");
         weapon.level = new_level;
         weapon.exp = new_exp;
-        let w_clone = weapon.clone();
-        let pid = state.player_components.weapon.player_id;
-        save_weapon_immediate(&state.fs, pid, req.IncId, &w_clone)?;
-        w_clone.role_id
+        weapon.role_id
     };
+    state.dirty_saves.mark_weapon_dirty(req.IncId);
 
     events.enqueue(Event::WeaponInfoModified {
         player_id: state.player_id,
@@ -445,6 +436,7 @@ pub fn handle_weapon_level_up_request(
     if let Some(role_id) = equipped_role {
         let State {
             conn,
+            dirty_saves,
             fs,
             assets,
             player_components,
@@ -452,7 +444,7 @@ pub fn handle_weapon_level_up_request(
             ..
         } = state;
         if let Some(scene) = scene_opt.as_mut() {
-            role_attribute_sync::refresh_role(
+            role_attribute_sync::refresh_role_with_dirty(
                 conn,
                 fs,
                 scene,
@@ -461,6 +453,7 @@ pub fn handle_weapon_level_up_request(
                 &player_components.weapon,
                 &player_components.echo,
                 role_id,
+                Some(dirty_saves),
             )
             .map_err(|e| e.to_string())?;
         }
@@ -554,13 +547,15 @@ pub fn handle_weapon_breach_request(
     {
         let State {
             conn,
+            dirty_saves,
             fs,
             player_components,
             ..
         } = state;
         if !consume::consume_costs(
-            conn,
-            fs,
+                conn,
+                Some(dirty_saves),
+                fs,
             &mut player_components.basic,
             &mut player_components.inventory,
             &costs,
@@ -584,15 +579,9 @@ pub fn handle_weapon_breach_request(
             .get_mut(&req.IncId)
             .expect("checked above");
         weapon.breach = new_breach;
-        let w_clone = weapon.clone();
-        save_weapon_immediate(
-            &state.fs,
-            state.player_components.weapon.player_id,
-            req.IncId,
-            &w_clone,
-        )?;
-        w_clone.role_id
+        weapon.role_id
     };
+    state.dirty_saves.mark_weapon_dirty(req.IncId);
     events.enqueue(Event::WeaponInfoModified {
         player_id: state.player_id,
         incr_id: req.IncId,
@@ -601,6 +590,7 @@ pub fn handle_weapon_breach_request(
     if let Some(role_id) = equipped_role {
         let State {
             conn,
+            dirty_saves,
             fs,
             assets,
             player_components,
@@ -620,9 +610,7 @@ pub fn handle_weapon_breach_request(
                 break;
             }
             if let Some((net_id, pb_equip)) = updated_equip {
-                scene
-                    .save_entity_by_net_id(fs, net_id)
-                    .map_err(|e| e.to_string())?;
+                dirty_saves.mark_entity_dirty(net_id);
                 conn.push(
                     EntityEquipChangeNotify::MSG_ID,
                     &EntityEquipChangeNotify {
@@ -631,7 +619,7 @@ pub fn handle_weapon_breach_request(
                     },
                 );
             }
-            role_attribute_sync::refresh_role(
+            role_attribute_sync::refresh_role_with_dirty(
                 conn,
                 fs,
                 scene,
@@ -640,6 +628,7 @@ pub fn handle_weapon_breach_request(
                 &player_components.weapon,
                 &player_components.echo,
                 role_id,
+                Some(dirty_saves),
             )
             .map_err(|e| e.to_string())?;
         }
@@ -810,13 +799,15 @@ pub fn handle_weapon_reson_up_request(
         let ok = {
             let State {
                 conn,
+                dirty_saves,
                 fs,
                 player_components,
                 ..
             } = state;
             consume::consume_costs(
-                conn,
-                fs,
+                    conn,
+                    Some(dirty_saves),
+                    fs,
                 &mut player_components.basic,
                 &mut player_components.inventory,
                 &costs,
@@ -852,15 +843,9 @@ pub fn handle_weapon_reson_up_request(
             });
         };
         target_weapon.reson_level = new_reson_level;
-        let w_clone = target_weapon.clone();
-        save_weapon_immediate(
-            &state.fs,
-            state.player_components.weapon.player_id,
-            req.IncId,
-            &w_clone,
-        )?;
-        w_clone.role_id
+        target_weapon.role_id
     };
+    state.dirty_saves.mark_weapon_dirty(req.IncId);
 
     events.enqueue(Event::WeaponInfoModified {
         player_id: state.player_id,
@@ -898,6 +883,7 @@ pub fn handle_weapon_reson_up_request(
         );
         let State {
             conn,
+            dirty_saves,
             fs,
             assets,
             player_components,
@@ -906,11 +892,9 @@ pub fn handle_weapon_reson_up_request(
         } = state;
         if let Some(scene) = scene_opt.as_mut() {
             if buff_changed && let Some(net_id) = scene.find_entity_net_id_by_config_id(role_id) {
-                scene
-                    .save_entity_by_net_id(fs, net_id)
-                    .map_err(|e| e.to_string())?;
+                dirty_saves.mark_entity_dirty(net_id);
             }
-            role_attribute_sync::refresh_role(
+            role_attribute_sync::refresh_role_with_dirty(
                 conn,
                 fs,
                 scene,
@@ -919,6 +903,7 @@ pub fn handle_weapon_reson_up_request(
                 &player_components.weapon,
                 &player_components.echo,
                 role_id,
+                Some(dirty_saves),
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1096,9 +1081,7 @@ pub fn handle_equip_take_on_request(
                     break;
                 }
                 if let Some((net_id, pb_equip)) = updated {
-                    scene
-                        .save_entity_by_net_id(&state.fs, net_id)
-                        .map_err(|e| e.to_string())?;
+                    state.dirty_saves.mark_entity_dirty(net_id);
                     state.conn.push(
                         EntityEquipChangeNotify::MSG_ID,
                         &EntityEquipChangeNotify {
@@ -1183,9 +1166,7 @@ pub fn handle_equip_take_on_request(
             break;
         }
         if let Some((net_id, pb_equip)) = updated {
-            scene
-                .save_entity_by_net_id(&state.fs, net_id)
-                .map_err(|e| e.to_string())?;
+            state.dirty_saves.mark_entity_dirty(net_id);
             state.conn.push(
                 EntityEquipChangeNotify::MSG_ID,
                 &EntityEquipChangeNotify {
@@ -1213,6 +1194,7 @@ pub fn handle_equip_take_on_request(
     if let Some(old_role_id) = swapped_role_id {
         let State {
             conn,
+            dirty_saves,
             fs,
             assets,
             player_components,
@@ -1220,7 +1202,7 @@ pub fn handle_equip_take_on_request(
             ..
         } = state;
         if let Some(scene) = scene_opt.as_mut() {
-            role_attribute_sync::refresh_role(
+            role_attribute_sync::refresh_role_with_dirty(
                 conn,
                 fs,
                 scene,
@@ -1229,6 +1211,7 @@ pub fn handle_equip_take_on_request(
                 &player_components.weapon,
                 &player_components.echo,
                 old_role_id,
+                Some(dirty_saves),
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1236,6 +1219,7 @@ pub fn handle_equip_take_on_request(
     {
         let State {
             conn,
+            dirty_saves,
             fs,
             assets,
             player_components,
@@ -1243,7 +1227,7 @@ pub fn handle_equip_take_on_request(
             ..
         } = state;
         if let Some(scene) = scene_opt.as_mut() {
-            role_attribute_sync::refresh_role(
+            role_attribute_sync::refresh_role_with_dirty(
                 conn,
                 fs,
                 scene,
@@ -1252,6 +1236,7 @@ pub fn handle_equip_take_on_request(
                 &player_components.weapon,
                 &player_components.echo,
                 data.RoleId,
+                Some(dirty_saves),
             )
             .map_err(|e| e.to_string())?;
         }

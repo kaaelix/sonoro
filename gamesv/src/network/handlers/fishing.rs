@@ -264,6 +264,7 @@ pub fn handle_fishing_tech_level_up_request(
     if !costs.is_empty() {
         let ok = consume::consume_costs(
             &mut state.conn,
+            Some(&mut state.dirty_saves),
             &state.fs,
             &mut state.player_components.basic,
             &mut state.player_components.inventory,
@@ -282,11 +283,7 @@ pub fn handle_fishing_tech_level_up_request(
         node_id,
         1,
     );
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FishingTechLevelUpResponse {
         FishingTech: Some(FishingTechInfo {
             NodeId: node_id,
@@ -362,7 +359,7 @@ pub fn handle_fishing_cabin_put_request(
     }
     upsert_cabin_items(ctype, req.Id, &req.LeftFishingItems, &mut pc.info);
     upsert_cabin_items(ctype, req.Id, &req.RightFishingItems, &mut pc.info);
-    pc.save(&state.fs).map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FishingCabinPutResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -396,11 +393,7 @@ pub fn handle_fishing_sell_request(
     state.player_components.progress.info.fishing.cabin_items = keep;
     if total_coins > 0 {
         state.player_components.progress.info.fishing.total_sold += total_coins;
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_items(
             &mut rctx,
@@ -448,11 +441,7 @@ pub fn handle_fishing_quick_sell_request(
             .cabin_items
             .clear();
         state.player_components.progress.info.fishing.total_sold += total_coins;
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     if total_coins > 0 {
         let mut rctx = state.reward_context();
@@ -657,11 +646,7 @@ pub fn handle_fishing_activity_limit_reward_request(
         .info
         .mark_claim(&format!("fish:lim:{}", req.TaskId))
     {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_table_reward(
             &mut rctx,
@@ -708,11 +693,7 @@ pub fn handle_fishing_activity_milestone_reward_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(FishingActivityMilestoneRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -729,11 +710,7 @@ pub fn handle_fishing_illustrated_reward_request(
         .info
         .mark_claim(&format!("fish:ill:{}", req.RewardId))
     {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_table_reward(
             &mut rctx,
@@ -778,11 +755,7 @@ pub fn handle_fishing_complete_request(
     };
     let pb_item = cabin_item_to_pb(&rec);
     info.fishing.cabin_items.push(rec);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FishingCompleteResponse {
         ErrorCode: Some(ErrorCode::Success),
         Items: vec![pb_item],
@@ -795,7 +768,7 @@ pub fn handle_fishing_entrust_accept_request(
     req: FishingEntrustAcceptRequest,
 ) -> Result<FishingEntrustAcceptResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("fish:entrust_acc:{}", req.EntrustId),
         i64::from(req.Accept),
@@ -839,11 +812,7 @@ pub fn handle_fishing_entrust_hand_in_request(
         .map_err(|e| e.to_string())?;
     }
     if entrust_id > 0 || newly_done {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     let mut qctx = state.quest_context(events);
     quest_engine::events::on_condition_state_changed(&mut qctx).map_err(|e| e.to_string())?;
@@ -871,11 +840,7 @@ pub fn handle_fishing_entrust_refresh_request(
         .progress
         .info
         .set_key_int("fish:cur_entrust", i64::from(out_id));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FishingEntrustRefreshResponse {
         ErrorCode: Some(ErrorCode::Success),
         EntrustId: out_id,
@@ -887,7 +852,7 @@ pub fn handle_fishing_entrust_trace_request(
     req: FishingEntrustTraceRequest,
 ) -> Result<FishingEntrustTraceResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "fish:trace_entrust",
         i64::from(req.EntrustId),
@@ -903,7 +868,7 @@ pub fn handle_fishing_exit_request(
     _req: FishingExitRequest,
 ) -> Result<FishingExitResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "fish:sailing",
         0,
@@ -947,11 +912,7 @@ pub fn handle_fishing_hand_in_request(
     }
     info.add_key_int(&format!("fish:handin:{}", req.Id), 1);
     info.add_key_int("fish:sell_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut rctx = state.reward_context();
     reward::grant_table_reward(
         &mut rctx,
@@ -1071,11 +1032,7 @@ pub fn handle_fishing_cage_info_request(
             items.push(cabin_item_to_pb(&rec));
             info.fishing.cabin_items.push(rec);
         }
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
 
     Ok(FishingCageInfoResponse {
@@ -1101,11 +1058,7 @@ pub fn handle_fishing_sailing_request(
     if req.Fix {
         info.set_key_int("fish:ship_dmg", 0);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FishingSailingResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1116,7 +1069,7 @@ pub fn handle_fishing_ship_fix_request(
     _req: FishingShipFixRequest,
 ) -> Result<FishingShipFixResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "fish:ship_dmg",
         0,
@@ -1132,7 +1085,7 @@ pub fn handle_fishing_ship_skin_change_request(
     req: FishingShipSkinChangeRequest,
 ) -> Result<FishingShipSkinChangeResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "fish:ship_skin",
         i64::from(req.SkinId),
@@ -1150,11 +1103,7 @@ pub fn handle_fishing_skill_bait_request(
     let info = &mut state.player_components.progress.info;
     info.set_key_int("fish:active_bait", i64::from(req.ItemId));
     info.add_key_int("fish:skill_use", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FishingSkillBaitResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1171,6 +1120,7 @@ pub fn handle_fishing_skill_bomb_request(
         }];
         let ok = consume::consume_costs(
             &mut state.conn,
+            Some(&mut state.dirty_saves),
             &state.fs,
             &mut state.player_components.basic,
             &mut state.player_components.inventory,
@@ -1208,11 +1158,7 @@ pub fn handle_fishing_skill_bomb_request(
         items.push(cabin_item_to_pb(&rec));
         info.fishing.cabin_items.push(rec);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FishingSkillBombResponse {
         ErrorCode: Some(ErrorCode::Success),
         Items: items,
@@ -1228,11 +1174,7 @@ pub fn handle_fishing_skill_teleport_request(
         .progress
         .info
         .add_key_int("fish:skill_use", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FishingSkillTeleportResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1247,11 +1189,7 @@ pub fn handle_fishing_teleport_to_boat_request(
         .progress
         .info
         .add_key_int("fish:boat_tp", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let veh_cur = state
         .player_components
         .progress

@@ -102,8 +102,13 @@ pub fn push_func_open_notify<S: PushSink + ?Sized>(
     eval_ctx.progress_comp = progress_comp;
     eval_ctx.scene = scene;
 
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(basic_comp.player_id);
     let mut funcs = Vec::with_capacity(assets.tables.function_condition.items.len());
     for config in &assets.tables.function_condition.items {
+        if pre_4_0 && crate::helpers::client_compat::is_v4_only_function_condition(config.FunctionId)
+        {
+            continue;
+        }
         let is_open = is_function_config_open(&eval_ctx, config);
         funcs.push(Function {
             Id: config.FunctionId,
@@ -2190,26 +2195,42 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
             let Some(scene) = ctx.scene else {
                 return false;
             };
-            let Ok(formation_index) = usize::try_from(scene.formation_info.cur_formation) else {
-                return false;
+            let active_role_id = if scene.phantom_cur_role > 0
+                && scene
+                    .phantom_role_entity_id(scene.phantom_cur_role)
+                    .is_some()
+            {
+                scene.phantom_cur_role
+            } else {
+                let Ok(formation_index) = usize::try_from(scene.formation_info.cur_formation)
+                else {
+                    return false;
+                };
+                let Some(formation) = scene.formation_info.formations.get(formation_index) else {
+                    return false;
+                };
+                let current_role_id = formation.cur_role;
+                if current_role_id <= 0
+                    || !formation
+                        .roles
+                        .iter()
+                        .flatten()
+                        .any(|role| role.role_id == current_role_id)
+                {
+                    return false;
+                }
+                current_role_id
             };
-            let Some(formation) = scene.formation_info.formations.get(formation_index) else {
-                return false;
-            };
-            let current_role_id = formation.cur_role;
-            if current_role_id <= 0 || role_id <= 0 {
+            if active_role_id <= 0 || role_id <= 0 {
                 return false;
             }
-            let current_role_exists = formation
-                .roles
-                .iter()
-                .flatten()
-                .any(|role| role.role_id == current_role_id);
-            if !current_role_exists {
-                return false;
-            }
+            let base_role_id = resolve_role_base_id(ctx.assets, active_role_id);
             let cmp = obj.get("Compare").and_then(Value::as_str).unwrap_or("Eq");
-            compare_ints(current_role_id, role_id, cmp)
+            match cmp {
+                "Eq" | "==" => active_role_id == role_id || base_role_id == role_id,
+                "Ne" | "NotEq" | "!=" => active_role_id != role_id && base_role_id != role_id,
+                _ => compare_ints(base_role_id, role_id, cmp),
+            }
         }
         "CompareFishingPrestigeLevel" => {
             let Some(required) = json_int(obj.get("PrestigeLevel")) else {
@@ -3941,10 +3962,14 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
         "SaveConfigEnterMethod" => {
             let expected = get_param_str(obj, "EnterMethod").unwrap_or("FirstTime");
             let cmp = get_param_str(obj, "Compare").unwrap_or("Eq");
-            let current = if ctx
-                .scene
-                .is_some_and(|s| s.last_server_rollback_quest_id == ctx.owner_quest_id && ctx.owner_quest_id > 0)
-            {
+            let current = if ctx.scene.is_some_and(|s| {
+                ctx.owner_quest_id > 0
+                    && if ctx.owner_is_level_play {
+                        s.last_server_rollback_lp_id == ctx.owner_quest_id
+                    } else {
+                        s.last_server_rollback_quest_id == ctx.owner_quest_id
+                    }
+            }) {
                 "FailureRollBack"
             } else {
                 "FirstTime"
@@ -4402,6 +4427,21 @@ fn quest_state_value(ctx: &EvalContext<'_>, qid: i32) -> i32 {
 }
 
 fn eval_inline_node_status(ctx: &EvalContext<'_>, qid: i32, nid: i32, want_st: i32) -> bool {
+    if ctx.owner_is_level_play && qid > 0 && qid == ctx.owner_quest_id {
+        let lp_finished = ctx.progress_comp.is_some_and(|pc| {
+            let key = format!("lp_node:{qid}:{nid}");
+            pc.info.has_claim(&key) || pc.info.get_key_int(&key) != 0
+        });
+        let lp_active = ctx
+            .progress_comp
+            .is_some_and(|pc| pc.info.get_key_int(&format!("lp_act:{qid}:{nid}")) != 0);
+        return match want_st {
+            4 => lp_finished,
+            1 | 2 => lp_active && !lp_finished,
+            0 => !lp_active && !lp_finished,
+            _ => false,
+        };
+    }
     match want_st {
         4 => {
             if qid > 0 {
@@ -5295,6 +5335,19 @@ pub fn eval_compare_var_condition(ctx: &EvalContext<'_>, obj: &Map<String, Value
         resolve_var_value(ctx, v2_opt),
         cmp,
     )
+}
+
+pub fn resolve_role_base_id(assets: Option<&Assets>, role_id: i32) -> i32 {
+    let Some(assets) = assets else {
+        return role_id;
+    };
+    let mut cur = assets.tables.resolve_role_id(role_id);
+    if let Some(info) = assets.tables.role_info.get_data_by_id(&cur)
+        && info.ParentId > 0
+    {
+        cur = info.ParentId;
+    }
+    cur
 }
 
 fn compare_ints(a: i32, b: i32, cmp: &str) -> bool {
@@ -7009,6 +7062,148 @@ mod tests {
             assert!(eval_single_inline_condition(&ctx, &cond_out));
             assert!(!eval_single_inline_condition(&ctx, &cond_in));
             assert!(eval_single_inline_condition(&ctx, &cond_reported_in));
+        }
+    }
+
+    #[test]
+    fn check_current_role_handles_phantom_roles_and_trial_parent_ids_and_lp_node_status() {
+        use sonoro_gamesv_data::data_tables::Table;
+        use sonoro_gamesv_data::tables::role_info::RoleInfo as DataRoleInfo;
+        use sonoro_gamesv_data::tables::trial_role_info::TrialRoleInfo;
+        use sonoro_gamesv_fs::formation_info::FormationRole;
+
+        let basic = PlayerBasicComponent::default();
+        let echo = PlayerEchoComponent::default();
+        let inv = PlayerInventoryComponent::default();
+        let map = PlayerMapComponent::default();
+        let quest = PlayerQuestComponent::default();
+        let mut prog = PlayerProgressComponent::default();
+
+        let mut assets = Assets::default();
+        assets.tables.trial_role_info = Table::from_items(
+            vec![
+                TrialRoleInfo {
+                    Id: 5_021_001,
+                    ParentId: 5021,
+                    ..Default::default()
+                },
+                TrialRoleInfo {
+                    Id: 5026,
+                    ParentId: 1501,
+                    ..Default::default()
+                },
+            ],
+            |r| r.Id,
+        );
+        assets.tables.role_info = Table::from_items(
+            vec![DataRoleInfo {
+                Id: 1501,
+                ParentId: 0,
+                ..Default::default()
+            }],
+            |r| r.Id,
+        );
+
+        let mut scene = Scene::from_parts(
+            1,
+            8,
+            sonoro_gamesv_fs::scene_instance::SceneInstance::default(),
+            sonoro_gamesv_fs::formation_info::FormationInfo::default(),
+            sonoro_gamesv_fs::explore_tools_info::ExploreToolsInfo::default(),
+        );
+        let _ = scene
+            .spawn_with_net_id(
+                1001,
+                crate::component::entity::EntityComponentStorage::new(
+                    1001,
+                    crate::component::entity::small::ConfigComponent {
+                        camp: 1,
+                        config_id: 5026,
+                        config_type: crate::component::entity::small::ConfigType::Character,
+                        entity_type: crate::component::entity::small::EntityType::Player,
+                        state: crate::component::entity::small::EntityState::Default,
+                    },
+                ),
+            )
+            .unwrap();
+        scene.formation_info.cur_formation = 0;
+        scene.formation_info.formations[0].cur_role = 5026;
+        scene.formation_info.formations[0].roles[0] = Some(FormationRole {
+            role_id: 5026,
+            entity_id: 1001,
+            on_stage_without_control: false,
+        });
+
+        let eq_1501: Value =
+            serde_json::from_str(r#"{"Type":"CheckCurrentRole","RoleId":1501,"Compare":"Eq"}"#)
+                .unwrap();
+        let eq_5021: Value =
+            serde_json::from_str(r#"{"Type":"CheckCurrentRole","RoleId":5021,"Compare":"Eq"}"#)
+                .unwrap();
+        let ne_5021: Value =
+            serde_json::from_str(r#"{"Type":"CheckCurrentRole","RoleId":5021,"Compare":"Ne"}"#)
+                .unwrap();
+
+        {
+            let mut ctx = EvalContext::new(&basic, &echo, &inv, &map, &quest);
+            ctx.assets = Some(&assets);
+            ctx.scene = Some(&scene);
+            assert!(eval_single_inline_condition(&ctx, &eq_1501));
+            assert!(!eval_single_inline_condition(&ctx, &eq_5021));
+            assert!(eval_single_inline_condition(&ctx, &ne_5021));
+        }
+
+        let _ = scene
+            .spawn_with_net_id(
+                2001,
+                crate::component::entity::EntityComponentStorage::new(
+                    2001,
+                    crate::component::entity::small::ConfigComponent {
+                        camp: 1,
+                        config_id: 5_021_001,
+                        config_type: crate::component::entity::small::ConfigType::Character,
+                        entity_type: crate::component::entity::small::EntityType::Player,
+                        state: crate::component::entity::small::EntityState::Default,
+                    },
+                ),
+            )
+            .unwrap();
+        scene.phantom_role_entity_ids.push(2001);
+        scene.phantom_cur_role = 5_021_001;
+
+        {
+            let mut ctx = EvalContext::new(&basic, &echo, &inv, &map, &quest);
+            ctx.assets = Some(&assets);
+            ctx.scene = Some(&scene);
+            assert!(eval_single_inline_condition(&ctx, &eq_5021));
+            assert!(!eval_single_inline_condition(&ctx, &ne_5021));
+            assert!(!eval_single_inline_condition(&ctx, &eq_1501));
+        }
+
+        let lp_active_cond: Value =
+            serde_json::from_str(r#"{"Type":"CheckNodeStatus","NodeId":42,"Status":2}"#).unwrap();
+        let lp_finished_cond: Value =
+            serde_json::from_str(r#"{"Type":"CheckNodeStatus","NodeId":42,"Status":4}"#).unwrap();
+        prog.info.set_key_int("lp_act:146850003:42", 1);
+        {
+            let mut ctx = EvalContext::new(&basic, &echo, &inv, &map, &quest);
+            ctx.assets = Some(&assets);
+            ctx.progress_comp = Some(&prog);
+            ctx.owner_quest_id = 146_850_003;
+            ctx.owner_is_level_play = true;
+            assert!(eval_single_inline_condition(&ctx, &lp_active_cond));
+            assert!(!eval_single_inline_condition(&ctx, &lp_finished_cond));
+        }
+
+        prog.info.set_key_int("lp_node:146850003:42", 1);
+        {
+            let mut ctx = EvalContext::new(&basic, &echo, &inv, &map, &quest);
+            ctx.assets = Some(&assets);
+            ctx.progress_comp = Some(&prog);
+            ctx.owner_quest_id = 146_850_003;
+            ctx.owner_is_level_play = true;
+            assert!(!eval_single_inline_condition(&ctx, &lp_active_cond));
+            assert!(eval_single_inline_condition(&ctx, &lp_finished_cond));
         }
     }
 }

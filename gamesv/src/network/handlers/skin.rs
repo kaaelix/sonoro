@@ -116,9 +116,7 @@ fn push_entity_fly_skin_change(
         break;
     }
     if let Some(net_id) = net_id_opt {
-        scene
-            .save_entity_by_net_id(&state.fs, net_id)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_entity_dirty(net_id);
         state.conn.push(
             SoarWingOrParaglidingSkinChangeNotify::MSG_ID,
             &SoarWingOrParaglidingSkinChangeNotify {
@@ -157,9 +155,7 @@ fn push_entity_weapon_skin_change(
         break;
     }
     if let Some(net_id) = net_id_opt {
-        scene
-            .save_entity_by_net_id(&state.fs, net_id)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_entity_dirty(net_id);
         state.conn.push(
             EntityEquipSkinChangeNotify::MSG_ID,
             &EntityEquipSkinChangeNotify {
@@ -197,7 +193,7 @@ fn refresh_role_ornament_entity(
 ) -> Result<(), String> {
     let State {
         conn,
-        fs,
+        dirty_saves,
         assets,
         scene: scene_opt,
         buff_timers,
@@ -270,9 +266,7 @@ fn refresh_role_ornament_entity(
     }
 
     buff_timers.sync_entity_left_durations(scene, net_id, now_ms_val);
-    scene
-        .save_entity_by_net_id(fs, net_id)
-        .map_err(|e| e.to_string())?;
+    dirty_saves.mark_entity_dirty(net_id);
     conn.push(
         EntityDressOrnamentChangeNotify::MSG_ID,
         &EntityDressOrnamentChangeNotify {
@@ -337,9 +331,7 @@ fn push_entity_calabash_skin_change(state: &mut State, skin_id: i32) -> Result<(
         changed_ids.push(storage.net_id);
     }
     for net_id in changed_ids {
-        scene
-            .save_entity_by_net_id(&state.fs, net_id)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_entity_dirty(net_id);
         state.conn.push(
             EntityCalabashSkinChangeNotify::MSG_ID,
             &EntityCalabashSkinChangeNotify {
@@ -399,8 +391,7 @@ pub fn handle_calabash_skin_take_on_request(
     }
 
     for role_id in changed_roles {
-        role_helper::save_role_info(&state.fs, &state.player_components.role, role_id)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_role_dirty(role_id);
         events.enqueue(Event::RoleInfoModified {
             player_id: state.player_id,
             role_id,
@@ -684,11 +675,11 @@ pub fn handle_role_skin_change_request(
         }
     }
 
-    role_helper::save_role_info(&state.fs, &state.player_components.role, req.RoleId)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_role_dirty(req.RoleId);
     {
         let State {
             conn,
+            dirty_saves,
             fs,
             assets,
             player_components,
@@ -712,7 +703,7 @@ pub fn handle_role_skin_change_request(
             .map_err(|e| e.to_string())?;
             buff_timers.ensure_all_registered(scene, assets, now_ms_val);
             buff_timers.sync_all_left_durations(scene, now_ms_val);
-            scene.save(fs).map_err(|e| e.to_string())?;
+            dirty_saves.mark_scene_all_dirty();
         }
     }
 
@@ -834,11 +825,7 @@ pub fn handle_fly_skin_unload_request(
         if role.paragliding_skin_id == req.SkinId {
             role.paragliding_skin_id = 0;
         }
-        let role_path = format!(
-            "player/{}/role/{}",
-            state.player_components.role.player_id, req.RoleId
-        );
-        comp_util::save_struct(&state.fs, role, &role_path).map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_role_dirty(req.RoleId);
         events.enqueue(Event::RoleInfoModified {
             player_id: state.player_id,
             role_id: req.RoleId,
@@ -877,11 +864,7 @@ pub fn handle_fly_skin_all_unload_request(
             changed = true;
         }
         if changed {
-            let role_path = format!(
-                "player/{}/role/{role_id}",
-                state.player_components.role.player_id
-            );
-            comp_util::save_struct(&state.fs, role, &role_path).map_err(|e| e.to_string())?;
+            state.dirty_saves.mark_role_dirty(role_id);
             unloaded.push(role_id);
             events.enqueue(Event::RoleInfoModified {
                 player_id: state.player_id,
@@ -959,11 +942,7 @@ pub fn handle_skin_reward_request(
         }
         let claim_key = format!("skin_reward_act:{}", req.RewardId);
         if state.player_components.progress.info.mark_claim(&claim_key) {
-            state
-                .player_components
-                .progress
-                .save(&state.fs)
-                .map_err(|e| e.to_string())?;
+            state.dirty_saves.mark_progress_dirty();
         }
         state.conn.push(
             SkinRewardInfoUpdateNotify::MSG_ID,
@@ -993,11 +972,7 @@ pub fn handle_skin_reward_request(
     }
     let k = format!("skin_reward:{}", req.RewardId);
     if state.player_components.progress.info.mark_claim(&k) {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_items(
             &mut rctx,
@@ -1025,11 +1000,7 @@ pub fn handle_phantom_music_save_request(
         .progress
         .info
         .set_key_int("phantom_music:cur", i64::from(req.Music));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhantomMusicSaveResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -1045,11 +1016,7 @@ pub fn handle_phantom_music_switch_request(
         .progress
         .info
         .set_key_int("phantom_music:cur", i64::from(req.MusicId));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if state.scene.is_some() {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
@@ -1073,11 +1040,7 @@ pub fn handle_phantom_music_unlock_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(PhantomMusicUnlockResponse {
         ErrorCode: Some(ErrorCode::Success),

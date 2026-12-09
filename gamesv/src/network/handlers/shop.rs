@@ -381,11 +381,7 @@ pub fn handle_pay_shop_buy_request(
         item.id,
         count,
     );
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     Ok(PayShopBuyResponse {
         Count: count,
@@ -610,11 +606,7 @@ pub fn handle_shop_buy_request(
         .progress
         .info
         .add_shop_good_count(row.ShopId, row.Id, count);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let shop_info = build_fixed_shop_pb(
         row.ShopId,
@@ -707,11 +699,7 @@ pub fn handle_item_exchange_request(
         item_id,
         times,
     );
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     Ok(ItemExchangeResponse {
         ErrorCode: Some(ErrorCode::Success),

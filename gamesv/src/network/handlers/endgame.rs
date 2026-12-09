@@ -95,11 +95,7 @@ fn claim_reward_list(
         .map_err(|e| e.to_string())?;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(claimed)
 }
@@ -301,11 +297,7 @@ pub fn handle_slash_and_tower_reset_request(
     let info = &mut state.player_components.progress.info;
     info.set_key_int(&format!("slash:s1:{}", req.Id), 0);
     info.set_key_int(&format!("slash:s2:{}", req.Id), 0);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(SlashAndTowerResetResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -362,11 +354,7 @@ pub fn handle_slash_and_tower_save_record_request(
     let prev_total = info.get_key_int("slash_tower:score");
     info.set_key_int("slash_tower:score", prev_total.max(total_best));
 
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(SlashAndTowerSaveRecordResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -390,7 +378,7 @@ pub fn handle_new_tower_clear_record_request(
     req: NewTowerClearRecordRequest,
 ) -> Result<NewTowerClearRecordResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("newtower:score:{}", req.LevelId),
         0,
@@ -410,11 +398,7 @@ pub fn handle_new_tower_cycle_start_request(
         .progress
         .info
         .add_key_int("newtower:cycle", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(NewTowerCycleStartResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -559,11 +543,7 @@ pub fn handle_new_tower_season_task_data_update_request(
         .progress
         .info
         .add_key_int("new_tower:task_sync", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let pc = &state.player_components.progress.info;
     let score = pc.get_key_int("new_tower:all_score").max(0) as i32;
     let mut tasks = Vec::new();
@@ -801,11 +781,7 @@ pub fn handle_role_tower_challenge_settle_request(
     if ch_stage > prev_global_stage {
         info.set_key_int("role_tower:stage", ch_stage);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let is_all_passed = if total_floors > 0 {
         ch_stage >= i64::from(total_floors)
@@ -878,11 +854,7 @@ pub fn handle_role_tower_consume_item_request(
         .progress
         .info
         .add_key_int(&format!("roletower:item:{}", req.ItemId), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoleTowerConsumeItemResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -914,7 +886,7 @@ pub fn handle_role_tower_phantom_add_attrs_request(
         }
     }
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("role_tower:attr_cnt:{}", req.ChallengeId),
         req.RoleIds.len() as i64,
@@ -1030,7 +1002,7 @@ pub fn handle_role_tower_save_delete_request(
     req: RoleTowerSaveDeleteRequest,
 ) -> Result<RoleTowerSaveDeleteResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("roletower:step:{}", req.ChallengeId),
         0,
@@ -1060,11 +1032,7 @@ pub fn handle_role_tower_stage_retry_request(
         .progress
         .info
         .add_key_int(&format!("role_tower:retry:{}", req.ChallengeId), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoleTowerStageRetryResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1129,11 +1097,7 @@ pub fn handle_role_tower_stage_settle_request(
         }
         info.add_key_int("role_tower:score", delta);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut events = EventQueue::new();
     {
         let mut qctx = state.quest_context(&mut events);
@@ -1162,11 +1126,7 @@ pub fn handle_role_tower_step_advance_request(
         .progress
         .info
         .add_key_int("roletower:steps", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut events = EventQueue::new();
     {
         let mut qctx = state.quest_context(&mut events);
@@ -1192,7 +1152,7 @@ pub fn handle_abyss_challenge_goto_next_room_request(
     req: AbyssChallengeGotoNextRoomRequest,
 ) -> Result<AbyssChallengeGotoNextRoomResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "abyss:room",
         i64::from(req.RoomId),
@@ -1208,7 +1168,7 @@ pub fn handle_abyss_challenge_quit_request(
     _req: AbyssChallengeQuitRequest,
 ) -> Result<AbyssChallengeQuitResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "abyss:room",
         0,
@@ -1224,7 +1184,7 @@ pub fn handle_abyss_challenge_unlock_request(
     req: AbyssChallengeUnlockRequest,
 ) -> Result<AbyssChallengeUnlockResponse, String> {
     pb_kv::persist_claim(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("abyss:unl:{}", req.ChallengeId),
     )
@@ -1239,7 +1199,7 @@ pub fn handle_abyss_like_request(
     req: AbyssLikeRequest,
 ) -> Result<AbyssLikeResponse, String> {
     pb_kv::persist_claim(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("abyss:like:{}", req.PlayerId),
     )
@@ -1267,7 +1227,7 @@ pub fn handle_abyss_little_role_level_up_request(
         });
     }
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("abyss:lrole:{}", req.Id),
         i64::from(req.Level.max(1)),
@@ -1289,7 +1249,7 @@ pub fn handle_abyss_plugin_put_request(
     req: AbyssPluginPutRequest,
 ) -> Result<AbyssPluginPutResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("abyss:plugin_cnt:{}", req.LittleRoleId),
         req.EquipItems.len() as i64,
@@ -1376,11 +1336,7 @@ pub fn handle_abyss_plugin_synthesis_request(
             .progress
             .info
             .add_key_int("abyss:plugin_synth", consumed_incrs.len() as i64);
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let _ = state.conn.push_msg(
             AbyssPluginItemRemoveNotify::MSG_ID,
             &AbyssPluginItemRemoveNotify {
@@ -1389,11 +1345,7 @@ pub fn handle_abyss_plugin_synthesis_request(
         );
     }
     if inv_dirty {
-        state
-            .player_components
-            .inventory
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_inventory_dirty();
     }
 
     let grant_items_list: Vec<reward::RewardItem> = outputs
@@ -1491,11 +1443,7 @@ pub fn handle_abyss_revive_character_request(
         .progress
         .info
         .add_key_int("abyss:revive_cnt", 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let _ = state.conn.push_msg(
         AbyssReviveNotify::MSG_ID,
         &AbyssReviveNotify {
@@ -1550,7 +1498,7 @@ pub fn handle_abyss_show_name_request(
     req: AbyssShowNameRequest,
 ) -> Result<AbyssShowNameResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "abyss:showname",
         i64::from(req.ShowName),
@@ -1583,7 +1531,7 @@ pub fn handle_boss_rush_buff_choose_result_request(
     req: BossRushBuffChooseResultRequest,
 ) -> Result<BossRushBuffChooseResultResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "bossrush:buff_idx",
         i64::from(req.Index),
@@ -1618,11 +1566,7 @@ pub fn handle_boss_rush_choose_buff_request(
                 .set_key_int(&format!("bossrush:offer:{i}"), i64::from(bid));
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(BossRushChooseBuffResponse {
         ErrorCode: Some(ErrorCode::Success),
         BuffIds: buff_ids,
@@ -1738,11 +1682,7 @@ pub fn handle_boss_rush_settlement_request(
     let prev_high = info.get_key_int("bossrush:high_score").max(0);
     let high_score = prev_high.max(effective_score);
     info.set_key_int("bossrush:high_score", high_score);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let total_i32 = new_score.clamp(0, i64::from(i32::MAX)) as i32;
     let kill_score = total_i32 / 2;
     let timer_score = total_i32 / 4;
@@ -1867,11 +1807,7 @@ pub fn handle_boss_piling_settle_request(
     if score_gain > 0 {
         info.add_key_int("bp:score", score_gain);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(BossPilingSettleResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2039,11 +1975,7 @@ pub fn handle_babel_tower_settlement_request(
                 info.add_key_int("babel:star", i64::from(stars));
             }
         }
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
 
     let _ = state.conn.push_msg(
@@ -2067,7 +1999,7 @@ pub fn handle_babel_tower_show_name_request(
     req: BabelTowerShowNameRequest,
 ) -> Result<BabelTowerShowNameResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "babel:showname",
         i64::from(req.ShowName),
@@ -2097,7 +2029,7 @@ pub fn handle_reset_babel_tower_level_request(
     _req: ResetBabelTowerLevelRequest,
 ) -> Result<ResetBabelTowerLevelResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "babel:cur_level",
         0,
@@ -2117,11 +2049,7 @@ pub fn handle_select_babel_activity_de_term_request(
         .progress
         .info
         .add_key_int("babel:determ_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(SelectBabelActivityDeTermResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

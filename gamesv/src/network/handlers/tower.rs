@@ -155,7 +155,7 @@ pub fn handle_tower_season_update_request(
             .progress
             .info
             .set_key_int("tower:announced_unlock_diff", i64::from(unlock_diff));
-        let _ = state.player_components.progress.save(&state.fs);
+        state.dirty_saves.mark_progress_dirty();
         unlock_diff
     } else {
         0
@@ -187,7 +187,7 @@ pub fn handle_tower_start_request(
     let pc = &mut state.player_components.progress;
     pc.info
         .set_key_int("tower:start_ms", energy::now_seconds().saturating_mul(1000));
-    pc.save(&state.fs).map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if cfg.InstanceId > 0 {
         let mut qctx = state.quest_context(events);
         quest_engine::enter_inst(&mut qctx, cfg.InstanceId, 0).map_err(|e| e.to_string())?;
@@ -221,11 +221,7 @@ pub fn handle_tower_reset_request(
     let before = floors.len();
     floors.retain(|fl| fl.config_id != id);
     if floors.len() < before {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
 
     let _ = state.conn.push_msg(
@@ -319,11 +315,7 @@ pub fn handle_tower_reward_request(
     }
 
     if changed {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let diff_pb = build_difficulty_pb(state, diff);
         let _ = state.conn.push_msg(
             TowerDifficultyUpdateNotify::MSG_ID,
@@ -347,7 +339,7 @@ pub fn handle_tower_apply_floor_data_request(
     if req.Apply {
         let pc = &mut state.player_components.progress;
         pc.info.set_key_int("tower:apply_floor", 1);
-        pc.save(&state.fs).map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let last_diff = pc.info.get_key_int("tower:last_diff");
         if last_diff > 0 {
             let diff_pb = build_difficulty_pb(state, last_diff as i32);
@@ -490,18 +482,14 @@ fn grant_tower_guide_rewards(
                         .role
                         .role_map
                         .insert(entry.item_id, new_role.clone());
-                    let role_path = format!(
-                        "player/{}/role/{}",
-                        state.player_components.role.player_id, entry.item_id
-                    );
-                    comp_util::save_struct(&state.fs, &new_role, &role_path)
-                        .map_err(|e| e.to_string())?;
-                    if role_helper::ensure_role_weapon(
+                    state.dirty_saves.mark_role_dirty(entry.item_id);
+                    if role_helper::ensure_role_weapon_with_dirty(
                         &state.fs,
                         &state.assets,
                         &mut state.player_components.role,
                         &mut state.player_components.weapon,
                         entry.item_id,
+                        Some(&mut state.dirty_saves),
                     )
                     .unwrap_or(false)
                         && let Some(rinfo) = state.player_components.role.role_map.get(&entry.item_id)
@@ -613,11 +601,7 @@ pub fn handle_tower_guide_activity_reward_request(
             ErrorCode: Some(ErrorCode::ErrTowerGuideRewardHad),
         });
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let mut ordered_items: BTreeMap<i32, i32> = BTreeMap::new();
     if let Some(reward_obj) = row.get("RewardItem").and_then(Value::as_object) {

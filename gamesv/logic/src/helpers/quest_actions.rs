@@ -15,9 +15,10 @@ use sonoro_gamesv_fs::inventory_info::InventoryInfo;
 use sonoro_gamesv_fs::last_scene_info::LastSceneInfo;
 use sonoro_gamesv_fs::quest_info::{QuestInfo, append_unique_int, append_unique_str, remove_int_value, remove_str_value};
 use sonoro_proto::enums::{
-    BtType, ChangeReason, ERemoveEntityType, EnableFunctionType, ExitVehicleType, GameCtxType,
-    GravityFlipType, IllustratedType, LiftMoveType, MoveStatus, SuspendType, TeleportReason,
-    TimerSetType,
+    AfterTeleportScreenColor, BtType, ChangeReason, ERemoveEntityType, EnableFunctionType,
+    ExitVehicleType, GameCtxType, GravityFlipType, IllustratedType, KeepMovementState,
+    LiftMoveType, MoveStatus, Mp4BackgroundColor, SuspendType, TeleportReason, TimerSetType,
+    TransitionType,
 };
 use sonoro_proto::pb::{
     ActionResetPosPrePerformanceNotify, AddGuestNotify, AudioStatePb, AudioStateUpdateNotify,
@@ -26,23 +27,45 @@ use sonoro_proto::pb::{
     EntityAddBubbleNotify, EntityAddDynamicInteractNotify, EntityCommonTagNotify, EntityCtxPb,
     EntityPosResetNotify, EntityRemoveBubbleNotify, EntityRemoveDynamicInteractNotify,
     EntityRemoveInfo, EntityRemoveNotify, EntityStateReadyNotify, EntityVarUpdateNotify,
-    FlowActionCtxPb,
-    FlowShowEntityNotify, FuncOpenUpdateNotify, Function, GameCtxPb, GameCtxPbCtxInfoOneof,
-    GameplayCueNotify, GravityFlipUpdateTypeNotify, GuideCondDoneNotify, IllustratedEntry,
-    IllustratedUnlockNotify, InstanceTimer, InstanceTimerNotify, InstResultNotify, InstSettleNotify,
-    LeaveSceneNotify, LevelPlayStateNotify, LiftMoveTypeCustomSpeedPb, LiftMoveTypeDefaultPb,
-    LiftMoveTypePb, LiftMoveTypeTeleportPb, MailInfosNotify, MapMarkShowIdInfoUpdateNotify,
-    ModifyEntityCampNotify, MovePackageNotify, MoveSplineConfig,
-    MoveSplineConfigCircleOneof, MoveSplineConfigCycleOneof, MoveSplineConfigEndPointOneof,
-    MoveSplineConfigLookDirOneof, MoveSplineConfigStartPointOneof, MoveSplineStatusNotify,
-    NormalItem, NormalItemUpdateNotify, OccupationPbInfo,
-    OperationRestrictionNotify, PlayerVarNotify, RemoveGuestNotify,
+    FadeBackgroundFadeInEffectBlackPb, FadeBackgroundFadeInEffectBlackPbFadeInOneof,
+    FadeBackgroundFadeInEffectBlackPbFadeOutOneof, FadeBackgroundFadeInEffectPb,
+    FadeBackgroundFadeInEffectPbFadeInEffectPbOneof, FadeBackgroundFadeInEffectScreenPb,
+    FadeBackgroundFadeOutEffectBlackPb, FadeBackgroundFadeOutEffectBlackPbFadeInOneof,
+    FadeBackgroundFadeOutEffectBlackPbFadeOutOneof, FadeBackgroundFadeOutEffectPb,
+    FadeBackgroundFadeOutEffectPbFadeOutEffectPbOneof, FadeBackgroundFadeOutEffectSceenPb,
+    FloorParams, FlowActionCtxPb, FlowShowEntityNotify, FuncOpenUpdateNotify, Function,
+    GameCtxPb, GameCtxPbCtxInfoOneof, GameplayCueNotify, GravityFlipUpdateTypeNotify,
+    GuideCondDoneNotify, HonamiStoryCustomLoadingPb, ICustomScreenBackgroundImagePb,
+    ICustomScreenLoadingCyberpunkPb, ICustomScreenLoadingPb, ICustomScreenLoadingPbLoadingTypeOneof,
+    ICustomScreenSpinePb, ICustomScreenTextSettingPb, ICustomScreenTextSettingPbEdTextContentOneof,
+    ICustomScreenTextSettingPbShowTextInfoOneof, ICustomScreenTextSettingPbTextContentOneof,
+    ICustomScreenTypeBasePb, ICustomScreenTypeBasePbScreenPbOneof, ICustomShowUiPb,
+    ICustomShowUiPbCustomScreenTextSettingPbOneof, ICustomShowUiPbHideCircleOneof,
+    IllustratedEntry, IllustratedUnlockNotify, InstanceTimer, InstanceTimerNotify,
+    InstResultNotify, InstSettleNotify, LeaveSceneNotify, LevelPlayStateNotify,
+    LiftMoveTypeCustomSpeedPb, LiftMoveTypeDefaultPb, LiftMoveTypePb, LiftMoveTypeTeleportPb,
+    MailInfosNotify, MapMarkShowIdInfoUpdateNotify, ModifyEntityCampNotify, MovePackageNotify,
+    MoveSplineConfig, MoveSplineConfigCircleOneof, MoveSplineConfigCycleOneof,
+    MoveSplineConfigEndPointOneof, MoveSplineConfigLookDirOneof, MoveSplineConfigStartPointOneof,
+    MoveSplineStatusNotify, Mp4BackgroundColorPb, NormalItem, NormalItemUpdateNotify,
+    OccupationPbInfo, OperationRestrictionNotify, PlayerVarNotify, RemoveGuestNotify,
     RoleTrialCloseNotify, RoleTrialOpenNotify, RoverRogueRoomInfoNotify, SceneAreaState,
     SceneAreaStateNotify, SceneChangeDataLayerNotify, SceneItemMoveTargetInfo,
     SceneItemMoveTargetNotify, SceneItemSplineRuntimeData, SceneItemStateChangeConditionAction,
-    SceneSubLevelsChangedNotify, SceneTimeInfo, ShortMessageInfo, ShortMessageUpdateNotify,
-    StateChangeActionCtxPb, SummonEntityNotify, SyncSceneTimeNotify, TeleportNotify,
-    TeleportUpdateNotify, TemporaryTeleportAllInfoNotify, TimeLockInfoNotify, TimerInfoPb,
+    SceneSubLevelsChangedNotify, SceneTimeInfo, SeamlessTeleportFinishConfigPb,
+    ShortMessageInfo, ShortMessageUpdateNotify, StateChangeActionCtxPb, SummonEntityNotify,
+    SyncSceneTimeNotify, TeleportNotify, TeleportUpdateNotify, TemporaryTeleportAllInfoNotify,
+    TimeLockInfoNotify, TimerInfoPb, TransitionFlowPb, TransitionInSeamlessPb,
+    TransitionInSeamlessPbConfigOneof, TransitionInSeamlessPbDOLLARiyOneof,
+    TransitionInSeamlessPbEffectDaPathOneof, TransitionInSeamlessPbWeatherDaPathOneof,
+    TransitionMp4Pb, TransitionMp4PbScreenColorOneof, TransitionOptionPb,
+    TransitionOptionPbOptionOneof, TransitionPlayFlowActionParamPb, TransitionPlayFlowPb,
+    TransitionWithCharacterDisplayPb, TransitionWithCustomLoadingPb,
+    TransitionWithSpecialCustomLoadingPb, TransitionWithSpecialCustomLoadingPbLoadingTypeOneof,
+    TransitionWithSpineLoadingPb, TransitionWithSpineLoadingPbAkEventOneof,
+    TransitionWithSpineLoadingPbBackgroundFadeInEffectPbOneof,
+    TransitionWithSpineLoadingPbBackgroundFadeOutEffectPbOneof,
+    TransitionWithSpineLoadingPbCustomShowUiPbOneof, TransitionWithSpineLoadingPbTimeOneof,
     TreasureBoxSlotAllInfoNotify, TrialRoleItem, UpdateEnableFunctionNotify,
     UpdateEnableSystemNotify, UpdateTimerInfoNotify, VarDefinePb, VarDefinePbValueOneof, Vector,
     VehicleUpdateEntityNotify, VehicleUpdateNotify, WeatherNotify,
@@ -146,16 +169,37 @@ fn is_deferred_wait_var_action(act: &Value) -> bool {
         })
 }
 
-fn screen_fade_delay_ms(act: &Value) -> i64 {
-    let Some(obj) = act.as_object() else {
-        return 0;
-    };
-    let Some(name @ ("FadeInScreen" | "FadeOutScreen")) = json_str(obj.get("Name")) else {
-        return 0;
-    };
-    let secs = obj
-        .get("Params")
+pub fn is_action_disabled(act: &Value) -> bool {
+    act.as_object()
+        .and_then(|o| o.get("Disabled"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn fade_effect_sum_ms(val: Option<&Value>, outer_key: &str, inner_key: &str) -> i64 {
+    let Some(obj) = val
+        .and_then(|v| v.get(outer_key))
+        .and_then(|v| v.get(inner_key).or(Some(v)))
         .and_then(Value::as_object)
+    else {
+        return 0;
+    };
+    let in_s = json_float(obj.get("FadeInTime")).unwrap_or(0.0);
+    let out_s = json_float(obj.get("FadeOutTime")).unwrap_or(0.0);
+    let total = if in_s.is_finite() && in_s > 0.0 {
+        f64::from(in_s)
+    } else {
+        0.0
+    } + if out_s.is_finite() && out_s > 0.0 {
+        f64::from(out_s)
+    } else {
+        0.0
+    };
+    (total * 1000.0).round() as i64
+}
+
+fn fade_duration_ms(params: Option<&serde_json::Map<String, Value>>) -> i64 {
+    let secs = params
         .and_then(|p| {
             json_float(p.get("Duration")).or_else(|| {
                 p.get("Ease")
@@ -164,16 +208,101 @@ fn screen_fade_delay_ms(act: &Value) -> i64 {
             })
         })
         .unwrap_or(0.0);
-    let dur_ms = if secs.is_finite() && secs > 0.0 {
-        (f64::from(secs) * 1000.0).round() as i64
-    } else {
-        0
+    if secs.is_finite() && secs > 0.0 {
+        return (f64::from(secs) * 1000.0).round() as i64;
+    }
+    if let Some(bg) = params.and_then(|p| p.get("FadeBackground")) {
+        let bg_ms = fade_effect_sum_ms(Some(bg), "FadeInEffect", "FadeInEffect")
+            + fade_effect_sum_ms(Some(bg), "FadeOutEffect", "FadeOutEffect");
+        if bg_ms > 0 {
+            return bg_ms;
+        }
+    }
+    0
+}
+
+fn screen_fade_delay_ms(act: &Value, allow_zero_fade_in: bool) -> i64 {
+    if is_action_disabled(act) {
+        return 0;
+    }
+    let Some(obj) = act.as_object() else {
+        return 0;
     };
+    let Some(name @ ("FadeInScreen" | "FadeOutScreen")) = json_str(obj.get("Name")) else {
+        return 0;
+    };
+    let params = obj.get("Params").and_then(Value::as_object);
+    if params
+        .and_then(|p| json_bool(p.get("KeepFadeAfterTreeEnd")))
+        .unwrap_or(false)
+    {
+        return 0;
+    }
+    let dur_ms = fade_duration_ms(params);
+    if params
+        .and_then(|p| json_bool(p.get("OnlyLowMemoryDeviceExecute")))
+        .unwrap_or(false)
+        && dur_ms <= 0
+    {
+        return 0;
+    }
+    if name == "FadeInScreen" && dur_ms <= 0 && !allow_zero_fade_in {
+        return 0;
+    }
     // Client opens BlackScreenFadeView/CameraFade asynchronously (`OpenLoading` + `GuaranteeActionInfo`
     // takes ~250-450ms on top of Ease.Duration); wait past completion so a follow-up node's
     // FadeOutScreen never beats RemoveLoadingPerform registration.
     let margin_ms = if name == "FadeInScreen" { 500 } else { 250 };
     (dur_ms + margin_ms).clamp(margin_ms, 300_000)
+}
+
+fn is_fade_in_deferred_action(act: &Value) -> bool {
+    if is_action_disabled(act) {
+        return false;
+    }
+    if crate::helpers::quest_engine::triggers::is_sync_play_flow_action(act)
+        || is_deferred_weather_action(act)
+        || crate::helpers::quest_types::wait_action_delay_ms(act) > 0
+    {
+        return true;
+    }
+    act.as_object()
+        .and_then(|obj| json_str(obj.get("Name")))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "PlayFlow"
+                    | "DestroyEntity"
+                    | "AwakeEntity"
+                    | "ChangeEntityState"
+                    | "AddTrialCharacter"
+                    | "RemoveTrialCharacter"
+                    | "SetPlayerPos"
+                    | "ServerSetPlayerPos"
+                    | "TeleportDungeon"
+                    | "TeleportDungeonPos"
+                    | "FinishDungeon"
+                    | "ExitDungeon"
+                    | "FadeOutScreen"
+                    | "SwitchSubLevels"
+                    | "SwitchDataLayers"
+                    | "AdjustPlayerCamera"
+                    | "RestorePlayerCameraAdjustment"
+                    | "SetPlayerOperationRestriction"
+                    | "AddBuffToPlayer"
+                    | "RemoveBuffFromPlayer"
+                    | "SetVar"
+                    | "CalculateVar"
+            )
+        })
+}
+
+fn should_defer_after_fade_in(actions: &[Value], fade_idx: usize) -> bool {
+    let tail: Vec<&Value> = actions[fade_idx + 1..]
+        .iter()
+        .filter(|a| !is_action_disabled(a))
+        .collect();
+    tail.is_empty() || tail.into_iter().any(is_fade_in_deferred_action)
 }
 
 #[derive(Clone, Copy)]
@@ -375,6 +504,9 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
     let mut deferred_finish_dungeon_inst: Option<i32> = None;
 
     for (idx, act) in actions.iter().enumerate() {
+        if is_action_disabled(act) {
+            continue;
+        }
         let can_defer = !callbacks.defer_flow_transition && ctx.scene.is_some();
         if can_defer && let Some(WeatherDeferTarget::Flow(flow_inc)) = weather_defer {
             if let Some(scene) = ctx.scene.as_deref_mut() {
@@ -399,11 +531,99 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
         } else {
             0
         };
+        let wait_ban_input = json_str(act.get("Name")) == Some("Wait")
+            && act
+                .get("Params")
+                .and_then(|p| json_bool(p.get("BanInput")))
+                == Some(true);
+        if explicit_wait_ms > 0
+            && wait_ban_input
+            && ctx
+                .scene
+                .as_deref()
+                .is_some_and(|s| !s.operation_restriction_active)
+        {
+            let due_ms = now_millis().saturating_add(cumulative_wait_ms.saturating_add(explicit_wait_ms));
+            if let Some(scene) = ctx.scene.as_deref_mut() {
+                scene.operation_restriction_active = true;
+                scene.operation_restriction_owner_quest = quest_id;
+                scene.arm_ban_input_lift(callbacks.bt_type, quest_id, due_ms);
+            }
+            ctx.sink.push(
+                OperationRestrictionNotify::MSG_ID,
+                &OperationRestrictionNotify {
+                    IsNull: false,
+                    Params: br#"{"Type":"DisableAll"}"#.to_vec(),
+                },
+            );
+        }
         let sublevel_defer_ms = if can_defer && !is_sync_flow && explicit_wait_ms <= 0 {
             crate::helpers::quest_types::switch_sub_levels_teleport_defer_ms(actions, idx)
         } else {
             0
         };
+        if can_defer
+            && !is_sync_flow
+            && explicit_wait_ms <= 0
+            && sublevel_defer_ms <= 0
+            && let Some(map_id) = ctx.scene.as_deref().map(|s| s.instance_id)
+            && action_awakens_qte_entity(ctx.assets, map_id, act)
+        {
+            let now_ms = now_millis();
+            if ctx
+                .scene
+                .as_deref()
+                .is_some_and(|s| s.is_client_teleport_in_flight(now_ms))
+            {
+                if let Some(scene) = ctx.scene.as_deref_mut() {
+                    let until_ms = scene
+                        .client_teleport_in_flight_until_ms
+                        .unwrap_or_else(|| now_ms.saturating_add(15_000));
+                    scene.enqueue_post_teleport_actions_with_meta(
+                        until_ms,
+                        callbacks.bt_type,
+                        quest_id,
+                        node_id,
+                        callbacks.self_entity_config_id,
+                        actions[idx..].to_vec(),
+                        callbacks.bt_level_event.as_ref().map(|m| m.shifted(idx)),
+                    );
+                }
+                has_queued_wait_action = true;
+                break;
+            }
+            let matching_flow_inc_id = ctx.scene.as_deref().and_then(|s| {
+                s.async_flows.iter().rev().find_map(|af| {
+                    (af.bt_type == callbacks.bt_type
+                        && af.quest_id == quest_id
+                        && af.node_id == node_id
+                        && !af.qte_defer_timed_out
+                        && flow_has_dialogue_or_cutscene(
+                            ctx.assets,
+                            &af.flow_list_name,
+                            af.flow_id,
+                            af.state_id,
+                        ))
+                    .then_some(af.inc_id)
+                })
+            });
+            if let Some(af_inc_id) = matching_flow_inc_id {
+                if let Some(scene) = ctx.scene.as_deref_mut() {
+                    scene.enqueue_post_flow_or_timeout_actions_with_meta(
+                        af_inc_id,
+                        now_ms.saturating_add(8_000),
+                        callbacks.bt_type,
+                        quest_id,
+                        node_id,
+                        callbacks.self_entity_config_id,
+                        actions[idx..].to_vec(),
+                        callbacks.bt_level_event.as_ref().map(|m| m.shifted(idx)),
+                    );
+                }
+                has_queued_wait_action = true;
+                break;
+            }
+        }
         if (explicit_wait_ms > 0 || sublevel_defer_ms > 0) && idx + 1 < actions.len() {
             if sublevel_defer_ms > 0 {
                 execute_action(ctx, callbacks, quest_id, node_id, act)?;
@@ -431,7 +651,7 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
         let step_delay_ms = if explicit_wait_ms > 0 {
             explicit_wait_ms
         } else if can_defer && !is_sync_flow {
-            screen_fade_delay_ms(act)
+            screen_fade_delay_ms(act, callbacks.bt_type != BtType::BtTypeLevelPlay)
         } else {
             0
         };
@@ -441,7 +661,9 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
                 if explicit_wait_ms > 0 {
                     has_explicit_wait = true;
                 }
-                if json_str(act.get("Name")) == Some("FadeInScreen") {
+                if json_str(act.get("Name")) == Some("FadeInScreen")
+                    && should_defer_after_fade_in(actions, idx)
+                {
                     has_fade_in_wait = true;
                 }
                 cumulative_wait_ms += step_delay_ms;
@@ -597,7 +819,9 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
             if explicit_wait_ms > 0 {
                 has_explicit_wait = true;
             }
-            if json_str(act.get("Name")) == Some("FadeInScreen") {
+            if json_str(act.get("Name")) == Some("FadeInScreen")
+                && should_defer_after_fade_in(actions, idx)
+            {
                 has_fade_in_wait = true;
             }
             cumulative_wait_ms += step_delay_ms;
@@ -631,6 +855,9 @@ pub fn execute_action<S: PushSink + ?Sized>(
     node_id: i32,
     act: &Value,
 ) -> io::Result<()> {
+    if is_action_disabled(act) {
+        return Ok(());
+    }
     let Some(act_obj) = act.as_object() else {
         return Ok(());
     };
@@ -690,15 +917,18 @@ pub fn execute_action<S: PushSink + ?Sized>(
         "AddTrialCharacter" => apply_add_trial_character(ctx, params)?,
         "RemoveTrialCharacter" => apply_remove_trial_character(ctx, params)?,
         "AddBuffToPlayer" | "AddBuffToTriggeredEntity" => {
-            apply_quest_buff_action(ctx, params, true, false);
+            let lp_restore_id = (callbacks.bt_type == sonoro_proto::enums::BtType::BtTypeLevelPlay
+                && quest_id > 0)
+                .then_some(quest_id);
+            apply_quest_buff_action(ctx, params, true, false, lp_restore_id);
         }
         "RemoveBuffFromPlayer"
         | "RemoveBuffFromTriggeredEntity"
         | "RemoveBuffToTriggeredEntity" => {
-            apply_quest_buff_action(ctx, params, true, true);
+            apply_quest_buff_action(ctx, params, true, true, None);
         }
-        "AddBuffToEntity" => apply_quest_buff_action(ctx, params, false, false),
-        "RemoveBuffFromEntity" => apply_quest_buff_action(ctx, params, false, true),
+        "AddBuffToEntity" => apply_quest_buff_action(ctx, params, false, false, None),
+        "RemoveBuffFromEntity" => apply_quest_buff_action(ctx, params, false, true, None),
         "PlayFlow" => {
             if callbacks.start_flow.is_some() {
                 let act_async = json_bool(act_obj.get("Async"));
@@ -770,6 +1000,12 @@ pub fn execute_action<S: PushSink + ?Sized>(
             let is_enable_all = json_str(params.get("Type")) == Some("EnableAll");
             if let Some(scene) = ctx.scene.as_deref_mut() {
                 scene.operation_restriction_active = !is_enable_all;
+                scene.operation_restriction_owner_quest =
+                    if !is_enable_all && callbacks.bt_type == BtType::BtTypeQuest {
+                        quest_id
+                    } else {
+                        0
+                    };
             }
             let encoded_params = if is_enable_all {
                 Vec::new()
@@ -808,7 +1044,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
         "EnableSystem" => apply_enable_system_action(ctx, params),
         "EnableFunction" => apply_enable_function_action(ctx, params)?,
         "UnlockSystemItem" => apply_unlock_system_item(ctx, params),
-        "EnableLevelPlay" => apply_enable_level_play(ctx, callbacks, params)?,
+        "EnableLevelPlay" => apply_enable_level_play(ctx, callbacks, quest_id, node_id, params)?,
         "SetWeather" => {
             if let Some(weather_id) = json_int(params.get("WeatherId")) {
                 apply_weather_change(ctx, callbacks, weather_id)?;
@@ -878,7 +1114,20 @@ pub fn execute_action<S: PushSink + ?Sized>(
         "TeleportDungeon" => {
             if let Some(did) = json_int(params.get("DungeonId")) {
                 let loc_eid = json_i64(params.get("LocationEntityId"));
-                resolve_teleport_dungeon_action(ctx, did, loc_eid)?;
+                let transition_option = parse_transition_option_pb(params.get("TransitionOption"));
+                let opts = DungeonTeleportOpts {
+                    transition_option,
+                    use_location_gravity: json_bool(params.get("UseLocationEntityGravity"))
+                        .unwrap_or(false),
+                    continue_save: json_bool(params.get("ContinueSave")),
+                    is_ban_map_sound: json_bool(params.get("IsBanMapSound")).unwrap_or(false),
+                    is_need_secondary_confirmation: json_bool(
+                        params.get("IsNeedSecondaryConfirmation"),
+                    )
+                    .unwrap_or(false),
+                    is_regroup: json_bool(params.get("IsRegroup")).unwrap_or(false),
+                };
+                resolve_teleport_dungeon_action_with_opts(ctx, did, loc_eid, opts)?;
             }
         }
         "TeleportDungeonPos" => {
@@ -886,7 +1135,8 @@ pub fn execute_action<S: PushSink + ?Sized>(
                 return Ok(());
             };
             let pos = parse_vector_pos(params.get("TeleportPos"));
-            transition_to_scene(ctx, did, pos, None)?;
+            let transition_option = parse_transition_option_pb(params.get("TransitionOption"));
+            transition_to_scene_with_transition(ctx, did, pos, None, transition_option)?;
         }
         "ExitDungeon" => leave_current_dungeon(ctx, 0)?,
         "SetAudioState" => apply_set_audio_state(ctx, callbacks.bt_type, quest_id, params),
@@ -935,7 +1185,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
                 let en = json_bool(params.get("Enable")).unwrap_or(true);
                 pc.info
                     .set_key_int(&format!("temp_tp_area:{eid}"), i64::from(en));
-                pc.save(ctx.fs)?;
+                ctx.save_progress_dirty()?;
             }
         }
         "AcceptFishingEntrust" => {
@@ -966,14 +1216,14 @@ pub fn execute_action<S: PushSink + ?Sized>(
                 let lv = i64::from(json_int(params.get("Level")).unwrap_or(1));
                 let cur = pc.info.get_key_int("infr:lv");
                 pc.info.set_key_int("infr:lv", cur.max(lv));
-                pc.save(ctx.fs)?;
+                ctx.save_progress_dirty()?;
             }
         }
         "HonamiStorySetFormation" => {
             if let Some(pc) = ctx.progress_comp.as_deref_mut() {
                 let aid = i64::from(json_int(params.get("ActivityId")).unwrap_or(0));
                 pc.info.set_key_int("honami:act_id", aid);
-                pc.save(ctx.fs)?;
+                ctx.save_progress_dirty()?;
             }
         }
         "SetupMoraleSystem" => {
@@ -982,6 +1232,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
             morale::sync_from_inventory(
                 Some(ctx.sink),
                 ctx.fs,
+                ctx.dirty_saves.as_deref_mut(),
                 ctx.assets,
                 ctx.basic_comp,
                 ctx.inventory_comp,
@@ -1152,7 +1403,17 @@ pub fn execute_action<S: PushSink + ?Sized>(
         "RemovePreloadResource" => apply_remove_preload_action(ctx, params),
         "SetReviveRegion" => {
             if let Some(rid) = json_int(params.get("ReviveId")) {
-                record_progress_int(ctx, "region:revive_id", i64::from(rid), false)?;
+                let is_remove = json_str(params.get("SetReviveType")) == Some("Remove");
+                record_progress_int(ctx, &format!("revive_region:{rid}"), i64::from(!is_remove), false)?;
+                if !is_remove {
+                    record_progress_int(ctx, "region:revive_id", i64::from(rid), false)?;
+                } else if ctx
+                    .progress_comp
+                    .as_deref()
+                    .is_some_and(|pc| pc.info.get_key_int("region:revive_id") == i64::from(rid))
+                {
+                    record_progress_int(ctx, "region:revive_id", 0, false)?;
+                }
             }
         }
         "SetBattleState" => apply_set_battle_state_action(ctx, callbacks, quest_id, node_id, params)?,
@@ -1253,7 +1514,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
                     let _ = pc
                         .info
                         .remove_claim(&format!("explore:durability_empty:{eid64}"));
-                    pc.save(ctx.fs)?;
+                    ctx.save_progress_dirty()?;
                 }
                 let net_id_opt = ctx.scene.as_deref_mut().and_then(|scene| {
                     let nid = scene.find_entity_net_id_by_config_id(eid)?;
@@ -1287,7 +1548,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
                 && let Some(pc) = ctx.progress_comp.as_deref_mut()
             {
                 pc.info.set_key_str(&format!("ai_state:{eid}"), ev_ty);
-                pc.save(ctx.fs)?;
+                ctx.save_progress_dirty()?;
             }
         }
         "SendClientEvent" => {
@@ -1400,7 +1661,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
                     if let Some(pc) = ctx.progress_comp.as_deref_mut() {
                         pc.info
                             .set_key_str(&format!("jigsaw:place:{found_id}:{item_id}"), &format!("{row}:{col}"));
-                        pc.save(ctx.fs)?;
+                        ctx.save_progress_dirty()?;
                     }
                     let board_net = ctx
                         .scene
@@ -1537,19 +1798,53 @@ pub fn execute_action<S: PushSink + ?Sized>(
             if !callbacks.defer_flow_transition
                 && let Some(scene) = ctx.scene.as_deref_mut()
             {
-                scene.client_black_screen_open = true;
+                let _type_override = json_int(params.get("TypeOverride"));
+                let now_ms = now_millis();
+                let dur_ms = fade_duration_ms(Some(params));
+                let keep_end = json_bool(params.get("KeepFadeAfterTreeEnd")).unwrap_or(false);
+                let keep_rollback =
+                    json_bool(params.get("KeepFadeAfterTreeRollBack")).unwrap_or(false);
+                scene.mark_client_black_screen_with_policy(
+                    now_ms,
+                    now_ms + dur_ms,
+                    !keep_end,
+                    keep_end,
+                    keep_rollback,
+                );
             }
         }
         "FadeOutScreen" => {
-            if !callbacks.defer_flow_transition
-                && let Some(scene) = ctx.scene.as_deref_mut()
-            {
-                scene.client_black_screen_open = false;
+            if !callbacks.defer_flow_transition {
+                let client_handled = callbacks.is_flow_action
+                    || callbacks.bt_level_event.is_some()
+                    || callbacks.client_level_events_pushed;
+                let blocked_by_flow_or_loading = ctx.scene.as_deref().is_some_and(|s| {
+                    s.has_any_active_blocking_flow() || s.is_scene_loading_or_transitioning()
+                });
+                let was_open = ctx
+                    .scene
+                    .as_deref()
+                    .is_some_and(|s| s.client_black_screen_open);
+                if !blocked_by_flow_or_loading
+                    && let Some(scene) = ctx.scene.as_deref_mut()
+                {
+                    scene.clear_client_black_screen_flags();
+                    scene.record_fade_out_pushed();
+                }
+                if !client_handled && was_open && !blocked_by_flow_or_loading {
+                    ctx.sink.push(
+                        sonoro_proto::pb::FlowServerSkipNotify::MSG_ID,
+                        &sonoro_proto::pb::FlowServerSkipNotify {
+                            FadeOutScreen: true,
+                            ..Default::default()
+                        },
+                    );
+                }
             }
         }
         "VehicleWaterfallClimbing" => apply_vehicle_waterfall_climbing(ctx, params)?,
         _ if is_tracked_or_client_action(name) => return Ok(()),
-        "ClearEntityVisibleTag" => apply_entity_visibility_list(ctx, params.get("EntityIds"), true)?,
+        "ClearEntityVisibleTag" => clear_entity_visible_tags(ctx, params.get("EntityIds"))?,
         "MoveSceneItem"
         | "MoveWithSpline"
         | "NewMoveWithSpline"
@@ -1680,7 +1975,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
                         .unwrap_or_else(|| vname.to_string())
                     };
                     ctx.quest_comp.info.set_var_int(&store_key, 1);
-                    ctx.quest_comp.save(ctx.fs)?;
+                    ctx.save_quest_dirty()?;
                 }
             } else if let Some(bid) = json_int(params.get("BoardId")) {
                 record_progress_int(ctx, &format!("system_board:{bid}"), 1, false)?;
@@ -1867,7 +2162,7 @@ pub fn push_func_open<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) {
         && prog.info.get_key_int("tod:unlocked_pushed") == 0
     {
         prog.info.set_key_int("tod:unlocked_pushed", 1);
-        let _ = prog.save(ctx.fs);
+        let _ = ctx.save_progress_dirty();
         ctx.sink.push(
             TimeLockInfoNotify::MSG_ID,
             &TimeLockInfoNotify {
@@ -1899,7 +2194,7 @@ pub fn unlock_teleporter<S: PushSink + ?Sized>(
                 ctx.quest_comp
                     .info
                     .set_entity_state(tp.TeleportEntityConfigId, "关卡.Common.状态.激活");
-                ctx.quest_comp.save(ctx.fs)?;
+                ctx.save_quest_dirty()?;
                 if let Some(scene) = ctx.scene.as_deref_mut()
                     && let Some(nid) = scene.find_entity_net_id_by_config_id(cfg_id32)
                     && let Some(upd) = scene.update_entity_state_tag(
@@ -1912,7 +2207,7 @@ pub fn unlock_teleporter<S: PushSink + ?Sized>(
                 }
             }
         }
-        ctx.map_comp.save(ctx.fs)?;
+        ctx.save_map_dirty()?;
         ctx.sink.push(
             TeleportUpdateNotify::MSG_ID,
             &TeleportUpdateNotify { Ids: vec![tp_id] },
@@ -2002,7 +2297,7 @@ pub fn apply_data_layer_change_with_notify<S: PushSink + ?Sized>(
         ctx.sink.push(SceneChangeDataLayerNotify::MSG_ID, &notify);
     }
     if state_changed {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
 
     if let Some(scene) = ctx.scene.as_deref_mut() {
@@ -2247,9 +2542,13 @@ pub fn update_player_scene_state<S: PushSink + ?Sized>(
         {
             pos.rotation = rotation;
         }
-        scene.save_entity_by_net_id(ctx.fs, nid)?;
+        if let Some(ds) = ctx.dirty_saves.as_deref_mut() {
+            ds.mark_entity_dirty(nid);
+        } else {
+            scene.save_entity_by_net_id(ctx.fs, nid)?;
+        }
     }
-    scene.save_instance(ctx.fs)?;
+    ctx.save_scene_instance_dirty()?;
     ctx.events.enqueue(Event::SpatialSpawnsCheck {
         player_id: scene_player_id,
     });
@@ -2425,7 +2724,7 @@ pub fn apply_sub_level_change<S: PushSink + ?Sized>(
         update_player_scene_state(ctx, pos, Some(rot))?;
     }
     ctx.sink.push(SceneSubLevelsChangedNotify::MSG_ID, &notify);
-    ctx.quest_comp.save(ctx.fs)
+    ctx.save_quest_dirty()
 }
 
 pub fn apply_weather_change<S: PushSink + ?Sized>(
@@ -2465,7 +2764,7 @@ pub fn apply_area_state_change<S: PushSink + ?Sized>(
             }),
         },
     );
-    ctx.quest_comp.save(ctx.fs)
+    ctx.save_quest_dirty()
 }
 
 pub fn apply_set_time<S: PushSink + ?Sized>(
@@ -2531,7 +2830,7 @@ pub fn apply_time_lock_state<S: PushSink + ?Sized>(
         scene.instance.map_time.hour = ctx.quest_comp.info.env.time_lock_hour;
         scene.instance.map_time.minute = ctx.quest_comp.info.env.time_lock_minute;
         scene.instance.map_time.owner_clock_time_span = now_millis();
-        scene.save_instance(ctx.fs)?;
+        ctx.save_scene_instance_dirty()?;
     }
     let effective_lock = is_client_time_locked(ctx);
     ctx.sink.push(
@@ -2792,7 +3091,7 @@ fn apply_trial_roles_with_options<S: PushSink + ?Sized>(
     }
 
     if env_dirty {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -2917,7 +3216,7 @@ fn remove_trial_roles_with_rule_cleanup<S: PushSink + ?Sized>(
                 &removed_ids,
             );
         }
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -2966,25 +3265,554 @@ fn lifted_entity_marker_pose(
     Some((lifted, rot, gres))
 }
 
+fn parse_fade_in_effect_pb(val: Option<&Value>) -> Option<FadeBackgroundFadeInEffectPb> {
+    let inner = val
+        .and_then(|v| v.get("FadeInEffect").or(Some(v)))
+        .and_then(Value::as_object)?;
+    let oneof = match json_str(inner.get("Type"))? {
+        "Black" => {
+            let fade_color = match json_str(inner.get("FadeColor")) {
+                Some("White") => 0,
+                _ => 1,
+            };
+            FadeBackgroundFadeInEffectPbFadeInEffectPbOneof::FadeBackgroundFadeInEffectBlackPb(
+                FadeBackgroundFadeInEffectBlackPb {
+                    FadeIn: json_float(inner.get("FadeInTime"))
+                        .map(FadeBackgroundFadeInEffectBlackPbFadeInOneof::FadeInTime),
+                    FadeOut: json_float(inner.get("FadeOutTime"))
+                        .map(FadeBackgroundFadeInEffectBlackPbFadeOutOneof::FadeOutTime),
+                    FadeColor: fade_color,
+                },
+            )
+        }
+        "ScreenEffect" => {
+            let path = json_str(inner.get("ScreenEffect")).unwrap_or("");
+            FadeBackgroundFadeInEffectPbFadeInEffectPbOneof::FadeBackgroundFadeInEffectScreenPb(
+                FadeBackgroundFadeInEffectScreenPb {
+                    ScreenEffect: path.as_bytes().to_vec(),
+                },
+            )
+        }
+        _ => return None,
+    };
+    Some(FadeBackgroundFadeInEffectPb {
+        FadeInEffectPb: Some(oneof),
+    })
+}
+
+fn parse_fade_out_effect_pb(val: Option<&Value>) -> Option<FadeBackgroundFadeOutEffectPb> {
+    let inner = val
+        .and_then(|v| v.get("FadeOutEffect").or(Some(v)))
+        .and_then(Value::as_object)?;
+    let oneof = match json_str(inner.get("Type"))? {
+        "Black" => {
+            let fade_color = match json_str(inner.get("FadeColor")) {
+                Some("White") => 0,
+                _ => 1,
+            };
+            FadeBackgroundFadeOutEffectPbFadeOutEffectPbOneof::FadeBackgroundFadeOutEffectBlackPb(
+                FadeBackgroundFadeOutEffectBlackPb {
+                    FadeIn: json_float(inner.get("FadeInTime"))
+                        .map(FadeBackgroundFadeOutEffectBlackPbFadeInOneof::FadeInTime),
+                    FadeOut: json_float(inner.get("FadeOutTime"))
+                        .map(FadeBackgroundFadeOutEffectBlackPbFadeOutOneof::FadeOutTime),
+                    FadeColor: fade_color,
+                },
+            )
+        }
+        "ScreenEffect" => {
+            let path = json_str(inner.get("ScreenEffect")).unwrap_or("");
+            FadeBackgroundFadeOutEffectPbFadeOutEffectPbOneof::FadeBackgroundFadeOutEffectSceenPb(
+                FadeBackgroundFadeOutEffectSceenPb {
+                    ScreenEffect: path.as_bytes().to_vec(),
+                },
+            )
+        }
+        _ => return None,
+    };
+    Some(FadeBackgroundFadeOutEffectPb {
+        FadeOutEffectPb: Some(oneof),
+    })
+}
+
+/// Converts a quest/flow `TransitionOption` JSON object into `TransitionOptionPb`.
+pub fn parse_transition_option_pb(val: Option<&Value>) -> Option<TransitionOptionPb> {
+    let obj = val.and_then(Value::as_object)?;
+    let ttype = json_str(obj.get("Type"))?;
+    match ttype {
+        "PlayEffect" => Some(TransitionOptionPb {
+            TransitionType: Some(TransitionType::PlayEffect),
+            Option: Some(TransitionOptionPbOptionOneof::TransitionMp4(
+                TransitionMp4Pb {
+                    ResourePath: json_str(obj.get("EffectDaPath"))
+                        .unwrap_or("")
+                        .as_bytes()
+                        .to_vec(),
+                    ..Default::default()
+                },
+            )),
+        }),
+        "PlayMp4" => {
+            let bg_color = obj
+                .get("BackgroundColor")
+                .and_then(Value::as_object)
+                .map(|bg| Mp4BackgroundColorPb {
+                    FadeIn: json_str(bg.get("FadeIn")).map(|s| {
+                        if s == "White" {
+                            Mp4BackgroundColor::Mp4BackgroundColorWhite
+                        } else {
+                            Mp4BackgroundColor::Mp4BackgroundColorBlack
+                        }
+                    }),
+                    FadeOut: json_str(bg.get("FadeOut")).map(|s| {
+                        if s == "White" {
+                            Mp4BackgroundColor::Mp4BackgroundColorWhite
+                        } else {
+                            Mp4BackgroundColor::Mp4BackgroundColorBlack
+                        }
+                    }),
+                });
+            let screen_color = json_str(obj.get("AfterTeleportScreenColor")).map(|s| {
+                TransitionMp4PbScreenColorOneof::AfterTeleportScreenColor(if s == "White" {
+                    AfterTeleportScreenColor::AfterTeleportScreenColorWhite
+                } else {
+                    AfterTeleportScreenColor::AfterTeleportScreenColorBlack
+                })
+            });
+            Some(TransitionOptionPb {
+                TransitionType: Some(TransitionType::PlayMp4),
+                Option: Some(TransitionOptionPbOptionOneof::TransitionMp4(
+                    TransitionMp4Pb {
+                        ScreenColor: screen_color,
+                        ResourePath: json_str(obj.get("Mp4Path"))
+                            .unwrap_or("")
+                            .as_bytes()
+                            .to_vec(),
+                        ReplayWhenReLogin: json_bool(obj.get("ReplayWhenReLogin"))
+                            .unwrap_or(false),
+                        IsFadeInScreenAfterTeleport: json_bool(
+                            obj.get("IsFadeInScreenAfterTeleport"),
+                        )
+                        .unwrap_or(false),
+                        Mp4BackgroundColor: bg_color,
+                    },
+                )),
+            })
+        }
+        "CenterText" => {
+            let flow = obj.get("CenterTextFlow").and_then(Value::as_object)?;
+            Some(TransitionOptionPb {
+                TransitionType: Some(TransitionType::CenterText),
+                Option: Some(TransitionOptionPbOptionOneof::TransitionFlow(
+                    TransitionFlowPb {
+                        FlowListName: json_str(flow.get("FlowListName"))
+                            .unwrap_or("")
+                            .as_bytes()
+                            .to_vec(),
+                        FlowId: json_int(flow.get("FlowId")).unwrap_or(0),
+                        StateId: json_int(flow.get("StateId")).unwrap_or(0),
+                    },
+                )),
+            })
+        }
+        "FadeInScreen" => {
+            let show_type = match json_str(obj.get("ScreenType")) {
+                Some("White") => 0,
+                _ => 1,
+            };
+            Some(TransitionOptionPb {
+                TransitionType: Some(TransitionType::FadeInScreen),
+                Option: Some(TransitionOptionPbOptionOneof::FadeInScreenShowTime(
+                    show_type,
+                )),
+            })
+        }
+        "Seamless" => {
+            let keep_states = obj
+                .get("KeepMovementStates")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| match json_str(Some(v)) {
+                            Some("Kite") => Some(KeepMovementState::Kite),
+                            Some("Soar") => Some(KeepMovementState::Soar),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let floor_params = obj.get("FloorParams").and_then(Value::as_object).map(|fp| {
+                FloorParams {
+                    FloorMeshPath: json_str(fp.get("FloorMeshPath"))
+                        .unwrap_or("")
+                        .as_bytes()
+                        .to_vec(),
+                    FloorMaterialPath: json_str(fp.get("FloorMaterialPath"))
+                        .unwrap_or("")
+                        .as_bytes()
+                        .to_vec(),
+                    PosX: json_float(fp.get("PosX")).unwrap_or(0.0),
+                    PosY: json_float(fp.get("PosY")).unwrap_or(0.0),
+                    FloorAppearTime: json_float(fp.get("FloorAppearTime")).unwrap_or(0.0),
+                    FloorDisappearTime: json_float(fp.get("FloorDisappearTime")).unwrap_or(0.0),
+                }
+            });
+            let config = obj
+                .get("SeamlessTeleportFinishConfig")
+                .and_then(Value::as_object)
+                .map(|cfg| {
+                    TransitionInSeamlessPbConfigOneof::SeamlessTeleportFinishConfig(
+                        SeamlessTeleportFinishConfigPb {
+                            IsnotStopScreenEffect: json_bool(cfg.get("IsNotStopScreenEffect"))
+                                .unwrap_or(false),
+                            EffectExtraState: json_int(cfg.get("EffectExtraState")).unwrap_or(0),
+                        },
+                    )
+                });
+            Some(TransitionOptionPb {
+                TransitionType: Some(TransitionType::Seamless),
+                Option: Some(TransitionOptionPbOptionOneof::TransitionInSeamless(
+                    TransitionInSeamlessPb {
+                        WeatherDaPath: json_str(obj.get("TransitionWeatherDaPath")).map(|p| {
+                            TransitionInSeamlessPbWeatherDaPathOneof::TransitionWeatherDaPath(
+                                p.as_bytes().to_vec(),
+                            )
+                        }),
+                        EffectDaPath: json_str(obj.get("SceneEffectDaPath")).map(|p| {
+                            TransitionInSeamlessPbEffectDaPathOneof::SceneEffectDaPath(
+                                p.as_bytes().to_vec(),
+                            )
+                        }),
+                        Config: config,
+                        DOLLARiy: json_bool(obj.get("IsNormalStreamingLoad"))
+                            .map(TransitionInSeamlessPbDOLLARiyOneof::NormalStreamingLoad),
+                        EffectPath: json_str(obj.get("EffectDaPath"))
+                            .unwrap_or("")
+                            .as_bytes()
+                            .to_vec(),
+                        LeastTime: json_float(obj.get("LeastTime")).unwrap_or(0.0),
+                        EffectExpandTime: json_float(obj.get("EffectExpandTime")).unwrap_or(0.0),
+                        EffectCollapseTime: json_float(obj.get("EffectCollapseTime"))
+                            .unwrap_or(0.0),
+                        HasFloorParams: floor_params.is_some(),
+                        FloorParams: floor_params,
+                        IsTeleportInPlace: json_bool(obj.get("IsTeleportInPlace"))
+                            .unwrap_or(false),
+                        KeepStates: keep_states,
+                    },
+                )),
+            })
+        }
+        "CharacterDisplay" => Some(TransitionOptionPb {
+            TransitionType: Some(TransitionType::WithCharacterDisplay),
+            Option: Some(TransitionOptionPbOptionOneof::TransitionWithCharacterDisplay(
+                TransitionWithCharacterDisplayPb {
+                    StyllId: json_int(obj.get("StyleId")).unwrap_or(0),
+                },
+            )),
+        }),
+        "CustomLoading" => Some(TransitionOptionPb {
+            TransitionType: Some(TransitionType::WithCustomLoading),
+            Option: Some(TransitionOptionPbOptionOneof::TransitionWithCustomLoading(
+                TransitionWithCustomLoadingPb {
+                    ConfigId: json_int(obj.get("ConfigId")).unwrap_or(0),
+                },
+            )),
+        }),
+        "CustomScreen" => {
+            let screen_pb = obj.get("ScreenType").and_then(Value::as_object).and_then(|st| {
+                let oneof = match json_str(st.get("Type"))? {
+                    "Spine" => ICustomScreenTypeBasePbScreenPbOneof::ICustomScreenSpinePb(
+                        ICustomScreenSpinePb {
+                            SpineId: json_int(st.get("SpineId")).unwrap_or(0),
+                        },
+                    ),
+                    "BackgroundImage" => {
+                        ICustomScreenTypeBasePbScreenPbOneof::ICustomScreenBackgroundImagePb(
+                            ICustomScreenBackgroundImagePb {
+                                BgPath: json_str(st.get("BackgroundImagePath"))
+                                    .unwrap_or("")
+                                    .as_bytes()
+                                    .to_vec(),
+                            },
+                        )
+                    }
+                    "Loading" => {
+                        let ltype = st
+                            .get("LoadingType")
+                            .and_then(Value::as_object)
+                            .and_then(|lt| json_str(lt.get("Type")))
+                            .and_then(|t| {
+                                (t == "Cyberpunk").then_some(
+                                    ICustomScreenLoadingPbLoadingTypeOneof::ICustomScreenLoadingCyberpunkPb(
+                                        ICustomScreenLoadingCyberpunkPb {},
+                                    ),
+                                )
+                            });
+                        ICustomScreenTypeBasePbScreenPbOneof::ICustomScreenLoadingPb(
+                            ICustomScreenLoadingPb { LoadingType: ltype },
+                        )
+                    }
+                    _ => return None,
+                };
+                Some(ICustomScreenTypeBasePb {
+                    ScreenPb: Some(oneof),
+                })
+            });
+            let custom_show_ui = obj.get("CustomShowUi").and_then(Value::as_object).map(|ui| {
+                let ts_pb = ui.get("TextSetting").and_then(Value::as_object).map(|ts| {
+                    ICustomShowUiPbCustomScreenTextSettingPbOneof::ICustomScreenTextSettingPb(
+                        ICustomScreenTextSettingPb {
+                            ShowTextInfo: json_bool(ts.get("IsShowTextInfo"))
+                                .map(ICustomScreenTextSettingPbShowTextInfoOneof::IsShowTextInfo),
+                            TextContent: json_str(ts.get("TidTextContent")).map(|s| {
+                                ICustomScreenTextSettingPbTextContentOneof::TidTextContent(
+                                    s.as_bytes().to_vec(),
+                                )
+                            }),
+                            EdTextContent: json_str(ts.get("EdTidTextContent")).map(|s| {
+                                ICustomScreenTextSettingPbEdTextContentOneof::EdTidTextContent(
+                                    s.as_bytes().to_vec(),
+                                )
+                            }),
+                        },
+                    )
+                });
+                ICustomShowUiPb {
+                    CustomScreenTextSettingPb: ts_pb,
+                    HideCircle: json_bool(ui.get("IsHideCircle"))
+                        .map(ICustomShowUiPbHideCircleOneof::IsHideCircle),
+                }
+            });
+            Some(TransitionOptionPb {
+                TransitionType: Some(TransitionType::WithSpine),
+                Option: Some(TransitionOptionPbOptionOneof::TransitionWithSpineLoadingPb(
+                    TransitionWithSpineLoadingPb {
+                        BackgroundFadeInEffectPb: parse_fade_in_effect_pb(obj.get("FadeInEffect"))
+                            .map(TransitionWithSpineLoadingPbBackgroundFadeInEffectPbOneof::FadeBackgroundFadeInEffectPb),
+                        BackgroundFadeOutEffectPb: parse_fade_out_effect_pb(obj.get("FadeOutEffect"))
+                            .map(TransitionWithSpineLoadingPbBackgroundFadeOutEffectPbOneof::FadeBackgroundFadeOutEffectPb),
+                        Time: json_float(obj.get("KeepTime"))
+                            .map(TransitionWithSpineLoadingPbTimeOneof::KeepTime),
+                        CustomShowUiPb: custom_show_ui
+                            .map(TransitionWithSpineLoadingPbCustomShowUiPbOneof::ICustomShowUiPb),
+                        AkEvent: json_str(obj.get("StartAkEvent")).map(|s| {
+                            TransitionWithSpineLoadingPbAkEventOneof::StartAkEvent(
+                                s.as_bytes().to_vec(),
+                            )
+                        }),
+                        ICustomScreenTypeBasePb: screen_pb,
+                    },
+                )),
+            })
+        }
+        "SpecialCustomLoading" => {
+            let ltype = obj
+                .get("LoadingType")
+                .and_then(Value::as_object)
+                .and_then(|lt| {
+                    (json_str(lt.get("Type")) == Some("HonamiStory")).then(|| {
+                        TransitionWithSpecialCustomLoadingPbLoadingTypeOneof::HonamiStoryCustomLoadingPb(
+                            HonamiStoryCustomLoadingPb {
+                                LoadingId: json_int(lt.get("LoadingId")).unwrap_or(0),
+                            },
+                        )
+                    })
+                });
+            Some(TransitionOptionPb {
+                TransitionType: Some(TransitionType::WithSpecialCustomLoading),
+                Option: Some(
+                    TransitionOptionPbOptionOneof::TransitionWithSpecialCustomLoadingPb(
+                        TransitionWithSpecialCustomLoadingPb { LoadingType: ltype },
+                    ),
+                ),
+            })
+        }
+        "PlayFlow" => {
+            let flow = obj.get("Flow").and_then(Value::as_object)?;
+            Some(TransitionOptionPb {
+                TransitionType: Some(TransitionType::PlayFlow),
+                Option: Some(TransitionOptionPbOptionOneof::PlayFlowPb(
+                    TransitionPlayFlowPb {
+                        ActionParamPb: Some(TransitionPlayFlowActionParamPb {
+                            FlowListName: json_str(flow.get("FlowListName"))
+                                .unwrap_or("")
+                                .as_bytes()
+                                .to_vec(),
+                            FlowId: json_int(flow.get("FlowId")).unwrap_or(0),
+                            StateId: json_int(flow.get("StateId")).unwrap_or(0),
+                            FlowGuid: json_str(flow.get("FlowGuid"))
+                                .unwrap_or("")
+                                .as_bytes()
+                                .to_vec(),
+                        }),
+                        FadeBackgroundFadeInEffectPb: parse_fade_in_effect_pb(
+                            obj.get("FadeInEffect"),
+                        ),
+                        FadeBackgroundFadeOutEffectPb: parse_fade_out_effect_pb(
+                            obj.get("FadeOutEffect"),
+                        ),
+                    },
+                )),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DungeonTeleportOpts {
+    pub transition_option: Option<TransitionOptionPb>,
+    pub use_location_gravity: bool,
+    pub continue_save: Option<bool>,
+    pub is_ban_map_sound: bool,
+    pub is_need_secondary_confirmation: bool,
+    pub is_regroup: bool,
+}
+
 pub fn resolve_teleport_dungeon_action<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     did: i32,
     opt_loc_eid: Option<i64>,
+) -> io::Result<()> {
+    resolve_teleport_dungeon_action_with_transition(ctx, did, opt_loc_eid, None)
+}
+
+pub fn resolve_teleport_dungeon_action_with_transition<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    did: i32,
+    opt_loc_eid: Option<i64>,
+    transition_option: Option<TransitionOptionPb>,
+) -> io::Result<()> {
+    resolve_teleport_dungeon_action_with_opts(
+        ctx,
+        did,
+        opt_loc_eid,
+        DungeonTeleportOpts {
+            transition_option,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn resolve_teleport_dungeon_action_with_opts<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    did: i32,
+    opt_loc_eid: Option<i64>,
+    opts: DungeonTeleportOpts,
 ) -> io::Result<()> {
     if did <= 0 {
         return Ok(());
     }
     let mut opt_pos = None;
     let mut opt_rot = None;
+    let mut opt_grav = None;
     if let Some(loc_eid) = opt_loc_eid
         && loc_eid > 0
         && let Some(cfg) = ctx.assets.find_level_entity(did, loc_eid)
-        && let Some((pos, rot, _)) = lifted_entity_marker_pose(ctx.assets, did, &cfg)
+        && let Some((pos, rot, gres)) = lifted_entity_marker_pose(ctx.assets, did, &cfg)
     {
         opt_pos = Some(pos);
         opt_rot = Some(rot);
+        if opts.use_location_gravity && gres.configured {
+            opt_grav = Some(gres.dir);
+        }
     }
-    transition_to_scene(ctx, did, opt_pos, opt_rot)
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        scene.pending_transition_gravity = opt_grav;
+        scene.ban_map_sound_on_join = opts.is_ban_map_sound;
+        if let Some(grav) = opt_grav
+            && scene.instance_id == did
+        {
+            scene.login_rollback_gravity = Some(grav);
+            let role_nid = scene.current_role_entity_id();
+            if let Some(storage) = scene.entity_mut(role_nid) {
+                storage.world_item.gravity =
+                    Some(crate::component::entity::small::GravityComponent { location: grav });
+            }
+        }
+    }
+    let transition_opt = opts.transition_option.clone();
+    let is_multi_coop_room = ctx
+        .scene
+        .as_deref()
+        .is_some_and(|s| s.instance.players.len() > 1);
+    if opts.is_need_secondary_confirmation && is_multi_coop_room {
+        let inc_id = ctx
+            .scene
+            .as_deref_mut()
+            .map_or(1, |s| s.alloc_action_inc_id());
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene.set_pending_confirm_dungeon_teleport(
+                crate::scene::PendingConfirmDungeonTeleport {
+                    inc_id,
+                    dungeon_id: did,
+                    opt_pos,
+                    opt_rot,
+                    transition_option: transition_opt.clone(),
+                    gravity_dir: opt_grav,
+                    continue_save: opts.continue_save.unwrap_or(true),
+                },
+            );
+        }
+        ctx.sink.push(
+            sonoro_proto::pb::TeleportDungeonActionNotify::MSG_ID,
+            &sonoro_proto::pb::TeleportDungeonActionNotify {
+                HostPlayerId: ctx.basic_comp.player_id,
+                IsNeedSecondaryConfirmation: true,
+                IsRegroup: opts.is_regroup,
+                IncId: inc_id,
+                DungeonId: did,
+                TransitionOption: transition_opt,
+                ContinueLastInst: opts.continue_save.unwrap_or(false),
+            },
+        );
+        return Ok(());
+    }
+    finish_dungeon_teleport(ctx, did, opt_pos, opt_rot, transition_opt, opts.continue_save)
+}
+
+pub fn apply_confirmed_dungeon_teleport<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    pending: crate::scene::PendingConfirmDungeonTeleport,
+) -> io::Result<()> {
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        scene.pending_transition_gravity = pending.gravity_dir;
+        if let Some(grav) = pending.gravity_dir
+            && scene.instance_id == pending.dungeon_id
+        {
+            scene.login_rollback_gravity = Some(grav);
+            let role_nid = scene.current_role_entity_id();
+            if let Some(storage) = scene.entity_mut(role_nid) {
+                storage.world_item.gravity =
+                    Some(crate::component::entity::small::GravityComponent { location: grav });
+            }
+        }
+    }
+    finish_dungeon_teleport(
+        ctx,
+        pending.dungeon_id,
+        pending.opt_pos,
+        pending.opt_rot,
+        pending.transition_option,
+        Some(pending.continue_save),
+    )
+}
+
+fn finish_dungeon_teleport<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    did: i32,
+    opt_pos: Option<[f32; 3]>,
+    opt_rot: Option<[f32; 3]>,
+    transition_option: Option<TransitionOptionPb>,
+    continue_save: Option<bool>,
+) -> io::Result<()> {
+    if continue_save == Some(false) && did != 8 {
+        let _ = ctx
+            .fs
+            .delete_tree(&format!("player/{}/scene/{did}", ctx.basic_comp.player_id));
+    }
+    transition_to_scene_with_transition(ctx, did, opt_pos, opt_rot, transition_option)
 }
 
 fn push_teleport_notify<S: PushSink + ?Sized>(
@@ -2998,6 +3826,7 @@ fn push_teleport_notify<S: PushSink + ?Sized>(
             return;
         }
         scene.arm_teleport_fall_immunity(crate::scene::now_millis(), 6_000);
+        scene.mark_client_teleport_in_flight(crate::scene::now_millis());
     }
     ctx.sink.push(TeleportNotify::MSG_ID, notify);
 }
@@ -3007,6 +3836,16 @@ pub fn transition_to_scene<S: PushSink + ?Sized>(
     target_dungeon_id: i32,
     opt_pos: Option<[f32; 3]>,
     opt_rot: Option<[f32; 3]>,
+) -> io::Result<()> {
+    transition_to_scene_with_transition(ctx, target_dungeon_id, opt_pos, opt_rot, None)
+}
+
+pub fn transition_to_scene_with_transition<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    target_dungeon_id: i32,
+    opt_pos: Option<[f32; 3]>,
+    opt_rot: Option<[f32; 3]>,
+    transition_option: Option<TransitionOptionPb>,
 ) -> io::Result<()> {
     if target_dungeon_id <= 0 {
         return Ok(());
@@ -3040,6 +3879,7 @@ pub fn transition_to_scene<S: PushSink + ?Sized>(
                         Z: rot[2],
                     }),
                     Reason: Some(TeleportReason::Action),
+                    TransitionOption: transition_option,
                     ..Default::default()
                 },
             );
@@ -3082,18 +3922,19 @@ pub fn transition_to_scene<S: PushSink + ?Sized>(
         }
     }
     if sublevels_dirty {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
 
     if let Some(scene) = ctx.scene.as_deref_mut() {
         if let Some(pc) = ctx.progress_comp.as_deref_mut() {
-            crate::helpers::role::dismount_active_vehicle(
+            crate::helpers::role::dismount_active_vehicle_with_dirty(
                 ctx.sink,
                 Some(scene),
                 pc,
                 ctx.assets,
                 ctx.fs,
                 ctx.basic_comp.player_id,
+                ctx.dirty_saves.as_deref_mut(),
             );
         }
         scene.pending_transition_instance_id = Some(target_dungeon_id);
@@ -3107,20 +3948,24 @@ pub fn transition_to_scene<S: PushSink + ?Sized>(
         } else {
             target_dungeon_id
         };
-        let _ = scene.save_persistent(ctx.fs);
+        let _ = ctx.save_scene_persistent_dirty();
     }
 
     if let Some(sc) = ctx.scene_comp.as_deref_mut() {
         sc.last_scene_info.instance_id = target_dungeon_id;
     }
-    let last_path = format!("player/{}/last_scene", ctx.basic_comp.player_id);
-    comp_util::save_struct(
-        ctx.fs,
-        &LastSceneInfo {
-            instance_id: target_dungeon_id,
-        },
-        &last_path,
-    )?;
+    if let Some(ds) = ctx.dirty_saves.as_deref_mut() {
+        ds.mark_last_scene_dirty();
+    } else {
+        let last_path = format!("player/{}/last_scene", ctx.basic_comp.player_id);
+        comp_util::save_struct(
+            ctx.fs,
+            &LastSceneInfo {
+                instance_id: target_dungeon_id,
+            },
+            &last_path,
+        )?;
+    }
 
     crate::helpers::level_play::leave_off_map_level_plays(
         ctx.assets,
@@ -3128,28 +3973,37 @@ pub fn transition_to_scene<S: PushSink + ?Sized>(
         ctx.sink,
         ctx.scene.as_deref_mut(),
         ctx.quest_comp,
+        ctx.dirty_saves.as_deref_mut(),
         target_dungeon_id,
     )?;
 
-    if cur_inst_id != 8 {
-        if let Some(scene) = ctx.scene.as_deref_mut() {
-            scene.operation_restriction_active = false;
+    let is_seamless = transition_option
+        .as_ref()
+        .and_then(|t| t.TransitionType)
+        == Some(TransitionType::Seamless);
+    if !is_seamless {
+        if cur_inst_id != 8 {
+            if let Some(scene) = ctx.scene.as_deref_mut() {
+                scene.operation_restriction_active = false;
+                scene.operation_restriction_owner_quest = 0;
+            }
+            ctx.sink.push(
+                OperationRestrictionNotify::MSG_ID,
+                &OperationRestrictionNotify {
+                    IsNull: true,
+                    Params: Vec::new(),
+                },
+            );
+        } else {
+            clear_operation_restriction_if_active(ctx);
         }
-        ctx.sink.push(
-            OperationRestrictionNotify::MSG_ID,
-            &OperationRestrictionNotify {
-                IsNull: true,
-                Params: Vec::new(),
-            },
-        );
-    } else {
-        clear_operation_restriction_if_active(ctx);
     }
 
     ctx.sink.push(
         LeaveSceneNotify::MSG_ID,
         &LeaveSceneNotify {
             PlayerId: ctx.basic_comp.player_id,
+            TransitionOption: transition_option.clone(),
             ..Default::default()
         },
     );
@@ -3193,6 +4047,7 @@ pub fn transition_to_scene<S: PushSink + ?Sized>(
         location: spawn_pos,
         rotation: spawn_rot,
         pending_flow: None,
+        transition_option,
     });
     Ok(())
 }
@@ -3299,7 +4154,7 @@ pub fn push_quest_entity_visibility_updates<S: PushSink + ?Sized>(
             })
             .map(|s| s.net_id)
             .collect();
-        for nid in matched_nids {
+        for &nid in &matched_nids {
             let _ = scene.set_entity_visibility(nid, visible, &mut combat_pack);
         }
         flow_ids.push(target_cfg);
@@ -3463,6 +4318,46 @@ fn restore_hidden_group_entities<S: PushSink + ?Sized>(
     }
 
     push_quest_entity_visibility_updates(ctx, entity_ids, true);
+    Ok(())
+}
+
+/// Clears quest-hidden visibility tags without pinning `InSleep` / distant entities in
+/// `shown_entities` or force-spawning unspawned entities (e.g. periodic `FixProcessor` actions).
+fn clear_entity_visible_tags<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    ids_opt: Option<&Value>,
+) -> io::Result<()> {
+    let entity_ids = parse_int_list(ids_opt);
+    if ctx.scene.is_none() || entity_ids.is_empty() {
+        return Ok(());
+    }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        scene
+            .flow_deferred_awake_ids
+            .retain(|id| !entity_ids.contains(id));
+    }
+    let mut visible_update_ids = Vec::new();
+    for &eid in &entity_ids {
+        if eid <= 0 {
+            continue;
+        }
+        let multi_map = is_multi_map_entity(ctx.assets, i64::from(eid));
+        ctx.quest_comp
+            .info
+            .unhide_entity_in_map(map_id, eid, multi_map);
+        let needs_show = ctx.scene.as_deref().is_some_and(|s| {
+            s.entities
+                .iter()
+                .any(|e| e.config.config_id == eid && (!e.visible || !e.actor_visible))
+        });
+        if needs_show {
+            visible_update_ids.push(eid);
+        }
+    }
+    if !visible_update_ids.is_empty() {
+        push_quest_entity_visibility_updates(ctx, &visible_update_ids, true);
+    }
     Ok(())
 }
 
@@ -4009,6 +4904,7 @@ pub fn clear_operation_restriction_on_scene<S: PushSink + ?Sized>(
 ) {
     if scene.operation_restriction_active {
         scene.operation_restriction_active = false;
+        scene.operation_restriction_owner_quest = 0;
         sink.push(
             OperationRestrictionNotify::MSG_ID,
             &OperationRestrictionNotify {
@@ -4149,7 +5045,7 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
         }
     }
     if pruned_stale_hidden_roles {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
 
     if ctx.scene.is_some() {
@@ -4343,7 +5239,7 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
                         pc.info.set_key_int("vehicle:seat", -1);
                         pc.info.set_key_int("motor:riding", 0);
                         pc.info.set_key_int("motor:entity_id", 0);
-                        let _ = pc.save(ctx.fs);
+                        let _ = ctx.save_progress_dirty();
                     }
                     if let Some(scene) = ctx.scene.as_deref_mut() {
                         crate::helpers::role::sync_player_vehicle_position_state(scene, false);
@@ -4380,6 +5276,23 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
                 sonoro_proto::pb::CombatReceivePackNotify::MSG_ID,
                 &sonoro_proto::pb::CombatReceivePackNotify { Data: combat_pack },
             );
+        }
+
+        let slash_hook_cfg_id = ctx.scene.as_deref().and_then(|scene| {
+            scene.entities.iter().find_map(|s| {
+                let cid = i64::from(s.config.config_id);
+                (cid > 0
+                    && s.visible
+                    && crate::helpers::trial_roles::entity_needs_slash_hook_phantom(
+                        ctx.assets,
+                        map_id,
+                        cid,
+                    ))
+                .then_some(cid)
+            })
+        });
+        if let Some(cid) = slash_hook_cfg_id {
+            ensure_slash_hook_phantom_preloaded_for_entity(ctx, cid);
         }
     }
 
@@ -5076,7 +5989,7 @@ fn apply_stop_scene_item_move<S: PushSink + ?Sized>(
                 "",
                 0,
             );
-            pc.save(ctx.fs)?;
+            ctx.save_progress_dirty()?;
         }
         if let Some(scene) = ctx.scene.as_deref_mut()
             && let Some(net_id) = scene.find_entity_net_id_by_config_id(eid)
@@ -5417,7 +6330,7 @@ pub fn sync_trial_ranges_at_pos<S: PushSink + ?Sized>(
         }
     }
     if dirty {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -5544,6 +6457,48 @@ fn apply_remove_preload_action<S: PushSink + ?Sized>(
     );
 }
 
+pub(crate) fn ensure_slash_hook_phantom_preloaded_for_entity<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    entity_config_id: i64,
+) {
+    if entity_config_id <= 0 {
+        return;
+    }
+    let Some(scene) = ctx.scene.as_deref_mut() else {
+        return;
+    };
+    if !scene.join_scene_pushed || scene.phantom_cur_role != 0 {
+        return;
+    }
+    let map_id = ctx.assets.resolve_map_config_id(scene.instance_id);
+    if !crate::helpers::trial_roles::entity_needs_slash_hook_phantom(
+        ctx.assets,
+        map_id,
+        entity_config_id,
+    ) {
+        return;
+    }
+    let Some(role_comp) = ctx.role_comp.as_deref_mut() else {
+        return;
+    };
+    if let Err(err) = crate::helpers::trial_roles::preload_phantom_formation(
+        scene,
+        ctx.fs,
+        ctx.assets,
+        ctx.sink,
+        ctx.events,
+        role_comp,
+        ctx.weapon_comp,
+        ctx.echo_comp,
+        crate::helpers::trial_roles::SLASH_HOOK_PHANTOM_FORMATION_ID,
+    ) {
+        tracing::warn!(
+            "auto preload SlashHook phantom formation {} for entity {entity_config_id}: {err}",
+            crate::helpers::trial_roles::SLASH_HOOK_PHANTOM_FORMATION_ID
+        );
+    }
+}
+
 fn apply_area_time_state<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     params: &Map<String, Value>,
@@ -5594,8 +6549,7 @@ fn apply_phone_system_interact<S: PushSink + ?Sized>(
                     pc.info.get_key_int(&format!("sm:time:{pmid}"))
                 };
                 let saved_last = pc.info.get_key_int(&format!("sm:last:{pmid}"));
-                let _ = pc.save(ctx.fs);
-                (
+                let out = (
                     fresh,
                     ShortMessageInfo {
                         ConfigId: pmid,
@@ -5606,7 +6560,9 @@ fn apply_phone_system_interact<S: PushSink + ?Sized>(
                         UnlockTime: if saved_time > 0 { saved_time } else { unlock_sec },
                         ..Default::default()
                     },
-                )
+                );
+                let _ = ctx.save_progress_dirty();
+                out
             } else {
                 (
                     true,
@@ -5637,7 +6593,7 @@ fn apply_phone_system_interact<S: PushSink + ?Sized>(
             let removed = if let Some(pc) = ctx.progress_comp.as_deref_mut() {
                 let was_unlocked = pc.info.remove_claim(&format!("sm:unlock:{pmid}"));
                 pc.info.mark_claim(&format!("sm:del:{pmid}"));
-                let _ = pc.save(ctx.fs);
+                let _ = ctx.save_progress_dirty();
                 was_unlocked
             } else {
                 true
@@ -5673,7 +6629,7 @@ fn apply_send_npc_mail<S: PushSink + ?Sized>(
     let now_sec = now_unix_secs();
     let pb_entry = if let Some(mail_comp) = ctx.mail_comp.as_deref_mut() {
         let entry_pb = mail_comp.info.upsert_npc_mail(mail_id, now_sec).to_proto();
-        mail_comp.save(ctx.fs)?;
+        ctx.save_mail_dirty()?;
         entry_pb
     } else {
         sonoro_proto::pb::PbMailInfo {
@@ -5702,6 +6658,8 @@ fn apply_send_npc_mail<S: PushSink + ?Sized>(
 fn apply_enable_level_play<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     callbacks: &ActionCallbacks<'_, S>,
+    quest_id: i32,
+    node_id: i32,
     params: &Map<String, Value>,
 ) -> io::Result<()> {
     let Some(Value::Array(cfgs)) = params.get("Configs") else {
@@ -5715,6 +6673,37 @@ fn apply_enable_level_play<S: PushSink + ?Sized>(
             continue;
         };
         let enable = json_bool(obj.get("Enable")).unwrap_or(true);
+        if enable
+            && callbacks.bt_type == BtType::BtTypeQuest
+            && callbacks.on_level_play_enabled.is_some()
+        {
+            let now_ms = now_millis();
+            let defer_until = ctx.scene.as_deref().and_then(|scene| {
+                if scene.is_client_teleport_in_flight(now_ms) {
+                    scene.client_teleport_in_flight_until_ms
+                } else if scene.is_scene_loading_or_transitioning() {
+                    Some(now_ms.saturating_add(15_000))
+                } else {
+                    None
+                }
+            });
+            if let Some(until_ms) = defer_until
+                && let Some(scene) = ctx.scene.as_deref_mut()
+            {
+                scene.enqueue_post_teleport_actions(
+                    until_ms,
+                    callbacks.bt_type,
+                    quest_id,
+                    node_id,
+                    callbacks.self_entity_config_id,
+                    vec![serde_json::json!({
+                        "Name": "EnableLevelPlay",
+                        "Params": { "Configs": [entry.clone()] }
+                    })],
+                );
+                continue;
+            }
+        }
         if enable
             && let Some(lp) = ctx.assets.tables.level_play_data.get_data_by_id(&lpid)
             && lp.Data.LevelPlayEntityId > 0
@@ -5806,7 +6795,7 @@ fn destroy_quest_items<S: PushSink + ?Sized>(
             ctx.inventory_comp.player_id,
             InventoryInfo::DATA_PATH
         );
-        comp_util::save_struct(ctx.fs, &ctx.inventory_comp.info, &i_path)?;
+        ctx.save_inventory_dirty()?;
         ctx.sink.push(
             NormalItemUpdateNotify::MSG_ID,
             &NormalItemUpdateNotify {
@@ -5822,11 +6811,59 @@ fn destroy_quest_items<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn active_player_buff_targets(scene: &Scene) -> Vec<crate::events::EntityHandle> {
+    let mut t: Vec<_> = scene
+        .entities
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.config.entity_type == EntityType::Player
+                && !scene.stashed_role_entities.values().any(|&sid| sid == s.net_id)
+        })
+        .map(|(index, s)| crate::events::EntityHandle {
+            index,
+            net_id: s.net_id,
+        })
+        .collect();
+    if t.is_empty() {
+        let role_nid = scene.current_role_entity_id();
+        if let Some(handle) = scene.entity_handle(role_nid) {
+            t.push(handle);
+        }
+    }
+    t
+}
+
+/// Removes the given buff IDs from all currently active player role entities in the scene.
+pub fn remove_player_buffs_by_ids<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    buff_ids: &[i64],
+) {
+    if buff_ids.is_empty() {
+        return;
+    }
+    let Some(scene) = ctx.scene.as_deref() else {
+        return;
+    };
+    let targets = active_player_buff_targets(scene);
+    for target_entity in targets {
+        for &raw_id in buff_ids {
+            if raw_id > 0 {
+                ctx.events.enqueue(Event::BuffRemovalById {
+                    entity: target_entity,
+                    buff_id: raw_id,
+                });
+            }
+        }
+    }
+}
+
 fn apply_quest_buff_action<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     params: &Map<String, Value>,
     is_player: bool,
     is_remove: bool,
+    lp_buff_restore_owner: Option<i32>,
 ) {
     let Some(Value::Array(buff_ids)) = params.get("BuffIds") else {
         return;
@@ -5836,27 +6873,7 @@ fn apply_quest_buff_action<S: PushSink + ?Sized>(
     }
 
     let targets = if is_player {
-        let scene = ctx.scene.as_deref().expect("checked");
-        let mut t: Vec<_> = scene
-            .entities
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                s.config.entity_type == EntityType::Player
-                    && !scene.stashed_role_entities.values().any(|&sid| sid == s.net_id)
-            })
-            .map(|(index, s)| crate::events::EntityHandle {
-                index,
-                net_id: s.net_id,
-            })
-            .collect();
-        if t.is_empty() {
-            let role_nid = scene.current_role_entity_id();
-            if let Some(handle) = scene.entity_handle(role_nid) {
-                t.push(handle);
-            }
-        }
-        t
+        active_player_buff_targets(ctx.scene.as_deref().expect("checked"))
     } else {
         let mut cfg_ids = Vec::new();
         if let Some(eid) = json_int(params.get("EntityId"))
@@ -5916,6 +6933,27 @@ fn apply_quest_buff_action<S: PushSink + ?Sized>(
                     instigator: target_entity,
                     buffs: additions,
                 });
+            }
+        }
+    }
+    if !is_remove
+        && is_player
+        && let Some(lp_id) = lp_buff_restore_owner
+        && ctx
+            .assets
+            .tables
+            .level_play_data
+            .get_data_by_id(&lp_id)
+            .is_some_and(|lp| lp.Data.AutoRestoreTreeAddedPlayerBuff)
+        && let Some(scene) = ctx.scene.as_deref_mut()
+    {
+        let tracked = scene.lp_added_player_buffs.entry(lp_id).or_default();
+        for v in buff_ids {
+            if let Some(raw_id) = json_i64(Some(v))
+                && raw_id > 0
+                && !tracked.contains(&raw_id)
+            {
+                tracked.push(raw_id);
             }
         }
     }
@@ -6206,13 +7244,14 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
     };
     if let Some(scene) = ctx.scene.as_deref_mut() {
         if let Some(pc) = ctx.progress_comp.as_deref_mut() {
-            crate::helpers::role::dismount_active_vehicle(
+            crate::helpers::role::dismount_active_vehicle_with_dirty(
                 ctx.sink,
                 Some(scene),
                 pc,
                 ctx.assets,
                 ctx.fs,
                 ctx.basic_comp.player_id,
+                ctx.dirty_saves.as_deref_mut(),
             );
         }
         scene.arm_teleport_fall_immunity(crate::scene::now_millis(), 6_000);
@@ -6228,6 +7267,38 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
             ctx.assets,
             pos,
         );
+    }
+
+    let disable_auto_fade = params
+        .get("DisableAutoFadeInScreen")
+        .or_else(|| params.get("DisableAutoFade"))
+        .or_else(|| {
+            params.get("TelePortConfig").and_then(|tp| {
+                tp.get("DisableAutoFadeInScreen")
+                    .or_else(|| tp.get("DisableAutoFade"))
+            })
+        })
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let _online_precise_transport =
+        json_bool(params.get("OnlinePreciseTransport")).unwrap_or(false);
+    let has_teammate_tp_cfg = params
+        .get("TeammateTeleportConfig")
+        .is_some_and(Value::is_object);
+    let transition_option = parse_transition_option_pb(
+        params.get("TransitionOption").or_else(|| {
+            params
+                .get("TelePortConfig")
+                .and_then(|tp| tp.get("TransitionOption"))
+        }),
+    );
+    if has_teammate_tp_cfg
+        && let Some(scene) = ctx.scene.as_deref_mut()
+    {
+        for p in scene.instance.players.iter_mut().skip(1) {
+            p.location = pos;
+            p.rotation = rot_xyz;
+        }
     }
 
     let mut notify = TeleportNotify {
@@ -6250,6 +7321,8 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
                 Z: g[2],
             }),
         Reason: Some(TeleportReason::Action),
+        TransitionOption: transition_option,
+        DisableAutoFade: disable_auto_fade,
         ..Default::default()
     };
     let resolved_flow_ctx = flow_action_ctx
@@ -6279,6 +7352,14 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
             })),
         });
     }
+    if !is_flow_action
+        && ctx
+            .scene
+            .as_deref_mut()
+            .is_some_and(|s| s.take_matching_login_prepositioned_pos(pos))
+    {
+        return;
+    }
     push_teleport_notify(ctx, &notify);
 }
 
@@ -6291,13 +7372,14 @@ pub fn apply_quest_rollback_teleport<S: PushSink + ?Sized>(
     let inst_id = match ctx.scene.as_deref_mut() {
         Some(scene) => {
             if let Some(pc) = ctx.progress_comp.as_deref_mut() {
-                crate::helpers::role::dismount_active_vehicle(
+                crate::helpers::role::dismount_active_vehicle_with_dirty(
                     ctx.sink,
                     Some(scene),
                     pc,
                     ctx.assets,
                     ctx.fs,
                     ctx.basic_comp.player_id,
+                    ctx.dirty_saves.as_deref_mut(),
                 );
             }
             scene.arm_teleport_fall_immunity(crate::scene::now_millis(), 6_000);
@@ -6398,7 +7480,7 @@ fn persist_and_emit_entity_var<S: PushSink + ?Sized>(
             }
             _ => {}
         }
-        let _ = pc.save(ctx.fs);
+        let _ = ctx.save_progress_dirty();
     }
     let Some(scene) = ctx.scene.as_deref() else {
         return;
@@ -6516,7 +7598,7 @@ fn persist_global_var_int<S: PushSink + ?Sized>(
 ) {
     if let Some(pc) = ctx.progress_comp.as_deref_mut() {
         pc.info.set_key_int(&format!("var:{name}"), val);
-        let _ = pc.save(ctx.fs);
+        let _ = ctx.save_progress_dirty();
     }
 }
 
@@ -6527,7 +7609,7 @@ fn persist_global_var_str<S: PushSink + ?Sized>(
 ) {
     if let Some(pc) = ctx.progress_comp.as_deref_mut() {
         pc.info.set_key_str(&format!("var:{name}"), val);
-        let _ = pc.save(ctx.fs);
+        let _ = ctx.save_progress_dirty();
     }
 }
 
@@ -6597,7 +7679,7 @@ fn write_set_var_int_and_emit<S: PushSink + ?Sized>(
         if !pc.info.get_key_str(&gk).is_empty() {
             pc.info.set_key_str(&gk, "");
         }
-        let _ = pc.save(ctx.fs);
+        let _ = ctx.save_progress_dirty();
     }
     emit_var_changed(
         ctx,
@@ -6637,7 +7719,7 @@ fn write_set_var_float_and_emit<S: PushSink + ?Sized>(
             let gk = format!("var:{base_name}");
             pc.info.set_key_int(&gk, scaled);
             pc.info.set_key_str(&gk, &f_str);
-            let _ = pc.save(ctx.fs);
+            let _ = ctx.save_progress_dirty();
         }
     }
     emit_var_changed(
@@ -6989,6 +8071,85 @@ fn apply_calculate_var<S: PushSink + ?Sized>(
     )
 }
 
+/// Returns true if `lcfg` or its template carries a trigger or QTE component whose client
+/// range trigger still fires even when spawned with `IsVisible = false`.
+pub fn is_trigger_or_qte_entity(assets: &Assets, lcfg: &LevelEntityConfig) -> bool {
+    let has_in_comps =
+        |c: &sonoro_gamesv_data::tables::entity_components::components::Components| {
+            c.TriggerComponent.is_some()
+                || c.has_extra(sonoro_gamesv_data::tables::entity_components::extra::ExtraKind::ClientTriggerComponent)
+                || c.has_extra(sonoro_gamesv_data::tables::entity_components::extra::ExtraKind::LevelQteComponent)
+        };
+    if has_in_comps(&lcfg.ComponentsData) {
+        return true;
+    }
+    assets
+        .find_template_config(&lcfg.BlueprintType)
+        .is_some_and(|tpl| has_in_comps(&tpl.ComponentsData))
+}
+
+/// Returns true if `lcfg` or its template carries a `LevelQteComponent`.
+pub fn is_qte_entity(assets: &Assets, lcfg: &LevelEntityConfig) -> bool {
+    let has_qte = |c: &sonoro_gamesv_data::tables::entity_components::components::Components| {
+        c.has_extra(sonoro_gamesv_data::tables::entity_components::extra::ExtraKind::LevelQteComponent)
+    };
+    if has_qte(&lcfg.ComponentsData) {
+        return true;
+    }
+    assets
+        .find_template_config(&lcfg.BlueprintType)
+        .is_some_and(|tpl| has_qte(&tpl.ComponentsData))
+}
+
+fn action_awakens_qte_entity(assets: &Assets, map_id: i32, act: &Value) -> bool {
+    let Some(obj) = act.as_object() else {
+        return false;
+    };
+    if json_str(obj.get("Name")) != Some("AwakeEntity") {
+        return false;
+    }
+    let Some(params) = obj.get("Params").and_then(Value::as_object) else {
+        return false;
+    };
+    let mut ids = Vec::new();
+    if let Some(eid) = json_int(params.get("EntityId"))
+        && eid > 0
+    {
+        ids.push(eid);
+    }
+    for eid in parse_int_list(params.get("EntityIds")) {
+        if eid > 0 && !ids.contains(&eid) {
+            ids.push(eid);
+        }
+    }
+    ids.into_iter().any(|eid| {
+        assets
+            .find_level_entity(map_id, i64::from(eid))
+            .is_some_and(|cfg| is_qte_entity(assets, &cfg))
+    })
+}
+
+fn flow_has_dialogue_or_cutscene(
+    assets: &Assets,
+    flow_name: &str,
+    flow_id: i32,
+    state_id: i32,
+) -> bool {
+    let Ok(Some(state_val)) = assets.flow_states.get_flow_state(flow_name, flow_id, state_id) else {
+        return false;
+    };
+    let Some(Value::Array(acts)) = state_val.get("Actions") else {
+        return false;
+    };
+    acts.iter().any(|act| {
+        !is_action_disabled(act)
+            && matches!(
+                act.get("Name").and_then(Value::as_str),
+                Some("ShowTalk" | "PlayMovie" | "PlaySequence")
+            )
+    })
+}
+
 /// Pre-spawns a post-boundary flow entity in a hidden state so UE4 finishes loading it
 /// during cutscene setup without rendering it prematurely or timing out on `FlowActionAwakeEntity`.
 pub fn ensure_quest_entity_pre_spawned_hidden<S: PushSink + ?Sized>(
@@ -7022,19 +8183,23 @@ pub fn ensure_quest_entity_pre_spawned_hidden<S: PushSink + ?Sized>(
         if let Some(entity_cfg) = ctx
             .assets
             .find_level_entity(scene.instance_id, i64::from(entity_config_id))
-            && !entity_data_layers_active(
+        {
+            if !entity_data_layers_active(
                 ctx.assets,
                 &ctx.quest_comp.info,
                 scene.instance_id,
                 &entity_cfg,
-            )
-        {
-            return;
+            ) {
+                return;
+            }
+            if is_trigger_or_qte_entity(ctx.assets, &entity_cfg) {
+                return;
+            }
         }
     }
     let spawned = {
         let scene = ctx.scene.as_deref_mut().expect("checked");
-        prologue_quest::spawn_quest_entity_hidden(
+        prologue_quest::spawn_quest_entity_hidden_with_dirty(
             ctx.events,
             scene,
             ctx.fs,
@@ -7042,6 +8207,7 @@ pub fn ensure_quest_entity_pre_spawned_hidden<S: PushSink + ?Sized>(
             ctx.sink,
             ctx.basic_comp,
             i64::from(entity_config_id),
+            ctx.dirty_saves.as_deref_mut(),
         )
     };
     if spawned && let Some(scene) = ctx.scene.as_deref_mut()
@@ -7124,10 +8290,53 @@ fn reset_trigger_counts_for_config_ids<S: PushSink + ?Sized>(
             }
         }
         if dirty {
-            pc.save(ctx.fs)?;
+            ctx.save_progress_dirty()?;
         }
     }
     Ok(())
+}
+
+fn collect_trigger_hook_point_ids(val: &Value, out: &mut Vec<i32>) {
+    match val {
+        Value::Object(obj) => {
+            if obj.get("Type").and_then(Value::as_str) == Some("TriggerHookPointSkill")
+                && let Some(hid) = obj.get("HookEntityId").and_then(|v| json_int(Some(v)))
+                && hid > 0
+                && !out.contains(&hid)
+            {
+                out.push(hid);
+            }
+            for child in obj.values() {
+                collect_trigger_hook_point_ids(child, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_trigger_hook_point_ids(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_awakened_qte_hook_ids(assets: &Assets, map_id: i32, cfg_id: i32, out: &mut Vec<i32>) {
+    use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind};
+    let Some(lcfg) = assets.find_level_entity(map_id, i64::from(cfg_id)) else {
+        return;
+    };
+    if let Some(ExtraEntry::LevelQteComponent(qte)) =
+        lcfg.ComponentsData.find_extra_entry(ExtraKind::LevelQteComponent)
+        && let Some(cfg) = qte.QteConfig.as_ref()
+    {
+        collect_trigger_hook_point_ids(cfg, out);
+    }
+    if let Some(tpl) = assets.find_template_config(&lcfg.BlueprintType)
+        && let Some(ExtraEntry::LevelQteComponent(qte)) =
+            tpl.ComponentsData.find_extra_entry(ExtraKind::LevelQteComponent)
+        && let Some(cfg) = qte.QteConfig.as_ref()
+    {
+        collect_trigger_hook_point_ids(cfg, out);
+    }
 }
 
 fn apply_awake_entity<S: PushSink + ?Sized>(
@@ -7146,12 +8355,31 @@ fn apply_awake_entity<S: PushSink + ?Sized>(
         }
     }
     if !ids.is_empty()
+        && let Some(map_id) = ctx.scene.as_deref().map(|s| s.instance_id)
+    {
+        let mut hook_ids = Vec::new();
+        for &eid in &ids {
+            collect_awakened_qte_hook_ids(ctx.assets, map_id, eid, &mut hook_ids);
+        }
+        for hid in hook_ids {
+            if !ids.contains(&hid)
+                && !ctx.quest_comp.info.has_opened_chest(hid)
+                && ctx
+                    .assets
+                    .find_level_entity(map_id, i64::from(hid))
+                    .is_some_and(|c| c.InSleep)
+            {
+                ids.push(hid);
+            }
+        }
+    }
+    if !ids.is_empty()
         && let Some(scene) = ctx.scene.as_deref_mut()
     {
         for &eid in &ids {
             scene.instance.clear_respawn_cooldown(eid);
         }
-        let _ = scene.save_instance(ctx.fs);
+        let _ = ctx.save_scene_instance_dirty();
     }
     reset_trigger_counts_for_config_ids(ctx, &ids)?;
     for &eid in &ids {
@@ -7236,6 +8464,7 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
                     );
                 }
             }
+            ensure_slash_hook_phantom_preloaded_for_entity(ctx, cfg64);
             return;
         }
     }
@@ -7280,7 +8509,11 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
                         pi_opt.as_ref(),
                     );
                 }
-                let _ = scene.save_entity(ctx.fs, handle);
+                if let Some(ds) = ctx.dirty_saves.as_deref_mut() {
+                    ds.mark_entity_dirty(handle.net_id);
+                } else {
+                    let _ = scene.save_entity_by_net_id(ctx.fs, handle.net_id);
+                }
                 let _ = crate::commands::entity::publish_world_spawn(
                     scene,
                     ctx.fs,
@@ -7452,6 +8685,7 @@ pub fn ensure_quest_entity_spawned<S: PushSink + ?Sized>(
             );
         }
     }
+    ensure_slash_hook_phantom_preloaded_for_entity(ctx, i64::from(entity_config_id));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7856,7 +9090,7 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
                 .map_or(now_ms + 300_000, |(_, due)| due);
                 if let Some(scene) = ctx.scene.as_deref_mut() {
                     scene.instance.set_respawn_cooldown(cfg_id, now_ms, due_ms);
-                    let _ = scene.save_persistent(ctx.fs);
+                    let _ = ctx.save_scene_persistent_dirty();
                 }
             }
             if is_dyn_reward {
@@ -7874,7 +9108,7 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
             let was_entered =
                 remove_int_value(&mut ctx.quest_comp.info.progress.entered_level_plays, lp_id);
             ctx.quest_comp.info.mark_level_play_completed(lp_id);
-            ctx.quest_comp.save(ctx.fs)?;
+            ctx.save_quest_dirty()?;
             record_progress_int(ctx, &format!("lp_state:{lp_id}"), 3, false)?;
             let reward_cnt = if cfg_id > 0 {
                 ctx.progress_comp
@@ -8140,7 +9374,7 @@ fn apply_reset_level_play_action<S: PushSink + ?Sized>(
                         scene.instance.clear_respawn_cooldown(rcfg);
                     }
                 }
-                let _ = scene.save_instance(ctx.fs);
+                let _ = ctx.save_scene_instance_dirty();
             }
             if let Some(rc) = &lp.Data.LevelPlayRewardConfig
                 && rc.RewardEntityId > 0
@@ -8162,11 +9396,11 @@ fn apply_reset_level_play_action<S: PushSink + ?Sized>(
             },
         );
     }
-    if dirty_p && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty_p && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
     if dirty_q {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -8455,8 +9689,8 @@ pub(crate) fn detach_npc_passengers_from_vehicles<S: PushSink + ?Sized>(
             },
         );
     }
-    if dirty_progress && let Some(pc) = ctx.progress_comp.as_deref() {
-        let _ = pc.save(ctx.fs);
+    if dirty_progress && ctx.progress_comp.is_some() {
+        let _ = ctx.save_progress_dirty();
     }
 }
 
@@ -8561,13 +9795,14 @@ pub(crate) fn remove_entities_by_config_ids_with_type<S: PushSink + ?Sized>(
     });
     if removing_occupied && let Some(pc) = ctx.progress_comp.as_deref_mut() {
         let scene_mut = ctx.scene.as_deref_mut();
-        crate::helpers::role::dismount_active_vehicle(
+        crate::helpers::role::dismount_active_vehicle_with_dirty(
             ctx.sink,
             scene_mut,
             pc,
             ctx.assets,
             ctx.fs,
             ctx.basic_comp.player_id,
+            ctx.dirty_saves.as_deref_mut(),
         );
     }
     crate::helpers::quest_engine::triggers::fire_trigger_exit_actions_on_destroy(ctx, ids, false)?;
@@ -8880,7 +10115,7 @@ fn upsert_persisted_flow_interact_option<S: PushSink + ?Sized>(
     list.push(opt);
     if let Ok(encoded) = serde_json::to_string(&list) {
         pc.info.set_key_str(&key, &encoded);
-        let _ = pc.save(ctx.fs);
+        let _ = ctx.save_progress_dirty();
     }
 }
 
@@ -8933,7 +10168,7 @@ fn remove_persisted_flow_interact_options<S: PushSink + ?Sized>(
         }
     }
     if changed {
-        let _ = pc.save(ctx.fs);
+        let _ = ctx.save_progress_dirty();
     }
 }
 
@@ -9201,7 +10436,7 @@ fn apply_change_entity_camp<S: PushSink + ?Sized>(
             "",
             i64::from(camp),
         );
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
     let scene = ctx.scene.as_deref_mut().expect("checked");
     let Some(net_id) = scene.find_entity_net_id_by_config_id(cfg_id) else {
@@ -9275,7 +10510,7 @@ fn apply_exec_resurrection<S: PushSink + ?Sized>(
     else {
         return Ok(());
     };
-    let (loc, rot) = crate::helpers::role::push_revive_notify_and_heal(
+    let (loc, rot) = crate::helpers::role::push_revive_notify_and_heal_with_dirty(
         ctx.sink,
         scene,
         ctx.assets,
@@ -9285,6 +10520,7 @@ fn apply_exec_resurrection<S: PushSink + ?Sized>(
         ctx.events,
         revive_id,
         None,
+        ctx.dirty_saves.as_deref_mut(),
     );
     update_player_scene_state(ctx, loc, Some(rot))?;
     Ok(())
@@ -9344,7 +10580,7 @@ fn apply_finish_dungeon_with_event<S: PushSink + ?Sized>(
     let inst_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     if is_success && inst_id > 0 {
         ctx.quest_comp.info.mark_dungeon_completed(inst_id);
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
         record_progress_add(ctx, "inst:finish_cnt", 1)?;
     }
     if inst_id > 0 {
@@ -9382,7 +10618,7 @@ fn apply_settlement_dungeon<S: PushSink + ?Sized>(
     let inst_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     if inst_id > 0 {
         ctx.quest_comp.info.mark_dungeon_completed(inst_id);
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     ctx.sink.push(
         InstSettleNotify::MSG_ID,
@@ -9607,7 +10843,7 @@ pub(crate) fn record_progress_add<S: PushSink + ?Sized>(
         return Ok(0);
     };
     let next = pc.info.add_key_int(key, delta);
-    pc.save(ctx.fs)?;
+    ctx.save_progress_dirty()?;
     Ok(next)
 }
 
@@ -9624,7 +10860,7 @@ pub(crate) fn record_progress_int<S: PushSink + ?Sized>(
     if also_claim {
         pc.info.mark_claim(key);
     }
-    pc.save(ctx.fs)
+    ctx.save_progress_dirty()
 }
 
 pub(crate) fn record_progress_claim<S: PushSink + ?Sized>(
@@ -9635,7 +10871,7 @@ pub(crate) fn record_progress_claim<S: PushSink + ?Sized>(
         return Ok(());
     };
     if pc.info.mark_claim(key) {
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
     Ok(())
 }
@@ -10577,6 +11813,7 @@ pub fn execute_state_actions_with_wait<S: PushSink + ?Sized>(
             },
             force_destroy_entities: callbacks.force_destroy_entities,
             bt_level_event: None,
+            client_level_events_pushed: callbacks.client_level_events_pushed,
         };
         execute_action(ctx, &mut child_cbs, owner_id, node_id, item)?;
     }
@@ -10620,7 +11857,7 @@ fn apply_elemental_box_action<S: PushSink + ?Sized>(
             ctx.quest_comp
                 .info
                 .set_entity_state(i64::from(box_id), state_str);
-            ctx.quest_comp.save(ctx.fs)?;
+            ctx.save_quest_dirty()?;
             let upd_opt = ctx.scene.as_deref_mut().and_then(|scene| {
                 let nid = scene.find_entity_net_id_by_config_id(box_id)?;
                 scene
@@ -11289,7 +12526,11 @@ fn persist_quest_entity_position<S: PushSink + ?Sized>(
         if !scene.set_entity_position(net_id, pos, None) {
             return Ok(());
         }
-        scene.save_entity_by_net_id(ctx.fs, net_id)?;
+        if let Some(ds) = ctx.dirty_saves.as_deref_mut() {
+            ds.mark_entity_dirty(net_id);
+        } else {
+            scene.save_entity_by_net_id(ctx.fs, net_id)?;
+        }
         let Some(storage) = scene.entity(net_id) else {
             return Ok(());
         };
@@ -11470,13 +12711,14 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                 && let (Some(scene), Some(pc)) =
                     (ctx.scene.as_deref_mut(), ctx.progress_comp.as_deref_mut())
             {
-                crate::helpers::role::dismount_active_vehicle(
+                crate::helpers::role::dismount_active_vehicle_with_dirty(
                     ctx.sink,
                     Some(scene),
                     pc,
                     ctx.assets,
                     ctx.fs,
                     ctx.basic_comp.player_id,
+                    ctx.dirty_saves.as_deref_mut(),
                 );
             }
 
@@ -12037,7 +13279,7 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                     "",
                     0,
                 );
-                pc.save(ctx.fs)?;
+                ctx.save_progress_dirty()?;
             }
 
             let stop_at_end = params
@@ -12092,7 +13334,7 @@ fn record_vehicle_npc_link<S: PushSink + ?Sized>(
     progress
         .info
         .set_key_int(&format!("vehicle:npc_seat:{npc_config_id}"), i64::from(seat));
-    progress.save(ctx.fs)
+    ctx.save_progress_dirty()
 }
 
 #[cfg(test)]
@@ -12201,6 +13443,7 @@ mod tests {
             guide_comp: None,
             mail_comp: None,
             progress_comp: Some(&mut prog),
+            dirty_saves: None,
             activity_notify: None,
         };
 
@@ -12308,6 +13551,7 @@ mod tests {
             guide_comp: None,
             mail_comp: None,
             progress_comp: Some(&mut prog),
+            dirty_saves: None,
             activity_notify: None,
         };
 
@@ -12412,6 +13656,7 @@ mod tests {
             guide_comp: None,
             mail_comp: None,
             progress_comp: Some(&mut prog),
+            dirty_saves: None,
             activity_notify: None,
         };
 
@@ -12541,6 +13786,7 @@ mod tests {
             guide_comp: None,
             mail_comp: None,
             progress_comp: Some(&mut prog),
+            dirty_saves: None,
             activity_notify: None,
         };
         let mut cbs = ActionCallbacks::default();

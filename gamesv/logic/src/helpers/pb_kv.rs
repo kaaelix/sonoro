@@ -23,13 +23,14 @@ pub fn set_msg<M: PbMessage>(
 
 /// Encodes a protobuf sub-message as base64 and persists it in `PlayerProgressComponent`.
 pub fn save_msg<M: PbMessage>(
-    fs: &FileSystem,
+    dirty_saves: &mut crate::schedulers::DirtySaveQueue,
     pc: &mut PlayerProgressComponent,
     key: &str,
     msg: &M,
 ) -> io::Result<()> {
     set_msg(pc, key, msg);
-    pc.save(fs)
+    dirty_saves.mark_progress_dirty();
+    Ok(())
 }
 
 /// Decodes a persisted protobuf sub-message from `PlayerProgressComponent`, or `None` if unset/corrupt.
@@ -44,43 +45,50 @@ pub fn load_msg<M: PbMessage>(pc: &PlayerProgressComponent, key: &str) -> Option
 
 /// Persists `msg_opt` under `key` when present.
 pub fn persist_opt_msg<M: PbMessage>(
-    fs: &FileSystem,
+    dirty_saves: &mut crate::schedulers::DirtySaveQueue,
     pc: &mut PlayerProgressComponent,
     key: &str,
     msg_opt: Option<&M>,
 ) -> io::Result<()> {
     if let Some(msg) = msg_opt {
-        save_msg(fs, pc, key, msg)?;
+        save_msg(dirty_saves, pc, key, msg)?;
     }
     Ok(())
 }
 
-/// Persists an integer value under a formatted `prefix:id` key and saves `PlayerProgressComponent`.
+/// Persists an integer value under a formatted `prefix:id` key and queues `PlayerProgressComponent` save.
 pub fn persist_int(
-    fs: &FileSystem,
+    dirty_saves: &mut crate::schedulers::DirtySaveQueue,
     pc: &mut PlayerProgressComponent,
     key: &str,
     val: i64,
 ) -> io::Result<()> {
     pc.info.set_key_int(key, val);
-    pc.save(fs)
+    dirty_saves.mark_progress_dirty();
+    Ok(())
 }
 
-/// Persists a string value under a formatted key and saves `PlayerProgressComponent`.
+/// Persists a string value under a formatted key and queues `PlayerProgressComponent` save.
 pub fn persist_str(
-    fs: &FileSystem,
+    dirty_saves: &mut crate::schedulers::DirtySaveQueue,
     pc: &mut PlayerProgressComponent,
     key: &str,
     val: &str,
 ) -> io::Result<()> {
     pc.info.set_key_str(key, val);
-    pc.save(fs)
+    dirty_saves.mark_progress_dirty();
+    Ok(())
 }
 
-/// Persists a one-time claim/flag key and saves `PlayerProgressComponent`.
-pub fn persist_claim(fs: &FileSystem, pc: &mut PlayerProgressComponent, key: &str) -> io::Result<()> {
+/// Persists a one-time claim/flag key and queues `PlayerProgressComponent` save.
+pub fn persist_claim(
+    dirty_saves: &mut crate::schedulers::DirtySaveQueue,
+    pc: &mut PlayerProgressComponent,
+    key: &str,
+) -> io::Result<()> {
     let _ = pc.info.mark_claim(key);
-    pc.save(fs)
+    dirty_saves.mark_progress_dirty();
+    Ok(())
 }
 
 /// Appends persisted `ClientStorageInfo` entries (`cstorage:msg:*`, `cstorage:i:*`, `cstorage:s:*`)

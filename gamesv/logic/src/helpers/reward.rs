@@ -20,6 +20,7 @@ use crate::component::player::{
     PlayerWeaponComponent,
 };
 use crate::helpers::{calabash, energy, morale};
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,85 @@ pub struct RewardContext<'a, S: PushSink + ?Sized> {
     pub weapon_comp: &'a mut PlayerWeaponComponent,
     pub echo_comp: &'a mut PlayerEchoComponent,
     pub progress_comp: Option<&'a mut PlayerProgressComponent>,
+    pub dirty_saves: Option<&'a mut DirtySaveQueue>,
+}
+
+impl<'a, S: PushSink + ?Sized> RewardContext<'a, S> {
+    pub fn save_basic_dirty(&mut self) -> io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_basic_dirty();
+            Ok(())
+        } else {
+            comp_util::save_struct(
+                self.fs,
+                &self.basic_comp.info,
+                &format!("player/{}/basic_info", self.basic_comp.player_id),
+            )
+        }
+    }
+
+    pub fn save_inventory_dirty(&mut self) -> io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_inventory_dirty();
+            Ok(())
+        } else {
+            self.inventory_comp.save(self.fs)
+        }
+    }
+
+    pub fn save_weapon_dirty(&mut self, weapon_id: i32) -> io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_weapon_dirty(weapon_id);
+            Ok(())
+        } else if let Some(weapon) = self.weapon_comp.weapon_map.get(&weapon_id) {
+            comp_util::save_struct(
+                self.fs,
+                weapon,
+                &format!("player/{}/{}/{weapon_id}", self.weapon_comp.player_id, WeaponItem::DATA_DIR),
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn save_echo_dirty(&mut self, unique_id: i32) -> io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_echo_dirty(unique_id);
+            Ok(())
+        } else if let Some(echo) = self.echo_comp.echo_map.get(&unique_id) {
+            comp_util::save_struct(
+                self.fs,
+                echo,
+                &format!("player/{}/{}/{unique_id}", self.echo_comp.player_id, echo_info::EchoInfo::DATA_DIR),
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn save_echo_calabash_dirty(&mut self) -> io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_echo_calabash_dirty();
+            Ok(())
+        } else {
+            PlayerEchoComponent::save_calabash(
+                self.fs,
+                self.echo_comp.player_id,
+                &self.echo_comp.calabash_info,
+            )
+        }
+    }
+
+    pub fn save_progress_dirty(&mut self) -> io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_progress_dirty();
+            Ok(())
+        } else if let Some(pc) = self.progress_comp.as_deref() {
+            pc.save(self.fs)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub fn grant_drop_package<S: PushSink + ?Sized>(
@@ -211,10 +291,12 @@ fn grant_drop_package_internal<S: PushSink + ?Sized>(
     if drop_id <= 0 {
         return Ok(GrantResult::default());
     }
-    if let Some(pc) = ctx.progress_comp.as_deref_mut()
-        && pc.info.mark_claim(&format!("drop:got:{drop_id}"))
-    {
-        let _ = pc.save(ctx.fs);
+    let claimed_drop = ctx
+        .progress_comp
+        .as_deref_mut()
+        .is_some_and(|pc| pc.info.mark_claim(&format!("drop:got:{drop_id}")));
+    if claimed_drop {
+        let _ = ctx.save_progress_dirty();
     }
     let grants = preview_drop_items(ctx.assets, drop_id);
     if grants.is_empty() {
@@ -570,12 +652,7 @@ pub fn grant_items<S: PushSink + ?Sized>(
                     ..Default::default()
                 };
                 ctx.weapon_comp.weapon_map.insert(incr_id, weapon.clone());
-                let w_path = format!(
-                    "player/{}/{}/{incr_id}",
-                    ctx.weapon_comp.player_id,
-                    WeaponItem::DATA_DIR
-                );
-                comp_util::save_struct(ctx.fs, &weapon, &w_path)?;
+                ctx.save_weapon_dirty(incr_id)?;
                 add_weapons.push(weapon.to_proto(incr_id));
                 reward_infos.push(RewardItemInfo {
                     ShowPlanId: 0,
@@ -634,13 +711,8 @@ pub fn grant_items<S: PushSink + ?Sized>(
                         let new_echo =
                             echo_info::build_default_echo(ctx.assets, &phantom_cfg, fetter);
                         add_echoes.push(new_echo.to_proto(incr_id));
-                        let e_path = format!(
-                            "player/{}/{}/{incr_id}",
-                            ctx.echo_comp.player_id,
-                            echo_info::EchoInfo::DATA_DIR
-                        );
-                        comp_util::save_struct(ctx.fs, &new_echo, &e_path)?;
                         ctx.echo_comp.echo_map.insert(incr_id, new_echo);
+                        ctx.save_echo_dirty(incr_id)?;
                         reward_infos.push(RewardItemInfo {
                             ShowPlanId: 0,
                             ItemId: entry.item_id,
@@ -728,8 +800,7 @@ pub fn grant_items<S: PushSink + ?Sized>(
     }
 
     if basic_dirty {
-        let b_path = format!("player/{}/basic_info", ctx.basic_comp.player_id);
-        comp_util::save_struct(ctx.fs, &ctx.basic_comp.info, &b_path)?;
+        ctx.save_basic_dirty()?;
 
         let mut attrs = vec![
             PlayerAttr {
@@ -793,12 +864,7 @@ pub fn grant_items<S: PushSink + ?Sized>(
     }
 
     if inv_dirty {
-        let i_path = format!(
-            "player/{}/{}",
-            ctx.inventory_comp.player_id,
-            InventoryInfo::DATA_PATH
-        );
-        comp_util::save_struct(ctx.fs, &ctx.inventory_comp.info, &i_path)?;
+        ctx.save_inventory_dirty()?;
     }
 
     if !add_normal_list.is_empty() {
@@ -840,11 +906,7 @@ pub fn grant_items<S: PushSink + ?Sized>(
         );
     }
     if calabash_dirty {
-        PlayerEchoComponent::save_calabash(
-            ctx.fs,
-            ctx.echo_comp.player_id,
-            &ctx.echo_comp.calabash_info,
-        )?;
+        ctx.save_echo_calabash_dirty()?;
         let notify = calabash::build_msg_notify(ctx.assets, ctx.basic_comp, ctx.echo_comp);
         ctx.sink.push(CalabashMsgNotify::MSG_ID, &notify);
     }
@@ -853,6 +915,7 @@ pub fn grant_items<S: PushSink + ?Sized>(
         let _ = morale::sync_from_inventory(
             Some(&mut *ctx.sink),
             ctx.fs,
+            ctx.dirty_saves.as_deref_mut(),
             ctx.assets,
             ctx.basic_comp,
             ctx.inventory_comp,

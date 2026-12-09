@@ -35,7 +35,7 @@ use crate::events::Event;
 use crate::fsm::types::wake_reason;
 use crate::helpers::{attributes, entity_proto, gravity};
 use crate::scene::Scene;
-use crate::schedulers::BuffTimerScheduler;
+use crate::schedulers::{BuffTimerScheduler, DirtySaveQueue};
 use crate::sink::PushSink;
 use crate::templates::role_entity_templates;
 
@@ -440,6 +440,17 @@ pub fn ensure_role_weapon(
     weapon_comp: &mut PlayerWeaponComponent,
     role_id: i32,
 ) -> Result<bool, String> {
+    ensure_role_weapon_with_dirty(fs, assets, role_comp, weapon_comp, role_id, None)
+}
+
+pub fn ensure_role_weapon_with_dirty(
+    fs: &FileSystem,
+    assets: &Assets,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
+    role_id: i32,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
+) -> Result<bool, String> {
     let mut weapon_changed = false;
 
     let role_weapon = role_comp
@@ -459,8 +470,12 @@ pub fn ensure_role_weapon(
             weapon_changed = true;
         }
         if weapon_changed {
-            PlayerWeaponComponent::save_all(fs, weapon_comp.player_id, &weapon_comp.weapon_map)
-                .map_err(|e| e.to_string())?;
+            if let Some(ds) = dirty_saves.as_deref_mut() {
+                ds.mark_weapon_all_dirty();
+            } else {
+                PlayerWeaponComponent::save_all(fs, weapon_comp.player_id, &weapon_comp.weapon_map)
+                    .map_err(|e| e.to_string())?;
+            }
             role_comp.remove_equipment_cache(role_id);
         }
         return Ok(weapon_changed);
@@ -482,11 +497,19 @@ pub fn ensure_role_weapon(
     }
 
     if role_changed {
-        save_role_info(fs, role_comp, role_id).map_err(|e| e.to_string())?;
+        if let Some(ds) = dirty_saves.as_deref_mut() {
+            ds.mark_role_dirty(role_id);
+        } else {
+            save_role_info(fs, role_comp, role_id).map_err(|e| e.to_string())?;
+        }
     }
     if weapon_changed {
-        PlayerWeaponComponent::save_all(fs, weapon_comp.player_id, &weapon_comp.weapon_map)
-            .map_err(|e| e.to_string())?;
+        if let Some(ds) = dirty_saves.as_deref_mut() {
+            ds.mark_weapon_all_dirty();
+        } else {
+            PlayerWeaponComponent::save_all(fs, weapon_comp.player_id, &weapon_comp.weapon_map)
+                .map_err(|e| e.to_string())?;
+        }
         role_comp.remove_equipment_cache(role_id);
     }
     Ok(role_changed || weapon_changed)
@@ -561,6 +584,33 @@ pub fn transfer_main_role_state(
     source_role_id: i32,
     target_role_id: i32,
 ) -> Result<MainRoleTransferResult, String> {
+    transfer_main_role_state_with_dirty(
+        fs,
+        assets,
+        scene,
+        basic_comp,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        source_role_id,
+        target_role_id,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn transfer_main_role_state_with_dirty(
+    fs: &FileSystem,
+    assets: &Assets,
+    scene: Option<&mut Scene>,
+    basic_comp: &mut PlayerBasicComponent,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
+    echo_comp: &mut PlayerEchoComponent,
+    source_role_id: i32,
+    target_role_id: i32,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
+) -> Result<MainRoleTransferResult, String> {
     let mut result = MainRoleTransferResult::default();
     let mut weapon_changed = false;
 
@@ -568,7 +618,14 @@ pub fn transfer_main_role_state(
         return Err("RoleNotFound".to_string());
     }
     if role_comp.role_map.contains_key(&source_role_id) {
-        let _ = ensure_role_weapon(fs, assets, role_comp, weapon_comp, source_role_id)?;
+        let _ = ensure_role_weapon_with_dirty(
+            fs,
+            assets,
+            role_comp,
+            weapon_comp,
+            source_role_id,
+            dirty_saves.as_deref_mut(),
+        )?;
     }
     let mut inserted_target = false;
     if let std::collections::btree_map::Entry::Vacant(entry) = role_comp.role_map.entry(target_role_id) {
@@ -583,9 +640,20 @@ pub fn transfer_main_role_state(
             if let Some(target_role) = role_comp.role_map.get_mut(&target_role_id) {
                 normalize_target_role_info(assets, target_role, target_role_id)?;
             }
-            let _ = ensure_role_weapon(fs, assets, role_comp, weapon_comp, target_role_id)?;
+            let _ = ensure_role_weapon_with_dirty(
+                fs,
+                assets,
+                role_comp,
+                weapon_comp,
+                target_role_id,
+                dirty_saves.as_deref_mut(),
+            )?;
             let _ = role_comp.rebuild_equipment(assets, target_role_id, weapon_comp, echo_comp)?;
-            save_role_info(fs, role_comp, target_role_id).map_err(|e| e.to_string())?;
+            if let Some(ds) = dirty_saves.as_deref_mut() {
+                ds.mark_role_dirty(target_role_id);
+            } else {
+                save_role_info(fs, role_comp, target_role_id).map_err(|e| e.to_string())?;
+            }
         }
         return Ok(result);
     }
@@ -611,25 +679,47 @@ pub fn transfer_main_role_state(
     if move_selected_weapon(role_comp, weapon_comp, source_role_id, target_role_id) {
         weapon_changed = true;
     }
-    let _ = ensure_role_weapon(fs, assets, role_comp, weapon_comp, target_role_id)?;
+    let _ = ensure_role_weapon_with_dirty(
+        fs,
+        assets,
+        role_comp,
+        weapon_comp,
+        target_role_id,
+        dirty_saves.as_deref_mut(),
+    )?;
 
     role_comp.remove_equipment_cache(source_role_id);
     role_comp.remove_equipment_cache(target_role_id);
     let _ = role_comp.rebuild_equipment(assets, target_role_id, weapon_comp, echo_comp)?;
 
-    if role_changed {
-        save_role_info(fs, role_comp, target_role_id).map_err(|e| e.to_string())?;
-    }
-    if role_comp.role_map.contains_key(&source_role_id) {
-        save_role_info(fs, role_comp, source_role_id).map_err(|e| e.to_string())?;
-    }
-    if weapon_changed {
-        PlayerWeaponComponent::save_all(fs, weapon_comp.player_id, &weapon_comp.weapon_map)
-            .map_err(|e| e.to_string())?;
-    }
-    if echo_changed {
-        PlayerEchoComponent::save_all(fs, echo_comp.player_id, &echo_comp.echo_map)
-            .map_err(|e| e.to_string())?;
+    if let Some(ds) = dirty_saves {
+        if role_changed {
+            ds.mark_role_dirty(target_role_id);
+        }
+        if role_comp.role_map.contains_key(&source_role_id) {
+            ds.mark_role_dirty(source_role_id);
+        }
+        if weapon_changed {
+            ds.mark_weapon_all_dirty();
+        }
+        if echo_changed {
+            ds.mark_echo_all_dirty();
+        }
+    } else {
+        if role_changed {
+            save_role_info(fs, role_comp, target_role_id).map_err(|e| e.to_string())?;
+        }
+        if role_comp.role_map.contains_key(&source_role_id) {
+            save_role_info(fs, role_comp, source_role_id).map_err(|e| e.to_string())?;
+        }
+        if weapon_changed {
+            PlayerWeaponComponent::save_all(fs, weapon_comp.player_id, &weapon_comp.weapon_map)
+                .map_err(|e| e.to_string())?;
+        }
+        if echo_changed {
+            PlayerEchoComponent::save_all(fs, echo_comp.player_id, &echo_comp.echo_map)
+                .map_err(|e| e.to_string())?;
+        }
     }
 
     Ok(result)
@@ -929,6 +1019,17 @@ pub fn revive_and_heal_formation<S: PushSink + ?Sized>(
     events: &mut EventQueue,
     fs: &FileSystem,
 ) {
+    revive_and_heal_formation_with_dirty(sink, scene, role_comp, events, fs, None);
+}
+
+pub fn revive_and_heal_formation_with_dirty<S: PushSink + ?Sized>(
+    sink: &mut S,
+    scene: &mut Scene,
+    role_comp: &mut PlayerRoleComponent,
+    events: &mut EventQueue,
+    fs: &FileSystem,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
+) {
     let mut pack_data = Vec::new();
     let mut any_revived = false;
     let mut dirty_ids = Vec::new();
@@ -1001,7 +1102,9 @@ pub fn revive_and_heal_formation<S: PushSink + ?Sized>(
             player_id: scene.player_id,
             role_id: rid,
         });
-        if let Err(err) = save_role_info(fs, role_comp, rid) {
+        if let Some(ds) = dirty_saves.as_deref_mut() {
+            ds.mark_role_dirty(rid);
+        } else if let Err(err) = save_role_info(fs, role_comp, rid) {
             tracing::warn!("save_role_info({rid}) failed: {err}");
         }
     }
@@ -1088,11 +1191,34 @@ fn is_rover_gender_valid(assets: &Assets, gender: i32, role_id: i32) -> bool {
 pub fn repair_account_roles_and_weapons(
     fs: &FileSystem,
     assets: &Assets,
+    scene: Option<&mut Scene>,
+    basic_comp: &mut PlayerBasicComponent,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
+    echo_comp: &mut PlayerEchoComponent,
+) -> Result<RoleRepairSummary, String> {
+    repair_account_roles_and_weapons_with_dirty(
+        fs,
+        assets,
+        scene,
+        basic_comp,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn repair_account_roles_and_weapons_with_dirty(
+    fs: &FileSystem,
+    assets: &Assets,
     mut scene: Option<&mut Scene>,
     basic_comp: &mut PlayerBasicComponent,
     role_comp: &mut PlayerRoleComponent,
     weapon_comp: &mut PlayerWeaponComponent,
     echo_comp: &mut PlayerEchoComponent,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
 ) -> Result<RoleRepairSummary, String> {
     let mut summary = RoleRepairSummary::default();
     let mut basic_dirty = false;
@@ -1179,7 +1305,7 @@ pub fn repair_account_roles_and_weapons(
                 .get_data_by_id(&src_id)
                 .map_or(5, |rc| rc.ElementId);
             let target_id = main_role_id_for_element(assets, gender, elem).unwrap_or(default_main);
-            let _ = transfer_main_role_state(
+            let _ = transfer_main_role_state_with_dirty(
                 fs,
                 assets,
                 scene.as_deref_mut(),
@@ -1189,12 +1315,17 @@ pub fn repair_account_roles_and_weapons(
                 echo_comp,
                 src_id,
                 target_id,
+                dirty_saves.as_deref_mut(),
             )?;
             valid_main = target_id;
         } else {
             let new_main = RoleInfo::create_default(assets, default_main)?;
             role_comp.role_map.insert(default_main, new_main);
-            save_role_info(fs, role_comp, default_main).map_err(|e| e.to_string())?;
+            if let Some(ds) = dirty_saves.as_deref_mut() {
+                ds.mark_role_dirty(default_main);
+            } else {
+                save_role_info(fs, role_comp, default_main).map_err(|e| e.to_string())?;
+            }
             valid_main = default_main;
         }
         summary.fixed_main_role = true;
@@ -1248,10 +1379,21 @@ pub fn repair_account_roles_and_weapons(
         }
         if r_dirty {
             summary.fixed_roles += 1;
-            save_role_info(fs, role_comp, rid).map_err(|e| e.to_string())?;
+            if let Some(ds) = dirty_saves.as_deref_mut() {
+                ds.mark_role_dirty(rid);
+            } else {
+                save_role_info(fs, role_comp, rid).map_err(|e| e.to_string())?;
+            }
             role_comp.remove_equipment_cache(rid);
         }
-        if ensure_role_weapon(fs, assets, role_comp, weapon_comp, rid)? {
+        if ensure_role_weapon_with_dirty(
+            fs,
+            assets,
+            role_comp,
+            weapon_comp,
+            rid,
+            dirty_saves.as_deref_mut(),
+        )? {
             summary.fixed_weapons += 1;
         }
     }
@@ -1312,20 +1454,36 @@ pub fn repair_account_roles_and_weapons(
         }
         if form_dirty {
             summary.fixed_formation = true;
-            let _ = sc.save_persistent(fs);
+            if let Some(ds) = dirty_saves.as_deref_mut() {
+                ds.mark_scene_persistent_dirty();
+            } else {
+                let _ = sc.save_persistent(fs);
+            }
         }
     }
 
-    if basic_dirty {
-        save_basic_info(fs, basic_comp).map_err(|e| e.to_string())?;
-    }
-    if weapon_dirty {
-        PlayerWeaponComponent::save_all(fs, weapon_comp.player_id, &weapon_comp.weapon_map)
-            .map_err(|e| e.to_string())?;
-    }
-    if echo_dirty {
-        PlayerEchoComponent::save_all(fs, echo_comp.player_id, &echo_comp.echo_map)
-            .map_err(|e| e.to_string())?;
+    if let Some(ds) = dirty_saves {
+        if basic_dirty {
+            ds.mark_basic_dirty();
+        }
+        if weapon_dirty {
+            ds.mark_weapon_all_dirty();
+        }
+        if echo_dirty {
+            ds.mark_echo_all_dirty();
+        }
+    } else {
+        if basic_dirty {
+            save_basic_info(fs, basic_comp).map_err(|e| e.to_string())?;
+        }
+        if weapon_dirty {
+            PlayerWeaponComponent::save_all(fs, weapon_comp.player_id, &weapon_comp.weapon_map)
+                .map_err(|e| e.to_string())?;
+        }
+        if echo_dirty {
+            PlayerEchoComponent::save_all(fs, echo_comp.player_id, &echo_comp.echo_map)
+                .map_err(|e| e.to_string())?;
+        }
     }
 
     Ok(summary)
@@ -1416,6 +1574,19 @@ pub fn dismount_active_vehicle<S: PushSink + ?Sized>(
     fs: &FileSystem,
     player_id: i32,
 ) {
+    dismount_active_vehicle_with_dirty(sink, scene, progress, assets, fs, player_id, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dismount_active_vehicle_with_dirty<S: PushSink + ?Sized>(
+    sink: &mut S,
+    scene: Option<&mut Scene>,
+    progress: &mut PlayerProgressComponent,
+    assets: &Assets,
+    fs: &FileSystem,
+    player_id: i32,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
+) {
     let mut active_vehicle_ids: Vec<i64> = Vec::new();
     let motor_cfg_id = assets.get_motorcycle_config_id();
     let motor_riding = progress.info.get_key_int("motor:riding") > 0;
@@ -1447,8 +1618,14 @@ pub fn dismount_active_vehicle<S: PushSink + ?Sized>(
                 motor_fallback_id = Some(storage.net_id);
             }
         }
-        for &eid in &active_vehicle_ids {
-            let _ = sc.save_entity_by_net_id(fs, eid);
+        if let Some(ds) = dirty_saves.as_deref_mut() {
+            for &eid in &active_vehicle_ids {
+                ds.mark_entity_dirty(eid);
+            }
+        } else {
+            for &eid in &active_vehicle_ids {
+                let _ = sc.save_entity_by_net_id(fs, eid);
+            }
         }
         if active_vehicle_ids.is_empty()
             && let Some(cid_nid) = cur_fallback_id
@@ -1473,7 +1650,11 @@ pub fn dismount_active_vehicle<S: PushSink + ?Sized>(
     progress.info.set_key_int("vehicle:seat", -1);
     progress.info.set_key_int("motor:riding", 0);
     progress.info.set_key_int("motor:entity_id", 0);
-    let _ = progress.save(fs);
+    if let Some(ds) = dirty_saves {
+        ds.mark_progress_dirty();
+    } else {
+        let _ = progress.save(fs);
+    }
 
     let vehicle_entity_id = active_vehicle_ids.first().copied().unwrap_or(0);
     let exit_type = if vehicle_entity_id != 0 {
@@ -1715,7 +1896,34 @@ pub fn push_revive_notify_and_heal<S: PushSink + ?Sized>(
     revive_type: i32,
     explicit_target: Option<([f32; 3], Option<[f32; 3]>, Option<[f32; 3]>)>,
 ) -> ([f32; 3], [f32; 3]) {
-    revive_and_heal_formation(sink, scene, role_comp, events, fs);
+    push_revive_notify_and_heal_with_dirty(
+        sink,
+        scene,
+        assets,
+        fs,
+        role_comp,
+        map_info,
+        events,
+        revive_type,
+        explicit_target,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn push_revive_notify_and_heal_with_dirty<S: PushSink + ?Sized>(
+    sink: &mut S,
+    scene: &mut Scene,
+    assets: &Assets,
+    fs: &FileSystem,
+    role_comp: &mut PlayerRoleComponent,
+    map_info: Option<&MapInfo>,
+    events: &mut EventQueue,
+    revive_type: i32,
+    explicit_target: Option<([f32; 3], Option<[f32; 3]>, Option<[f32; 3]>)>,
+    dirty_saves: Option<&mut DirtySaveQueue>,
+) -> ([f32; 3], [f32; 3]) {
+    revive_and_heal_formation_with_dirty(sink, scene, role_comp, events, fs, dirty_saves);
 
     let mut cur_pos = [0.0f32; 3];
     let mut cur_rot = [0.0f32; 3];

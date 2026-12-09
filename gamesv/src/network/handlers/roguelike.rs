@@ -106,11 +106,7 @@ pub fn handle_roguelike_start_request(
         info.set_key_int("rogue:gain_refresh", 0);
         info.set_key_int("rogue:gain_count", 0);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoguelikeStartResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -176,11 +172,7 @@ pub fn handle_roguelike_choose_data_result_request(
         i64::from(req.Index),
     );
     info.add_key_int("rogue:gain_count", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoguelikeChooseDataResultResponse {
         ErrorCode: Some(ErrorCode::Success),
         IsSelect: true,
@@ -218,11 +210,7 @@ pub fn handle_roguelike_refresh_gain_request(
         .info
         .add_key_int("rogue:gain_refresh", 1)
         .clamp(0, 3) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoguelikeRefreshGainResponse {
         ErrorCode: Some(ErrorCode::Success),
         RoguelikeChooseData: Some(RoguelikeChooseData {
@@ -265,11 +253,7 @@ pub fn handle_roguelike_goto_next_room_request(
         .progress
         .info
         .add_key_int("rogue:layer", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoguelikeGotoNextRoomResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -279,8 +263,7 @@ pub fn handle_roguelike_quit_request(
     state: &mut State,
     _req: RoguelikeQuitRequest,
 ) -> Result<RoguelikeQuitResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "rogue:inst",
         0,
@@ -313,8 +296,7 @@ pub fn handle_roguelike_result_request(
             },
         ],
     )?;
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "rogue:inst",
         0,
@@ -363,8 +345,7 @@ pub fn handle_roguelike_popular_entries_change_request(
     req: RoguelikePopularEntriesChangeRequest,
 ) -> Result<RoguelikePopularEntriesChangeResponse, String> {
     if let Some(&first) = req.Entries.first() {
-        pb_kv::persist_int(
-            &state.fs,
+        pb_kv::persist_int(&mut state.dirty_saves,
             &mut state.player_components.progress,
             "rogue:pop_entry",
             i64::from(first),
@@ -404,11 +385,7 @@ pub fn handle_roguelike_season_reward_receive_request(
             }
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoguelikeSeasonRewardReceiveResponse {
         ErrorCode: Some(ErrorCode::Success),
         ItemMap: item_map,
@@ -431,11 +408,7 @@ pub fn handle_roguelike_token_receive_request(
                 count: 40,
             }],
         )?;
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(RoguelikeTokenReceiveResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -474,11 +447,7 @@ pub fn handle_roguelike_talent_level_up_request(
         .progress
         .info
         .add_key_int(&format!("rogue:talent:{}", req.SkillId), 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoguelikeTalentLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
         Level: lv,
@@ -503,8 +472,7 @@ pub fn handle_roguelike_role_inst_start_request(
     state: &mut State,
     req: RoguelikeRoleInstStartRequest,
 ) -> Result<RoguelikeRoleInstStartResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "rogue:role_inst_idx",
         i64::from(req.Index),
@@ -519,8 +487,7 @@ pub fn handle_roguelike_role_room_select_request(
     state: &mut State,
     req: RoguelikeRoleRoomSelectRequest,
 ) -> Result<RoguelikeRoleRoomSelectResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rogue:role_room:{}", req.RoleRoomId),
         i64::from(req.Index),
@@ -553,11 +520,7 @@ pub fn handle_rogue_archive_save_request(
     let inst = info.get_key_int("rogue:inst");
     info.set_key_int(&format!("rogue:arch_time:{}", req.SlotId), now_s);
     info.set_key_int(&format!("rogue:arch_inst:{}", req.SlotId), inst);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueArchiveSaveResponse {
         SaveTime: now_s,
         ErrorCode: Some(ErrorCode::Success),
@@ -612,11 +575,7 @@ pub fn handle_rogue_black_flower_request(
         )
         .map_err(|e| e.to_string())?;
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueBlackFlowerResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -629,11 +588,7 @@ pub fn handle_rogue_res_inst_start_request(
     let info = &mut state.player_components.progress.info;
     info.set_key_int("rogue_res:inst", i64::from(req.InstId));
     info.set_key_int("rogue_res:room", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueResInstStartResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -662,11 +617,7 @@ pub fn handle_rogue_res_goto_next_room_request(
         .progress
         .info
         .add_key_int("rogue_res:room", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueResGotoNextRoomResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -683,11 +634,7 @@ pub fn handle_rogue_res_move_request(
         info.set_key_int("rogue_res:grid", i64::from(last));
     }
     info.add_key_int("rogue_res:mood_cost", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueResMoveResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -704,11 +651,7 @@ pub fn handle_rogue_res_grid_event_request(
         i64::from(req.OptionIndex),
     );
     info.add_key_int("rogue_res:evt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueResGridEventResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -718,8 +661,7 @@ pub fn handle_rogue_res_op_done_request(
     state: &mut State,
     req: RogueResOpDoneRequest,
 ) -> Result<RogueResOpDoneResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rogue_res:op:{}", req.IncId),
         i64::from(req.ClientSelectId),
@@ -735,8 +677,7 @@ pub fn handle_rogue_res_change_formation_request(
     req: RogueResChangeFormationRequest,
 ) -> Result<RogueResChangeFormationResponse, String> {
     if let Some(ref form) = req.RogueResFormation {
-        pb_kv::save_msg::<RogueResFormation>(
-            &state.fs,
+        pb_kv::save_msg::<RogueResFormation>(&mut state.dirty_saves,
             &mut state.player_components.progress,
             &format!("rogue_res:form:{}", req.Index),
             form,
@@ -753,8 +694,7 @@ pub fn handle_rogue_res_switch_formation_request(
     state: &mut State,
     req: RogueResSwitchFormationRequest,
 ) -> Result<RogueResSwitchFormationResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "rogue_res:form_idx",
         i64::from(req.Index),
@@ -774,11 +714,7 @@ pub fn handle_rogue_res_talent_skill_level_request(
         .progress
         .info
         .add_key_int(&format!("rogue_res:skill:{}", req.SkillId), 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueResTalentSkillLevelResponse {
         Level: lv,
         ErrorCode: Some(ErrorCode::Success),
@@ -812,11 +748,7 @@ pub fn handle_rogue_res_inst_result_request(
     info.set_key_int("rogue_res:evt", 0);
     info.set_key_int("rogue_res:mood_cost", 0);
     info.set_key_int("rogue_res:score", 0);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueResInstResultResponse {
         ErrorCode: Some(ErrorCode::Success),
         InstResultView: Some(InstResultView {
@@ -848,11 +780,7 @@ pub fn handle_rogue_res_ending_reward_request(
             None,
         )
         .map_err(|e| e.to_string())?;
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(RogueResEndingRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -884,11 +812,7 @@ pub fn handle_rogue_res_illustration_award_request(
             .map_err(|e| e.to_string())?;
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueResIllustrationAwardResponse {
         ErrorCode: Some(ErrorCode::Success),
         IsFull: false,
@@ -917,11 +841,7 @@ pub fn handle_rogue_res_task_award_request(
             None,
         )
         .map_err(|e| e.to_string())?;
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(RogueResTaskAwardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -935,11 +855,7 @@ pub fn handle_rogue_tower_trial_start_request(
     let info = &mut state.player_components.progress.info;
     info.set_key_int("rogue_trial:inst", i64::from(req.InstId));
     info.set_key_int("rogue_trial:slot", i64::from(req.SlotId));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueTowerTrialStartResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -949,8 +865,7 @@ pub fn handle_rogue_tower_trial_select_boss_request(
     state: &mut State,
     req: RogueTowerTrialSelectBossRequest,
 ) -> Result<RogueTowerTrialSelectBossResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "rogue_trial:boss",
         i64::from(req.Id),
@@ -965,8 +880,7 @@ pub fn handle_rogue_tower_trial_give_up_temp_archive_request(
     state: &mut State,
     _req: RogueTowerTrialGiveUpTempArchiveRequest,
 ) -> Result<RogueTowerTrialGiveUpTempArchiveResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "rogue_trial:slot",
         0,
@@ -999,11 +913,7 @@ pub fn handle_rogue_weekly_start_request(
     let info = &mut state.player_components.progress.info;
     info.set_key_int("rogue_weekly:cycle", i64::from(req.CycleId));
     info.set_key_int("rogue_weekly:layer", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueWeeklyStartResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1052,8 +962,7 @@ pub fn handle_rogue_weekly_artifact_select_request(
     state: &mut State,
     req: RogueWeeklyArtifactSelectRequest,
 ) -> Result<RogueWeeklyArtifactSelectResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "rogue_weekly:artifact",
         i64::from(req.Index),
@@ -1068,8 +977,7 @@ pub fn handle_rogue_weekly_option_select_request(
     state: &mut State,
     req: RogueWeeklyOptionSelectRequest,
 ) -> Result<RogueWeeklyOptionSelectResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rogue_weekly:opt:{}", req.BindId),
         i64::from(req.Index),
@@ -1091,11 +999,7 @@ pub fn handle_rogue_weekly_goto_next_room_request(
             .progress
             .info
             .add_key_int("rogue_weekly:layer", 1);
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(RogueWeeklyGotoNextRoomResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1164,11 +1068,7 @@ pub fn handle_rogue_weekly_black_flower_request(
         )
         .map_err(|e| e.to_string())?;
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueWeeklyBlackFlowerResponse {
         ErrorCode: Some(ErrorCode::Success),
         MaxFreeCount: 3,
@@ -1193,11 +1093,7 @@ pub fn handle_rogue_weekly_result_request(
     }
     info.set_key_int("rogue_weekly:layer", 0);
     info.set_key_int("rogue_weekly:run_score", 0);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RogueWeeklyResultResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1224,11 +1120,7 @@ pub fn handle_mul_rogue_weekly_reward_request(
             .map_err(|e| e.to_string())?;
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(MulRogueWeeklyRewardResponse {
         ConfigId: req.ConfigId,
         ErrorCode: Some(ErrorCode::Success),
@@ -1257,11 +1149,7 @@ pub fn handle_rogue_white_cat_limited_reward_request(
             None,
         )
         .map_err(|e| e.to_string())?;
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(RogueWhiteCatLimitedRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1272,8 +1160,7 @@ pub fn handle_rogue_white_cat_record_request(
     state: &mut State,
     req: RogueWhiteCatRecordRequest,
 ) -> Result<RogueWhiteCatRecordResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rogue_cat:rec:{}", req.ActivityId),
         i64::from(req.Value),
@@ -1305,11 +1192,7 @@ pub fn handle_mul_roguelike_write_cat_reward_request(
             .map_err(|e| e.to_string())?;
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(MulRoguelikeWriteCatRewardResponse {
         Index: req.Index,
         ErrorCode: Some(ErrorCode::Success),
@@ -1334,11 +1217,7 @@ pub fn handle_roguelike_write_cat_boss_reward_request(
             None,
         )
         .map_err(|e| e.to_string())?;
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(RoguelikeWriteCatBossRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1363,11 +1242,7 @@ pub fn handle_roguelike_write_cat_level_play_reward_request(
             None,
         )
         .map_err(|e| e.to_string())?;
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(RoguelikeWriteCatLevelPlayRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1405,11 +1280,7 @@ pub fn handle_rover_rogue_bless_group_select_request(
     let info = &mut state.player_components.progress.info;
     info.set_key_int("rover_rogue:bless_group", i64::from(req.BlessGroupId));
     info.mark_claim("rover_rogue:select:BlessGroup");
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if state.scene.is_some() {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
@@ -1427,11 +1298,7 @@ pub fn handle_rover_rogue_choose_data_result_request(
     let info = &mut state.player_components.progress.info;
     info.set_key_int(&format!("rover_rogue:gain:{}", req.BindId), i64::from(req.IncId));
     info.mark_claim("rover_rogue:select:Gain");
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if state.scene.is_some() {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
@@ -1453,11 +1320,7 @@ pub fn handle_rover_rogue_event_select_request(
         i64::from(req.ChoiceId),
     );
     info.mark_claim("rover_rogue:select:Event");
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if state.scene.is_some() {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
@@ -1476,11 +1339,7 @@ pub fn handle_rover_rogue_give_up_gain_request(
         .progress
         .info
         .add_key_int("rover_rogue:giveup_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoverRogueGiveUpGainResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1495,11 +1354,7 @@ pub fn handle_rover_rogue_goto_next_room_commit_request(
         .progress
         .info
         .add_key_int("rover_rogue:layer", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoverRogueGotoNextRoomCommitResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1551,8 +1406,7 @@ pub fn handle_rover_rogue_loot_change_request(
     state: &mut State,
     req: RoverRogueLootChangeRequest,
 ) -> Result<RoverRogueLootChangeResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rover_rogue:loot:{}", req.IncId),
         i64::from(req.LootId),
@@ -1572,11 +1426,7 @@ pub fn handle_rover_rogue_refresh_gain_request(
         .progress
         .info
         .add_key_int("rover_rogue:gain_refresh", 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let layer = state
         .player_components
         .progress
@@ -1604,11 +1454,7 @@ pub fn handle_rover_rogue_shop_refresh_request(
         .progress
         .info
         .add_key_int("rover_rogue:shop_refresh", 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoverRogueShopRefreshResponse {
         ErrorCode: Some(ErrorCode::Success),
         Snapshot: Some(RoverRogueShopSnapshot {
@@ -1627,11 +1473,7 @@ pub fn handle_rover_rogue_shop_buy_request(
     let info = &mut state.player_components.progress.info;
     info.mark_claim(&format!("rover_rogue:buy:{}", req.GoodIncId));
     info.mark_claim("rover_rogue:select:Shop");
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if state.scene.is_some() {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
@@ -1645,8 +1487,7 @@ pub fn handle_rover_rogue_talent_unlock_request(
     state: &mut State,
     req: RoverRogueTalentUnlockRequest,
 ) -> Result<RoverRogueTalentUnlockResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rover_rogue:talent:{}", req.TalentId),
     )
@@ -1677,11 +1518,7 @@ pub fn handle_rover_rogue_task_reward_take_request(
             .map_err(|e| e.to_string())?;
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoverRogueTaskRewardTakeResponse {
         ErrorCode: Some(ErrorCode::Success),
         SuccessRewardIds: req.RewardIds,
@@ -1725,11 +1562,7 @@ pub fn handle_rover_rogue_result_request(
     let gain_loot_ids: Vec<i32> = gain_loots.iter().map(|g| g.ConfigId).collect();
     info.set_key_int("rover_rogue:layer", 0);
     info.set_key_int("rover_rogue:inst", 0);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoverRogueResultResponse {
         ErrorCode: Some(ErrorCode::Success),
         ResultInfo: Some(RoverRogueResultInfo {
@@ -1750,8 +1583,7 @@ pub fn handle_rover_rogue_quit_request(
     state: &mut State,
     _req: RoverRogueQuitRequest,
 ) -> Result<RoverRogueQuitResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "rover_rogue:layer",
         0,

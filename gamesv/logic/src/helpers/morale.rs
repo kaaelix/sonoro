@@ -134,6 +134,7 @@ pub fn resolve_current_keep_level(
 pub fn sync_from_inventory<S: PushSink + ?Sized>(
     sink: Option<&mut S>,
     fs: &FileSystem,
+    dirty_saves: Option<&mut crate::schedulers::DirtySaveQueue>,
     assets: &Assets,
     basic_comp: &PlayerBasicComponent,
     inventory_comp: &PlayerInventoryComponent,
@@ -185,7 +186,11 @@ pub fn sync_from_inventory<S: PushSink + ?Sized>(
             pc.info
                 .set_key_int("morale:temp_level", i64::from(temp_level));
             pc.info.set_key_int("morale:temp_exp", i64::from(temp_exp));
-            pc.save(fs)?;
+            if let Some(ds) = dirty_saves {
+                ds.mark_progress_dirty();
+            } else {
+                pc.save(fs)?;
+            }
             if prev_level != i64::from(level) {
                 changed = true;
             }

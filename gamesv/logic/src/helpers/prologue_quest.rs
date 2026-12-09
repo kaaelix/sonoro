@@ -11,6 +11,7 @@ use crate::commands::entity as entity_cmd;
 use crate::component::player::PlayerBasicComponent;
 use crate::event_queue::EventQueue;
 use crate::scene::Scene;
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
 
 pub const PROLOGUE_QUEST_ID: i32 = 139000025;
@@ -159,6 +160,22 @@ pub fn spawn_quest_entity_hidden<S: PushSink + ?Sized>(
     basic_comp: &PlayerBasicComponent,
     entity_id: i64,
 ) -> bool {
+    spawn_quest_entity_hidden_with_dirty(
+        events, scene, fs, assets, sink, basic_comp, entity_id, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_quest_entity_hidden_with_dirty<S: PushSink + ?Sized>(
+    events: &mut EventQueue,
+    scene: &mut Scene,
+    fs: &FileSystem,
+    assets: &Assets,
+    sink: &mut S,
+    basic_comp: &PlayerBasicComponent,
+    entity_id: i64,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
+) -> bool {
     if scene.debug_spawn_route(entity_id).is_some() {
         return false;
     }
@@ -195,7 +212,11 @@ pub fn spawn_quest_entity_hidden<S: PushSink + ?Sized>(
         // actor_visible=true avoids locking ActorHandleForCommon, which FlowActionAwakeEntity never unlocks.
         storage.actor_visible = true;
     }
-    let _ = scene.save_entity(fs, handle);
+    if let Some(ds) = dirty_saves.as_deref_mut() {
+        ds.mark_entity_dirty(handle.net_id);
+    } else {
+        let _ = scene.save_entity(fs, handle);
+    }
     let published = entity_cmd::publish_world_spawn_batch(
         scene,
         fs,

@@ -13,8 +13,7 @@ pub fn handle_player_voxel_env_request(
     if let Some(scene) = state.scene.as_mut() {
         scene.voxel_env = req.VoxelEnv;
     }
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "player:voxel_env",
         i64::from(req.VoxelEnv),

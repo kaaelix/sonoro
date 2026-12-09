@@ -35,16 +35,19 @@ pub fn decode_tree_inc_id(tree_inc_id: i64) -> (bool, i32) {
     }
 }
 
+use crate::component::comp_util;
 use crate::component::player::{
-    PlayerBasicComponent, PlayerEchoComponent, PlayerGuideComponent, PlayerInventoryComponent,
-    PlayerMailComponent, PlayerMapComponent, PlayerProgressComponent, PlayerQuestComponent,
-    PlayerRoleComponent, PlayerSceneComponent, PlayerWeaponComponent,
+    PlayerBasicComponent, PlayerCosmeticComponent, PlayerEchoComponent, PlayerGuideComponent,
+    PlayerInventoryComponent, PlayerMailComponent, PlayerMapComponent, PlayerProgressComponent,
+    PlayerQuestComponent, PlayerRoleComponent, PlayerSceneComponent, PlayerWeaponComponent,
 };
 use crate::event_queue::EventQueue;
 use crate::helpers::condition::{self, EvalContext};
 use crate::helpers::reward::RewardContext;
 use crate::scene::Scene;
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
+use sonoro_gamesv_fs::cosmetic_info::CosmeticInfo;
 
 #[derive(Debug, Clone)]
 pub struct DeferredBtVar {
@@ -84,6 +87,7 @@ pub struct QuestContext<'a, S: PushSink + ?Sized> {
     pub guide_comp: Option<&'a mut PlayerGuideComponent>,
     pub mail_comp: Option<&'a mut PlayerMailComponent>,
     pub progress_comp: Option<&'a mut PlayerProgressComponent>,
+    pub dirty_saves: Option<&'a mut DirtySaveQueue>,
     pub activity_notify: Option<ActivityNotifyFn<S>>,
 }
 
@@ -109,7 +113,160 @@ impl<'a, S: PushSink + ?Sized> QuestContext<'a, S> {
             guide_comp: self.guide_comp.as_deref_mut(),
             mail_comp: self.mail_comp.as_deref_mut(),
             progress_comp: self.progress_comp.as_deref_mut(),
+            dirty_saves: self.dirty_saves.as_deref_mut(),
             activity_notify: None,
+        }
+    }
+
+    pub fn save_quest_dirty(&mut self) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_quest_dirty();
+            Ok(())
+        } else {
+            self.quest_comp.save(self.fs)
+        }
+    }
+
+    pub fn save_progress_dirty(&mut self) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_progress_dirty();
+            Ok(())
+        } else if let Some(pc) = self.progress_comp.as_deref() {
+            pc.save(self.fs)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn save_basic_dirty(&mut self) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_basic_dirty();
+            Ok(())
+        } else {
+            comp_util::save_struct(
+                self.fs,
+                &self.basic_comp.info,
+                &format!("player/{}/basic_info", self.basic_comp.player_id),
+            )
+        }
+    }
+
+    pub fn save_inventory_dirty(&mut self) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_inventory_dirty();
+            Ok(())
+        } else {
+            self.inventory_comp.save(self.fs)
+        }
+    }
+
+    pub fn save_map_dirty(&mut self) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_map_dirty();
+            Ok(())
+        } else {
+            self.map_comp.save(self.fs)
+        }
+    }
+
+    pub fn save_guide_dirty(&mut self) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_guide_dirty();
+            Ok(())
+        } else if let Some(gc) = self.guide_comp.as_deref() {
+            comp_util::save_struct(
+                self.fs,
+                &gc.info,
+                &format!("player/{}/{}", gc.player_id, sonoro_gamesv_fs::guide_info::GuideInfo::DATA_PATH),
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn save_mail_dirty(&mut self) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_mail_dirty();
+            Ok(())
+        } else if let Some(mc) = self.mail_comp.as_deref() {
+            mc.save(self.fs)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn save_role_dirty(&mut self, role_id: i32) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_role_dirty(role_id);
+            Ok(())
+        } else if let Some(rc) = self.role_comp.as_deref() {
+            crate::helpers::role::save_role_info(self.fs, rc, role_id)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn save_weapon_dirty(&mut self, weapon_id: i32) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_weapon_dirty(weapon_id);
+            Ok(())
+        } else {
+            PlayerWeaponComponent::save_all(
+                self.fs,
+                self.weapon_comp.player_id,
+                &self.weapon_comp.weapon_map,
+            )
+        }
+    }
+
+    pub fn save_echo_all_dirty(&mut self) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_echo_all_dirty();
+            Ok(())
+        } else {
+            PlayerEchoComponent::save_all(self.fs, self.echo_comp.player_id, &self.echo_comp.echo_map)
+        }
+    }
+
+    pub fn save_scene_persistent_dirty(&mut self) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_scene_persistent_dirty();
+            Ok(())
+        } else if let Some(sc) = self.scene.as_deref() {
+            sc.save_persistent(self.fs)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn save_scene_instance_dirty(&mut self) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_scene_instance_dirty();
+            Ok(())
+        } else if let Some(sc) = self.scene.as_deref() {
+            sc.save_instance(self.fs)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn save_entity_by_net_id_dirty(&mut self, net_id: i64) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_entity_dirty(net_id);
+            Ok(())
+        } else if let Some(sc) = self.scene.as_deref() {
+            sc.save_entity_by_net_id(self.fs, net_id)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn save_cosmetic_dirty(&mut self, player_id: i32, info: &CosmeticInfo) -> std::io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_cosmetic_dirty();
+            Ok(())
+        } else {
+            PlayerCosmeticComponent::save(self.fs, player_id, info)
         }
     }
 
@@ -157,6 +314,7 @@ impl<'a, S: PushSink + ?Sized> QuestContext<'a, S> {
             weapon_comp: self.weapon_comp,
             echo_comp: self.echo_comp,
             progress_comp: self.progress_comp.as_deref_mut(),
+            dirty_saves: self.dirty_saves.as_deref_mut(),
         }
     }
 }
@@ -213,6 +371,7 @@ pub struct ActionCallbacks<'a, S: PushSink + ?Sized> {
     pub self_entity_config_id: i32,
     pub force_destroy_entities: bool,
     pub bt_level_event: Option<crate::scene::PendingBtLevelEventMeta>,
+    pub client_level_events_pushed: bool,
 }
 
 impl<S: PushSink + ?Sized> Default for ActionCallbacks<'_, S> {
@@ -243,6 +402,7 @@ impl<S: PushSink + ?Sized> Default for ActionCallbacks<'_, S> {
             self_entity_config_id: 0,
             force_destroy_entities: false,
             bt_level_event: None,
+            client_level_events_pushed: false,
         }
     }
 }
@@ -558,13 +718,13 @@ pub fn wait_action_delay_ms(act_val: &Value) -> i64 {
     let Some(Value::Object(params)) = obj.get("Params") else {
         return 0;
     };
-    let Some(secs) = json_float(params.get("Time")) else {
+    let Some(secs) = json_float(params.get("Time")).or_else(|| json_float(params.get("Min"))) else {
         return 0;
     };
-    if secs <= 0.0 {
+    if !secs.is_finite() || secs <= 0.0 {
         return 0;
     }
-    ((secs * 1000.0) as i64).max(200)
+    (f64::from(secs) * 1000.0).round().max(1.0) as i64
 }
 
 pub fn action_list_wait_delay_ms(actions_opt: Option<&Value>) -> i64 {

@@ -15,13 +15,10 @@ use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
 use sonoro_gamesv_fs::file_util::load_zon;
 use sonoro_gamesv_fs::progress_info::ProgressInfo;
 use sonoro_gamesv_fs::quest_info::QuestInfo;
-use sonoro_proto::enums::{
-    BlackboardParamType, DirectionType, EAttributeType, TemplateSpawnerType,
-};
+use sonoro_proto::enums::{DirectionType, EAttributeType, TemplateSpawnerType};
 use sonoro_proto::pb::{
     AnimalPerformComponentPb, AnimationStateComponentPb, AttributesIdsComponentPb,
-    BatchBulletCastComponentPb, BeControlledComponentPb, BlackboardParam,
-    BlackboardParamComponentPb, BlackboardParamValueOneof, BoardGridDynamicConfig, BoardPb,
+    BatchBulletCastComponentPb, BeControlledComponentPb, BoardGridDynamicConfig, BoardPb,
     BubbleComponentPb, BubbleInfo, BuffConsumerComponentPb, BuffProducerComponentPb,
     BulletComponentPb, ClientDataComponentPb, ConnectorComponentPb, CrystalMonsterInfoPb,
     CrystalMonsterSlotInfo, DollGrabMachineComponentPb, DollGrabShowcaseComponentPb,
@@ -1022,20 +1019,6 @@ impl EntityComponentStorage {
                     TimelineTrackComponentPb {
                         Index: *idx,
                         ControlDatas: datas.clone(),
-                    },
-                ),
-            );
-        }
-        if let Some(manip_st) = wi.scene_item.and_then(|sc| sc.manipulatable_state) {
-            push(
-                &mut entity.ComponentPbs,
-                EntityComponentPbComponentPbOneof::BlackboardParamComponent(
-                    BlackboardParamComponentPb {
-                        BlackboardParams: vec![BlackboardParam {
-                            Key: b"ManipulatableState".to_vec(),
-                            Type: Some(BlackboardParamType::Int),
-                            Value: Some(BlackboardParamValueOneof::IntValue(manip_st)),
-                        }],
                     },
                 ),
             );

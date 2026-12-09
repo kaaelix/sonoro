@@ -98,6 +98,21 @@ use crate::network::handlers::{
     roguelike, scene, shop, skin, teleport, world_puzzle,
 };
 
+fn level_event_bt_node(ev: &sonoro_proto::pb::LevelEventNotify) -> Option<(i32, i32)> {
+    use sonoro_proto::pb::GameCtxPbCtxInfoOneof;
+    let bt = match ev.GameCtx.as_ref()?.CtxInfo.as_ref()? {
+        GameCtxPbCtxInfoOneof::ChildQuestNodeEnterAction(c) => c.BehaviorTreeCtx.as_ref(),
+        GameCtxPbCtxInfoOneof::ChildQuestNodeFinishAction(c) => c.BehaviorTreeCtx.as_ref(),
+        GameCtxPbCtxInfoOneof::ActionGroupNodeAction(c) => c.BehaviorTreeCtx.as_ref(),
+        GameCtxPbCtxInfoOneof::SuccessNodeAction(c) => c.BehaviorTreeCtx.as_ref(),
+        GameCtxPbCtxInfoOneof::FailedNodeAction(c) => c.BehaviorTreeCtx.as_ref(),
+        GameCtxPbCtxInfoOneof::CompositionEnterAction(c) => c.BehaviorTreeCtx.as_ref(),
+        GameCtxPbCtxInfoOneof::CompositionConditionEnterAction(c) => c.BehaviorTreeCtx.as_ref(),
+        _ => None,
+    }?;
+    Some((bt.BtId, bt.NodeId))
+}
+
 #[test]
 fn audit_98_3d_scale_shapes_rotation_remove_claim_and_level_play_control() {
     let vecs = vec![
@@ -1493,6 +1508,7 @@ fn audit_104_damage_formula_solo_sync_delayed_boss_removal_and_shop() {
             guide_comp: Some(&mut st.player_components.guide),
             mail_comp: Some(&mut st.player_components.mail),
             progress_comp: Some(&mut st.player_components.progress),
+            dirty_saves: Some(&mut st.dirty_saves),
             activity_notify: None,
         };
         fsm_handler::handle_fsm_wake(
@@ -2690,7 +2706,10 @@ fn audit_113_save_block_destructible_do_interact_combat_state_and_spawn_state() 
         .expect("prologue quest nodes");
     let save_node_with_child = nodes.iter().find_map(|n| {
         let block_id = save_block::find_enclosing_save_node(&nodes, n.id)?;
-        (n.id != block_id && n.node_type == "ChildQuest").then_some((block_id, n.id))
+        (n.id != block_id
+            && n.node_type == "ChildQuest"
+            && !save_block::disable_rollback_while_reconnect(&nodes, block_id))
+            .then_some((block_id, n.id))
     });
     if let Some((block_id, child_id)) = save_node_with_child {
         let aq = h.state.player_components.quest.info.get_or_add_active_quest(139_000_025);
@@ -3033,6 +3052,7 @@ fn audit_115_comprehensive_server_fixes() {
             weapon_comp: &mut pcs.weapon,
             echo_comp: &mut pcs.echo,
             progress_comp: Some(&mut pcs.progress),
+            dirty_saves: None,
         };
         let res = reward::grant_treasure_box_reward(&mut rctx, 1, 1001, 0).expect("chest drop");
         assert!(res.granted_count > 0, "tier override should yield non-empty chest rewards");
@@ -3518,6 +3538,7 @@ fn audit_114_cross_instance_skip_clears_black_screen_on_scene_loading_finish() {
         location: None,
         rotation: None,
         pending_flow: None,
+        transition_option: None,
     });
     while let Some(ev) = join_events.dequeue() {
         let mut rt = h.state.as_runtime(&mut events, None);
@@ -5965,6 +5986,7 @@ fn audit_prologue_spawns_towers_chests_rover_and_boss_level1() {
         Some(&mut h.state.player_components.mail),
         &mut h.state.player_components.progress,
         &mut h.state.player_components.role,
+        &mut h.state.dirty_saves,
         None,
     )
     .expect("handle_spatial_spawns_check");
@@ -7425,6 +7447,7 @@ fn audit_145_trample_leisure_parkour_stop_and_challenge_unlocks() {
             guide_comp: Some(&mut h.state.player_components.guide),
             mail_comp: Some(&mut h.state.player_components.mail),
             progress_comp: Some(&mut h.state.player_components.progress),
+            dirty_saves: Some(&mut h.state.dirty_saves),
             activity_notify: None,
         };
         level_play::on_player_move(&mut lp_ctx, -37326.62, 114371.23, 4541.35)
@@ -7513,6 +7536,7 @@ fn audit_146_elevator_airwall_jinzhou_npcs_tower_and_tod_lock() {
             Some(&mut h.state.player_components.mail),
             &mut h.state.player_components.progress,
             &mut h.state.player_components.role,
+            &mut h.state.dirty_saves,
             None,
         )
         .expect("spawn near elevator 109002461");
@@ -7604,6 +7628,7 @@ fn audit_146_elevator_airwall_jinzhou_npcs_tower_and_tod_lock() {
             Some(&mut h.state.player_components.mail),
             &mut h.state.player_components.progress,
             &mut h.state.player_components.role,
+            &mut h.state.dirty_saves,
             None,
         )
         .expect("spawn in Jinzhou");
@@ -9008,10 +9033,21 @@ fn audit_155_throwable_pilot_throw_attributes_and_timeline_pb() {
         .entity(throw_nid)
         .unwrap()
         .to_proto(&h.state.assets, 0);
-    assert!(throw_pb.ComponentPbs.iter().any(|c| matches!(
-        &c.ComponentPb,
-        Some(EntityComponentPbComponentPbOneof::BlackboardParamComponent(bb)) if !bb.BlackboardParams.is_empty()
-    )));
+    assert!(
+        throw_pb.ComponentPbs.iter().any(|c| matches!(
+            &c.ComponentPb,
+            Some(EntityComponentPbComponentPbOneof::SceneItemComponentPb(sc))
+                if !sc.BlackBoards.is_empty()
+        )),
+        "SceneItemComponentPb.BlackBoards must still carry ManipulatableState"
+    );
+    assert!(
+        !throw_pb.ComponentPbs.iter().any(|c| matches!(
+            &c.ComponentPb,
+            Some(EntityComponentPbComponentPbOneof::BlackboardParamComponent(_))
+        )),
+        "EntityComponentPb must NOT emit BlackboardParamComponent (causes C# 3.8.0 SetBlackboardByProtocol NRE)"
+    );
 
     let reset_resp = world_puzzle::handle_move_scene_item_reset_position_request(
         &mut h.state,
@@ -9524,6 +9560,7 @@ fn audit_160_level_play_cross_map_cleanup_and_kill_progress_guard() {
         &mut h.state.conn,
         h.state.scene.as_mut(),
         &mut h.state.player_components.quest,
+        Some(&mut h.state.dirty_saves),
         68,
     )
     .expect("leave off-map level plays");
@@ -9919,11 +9956,13 @@ fn audit_225_event_slot_dreamlink_self_var_fade_and_cross_map_node() {
         0,
         "node 409 must wait for deferred Self.白屏 = 1"
     );
+    let is_lp_145750001 =
+        |ev: &LevelEventNotify| ev.IncId > 0 && level_event_bt_node(ev).is_some_and(|(id, _)| id == 145_750_001);
     let fade_in_events: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
     assert!(
         fade_in_events
             .iter()
-            .any(|ev| ev.IncId == 145_750_001 && ev.StartIndex == 0 && ev.EndIndex == 1),
+            .any(|ev| is_lp_145750001(ev) && ev.StartIndex == 0 && ev.EndIndex == 1),
         "node 408 must push FadeInScreen+Wait LevelEventNotify immediately: {fade_in_events:?}"
     );
 
@@ -9966,7 +10005,7 @@ fn audit_225_event_slot_dreamlink_self_var_fade_and_cross_map_node() {
     assert!(
         fade_out_events
             .iter()
-            .any(|ev| ev.IncId == 145_750_001 && ev.StartIndex == 0 && ev.EndIndex == 0),
+            .any(|ev| is_lp_145750001(ev) && ev.StartIndex == 0 && ev.EndIndex == 0),
         "node 409 completion must push FadeOutScreen LevelEventNotify after FadeInScreen+Wait: {fade_out_events:?}"
     );
 
@@ -16353,6 +16392,7 @@ fn audit_145_login_and_indoor_to_outdoor_sync_map_and_npcs() {
         location: Some(outdoor_loc),
         rotation: None,
         pending_flow: None,
+        transition_option: None,
     });
     while let Some(ev) = events.dequeue() {
         let mut rt = h.state.as_runtime(
@@ -16415,6 +16455,7 @@ fn audit_145_login_and_indoor_to_outdoor_sync_map_and_npcs() {
         location: None,
         rotation: None,
         pending_flow: None,
+        transition_option: None,
     });
     crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
     crate::network::handlers::scene::handle_scene_loading_finish_request(
@@ -16433,6 +16474,7 @@ fn audit_145_login_and_indoor_to_outdoor_sync_map_and_npcs() {
         location: Some(outdoor_loc),
         rotation: None,
         pending_flow: None,
+        transition_option: None,
     });
     while let Some(ev) = events.dequeue() {
         let mut rt = h.state.as_runtime(
@@ -18068,6 +18110,7 @@ fn audit_262_coop_gravity_broken_activities_pre4_manual_vehicle_and_post_load() 
         location: None,
         rotation: None,
         pending_flow: None,
+        transition_option: None,
     });
     crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
     assert!(
@@ -18241,6 +18284,7 @@ fn audit_121_overworld_eviction_hidegroup_and_blackcoast_activity() {
         Some(&mut h.state.player_components.mail),
         &mut h.state.player_components.progress,
         &mut h.state.player_components.role,
+        &mut h.state.dirty_saves,
         None,
     )
     .expect("handle_spatial_spawns_check at Porto-Veno");
@@ -19433,6 +19477,7 @@ fn audit_164_avinoleum_lift_noop_state_lp169000002_offmap_login_and_leveld_gravi
         Some(&mut h.state.player_components.mail),
         &mut h.state.player_components.progress,
         &mut h.state.player_components.role,
+        &mut h.state.dirty_saves,
         None,
     )
     .expect("spatial respawn of 109750109");
@@ -20140,6 +20185,7 @@ fn audit_207_map903_buff_handle_vehicle_destructible_and_refresh_fixes() {
             Some(&mut h.state.player_components.mail),
             &mut h.state.player_components.progress,
             &mut h.state.player_components.role,
+            &mut h.state.dirty_saves,
             None,
         )
         .expect("spatial check near 161750356");
@@ -20235,6 +20281,7 @@ fn audit_207_map903_buff_handle_vehicle_destructible_and_refresh_fixes() {
             Some(&mut h.state.player_components.mail),
             &mut h.state.player_components.progress,
             &mut h.state.player_components.role,
+            &mut h.state.dirty_saves,
             None,
         )
         .expect("spatial check near 109008235");
@@ -21486,6 +21533,7 @@ fn world_puzzle_complete_mechanics_and_respawn_audit() {
             location: fan_pos,
             rotation: None,
             pending_flow: None,
+            transition_option: None,
         });
         while let Some(ev) = ev_join.dequeue() {
             let mut rt = h8.state.as_runtime(
@@ -24162,6 +24210,7 @@ fn audit_183_td_fsm_accuracy_active_replay_and_safe_repair() {
                 guide_comp: Some(&mut st.player_components.guide),
                 mail_comp: Some(&mut st.player_components.mail),
                 progress_comp: Some(&mut st.player_components.progress),
+                dirty_saves: Some(&mut st.dirty_saves),
                 activity_notify: None,
             };
             fsm_handler::handle_fsm_wake(
@@ -24264,6 +24313,7 @@ fn audit_183_td_fsm_accuracy_active_replay_and_safe_repair() {
                 guide_comp: Some(&mut st.player_components.guide),
                 mail_comp: Some(&mut st.player_components.mail),
                 progress_comp: Some(&mut st.player_components.progress),
+                dirty_saves: Some(&mut st.dirty_saves),
                 activity_notify: None,
             };
             fsm_handler::handle_fsm_wake(
@@ -24978,13 +25028,13 @@ fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
             "killed InSleep knight 161750635 must be unmarked from shown_entities"
         );
         assert!(
-            h.state
+            !h.state
                 .scene
                 .as_ref()
                 .unwrap()
                 .instance
                 .is_on_respawn_cooldown(knight_cfg, now_millis()),
-            "killed knight 161750635 in Map 903 must record respawn_cooldown"
+            "killed knight 161750635 (RefreshComponent.Disabled=true) must not schedule respawn_cooldown"
         );
         assert!(
             h.state
@@ -25056,6 +25106,15 @@ fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
         );
 
         // AwakeEntity clears respawn_cooldown explicitly; ResetLevelPlay also clears cooldowns.
+        {
+            let now = now_millis();
+            h.state
+                .scene
+                .as_mut()
+                .unwrap()
+                .instance
+                .set_respawn_cooldown(knight_cfg, now, now + 60_000);
+        }
         {
             let mut qctx = h.state.quest_context(&mut ev);
             let mut cbs = ActionCallbacks::default();
@@ -25521,9 +25580,12 @@ fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
             Some(1),
             "Node 68 must pause after Wait(4) at cursor=1"
         );
+        let is_bt_109000060 = |e: &LevelEventNotify| {
+            e.IncId > 0 && level_event_bt_node(e).is_some_and(|(id, _)| id == 109_000_060)
+        };
         let s0_evts: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
         assert!(
-            !s0_evts.iter().any(|e| e.IncId == 109_000_060 && e.StartIndex >= 1),
+            !s0_evts.iter().any(|e| is_bt_109000060(e) && e.StartIndex >= 1),
             "Node 68 must NOT push actions 1..=15 before Wait(4): {s0_evts:?}"
         );
         assert_eq!(
@@ -25540,8 +25602,8 @@ fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
         assert!(
             s2_evts
                 .iter()
-                .any(|e| e.IncId == 109_000_060 && e.TotalCount == 16 && e.StartIndex >= 1 && e.EndIndex <= 10)
-                && !s2_evts.iter().any(|e| e.IncId == 109_000_060 && e.EndIndex >= 11),
+                .any(|e| is_bt_109000060(e) && e.TotalCount == 16 && e.StartIndex >= 1 && e.EndIndex <= 10)
+                && !s2_evts.iter().any(|e| is_bt_109000060(e) && e.EndIndex >= 11),
             "Node 68 after Wait(4) must emit ONLY slice 1..=10 (TotalCount=16): {s2_evts:?}"
         );
         assert_eq!(
@@ -25553,6 +25615,11 @@ fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
             Some(11),
             "Node 68 must pause after Wait(2) at cursor=11"
         );
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_engine::tree::on_timers_due(&mut qctx, t_enter + 1700)
+                .expect("flush FadeInScreen(1s + 500ms margin) defer in slice 1..=10");
+        }
         assert_eq!(
             h.state.player_components.quest.info.get_entity_state(109_008_689),
             Some("关卡.Common.状态.激活"),
@@ -25572,7 +25639,7 @@ fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
         assert!(
             s3_evts
                 .iter()
-                .any(|e| e.IncId == 109_000_060 && e.TotalCount == 16 && e.StartIndex >= 11 && e.EndIndex <= 15),
+                .any(|e| is_bt_109000060(e) && e.TotalCount == 16 && e.StartIndex >= 11 && e.EndIndex <= 15),
             "Node 68 after Wait(2) must emit final slice 11..=15: {s3_evts:?}"
         );
         assert_eq!(
@@ -25665,6 +25732,18 @@ fn audit_184_respawn_timestop_timer_knight_wake_and_lp_guidance() {
             h71.state.player_components.progress.info.get_key_int("lp_act:109000060:296"),
             1
         );
+        assert!(h71.state.dirty_saves.has_pending());
+        h71.state
+            .dirty_saves
+            .flush_all(
+                &h71.state.fs,
+                h71.state.player_components.save_refs(),
+                h71.state.scene.as_mut(),
+                &mut h71.state.buff_timers,
+                &h71.state.assets,
+                1_000,
+            )
+            .expect("flush dirty saves before disk reload");
         let reloaded_pc = sonoro_gamesv_logic::component::player::PlayerProgressComponent::init(
             &h71.state.fs,
             h71.state.player_components.basic.player_id,
@@ -28638,10 +28717,13 @@ fn audit_131_lp_109000065_cartethyia_wait_slicing() {
         level_play::step_entered_tree_by_id(&mut lp_ctx, 109_000_065).expect("complete node 32");
     }
 
+    let is_bt_109000065 = |e: &LevelEventNotify| {
+        e.IncId > 0 && level_event_bt_node(e).is_some_and(|(id, _)| id == 109_000_065)
+    };
     // t=0: initial slice is only Wait(1) at idx=0 -> Cartethyia not yet spawned/destroyed, no LevelEventNotify>=1 yet.
     let ev_t0: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
     assert!(
-        !ev_t0.iter().any(|e| e.IncId == 109_000_065 && e.StartIndex >= 1),
+        !ev_t0.iter().any(|e| is_bt_109000065(e) && e.StartIndex >= 1),
         "ChildQuest 32 must NOT send actions 1..=22 before Wait(1): {ev_t0:?}"
     );
     assert!(
@@ -28676,8 +28758,8 @@ fn audit_131_lp_109000065_cartethyia_wait_slicing() {
         "Cartethyia 109750066 must be spawned & alive while PlayMontage runs"
     );
     assert!(
-        ev_t1.iter().any(|e| e.IncId == 109_000_065 && e.StartIndex <= 4 && e.EndIndex >= 4)
-            && !ev_t1.iter().any(|e| e.IncId == 109_000_065 && e.EndIndex >= 6),
+        ev_t1.iter().any(|e| is_bt_109000065(e) && e.StartIndex <= 4 && e.EndIndex >= 4)
+            && !ev_t1.iter().any(|e| is_bt_109000065(e) && e.EndIndex >= 6),
         "t+1s must emit PlayMontage(4) without jumping ahead to actions >=6: {ev_t1:?}"
     );
     assert_ne!(
@@ -28712,7 +28794,7 @@ fn audit_131_lp_109000065_cartethyia_wait_slicing() {
     }
     let ev_final: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
     assert!(
-        ev_final.iter().any(|e| e.IncId == 109_000_065 && e.StartIndex >= 19 && e.EndIndex <= 22),
+        ev_final.iter().any(|e| is_bt_109000065(e) && e.StartIndex >= 19 && e.EndIndex <= 22),
         "final slice after Wait(5) must emit CameraLookAt#2 & GuestOperateUiAnimation(Stop): {ev_final:?}"
     );
     assert_eq!(
@@ -31547,11 +31629,14 @@ fn audit_267_avinoleum_calibrator_568_exit_slot_and_node_217_sync_flow_fade() {
                 .get_key_int("lp_node:109000062:217"),
             0
         );
+        let is_bt_109000062 = |e: &LevelEventNotify| {
+            e.IncId > 0 && level_event_bt_node(e).is_some_and(|(id, _)| id == 109_000_062)
+        };
         let early_evts: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
         assert!(
             !early_evts
                 .iter()
-                .any(|e| e.IncId == 109_000_062 && e.EndIndex >= 2),
+                .any(|e| is_bt_109000062(e) && e.EndIndex >= 2),
             "Node 217 must NOT push FadeOutScreen (actions 2..=6) before Flow(3:18) ends: {early_evts:?}"
         );
 
@@ -31577,7 +31662,7 @@ fn audit_267_avinoleum_calibrator_568_exit_slot_and_node_217_sync_flow_fade() {
         assert!(
             post_evts
                 .iter()
-                .any(|e| e.IncId == 109_000_062 && e.StartIndex <= 6 && e.EndIndex >= 6),
+                .any(|e| is_bt_109000062(e) && e.StartIndex <= 6 && e.EndIndex >= 6),
             "Node 217 must push FadeOutScreen slice (including index 6) after Flow(3:18) completes: {post_evts:?}"
         );
     }
@@ -33668,6 +33753,7 @@ fn audit_274_lp_109000062_fireball_refresh_leak_and_scene_item_force_remove() {
             Some(&mut h.state.player_components.mail),
             &mut h.state.player_components.progress,
             &mut h.state.player_components.role,
+            &mut h.state.dirty_saves,
             None,
         )
         .expect("handle_spatial_spawns_check at 109008354");
@@ -33908,6 +33994,7 @@ fn audit_275_map903_kept_td_eviction_air_passage_stamina_buff_and_range_gravity_
             Some(&mut h.state.player_components.mail),
             &mut h.state.player_components.progress,
             &mut h.state.player_components.role,
+            &mut h.state.dirty_saves,
             None,
         )
         .expect("handle_spatial_spawns_check at rollback 109750543");
@@ -33951,6 +34038,7 @@ fn audit_275_map903_kept_td_eviction_air_passage_stamina_buff_and_range_gravity_
             Some(&mut h.state.player_components.mail),
             &mut h.state.player_components.progress,
             &mut h.state.player_components.role,
+            &mut h.state.dirty_saves,
             None,
         )
         .expect("handle_spatial_spawns_check back at arena");
@@ -35277,6 +35365,7 @@ fn audit_278_door_of_unity_var_manager_cell_and_proximity_trigger() {
             Some(&mut h.state.player_components.mail),
             &mut h.state.player_components.progress,
             &mut h.state.player_components.role,
+            &mut h.state.dirty_saves,
             None,
         )
         .expect("spawn nearby entities near 169750498");
@@ -36783,6 +36872,7 @@ fn audit_282_trigger_exit_config_fires_on_destroy_and_hide() {
                 ctx_type: GameCtxType::ChildQuestNodeFinishAction,
                 full_actions: finish_actions,
                 start_offset: 6,
+                condition_index: None,
             });
             let destroy = serde_json::json!({
                 "Name": "DestroyEntity",
@@ -37173,6 +37263,7 @@ fn audit_283_map1513_recall_sublevels_boss_level_and_trial_roles() {
                 ctx_type: GameCtxType::ChildQuestNodeFinishAction,
                 full_actions: finish_acts.clone(),
                 start_offset: 0,
+                condition_index: None,
             });
             execute_action_list(&mut qctx, &mut cbs, 145_000_000, 2, finish_acts)
                 .expect("execute Node 2 FinishActions");
@@ -39655,6 +39746,4749 @@ fn audit_290_lp_exit_clears_op_restriction_and_skips_stale_level_event() {
         "sync_world_state_on_join must NOT clobber an active scene restriction: {join_restr_active:?}"
     );
 }
+
+#[test]
+fn audit_black_screen_save_config_disabled_and_errorcode_fixes() {
+    use crate::network::handlers::{flow, minimal, scene as net_scene};
+    use sonoro_gamesv_fs::scene_instance::ScenePlayer;
+    use sonoro_gamesv_logic::commands::entity as entity_cmd;
+    use sonoro_gamesv_logic::component::entity::small::{
+        ConfigType, EntityState, EntityType, PositionComponent,
+    };
+    use sonoro_gamesv_logic::component::entity::{ConfigComponent, EntityComponentStorage};
+    use sonoro_gamesv_logic::helpers::quest_engine;
+    use sonoro_proto::enums::{BtType, ErrorCode, GameCtxType};
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::pb::{
+        BlackScreenStatePush, EntityComponentPbComponentPbOneof, EntityInteractRequest,
+        FlowEndRequest, FlowServerSkipNotify, FlowStartNotify, GameCtxPbCtxInfoOneof,
+        LevelEventNotify,
+    };
+
+    // 1. Reproduce exact client.log Quest 125000125 Node 113 (LevelB, DisableAutoFadeOut=true)
+    //    -> Node 149 (SaveConfig.EnterActions with Disabled FadeInScreen + PlayerLookAt + FadeOutScreen)
+    //    -> Node 190 -> Node 43 (LevelD Flow 496) + late Plot_LastFadeEnd black screen race.
+    let mut h = TestHarness::new("audit_black_screen_fixes", Some(903));
+    let mut events = EventQueue::new();
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+        if sc.instance.players.is_empty() {
+            sc.instance.players.push(ScenePlayer {
+                id: h.state.player_id,
+                group_type: 1,
+                location: [43268.0, -54124.0, 67138.0],
+                rotation: [0.0, 0.0, 0.0],
+            });
+        } else {
+            sc.instance.players[0].location = [43268.0, -54124.0, 67138.0];
+        }
+        sc.mark_save_node_entered_for_bt(BtType::BtTypeQuest, 125_000_125, 45);
+        sc.mark_save_node_entered_for_bt(BtType::BtTypeQuest, 125_000_125, 44);
+    }
+    {
+        h.state.player_components.scene.last_scene_info.instance_id = 903;
+        let info = &mut h.state.player_components.quest.info;
+        info.tracked_quest_id = 125_000_125;
+        let aq = info.get_or_add_active_quest(125_000_125);
+        aq.active_nodes.push(113);
+        for done_id in [18, 46] {
+            if !aq.finished_nodes.contains(&done_id) {
+                aq.finished_nodes.push(done_id);
+            }
+        }
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::start_flow_params_bt(
+            &mut qctx,
+            125_000_125,
+            113,
+            BtType::BtTypeQuest,
+            "剧情_2_4_七丘主线_上1",
+            2,
+            1,
+            false,
+            false,
+        )
+        .expect("start LevelB flow");
+    }
+    assert!(
+        h.state.scene.as_ref().unwrap().has_any_active_blocking_flow(),
+        "LevelB flow must count as active blocking flow"
+    );
+    let starts_before: Vec<FlowStartNotify> = h.drain_decoded(FlowStartNotify::MSG_ID);
+    assert_eq!(starts_before.len(), 1);
+    let level_b_inc_id = starts_before[0].FlowIncId;
+    let _ = h.drain_count();
+
+    let end_resp = flow::handle_flow_end_request(
+        &mut h.state,
+        &mut events,
+        FlowEndRequest {
+            FlowIncId: level_b_inc_id,
+            IsSkip: false,
+            ..Default::default()
+        },
+    )
+    .expect("end LevelB flow");
+    assert_eq!(end_resp.ErrorCode, Some(ErrorCode::Success));
+
+    let mut lvl_events: Vec<LevelEventNotify> = Vec::new();
+    let mut starts_after: Vec<FlowStartNotify> = Vec::new();
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() < 3 {
+            continue;
+        }
+        if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+            if msg.header.message_id() == LevelEventNotify::MSG_ID
+                && let Ok(n) = LevelEventNotify::decode(&msg.payload)
+            {
+                lvl_events.push(n);
+            } else if msg.header.message_id() == FlowStartNotify::MSG_ID
+                && let Ok(n) = FlowStartNotify::decode(&msg.payload)
+            {
+                starts_after.push(n);
+            }
+        }
+    }
+    let comp_enter_ev = lvl_events.iter().find(|ev| {
+        ev.GameCtx.as_ref().is_some_and(|g| {
+            g.CtxType == Some(GameCtxType::CompositionEnterAction)
+                && matches!(
+                    &g.CtxInfo,
+                    Some(GameCtxPbCtxInfoOneof::CompositionEnterAction(c))
+                        if c.BehaviorTreeCtx.as_ref().is_some_and(|b| b.BtId == 125_000_125 && b.NodeId == 149)
+                )
+        })
+    });
+    let comp_enter_ev = comp_enter_ev.expect(
+        "Node 149 SaveConfig.EnterActions must emit LevelEventNotify(CompositionEnterAction)",
+    );
+    assert_eq!(
+        (comp_enter_ev.StartIndex, comp_enter_ev.EndIndex),
+        (4, 5),
+        "Disabled FadeInScreen at idx 0 must be skipped; span must cover PlayerLookAt(4)..=FadeOutScreen(5)"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .pending_deferred_actions
+            .is_empty(),
+        "Disabled FadeInScreen must NOT defer SaveConfig.EnterActions"
+    );
+    assert!(
+        starts_after.iter().any(|s| s.FlowId == 2 && s.StateId == 2),
+        "Node 43 LevelD flow (2, 2) must start cleanly right after Node 149: {starts_after:?}"
+    );
+    assert!(
+        !h.state.scene.as_ref().unwrap().has_any_active_blocking_flow(),
+        "LevelD free-movement flow must NOT block black-screen clearing"
+    );
+
+    // Late Plot_LastFadeEnd arriving 30ms after FlowEndRequest while LevelD is active must clear at once!
+    let _ = h.drain_count();
+    minimal::handle_black_screen_state_push(
+        &mut h.state,
+        BlackScreenStatePush {
+            IsOpen: true,
+            BlackScreenReason: b"Plot_LastFadeEnd".to_vec(),
+            ..Default::default()
+        },
+    )
+    .expect("late Plot_LastFadeEnd during LevelD");
+    let skip_notifies: Vec<FlowServerSkipNotify> = h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+    assert!(
+        skip_notifies.iter().any(|n| n.FadeOutScreen),
+        "late Plot_LastFadeEnd while LevelD is active must immediately push FlowServerSkipNotify(FadeOutScreen=true)"
+    );
+    assert!(!h.state.scene.as_ref().unwrap().client_black_screen_open);
+
+    if h.state.scene.as_ref().unwrap().active_flow_inc_id == 0 {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::start_flow_params_bt(
+            &mut qctx,
+            0,
+            0,
+            BtType::BtTypeQuest,
+            "剧情_2_4_七丘主线_上1",
+            2,
+            2,
+            false,
+            false,
+        )
+        .expect("start synchronous LevelD flow");
+        let sc = h.state.scene.as_ref().unwrap();
+        assert_ne!(sc.active_flow_inc_id, 0);
+        assert!(
+            !sc.active_flow_is_blocking_plot,
+            "sync LevelD flow must mark active_flow_is_blocking_plot=false"
+        );
+        assert!(
+            !sc.has_any_active_blocking_flow(),
+            "sync LevelD flow must NOT block black-screen clearing"
+        );
+    }
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.clear_active_flow();
+        sc.clear_active_async_blocking_flow();
+    }
+    let _ = h.drain_count();
+
+    // 2. SaveConfig.InitConditionActions pushes CompositionConditionEnterAction with exact ConditionIndex,
+    //    and non-Flow FadeOutScreen without LevelEventNotify falls back to FlowServerSkipNotify.
+    {
+        let _ = h.drain_count();
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.last_server_rollback_quest_id = 42_700_000;
+        let nodes = h
+            .state
+            .assets
+            .quest_nodes
+            .get_owner_nodes(42_700_000)
+            .expect("quest 42700000 nodes");
+        let n1 = nodes.iter().find(|n| n.id == 1).expect("node 1").clone();
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::check_node_occupation_and_save_pub(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            42_700_000,
+            &n1,
+            true,
+        )
+        .expect("check_node_occupation_and_save 42700000");
+    }
+    let cond_lvl_evs: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+    assert!(
+        cond_lvl_evs.iter().any(|ev| ev.GameCtx.as_ref().is_some_and(|g| {
+            g.CtxType == Some(GameCtxType::CompositionConditionEnterAction)
+                && matches!(
+                    &g.CtxInfo,
+                    Some(GameCtxPbCtxInfoOneof::CompositionConditionEnterAction(c))
+                        if c.ConditionIndex == 0
+                            && c.BehaviorTreeCtx
+                                .as_ref()
+                                .is_some_and(|b| b.BtId == 42_700_000 && b.NodeId == 1)
+                )
+        })),
+        "SaveConfig.InitConditionActions must emit LevelEventNotify(CompositionConditionEnterAction)"
+    );
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.clear_client_black_screen_flags();
+        sc.pending_deferred_actions.clear();
+        sc.clear_active_flow();
+    }
+
+    // 3. Ending a DisableAutoFadeOut=true flow with no FadeOutScreen clears proactively on FlowEndRequest
+    //    even before client's Plot_LastFadeEnd BlackScreenStatePush arrives.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::start_flow_params_bt(
+            &mut qctx,
+            0,
+            0,
+            BtType::BtTypeQuest,
+            "剧情_2_4_七丘主线_上1",
+            2,
+            1,
+            false,
+            false,
+        )
+        .expect("start standalone DisableAutoFadeOut flow");
+    }
+    let st2: Vec<FlowStartNotify> = h.drain_decoded(FlowStartNotify::MSG_ID);
+    let stand_inc = st2[0].FlowIncId;
+    let _ = h.drain_count();
+    flow::handle_flow_end_request(
+        &mut h.state,
+        &mut events,
+        FlowEndRequest {
+            FlowIncId: stand_inc,
+            IsSkip: false,
+            ..Default::default()
+        },
+    )
+    .expect("end DisableAutoFadeOut flow");
+    let proactive_skips: Vec<FlowServerSkipNotify> = h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+    assert!(
+        proactive_skips.iter().any(|n| n.FadeOutScreen),
+        "ending DisableAutoFadeOut flow without FadeOutScreen must proactively clear black screen"
+    );
+
+    // 4. Watchdog clears orphaned auto-clearable black screen (e.g. Flow_CheckLoading) after 3.5s,
+    //    but NEVER clears non-auto-clearable UI transitions like ComicView_OnBeforeHide.
+    h.state
+        .scene
+        .as_mut()
+        .unwrap()
+        .set_active_flow(777, 0, 0, "TestBlockingFlow", 1, 1);
+    minimal::handle_black_screen_state_push(
+        &mut h.state,
+        BlackScreenStatePush {
+            IsOpen: true,
+            BlackScreenReason: b"Flow_CheckLoading".to_vec(),
+            ..Default::default()
+        },
+    )
+    .expect("Flow_CheckLoading while blocking");
+    assert!(h.state.scene.as_ref().unwrap().client_black_screen_open);
+    let _ = h.drain_count();
+    h.state.scene.as_mut().unwrap().clear_active_flow();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::on_timers_due(
+            &mut qctx,
+            sonoro_gamesv_logic::scene::now_millis() + 4_000,
+        )
+        .expect("watchdog timer tick");
+    }
+    let watchdog_skips: Vec<FlowServerSkipNotify> = h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+    assert!(
+        watchdog_skips.iter().any(|n| n.FadeOutScreen),
+        "watchdog must clear orphaned auto-clearable black screen after 3.5s"
+    );
+    assert!(!h.state.scene.as_ref().unwrap().client_black_screen_open);
+
+    minimal::handle_black_screen_state_push(
+        &mut h.state,
+        BlackScreenStatePush {
+            IsOpen: true,
+            BlackScreenReason: b"ComicView_OnBeforeHide".to_vec(),
+            ..Default::default()
+        },
+    )
+    .expect("ComicView_OnBeforeHide");
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::on_timers_due(
+            &mut qctx,
+            sonoro_gamesv_logic::scene::now_millis() + 10_000,
+        )
+        .expect("watchdog timer tick for UI view");
+    }
+    let ui_skips: Vec<FlowServerSkipNotify> = h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+    assert!(
+        ui_skips.is_empty(),
+        "watchdog must NOT clear client UI view fades: {ui_skips:?}"
+    );
+    assert!(h.state.scene.as_ref().unwrap().client_black_screen_open);
+    h.state.scene.as_mut().unwrap().clear_client_black_screen_flags();
+
+    // 5. BulletRunPoint_WP proto never emits BlackboardParamComponent, and duplicate
+    //    EntityInteractRequest after Collect consumption returns Success instead of ErrSceneEntityNotExist.
+    let mut h_map8 = TestHarness::new("audit_interact_dup", Some(8));
+    let mut events_8 = EventQueue::new();
+    {
+        let mut sc = h_map8.state.scene.take().unwrap();
+        entity_cmd::call(
+            &mut events_8,
+            &mut sc,
+            &h_map8.state.fs,
+            &h_map8.state.assets,
+            &mut h_map8.state.conn,
+            &h_map8.state.player_components.basic,
+            228_700_509,
+            None,
+            None,
+        )
+        .expect("spawn BulletRunPoint_WP 228700509");
+        h_map8.state.scene = Some(sc);
+    }
+    let brp_nid = h_map8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(228_700_509)
+        .expect("228700509 net id");
+    let brp_pb = h_map8
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .entity(brp_nid)
+        .unwrap()
+        .to_proto(&h_map8.state.assets, 0);
+    assert!(
+        !brp_pb.ComponentPbs.iter().any(|c| matches!(
+            &c.ComponentPb,
+            Some(EntityComponentPbComponentPbOneof::BlackboardParamComponent(_))
+        )),
+        "entity proto must never emit BlackboardParamComponent before client Blackboard init"
+    );
+
+    let plant_nid = {
+        let mut s = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 2,
+                config_id: 136_001_964,
+                config_type: ConfigType::Level,
+                entity_type: EntityType::SceneItem,
+                state: EntityState::Default,
+            },
+        );
+        s.position = Some(PositionComponent {
+            location: [0.0; 3],
+            rotation: [0.0; 3],
+        });
+        h_map8.state.scene.as_mut().unwrap().spawn(s).net_id
+    };
+    let r_first = net_scene::handle_entity_interact_request(
+        &mut h_map8.state,
+        &mut events_8,
+        EntityInteractRequest {
+            EntityId: plant_nid,
+            OptionIndex: 0,
+            ..Default::default()
+        },
+    )
+    .expect("first collect interact");
+    assert_eq!(r_first.ErrorCode, Some(ErrorCode::Success));
+    assert!(h_map8.state.scene.as_ref().unwrap().entity(plant_nid).is_none());
+
+    let r_dup = net_scene::handle_entity_interact_request(
+        &mut h_map8.state,
+        &mut events_8,
+        EntityInteractRequest {
+            EntityId: plant_nid,
+            OptionIndex: 0,
+            ..Default::default()
+        },
+    )
+    .expect("duplicate auto-interact right after Collect");
+    assert_eq!(
+        r_dup.ErrorCode,
+        Some(ErrorCode::Success),
+        "duplicate auto-interact on recently consumed entity must return Success, not ErrSceneEntityNotExist"
+    );
+
+    let r_bogus = net_scene::handle_entity_interact_request(
+        &mut h_map8.state,
+        &mut events_8,
+        EntityInteractRequest {
+            EntityId: 999_888_777,
+            OptionIndex: 0,
+            ..Default::default()
+        },
+    )
+    .expect("bogus entity interact");
+    assert_eq!(r_bogus.ErrorCode, Some(ErrorCode::ErrSceneEntityNotExist));
+}
+
+#[test]
+fn audit_teleport_seamless_fade_sync_rollback_and_cross_map_spline_fixes() {
+    use sonoro_proto::enums::{FailReason, KeepMovementState, MoveStatus, TransitionType};
+    use sonoro_proto::pb::{
+        BtRollbackInfoNotify, BtRollbackNotify, BtRollbackStartNotify, EnterLevelPlayNotify,
+        FlowServerSkipNotify, LeaveSceneNotify, MoveSplineStatusNotify, SceneItemMoveSplineRequest,
+        SceneLoadingFinishRequest, TeleportNotify, TransitionOptionPbOptionOneof,
+        UpdateChildQuestNodeStatusNotify,
+    };
+
+    fn drain_raw_messages(h: &mut TestHarness) -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                out.push((msg.header.message_id(), msg.payload));
+            }
+        }
+        out
+    }
+
+    fn decode_from<M: sonoro_proto::PbMessage>(msgs: &[(u16, Vec<u8>)], msg_id: u16) -> Vec<M> {
+        msgs.iter()
+            .filter(|(id, _)| *id == msg_id)
+            .filter_map(|(_, payload)| M::decode(payload).ok())
+            .collect()
+    }
+
+    // Subtest A: parse_transition_option_pb (all 10 types + Quest 125000125 Node 48 Seamless/Kite),
+    // Seamless LeaveSceneNotify + JoinSceneNotify preservation (without wiping OperationRestrictionNotify),
+    // exclusion of "TeleportDungeon" from CLIENT_EXECUTABLE_BT_ACTIONS, and SetPlayerPos TransitionOption.
+    assert!(
+        !quest_engine::triggers::is_client_action_name_registered("TeleportDungeon"),
+        "TeleportDungeon must NEVER be in CLIENT_EXECUTABLE_BT_ACTIONS"
+    );
+
+    let mut h = TestHarness::new("audit_seamless_tp", Some(903));
+    let mut events = EventQueue::new();
+    sonoro_gamesv_logic::handlers::weapon::ensure_role_weapons(
+        &mut events,
+        &h.state.fs,
+        &h.state.assets,
+        &mut h.state.player_components.role,
+        &mut h.state.player_components.weapon,
+    )
+    .expect("ensure starter role weapons");
+
+    let n48_acts = {
+        let nodes = h
+            .state
+            .assets
+            .quest_nodes
+            .get_owner_nodes(125_000_125)
+            .expect("Quest 125000125 nodes");
+        let n48 = nodes.iter().find(|n| n.id == 48).expect("Node 48");
+        n48.data
+            .get("FinishActions")
+            .and_then(Value::as_array)
+            .expect("Node 48 FinishActions")
+            .clone()
+    };
+    let tp_act = n48_acts
+        .iter()
+        .find(|a| a.get("Name").and_then(Value::as_str) == Some("TeleportDungeon"))
+        .expect("Node 48 TeleportDungeon FinishAction");
+    let seamless_pb = quest_actions::parse_transition_option_pb(
+        tp_act.get("Params").and_then(|p| p.get("TransitionOption")),
+    )
+    .expect("parsed Seamless TransitionOptionPb");
+    assert_eq!(seamless_pb.TransitionType, Some(TransitionType::Seamless));
+    match &seamless_pb.Option {
+        Some(TransitionOptionPbOptionOneof::TransitionInSeamless(s)) => {
+            assert_eq!(s.KeepStates, vec![KeepMovementState::Kite]);
+            assert!(!s.EffectPath.is_empty());
+            assert!(s.EffectDaPath.is_some());
+            assert!(s.WeatherDaPath.is_some());
+            assert!(s.Config.is_some());
+        }
+        other => panic!("expected TransitionInSeamless, got {other:?}"),
+    }
+
+    // Coverage of all remaining TransitionOption types (note 0=White, 1=Black for FadeInScreen/CustomScreen FadeColor)
+    let fade_black = quest_actions::parse_transition_option_pb(Some(&serde_json::json!({
+        "Type": "FadeInScreen", "ScreenType": "Black"
+    })))
+    .unwrap();
+    assert_eq!(fade_black.TransitionType, Some(TransitionType::FadeInScreen));
+    assert_eq!(
+        fade_black.Option,
+        Some(TransitionOptionPbOptionOneof::FadeInScreenShowTime(1))
+    );
+    let fade_white = quest_actions::parse_transition_option_pb(Some(&serde_json::json!({
+        "Type": "FadeInScreen", "ScreenType": "White"
+    })))
+    .unwrap();
+    assert_eq!(
+        fade_white.Option,
+        Some(TransitionOptionPbOptionOneof::FadeInScreenShowTime(0))
+    );
+    for sample in [
+        serde_json::json!({"Type": "PlayEffect", "EffectDaPath": "/Game/TestFX"}),
+        serde_json::json!({"Type": "PlayMp4", "Mp4Path": "TestMp4", "ReplayWhenReLogin": true, "AfterTeleportScreenColor": "White", "BackgroundColor": {"FadeIn": "Black", "FadeOut": "White"}}),
+        serde_json::json!({"Type": "CenterText", "CenterTextFlow": {"FlowListName": "Test", "FlowId": 1, "StateId": 2}}),
+        serde_json::json!({"Type": "CharacterDisplay", "StyleId": 50001}),
+        serde_json::json!({"Type": "CustomLoading", "ConfigId": 9206}),
+        serde_json::json!({"Type": "CustomScreen", "ScreenType": {"Type": "Spine", "SpineId": 750004}, "FadeInEffect": {"FadeInEffect": {"Type": "Black", "FadeColor": "Black", "FadeInTime": 0.5, "FadeOutTime": 0.5}}, "FadeOutEffect": {"FadeOutEffect": {"Type": "ScreenEffect", "ScreenEffect": "/Game/OutFx"}}, "KeepTime": 3.0, "CustomShowUi": {"IsHideCircle": true, "TextSetting": {"IsShowTextInfo": false}}}),
+        serde_json::json!({"Type": "SpecialCustomLoading", "LoadingType": {"Type": "HonamiStory", "LoadingId": 203}}),
+        serde_json::json!({"Type": "PlayFlow", "Flow": {"FlowListName": "FlowA", "FlowId": 6, "StateId": 2}}),
+    ] {
+        assert!(
+            quest_actions::parse_transition_option_pb(Some(&sample)).is_some(),
+            "failed to parse TransitionOption sample: {sample}"
+        );
+    }
+
+    // Execute Node 48 SetPlayerOperationRestriction + Seamless TeleportDungeon on Map 903 -> Map 8
+    {
+        h.state.scene.as_mut().unwrap().operation_restriction_active = true;
+        let _ = h.drain_count();
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        execute_action(&mut qctx, &mut cbs, 125_000_125, 48, tp_act)
+            .expect("execute Node 48 Seamless TeleportDungeon");
+    }
+    let tp_msgs = drain_raw_messages(&mut h);
+    let op_restr: Vec<OperationRestrictionNotify> =
+        decode_from(&tp_msgs, OperationRestrictionNotify::MSG_ID);
+    assert!(
+        !op_restr.iter().any(|n| n.IsNull),
+        "Seamless TeleportDungeon must NOT wipe operation restriction before LeaveSceneNotify: {op_restr:?}"
+    );
+    let leave_notifies: Vec<LeaveSceneNotify> = decode_from(&tp_msgs, LeaveSceneNotify::MSG_ID);
+    assert_eq!(leave_notifies.len(), 1);
+    assert_eq!(
+        leave_notifies[0]
+            .TransitionOption
+            .as_ref()
+            .and_then(|t| t.TransitionType),
+        Some(TransitionType::Seamless),
+        "LeaveSceneNotify must carry Seamless TransitionOption"
+    );
+
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let join_notifies: Vec<JoinSceneNotify> = h.drain_decoded(JoinSceneNotify::MSG_ID);
+    assert_eq!(join_notifies.len(), 1);
+    assert_eq!(
+        join_notifies[0]
+            .TransitionOption
+            .as_ref()
+            .and_then(|t| t.TransitionType),
+        Some(TransitionType::Seamless),
+        "JoinSceneNotify must preserve Seamless TransitionOption"
+    );
+
+    scene::handle_scene_loading_finish_request(
+        &mut h.state,
+        &mut events,
+        SceneLoadingFinishRequest::default(),
+    )
+    .expect("finish Map 8 load");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let _ = h.drain_count();
+
+    // SetPlayerPos carries TransitionOption onto TeleportNotify
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        let act = serde_json::json!({
+            "Name": "SetPlayerPos",
+            "Params": {
+                "Pos": {"X": 1000.0, "Y": 2000.0, "Z": 300.0, "A": 0.0},
+                "TransitionOption": {"Type": "FadeInScreen", "ScreenType": "Black"}
+            }
+        });
+        execute_action(&mut qctx, &mut cbs, 1, 1, &act).expect("SetPlayerPos with TransitionOption");
+    }
+    let tp_notifies: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert_eq!(tp_notifies.len(), 1);
+    assert_eq!(
+        tp_notifies[0]
+            .TransitionOption
+            .as_ref()
+            .and_then(|t| t.TransitionType),
+        Some(TransitionType::FadeInScreen),
+        "SetPlayerPos must propagate TransitionOption onto TeleportNotify"
+    );
+
+    // Subtest B: FadeOutScreen during active blocking flow OR LevelPlay Action with client_level_events_pushed=true
+    // must NOT fire spurious FlowServerSkipNotify.
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.set_active_flow(888, 125_000_125, 108, "剧情_2_4_七丘主线_上1", 2, 1);
+        sc.mark_client_black_screen_open(sonoro_gamesv_logic::scene::now_millis(), true);
+        let _ = h.drain_count();
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        execute_action_list(
+            &mut qctx,
+            &mut cbs,
+            166_850_018,
+            35,
+            &[serde_json::json!({"Name": "FadeOutScreen", "Params": {}})],
+        )
+        .expect("FadeOutScreen while blocking flow active");
+    }
+    let skips_during_blocking: Vec<FlowServerSkipNotify> =
+        h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+    assert!(
+        skips_during_blocking.is_empty(),
+        "FadeOutScreen must NOT push FlowServerSkipNotify while a blocking flow is active: {skips_during_blocking:?}"
+    );
+    assert!(
+        h.state.scene.as_ref().unwrap().client_black_screen_open,
+        "blocking flow's black screen flag must remain intact"
+    );
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.clear_active_flow();
+        sc.mark_client_black_screen_open(sonoro_gamesv_logic::scene::now_millis(), true);
+        sc.sent_lp_bt_trees.insert(166_850_018);
+        sc.set_action_node_next_idx(BtType::BtTypeLevelPlay, 166_850_018, 35, 6);
+    }
+    if !h
+        .state
+        .player_components
+        .quest
+        .info
+        .progress
+        .entered_level_plays
+        .contains(&166_850_018)
+    {
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(166_850_018);
+    }
+    let _ = h.drain_count();
+    {
+        let nodes = h
+            .state
+            .assets
+            .level_play_nodes
+            .get_owner_nodes(166_850_018)
+            .expect("LP 166850018 nodes");
+        let n35 = nodes.iter().find(|n| n.id == 35).expect("LP 166850018 node 35").clone();
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        // Mark node 126 finished & node 34 active? Wait: step node 35 slice via step_level_play_tree!
+        // Mark 126 finished in progress_comp so Sequence 1 enters 34 -> 35 (starting at idx 6..=7 FadeOutScreen).
+        lp_ctx.progress_comp.as_deref_mut().unwrap().info.mark_claim("lp_node:166850018:126");
+        level_play::on_condition_state_changed(&mut lp_ctx).ok();
+        let _ = n35;
+    }
+    let skips_after_lp_action: Vec<FlowServerSkipNotify> =
+        h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+    assert!(
+        skips_after_lp_action.is_empty(),
+        "LevelPlay Action slice pushing LevelEventNotify(ActionGroupNodeAction) must NOT also push FlowServerSkipNotify: {skips_after_lp_action:?}"
+    );
+    level_play::on_level_play_enabled(
+        &mut level_play::LevelPlayContext::from_quest_ctx(&mut h.state.quest_context(&mut events))
+            .unwrap(),
+        166_850_018,
+        false,
+    )
+    .ok();
+
+    // Subtest C.1: Unsynced LevelPlay 122850000 timer completion must emit EnterLevelPlayNotify &
+    // BehaviorTreeInfoNotify strictly BEFORE UpdateChildQuestNodeStatusNotify / UpdateNodeStatusNotify.
+    let lp_122 = 122_850_000i32;
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.sent_lp_bt_trees.remove(&lp_122);
+        let qi = &mut h.state.player_components.quest.info;
+        qi.completed_level_plays.retain(|&x| x != lp_122);
+        append_unique_int(&mut qi.progress.entered_level_plays, lp_122);
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_act:122850000:24", 1);
+    }
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        assert!(
+            level_play::on_bt_timer_end(&mut lp_ctx, lp_122).expect("122850000 timer end"),
+            "active timer node 24 must complete"
+        );
+    }
+    let mut seq_122 = Vec::new();
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() >= 3
+            && let Ok(msg) = crate::network::message::Message::decode(&frame[3..])
+        {
+            seq_122.push(msg.header.message_id());
+        }
+    }
+    let pos_enter = seq_122
+        .iter()
+        .position(|&m| m == EnterLevelPlayNotify::MSG_ID)
+        .expect("EnterLevelPlayNotify emitted");
+    let pos_bt = seq_122
+        .iter()
+        .position(|&m| m == BehaviorTreeInfoNotify::MSG_ID)
+        .expect("BehaviorTreeInfoNotify emitted");
+    let pos_cq = seq_122
+        .iter()
+        .position(|&m| m == UpdateChildQuestNodeStatusNotify::MSG_ID)
+        .expect("UpdateChildQuestNodeStatusNotify emitted");
+    let pos_ns = seq_122
+        .iter()
+        .position(|&m| m == UpdateNodeStatusNotify::MSG_ID);
+    assert!(
+        pos_enter < pos_cq && pos_bt < pos_cq,
+        "EnterLevelPlayNotify & BehaviorTreeInfoNotify must precede UpdateChildQuestNodeStatusNotify: {seq_122:?}"
+    );
+    if let Some(p_ns) = pos_ns {
+        assert!(
+            pos_enter < p_ns && pos_bt < p_ns,
+            "EnterLevelPlayNotify & BehaviorTreeInfoNotify must precede UpdateNodeStatusNotify: {seq_122:?}"
+        );
+    }
+
+    // Subtest C.2: Alternating two-LP rapid rollback (A -> B -> A) trips per-LP lp_rollback_history circuit breaker.
+    let lp_a = 166_850_018i32;
+    let lp_b = 166_850_021i32;
+    for lpid in [lp_a, lp_b] {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.suppressed_auto_enter_lps.remove(&lpid);
+        sc.lp_rollback_history.remove(&lpid);
+        append_unique_int(&mut h.state.player_components.quest.info.progress.entered_level_plays, lpid);
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int(&format!("lp_act:{lpid}:1"), 1);
+    }
+    h.state.scene.as_mut().unwrap().last_lp_rollback = (0, 0, 0);
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_bt_rollback_with_select(&mut lp_ctx, lp_a, 57, FailReason::TimeoutFail, 2)
+            .expect("rollback A #1");
+        level_play::on_bt_rollback_with_select(&mut lp_ctx, lp_b, 57, FailReason::TimeoutFail, 2)
+            .expect("rollback B #1");
+        let _ = level_play::on_bt_rollback_with_select(&mut lp_ctx, lp_a, 57, FailReason::TimeoutFail, 2);
+    }
+    assert!(
+        h.state.scene.as_ref().unwrap().suppressed_auto_enter_lps.contains(&lp_a),
+        "alternating rapid rollback A->B->A must trip lp_rollback_history and suppress {lp_a}"
+    );
+
+    // Subtest C.3: Silent AutoFailed loop (LP 158750000 Node 29, DefaultFail, no FailedCondition, no teleport)
+    // emits BtRollbackNotify + BtRollbackInfoNotify WITHOUT BtRollbackStartNotify (no 2s CameraFade flash).
+    let mut h_903 = TestHarness::new("audit_lp_158750000_silent_rb", Some(903));
+    let mut ev_903 = EventQueue::new();
+    let lp_158 = 158_750_000i32;
+    append_unique_int(
+        &mut h_903.state.player_components.quest.info.progress.entered_level_plays,
+        lp_158,
+    );
+    let _ = h_903.drain_count();
+    {
+        let mut qctx = h_903.state.quest_context(&mut ev_903);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_bt_rollback_with_select(&mut lp_ctx, lp_158, 29, FailReason::DefaultFail, 2)
+            .expect("158750000 Node 29 silent rollback");
+    }
+    let rb_msgs = drain_raw_messages(&mut h_903);
+    let rb_starts: Vec<BtRollbackStartNotify> =
+        decode_from(&rb_msgs, BtRollbackStartNotify::MSG_ID);
+    let rb_notifies: Vec<BtRollbackNotify> = decode_from(&rb_msgs, BtRollbackNotify::MSG_ID);
+    let rb_infos: Vec<BtRollbackInfoNotify> = decode_from(&rb_msgs, BtRollbackInfoNotify::MSG_ID);
+    assert!(
+        rb_starts.is_empty(),
+        "silent AutoFailed rollback (158750000 Node 29) must NOT emit BtRollbackStartNotify (CameraFade flash): {rb_starts:?}"
+    );
+    assert!(
+        !rb_notifies.is_empty() && !rb_infos.is_empty(),
+        "silent rollback must still emit BtRollbackNotify and BtRollbackInfoNotify"
+    );
+
+    // Subtest D: Cross-map MoveSplineStatusNotify guard & self-heal on Map 8 with Map 903 SplineId 159000002.
+    {
+        let mut sc = h.state.scene.take().unwrap();
+        sc.scene_loading_finished = true;
+        sc.deferred_join_sync_pending = false;
+        sc.pending_transition_instance_id = None;
+        entity_cmd::call(
+            &mut events,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            228_700_509,
+            None,
+            None,
+        )
+        .expect("spawn Map 8 entity 228700509");
+        h.state.scene = Some(sc);
+    }
+    let ent_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(228_700_509)
+        .expect("228700509 net id");
+
+    let cross_resp = world_puzzle::handle_scene_item_move_spline_request(
+        &mut h.state,
+        SceneItemMoveSplineRequest {
+            EntityId: ent_nid,
+            SplineEntityId: 159_000_002,
+            MoveStatus: Some(MoveStatus::Moving),
+            ..Default::default()
+        },
+    )
+    .expect("cross-map spline request");
+    assert_eq!(
+        cross_resp.ErrorCode,
+        Some(ErrorCode::ErrSplineEntityIdNotExist),
+        "Map 8 must reject Map 903 SplineEntityId 159000002"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(ent_nid)
+            .unwrap()
+            .world_item
+            .move_spline
+            .is_none()
+    );
+
+    // During scene loading, stale MoveSplineRequest returns Success cleanly without mutating state.
+    h.state.scene.as_mut().unwrap().scene_loading_finished = false;
+    let loading_resp = world_puzzle::handle_scene_item_move_spline_request(
+        &mut h.state,
+        SceneItemMoveSplineRequest {
+            EntityId: ent_nid,
+            SplineEntityId: 159_000_002,
+            MoveStatus: Some(MoveStatus::Moving),
+            ..Default::default()
+        },
+    )
+    .expect("loading-in-flight spline request");
+    assert_eq!(loading_resp.ErrorCode, Some(ErrorCode::Success));
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(ent_nid)
+            .unwrap()
+            .world_item
+            .move_spline
+            .is_none()
+    );
+
+    // Self-heal: even if corrupted spline keys exist in persisted ProgressInfo for Map 8 entity,
+    // restore_persisted_scene_item_state + notify_join_scene never emit MoveSplineStatusNotify for 159000002.
+    {
+        let p_info = &mut h.state.player_components.progress.info;
+        for (k, v) in [
+            ("scene_item_spline_active", 1i64),
+            ("scene_item_spline_status", 1i64),
+            ("scene_item_spline_cfg", 159_000_002i64),
+        ] {
+            sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                p_info,
+                Some(&h.state.assets),
+                8,
+                k,
+                228_700_509,
+                "",
+                v,
+            );
+        }
+    }
+    let _ = h.drain_count();
+    let heal_ev = Event::InitialSceneJoin {
+        player_id: h.state.player_id,
+        map_config_id: 8,
+        instance_id: 8,
+        location: h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(ent_nid)
+            .and_then(|e| e.position.map(|p| p.location)),
+        rotation: None,
+        pending_flow: None,
+        transition_option: None,
+    };
+    let mut ev_q = EventQueue::new();
+    ev_q.enqueue(heal_ev);
+    crate::network::connection::drain_event_queue_best_effort(&mut ev_q, &mut h.state);
+    let spline_notifies: Vec<MoveSplineStatusNotify> =
+        h.drain_decoded(MoveSplineStatusNotify::MSG_ID);
+    assert!(
+        !spline_notifies
+            .iter()
+            .any(|n| n.SplineEntityId == 159_000_002),
+        "Map 8 join must self-heal corrupted SplineEntityId 159000002 and never emit MoveSplineStatusNotify for it: {spline_notifies:?}"
+    );
+}
+
+#[test]
+fn audit_level_play_phantom_role_fix_processor_and_buff_hooks() {
+    use sonoro_gamesv_fs::quest_info::ActiveQuest;
+    use sonoro_gamesv_logic::helpers::trial_roles;
+    use sonoro_proto::enums::ESceneRolesGroup;
+    use sonoro_proto::pb::{
+        ApplyGameplayEffectPush, SwitchSceneGroupNotify, UpdateSceneGroupDataRequest,
+    };
+
+    let mut h = TestHarness::new("audit_lp_phantom_fix_buff", Some(8));
+    let mut events = EventQueue::default();
+
+    let role_nid = {
+        let sc = h.state.scene.as_mut().expect("scene");
+        sc.join_scene_pushed = true;
+        sc.scene_loading_finished = true;
+        let role_ent = sc
+            .spawn_with_net_id(
+                110_201,
+                EntityComponentStorage::new(
+                    110_201,
+                    ConfigComponent {
+                        camp: 1,
+                        config_id: 1102,
+                        entity_type: EntityType::Player,
+                        config_type: ConfigType::Character,
+                        state: EntityState::Default,
+                    },
+                ),
+            )
+            .expect("spawn active role 1102");
+        let nid = role_ent.net_id;
+        if let Some(st) = sc.entity_mut(nid) {
+            st.buffs = Some(FightBuffComponent::default());
+            st.attribute = Some(AttributeComponent::default());
+        }
+        sc.formation_info.cur_formation = 0;
+        sc.formation_info.formations[0] = Formation {
+            cur_role: 1102,
+            name: None,
+            roles: [
+                Some(FormationRole {
+                    role_id: 1102,
+                    entity_id: nid,
+                    on_stage_without_control: false,
+                }),
+                None,
+                None,
+            ],
+        };
+        nid
+    };
+    if let std::collections::btree_map::Entry::Vacant(e) =
+        h.state.player_components.role.role_map.entry(1102)
+    {
+        if let Ok(info) = RoleInfo::create_default(&h.state.assets, 1102) {
+            e.insert(info);
+        } else {
+            e.insert(RoleInfo {
+                level: 90,
+                ..Default::default()
+            });
+        }
+    }
+
+    // (a) Preload PhantomFormation 22 ([5021001]), then ChangePhantomFormation(22) must still switch group.
+    {
+        let mut sc = h.state.scene.as_mut().unwrap();
+        trial_roles::preload_phantom_formation(
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut events,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            22,
+        )
+        .expect("preload_phantom_formation 22");
+    }
+    let _ = h.drain_push_msg_ids();
+    {
+        let mut sc = h.state.scene.as_mut().unwrap();
+        assert_eq!(sc.phantom_cur_role, 0);
+        trial_roles::change_phantom_formation(
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut events,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            22,
+            &[],
+        )
+        .expect("change_phantom_formation 22 after preload");
+        assert!(
+            sc.entity(role_nid).is_some_and(|e| !e.visible),
+            "ChangePhantomFormation after preload must hide battle role entity"
+        );
+        let phantom_eid = sc.phantom_role_entity_id(5_021_001).expect("phantom 5021001");
+        assert!(
+            sc.entity(phantom_eid).is_some_and(|e| e.visible),
+            "ChangePhantomFormation after preload must show phantom role entity"
+        );
+    }
+    let sw_after_change: Vec<SwitchSceneGroupNotify> =
+        h.drain_decoded(SwitchSceneGroupNotify::MSG_ID);
+    assert!(
+        sw_after_change
+            .iter()
+            .any(|s| s.Group == ESceneRolesGroup::Phantom.to_i32()),
+        "ChangePhantomFormation after preload must push SwitchSceneGroupNotify(Phantom)"
+    );
+    {
+        let mut sc = h.state.scene.as_mut().unwrap();
+        trial_roles::restore_phantom_formation(
+            &mut sc,
+            &h.state.fs,
+            &mut h.state.conn,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &[],
+        );
+    }
+    let _ = h.drain_push_msg_ids();
+
+    // (b) UpdateSceneGroupDataRequest(Phantom -> Battle) re-evaluates LP CheckCurrentRole conditions.
+    let phantom_eid = {
+        let mut sc = h.state.scene.as_mut().unwrap();
+        trial_roles::preload_phantom_formation(
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut events,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            22,
+        )
+        .expect("preload_phantom_formation 22 for CheckCurrentRole");
+        sc.phantom_role_entity_id(5_021_001).unwrap()
+    };
+    {
+        if let Some(sc) = h.state.scene.as_mut() {
+            let mut target_ent = EntityComponentStorage::new(
+                146_850_285,
+                ConfigComponent {
+                    camp: 0,
+                    config_id: 146_850_285,
+                    entity_type: EntityType::SceneItem,
+                    config_type: ConfigType::Level,
+                    state: EntityState::Default,
+                },
+            );
+            target_ent.visible = true;
+            let _ = sc
+                .spawn_with_net_id(146_850_285, target_ent)
+                .expect("spawn 146850285");
+        }
+        let q = &mut h.state.player_components.quest.info;
+        q.progress.entered_level_plays.push(146_850_003);
+        let p = &mut h.state.player_components.progress.info;
+        p.set_key_int("lp_state:146850003", 2);
+        p.mark_claim("lp_bt:146850003");
+        p.mark_claim("lp_save_entered:146850003:8");
+        for nid in [1, 8, 9, 4, 42] {
+            p.set_key_int(&format!("lp_act:146850003:{nid}"), 1);
+        }
+        for nid in [6, 2, 5, 81, 52, 51, 73, 41, 85] {
+            p.mark_claim(&format!("lp_node:146850003:{nid}"));
+            p.set_key_int(&format!("lp_node:146850003:{nid}"), 1);
+        }
+    }
+    world_puzzle::handle_update_scene_group_data_request(
+        &mut h.state,
+        UpdateSceneGroupDataRequest {
+            TargetGroup: Some(ESceneRolesGroup::Phantom),
+            CurEntId: phantom_eid,
+            ..Default::default()
+        },
+    )
+    .expect("switch to Phantom group");
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("lp_node:146850003:42"),
+        "UpdateSceneGroupDataRequest(Phantom) must complete LP 146850003 node 42 CheckCurrentRole(Eq, 5021)"
+    );
+    assert!(
+        !h.state
+            .player_components
+            .quest
+            .info
+            .completed_level_plays
+            .contains(&146_850_003),
+        "LP 146850003 must remain active at node 44 while 146850285 exists"
+    );
+
+    {
+        if let Some(sc) = h.state.scene.as_mut() {
+            let _ = sc.lp_timers.cancel(146_850_003, 43);
+            sc.clear_deferred_actions_for_bt(BtType::BtTypeLevelPlay, 146_850_003);
+            sc.remove_action_node_next_idx(BtType::BtTypeLevelPlay, 146_850_003, 43);
+        }
+        let p = &mut h.state.player_components.progress.info;
+        p.set_key_int("lp_act:146850003:43", 0);
+        p.mark_claim("lp_node:146850003:43");
+        p.set_key_int("lp_node:146850003:43", 1);
+        for nid in [44, 46, 47] {
+            p.set_key_int(&format!("lp_act:146850003:{nid}"), 1);
+        }
+    }
+    world_puzzle::handle_update_scene_group_data_request(
+        &mut h.state,
+        UpdateSceneGroupDataRequest {
+            TargetGroup: Some(ESceneRolesGroup::Battle),
+            NeedReserve: true,
+            ..Default::default()
+        },
+    )
+    .expect("switch back to Battle group");
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("lp_node:146850003:47"),
+        "UpdateSceneGroupDataRequest(Battle) must complete LP 146850003 node 47 CheckCurrentRole(Ne, 5021)"
+    );
+
+    // (c) ApplyGameplayEffectPush + drain_event_queue_best_effort triggers Event::BuffChange -> HasBuff.
+    h.state
+        .player_components
+        .quest
+        .info
+        .active_quests
+        .push(ActiveQuest {
+            quest_id: 686_000_001,
+            active_nodes: vec![1, 33, 30, 18],
+            finished_nodes: Vec::new(),
+            killed_entities: Vec::new(),
+        });
+    events.clear();
+    combat_sync::handle_apply_gameplay_effect_push(
+        &mut h.state,
+        &mut events,
+        ApplyGameplayEffectPush {
+            Id: 640_035_013,
+            InstigatorId: role_nid,
+            Handle: 268_435_501,
+            IsActive: true,
+            StackCount: 1,
+            ..Default::default()
+        },
+    )
+    .expect("ApplyGameplayEffectPush 640035013");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let q686 = h
+        .state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(686_000_001)
+        .expect("Quest 686000001 active");
+    assert!(
+        q686.finished_nodes.contains(&18),
+        "Event::BuffChange must re-evaluate Quest 686000001 node 18 HasBuff(640035013): {q686:?}"
+    );
+
+    // (d) LP 143850005 node 36 FixProcessor(OnProgress, CheckEntitesExist(143850017, false)) recovers cleanly.
+    {
+        let q = &mut h.state.player_components.quest.info;
+        q.progress.entered_level_plays.push(143_850_005);
+        let p = &mut h.state.player_components.progress.info;
+        p.set_key_int("lp_state:143850005", 2);
+        p.mark_claim("lp_bt:143850005");
+        p.mark_claim("lp_save_entered:143850005:2");
+        for nid in [1, 2, 36] {
+            p.set_key_int(&format!("lp_act:143850005:{nid}"), 1);
+        }
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::step_entered_tree_by_id(&mut lctx, 143_850_005)
+            .expect("step LP 143850005 node 36 FixProcessor");
+    }
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("lp_node:143850005:36"),
+        "LP 143850005 node 36 FixProcessor OnProgress must finish node 36 when 143850017 is absent"
+    );
+}
+
+#[test]
+fn audit_288_quest_motion_cleanup_and_lp_teleport_deferral() {
+    use sonoro_gamesv_fs::quest_info::ActiveQuest;
+    use sonoro_proto::enums::FailReason;
+    use sonoro_proto::pb::{
+        LevelPlayStateNotify, SceneLoadingFinishRequest, TeleportFinishRequest, TeleportNotify,
+    };
+
+    // (a) Map 903 Quest 125000125 save-block re-entry and rollback clear stale motion/hook keys on 159000003.
+    {
+        let mut h = TestHarness::new("audit_288_motion_903", Some(903));
+        let mut events = EventQueue::new();
+        h.state.player_components.scene.last_scene_info.instance_id = 903;
+        if let Some(sc) = h.state.scene.as_mut() {
+            sc.scene_loading_finished = true;
+        }
+        h.state.player_components.quest.info.active_quests.push(ActiveQuest {
+            quest_id: 125_000_125,
+            active_nodes: vec![149, 123, 43],
+            finished_nodes: vec![190],
+            killed_entities: Vec::new(),
+        });
+        let p = &mut h.state.player_components.progress.info;
+        p.set_key_int("world_pos:m903:159000003:x", 1000);
+        p.set_key_int("quest_spline_active:m903:159000003", 1);
+        p.set_key_int("hook_point:active:159000003", 1);
+        p.mark_claim("hook_point:active:159000003");
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::tree::rollback_quest_to_node(
+                &mut qctx,
+                125_000_125,
+                149,
+                FailReason::DefaultFail,
+                false,
+            )
+            .expect("rollback 125000125 to save block 149");
+        }
+        let p = &h.state.player_components.progress.info;
+        assert!(
+            !p.dynamic
+                .ints
+                .iter()
+                .any(|e| e.key == "world_pos:m903:159000003:x")
+        );
+        assert!(
+            !p.dynamic
+                .ints
+                .iter()
+                .any(|e| e.key == "quest_spline_active:m903:159000003")
+        );
+        assert!(
+            !p.dynamic
+                .ints
+                .iter()
+                .any(|e| e.key == "hook_point:active:159000003")
+        );
+        assert!(!p.has_claim("hook_point:active:159000003"));
+    }
+
+    // (b) Map 8 Quest 125000125 Node 2 -> Node 4: EnableLevelPlay(143850005) defers until TeleportFinishRequest.
+    let mut h = TestHarness::new("audit_288_lp_tp_defer", Some(8));
+    let mut events = EventQueue::new();
+    h.state.player_components.scene.last_scene_info.instance_id = 8;
+    crate::network::handlers::scene::handle_scene_loading_finish_request(
+        &mut h.state,
+        &mut events,
+        SceneLoadingFinishRequest::default(),
+    )
+    .expect("SceneLoadingFinishRequest on map 8");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let _ = h.drain_push_msg_ids();
+
+    h.state.player_components.quest.info.active_quests.push(ActiveQuest {
+        quest_id: 125_000_125,
+        active_nodes: vec![2],
+        finished_nodes: vec![
+            156, 155, 19, 166, 165, 46, 101, 18, 113, 190, 43, 97, 189, 99, 48, 123, 149, 109, 45,
+        ],
+        killed_entities: Vec::new(),
+    });
+    {
+        let nodes = h
+            .state
+            .assets
+            .quest_nodes
+            .get_owner_nodes(125_000_125)
+            .expect("quest 125000125 nodes");
+        let node2 = nodes
+            .iter()
+            .find(|n| n.id == 2)
+            .expect("quest 125000125 node 2")
+            .clone();
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::complete_child_quest(&mut qctx, 125_000_125, &nodes, &node2)
+            .expect("complete 125000125 node 2");
+    }
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let pre_tp_ids = h.drain_push_msg_ids();
+    assert!(
+        pre_tp_ids.contains(&TeleportNotify::MSG_ID)
+            && !pre_tp_ids.contains(&LevelPlayStateNotify::MSG_ID)
+            && !h.state.scene.as_ref().unwrap().operation_restriction_active
+            && !h
+                .state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays
+                .contains(&143_850_005),
+        "LP 143850005 and its OperationRestriction must NOT enter while Node 2 SetPlayerPos teleport is still in flight: {pre_tp_ids:?}"
+    );
+
+    crate::network::handlers::teleport::handle_teleport_finish_request(
+        &mut h.state,
+        &mut events,
+        TeleportFinishRequest::default(),
+    )
+    .expect("TeleportFinishRequest wakes LP 143850005");
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    let post_tp_ids = h.drain_push_msg_ids();
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .contains(&143_850_005),
+        "LP 143850005 must enter once TeleportFinishRequest completes: aq={:?}, lp_state={}, pending={}, post_tp_ids={post_tp_ids:?}",
+        h.state.player_components.quest.info.find_active_quest(125_000_125),
+        h.state.player_components.progress.info.get_key_int("lp_state:143850005"),
+        h.state.scene.as_ref().unwrap().pending_deferred_actions.len(),
+    );
+}
+
+#[test]
+fn audit_289_slash_hook_auto_preload_and_restore_preserves_preloaded_phantom() {
+    use sonoro_gamesv_logic::helpers::{quest_actions, trial_roles};
+    use sonoro_proto::enums::ESceneRolesGroup;
+    use sonoro_proto::pb::{EntityPreloadNotify, UpdateSceneGroupDataRequest};
+
+    let mut h = TestHarness::new("audit_289_slash_hook", Some(8));
+    let mut events = EventQueue::default();
+    let role_nid = {
+        let sc = h.state.scene.as_mut().expect("scene");
+        sc.deferred_join_sync_pending = false;
+        sc.join_scene_pushed = true;
+        sc.scene_loading_finished = true;
+        let role_ent = sc
+            .spawn_with_net_id(
+                110_201,
+                EntityComponentStorage::new(
+                    110_201,
+                    ConfigComponent {
+                        camp: 1,
+                        config_id: 1102,
+                        entity_type: EntityType::Player,
+                        config_type: ConfigType::Character,
+                        state: EntityState::Default,
+                    },
+                ),
+            )
+            .expect("spawn active role 1102");
+        let nid = role_ent.net_id;
+        if let Some(st) = sc.entity_mut(nid) {
+            st.visible = true;
+            st.actor_visible = true;
+            st.buffs = Some(FightBuffComponent::default());
+            st.attribute = Some(AttributeComponent::default());
+        }
+        sc.formation_info.cur_formation = 0;
+        sc.formation_info.formations[0] = Formation {
+            cur_role: 1102,
+            name: None,
+            roles: [
+                Some(FormationRole {
+                    role_id: 1102,
+                    entity_id: nid,
+                    on_stage_without_control: false,
+                }),
+                None,
+                None,
+            ],
+        };
+        nid
+    };
+    let _ = h.drain_push_msg_ids();
+    assert!(
+        trial_roles::entity_needs_slash_hook_phantom(&h.state.assets, 8, 143_850_018),
+        "SlashHook entity 143850018 must resolve SlashHook phantom requirement"
+    );
+    assert!(
+        trial_roles::entity_needs_slash_hook_phantom(&h.state.assets, 8, 146_850_312),
+        "LevelQteEntity 146850312 targeting SlashHook 143850018 must resolve SlashHook phantom requirement"
+    );
+    assert!(
+        trial_roles::entity_needs_slash_hook_phantom(&h.state.assets, 8, 938_850_628),
+        "ChargeSlashHook entity 938850628 must also resolve SlashHook phantom requirement"
+    );
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 143_850_018);
+    }
+    let preload_ids = h.drain_push_msg_ids();
+    assert!(
+        preload_ids.contains(&EntityPreloadNotify::MSG_ID),
+        "spawning SlashHook 143850018 must automatically push EntityPreloadNotify for PhantomFormation 22: {preload_ids:?}"
+    );
+    let phantom_eid = h
+        .state
+        .scene
+        .as_ref()
+        .and_then(|sc| sc.phantom_role_entity_id(5_021_001))
+        .expect("SlashHook auto-preload must spawn phantom 5021001 in ESceneRolesGroup::Phantom");
+    assert_eq!(h.state.scene.as_ref().unwrap().phantom_cur_role, 0);
+
+    // RestorePhantomFormation while still in Battle group (LP 143850005 Node 5) must preserve 5021001.
+    {
+        let mut sc = h.state.scene.as_mut().unwrap();
+        trial_roles::restore_phantom_formation(
+            &mut sc,
+            &h.state.fs,
+            &mut h.state.conn,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &[],
+        );
+    }
+    let after_restore_ids = h.drain_push_msg_ids();
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .and_then(|sc| sc.phantom_role_entity_id(5_021_001))
+            == Some(phantom_eid),
+        "RestorePhantomFormation in Battle group must preserve preloaded phantom 5021001: {after_restore_ids:?}"
+    );
+
+    // Switching to Phantom group (GA_Role_Bianshen_GYXK) succeeds using preloaded 5021001, and
+    // subsequent RestorePhantomFormation (Node 3 QuestSucceed) cleans up once phantom_cur_role != 0.
+    world_puzzle::handle_update_scene_group_data_request(
+        &mut h.state,
+        UpdateSceneGroupDataRequest {
+            TargetGroup: Some(ESceneRolesGroup::Phantom),
+            CurEntId: phantom_eid,
+            ..Default::default()
+        },
+    )
+    .expect("switch to preloaded SlashHook phantom 5021001");
+    assert_eq!(h.state.scene.as_ref().unwrap().phantom_cur_role, 5_021_001);
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .and_then(|sc| sc.entity(role_nid))
+            .is_some_and(|e| !e.visible),
+        "switching to SlashHook phantom 5021001 must hide active battle role"
+    );
+    let sw_phantom_ids = h.drain_push_msg_ids();
+    assert!(
+        sw_phantom_ids.contains(&sonoro_proto::pb::CombatReceivePackNotify::MSG_ID),
+        "UpdateSceneGroupDataRequest(Phantom) must emit CombatReceivePackNotify visibility updates: {sw_phantom_ids:?}"
+    );
+    {
+        let mut sc = h.state.scene.as_mut().unwrap();
+        trial_roles::restore_phantom_formation(
+            &mut sc,
+            &h.state.fs,
+            &mut h.state.conn,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &[],
+        );
+    }
+    let restore_ids = h.drain_push_msg_ids();
+    assert!(
+        restore_ids.contains(&sonoro_proto::pb::CombatReceivePackNotify::MSG_ID),
+        "RestorePhantomFormation from active Phantom must emit CombatReceivePackNotify visibility updates: {restore_ids:?}"
+    );
+    assert_eq!(h.state.scene.as_ref().unwrap().phantom_cur_role, 0);
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .phantom_role_entity_ids
+            .is_empty(),
+        "RestorePhantomFormation after Phantom group switch must clean up phantom entities"
+    );
+
+    // Phantom role whose resolved id has no skill_prefix rows (PF 21 -> 5017002 / parent 50171)
+    // must still populate Monster/ControlMonster passive skills via ModelConfigPreload ActorClassPath.
+    {
+        let mut sc = h.state.scene.as_mut().unwrap();
+        trial_roles::preload_phantom_formation(
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &mut events,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            21,
+        )
+        .expect("preload PF 21 (5017002)");
+        let eid = sc
+            .phantom_role_entity_id(5_017_002)
+            .expect("spawned 5017002");
+        let skills = &sc
+            .entity(eid)
+            .and_then(|s| s.passive_ga_skill.as_ref())
+            .expect("passive_ga_skill")
+            .skill_component_pb;
+        assert!(
+            skills.iter().any(|s| s.SkillId == 50170001),
+            "5017002 must load 50170001 via ModelConfigPreload ActorClassPath fallback: {skills:?}"
+        );
+        trial_roles::unload_phantom_formation(
+            &mut sc,
+            &h.state.fs,
+            &mut h.state.conn,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &[],
+        );
+    }
+    let _ = h.drain_push_msg_ids();
+
+    // ChargeSlashHook entity 938850628 must also auto-preload PhantomFormation 22 when spawned.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 938_850_628);
+    }
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .and_then(|sc| sc.phantom_role_entity_id(5_021_001))
+            .is_some(),
+        "ChargeSlashHook 938850628 must auto-preload PhantomFormation 22 (5021001)"
+    );
+}
+
+#[test]
+fn audit_291_lp143850005_phantom_qte_camera_and_target_gear() {
+    use sonoro_gamesv_logic::helpers::{gameplay_tags, level_play, quest_actions, quest_types};
+    use sonoro_proto::enums::{BtType, ErrorCode};
+    use sonoro_proto::pb::{
+        EntityAddNotify, EntityComponentPbComponentPbOneof, EntityRemoveNotify,
+        EntitySendEventRequest, HookLockPointFinishRequest, HookLockPointRequest,
+        LevelEventNotify, OperationRestrictionNotify, SubmitAwakeAndLoadEntityNodeRequest,
+        TargetGearHitRequest,
+    };
+
+    let mut h = TestHarness::new("audit_291_lp143850005", Some(8));
+    let mut events = EventQueue::new();
+    h.state.player_components.scene.last_scene_info.instance_id = 8;
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+        if let Some(p) = sc.instance.players.first_mut() {
+            p.location = [1_108_056.0, 1_088_474.0, 20_280.0];
+        }
+        let cur_eid = sc.current_role_entity_id();
+        if let Some(ent) = sc.entity_mut(cur_eid)
+            && let Some(pos) = ent.position.as_mut()
+        {
+            pos.location = [1_108_056.0, 1_088_474.0, 20_280.0];
+        }
+    }
+    let _ = h.drain_count();
+
+    // 1. Spawn TargetGear 143850017 and verify EntityPb components, state tag, camp, and tags.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 143_850_017);
+    }
+    let active_tag = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "关卡.Common.状态.激活",
+    )
+    .expect("active tag id");
+    let invuln_tag = gameplay_tags::id_from_name(
+        &h.state.assets.tables.gameplay_tag_remap,
+        "物体.状态.不可攻击",
+    )
+    .expect("invulnerable tag id");
+    let init_adds: Vec<EntityAddNotify> = h.drain_decoded(EntityAddNotify::MSG_ID);
+    let target_pb = init_adds
+        .iter()
+        .flat_map(|a| a.EntityPbs.iter())
+        .find(|e| e.ConfigId == 143_850_017)
+        .expect("143850017 EntityAddNotify");
+    let target_nid = target_pb.Id;
+    let target_state_tag = target_pb.ComponentPbs.iter().find_map(|c| {
+        if let Some(EntityComponentPbComponentPbOneof::StateTagComponentPb(st)) = &c.ComponentPb {
+            Some(st.StateTagId)
+        } else {
+            None
+        }
+    });
+    assert_eq!(
+        target_state_tag,
+        Some(active_tag),
+        "143850017 must spawn in 关卡.Common.状态.激活"
+    );
+    assert!(
+        target_pb.ComponentPbs.iter().any(|c| matches!(
+            c.ComponentPb,
+            Some(EntityComponentPbComponentPbOneof::SceneItemComponentPb(_))
+        )),
+        "143850017 must carry SceneItemComponentPb"
+    );
+    {
+        let sc = h.state.scene.as_ref().unwrap();
+        let st = sc.entity(target_nid).expect("143850017 in scene");
+        assert_eq!(st.config.camp, 2, "143850017 must have Camp 2");
+        assert!(
+            !st.tag.as_ref().is_some_and(|tc| tc.tag_count(invuln_tag) > 0),
+            "143850017 must not spawn with 物体.状态.不可攻击"
+        );
+    }
+    let _ = h.drain_count();
+
+    // 2. Enter LP 143850005 (Node 36 -> 35 -> load 143850018+146850312 -> SubmitAwakeAndLoadEntityNode -> 5 + 10)
+    //    and verify Node 5 & Node 10 LevelEventNotify IncIds differ.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_level_play_enabled(&mut lctx, 143_850_005, true)
+            .expect("enable LP 143850005");
+        level_play::step_entered_tree_by_id(&mut lctx, 143_850_005)
+            .expect("step LP 143850005");
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 143_850_018);
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 146_850_312);
+    }
+    let awake_resp = crate::network::handlers::quest::handle_submit_awake_and_load_entity_node_request(
+        &mut h.state,
+        &mut events,
+        SubmitAwakeAndLoadEntityNodeRequest {
+            TreeOwnerId: 143_850_005,
+            TreeIncId: quest_types::bt_tree_inc_id(BtType::BtTypeLevelPlay, 143_850_005),
+            NodeId: 35,
+            ..Default::default()
+        },
+    )
+    .expect("submit AwakeAndLoadEntity Node 35");
+    assert_eq!(awake_resp.ErrorCode, Some(ErrorCode::Success));
+    let mut lp_adds: Vec<EntityAddNotify> = Vec::new();
+    let mut lp_events: Vec<LevelEventNotify> = Vec::new();
+    let mut pre_restrs: Vec<OperationRestrictionNotify> = Vec::new();
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() < 3 {
+            continue;
+        }
+        if let Ok(msg) = crate::audit_tests::Message::decode(&frame[3..]) {
+            match msg.header.message_id() {
+                id if id == EntityAddNotify::MSG_ID => {
+                    if let Ok(v) = <EntityAddNotify as sonoro_proto::PbMessage>::decode(&msg.payload) {
+                        lp_adds.push(v);
+                    }
+                }
+                id if id == LevelEventNotify::MSG_ID => {
+                    if let Ok(v) = <LevelEventNotify as sonoro_proto::PbMessage>::decode(&msg.payload) {
+                        lp_events.push(v);
+                    }
+                }
+                id if id == OperationRestrictionNotify::MSG_ID => {
+                    if let Ok(v) =
+                        <OperationRestrictionNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+                    {
+                        pre_restrs.push(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let node5_evts: Vec<&LevelEventNotify> = lp_events
+        .iter()
+        .filter(|ev| level_event_bt_node(ev) == Some((143_850_005, 5)))
+        .collect();
+    assert!(
+        node5_evts.iter().any(|ev| (ev.StartIndex, ev.EndIndex) == (0, 2))
+            && node5_evts.iter().any(|ev| (ev.StartIndex, ev.EndIndex) == (4, 5)),
+        "LP 143850005 Node 5 must emit spans (0..=2) and (4..=5) for OpenQte: {node5_evts:?}"
+    );
+    let node5_ev = node5_evts[0];
+    let node10_ev = lp_events
+        .iter()
+        .find(|ev| level_event_bt_node(ev) == Some((143_850_005, 10)))
+        .unwrap_or_else(|| {
+            panic!("LP 143850005 Node 10 LevelEventNotify missing: {lp_events:?}")
+        });
+    assert!(
+        node5_ev.IncId > 0 && node10_ev.IncId > 0 && node5_ev.IncId != node10_ev.IncId,
+        "Node 5 (IncId={}) and Node 10 (IncId={}) must have distinct positive IncIds",
+        node5_ev.IncId,
+        node10_ev.IncId
+    );
+    assert_eq!(
+        (node10_ev.StartIndex, node10_ev.EndIndex),
+        (0, 1),
+        "Node 10 must cover AdjustPlayerCamera + CameraLookAt (0..=1)"
+    );
+
+    assert!(
+        pre_restrs.iter().any(|r| !r.IsNull),
+        "Node 36 EnterActions must apply DisableModule OperationRestrictionNotify: {pre_restrs:?}"
+    );
+
+    // Verify Phantom 5021001 & HookPoint 143850018 & QTE trigger 146850312 spawned cleanly.
+    let hook_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(143_850_018)
+        .expect("143850018 HookPoint spawned by Node 35");
+    let qte_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(146_850_312)
+        .expect("146850312 QTE entity spawned by Node 35");
+    let phantom_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .phantom_role_entity_id(5_021_001)
+        .expect("Phantom 5021001 auto-preloaded when 143850018 spawned");
+    let phantom_pb = lp_adds
+        .iter()
+        .flat_map(|a| a.EntityPbs.iter())
+        .find(|e| e.Id == phantom_nid)
+        .expect("Phantom 5021001 EntityAddNotify");
+    let mut saw_buff1 = false;
+    let mut saw_buff2 = false;
+    let mut saw_passive = false;
+    for comp in &phantom_pb.ComponentPbs {
+        match comp.ComponentPb.as_ref() {
+            Some(EntityComponentPbComponentPbOneof::FightBuffComponent(fb)) => {
+                saw_buff1 = fb.FightBuffInfos.iter().any(|b| b.BuffId == 5_021_000_001);
+                saw_buff2 = fb.FightBuffInfos.iter().any(|b| b.BuffId == 5_021_999_002);
+            }
+            Some(EntityComponentPbComponentPbOneof::PassiveGaSkillComponentPb(ps)) => {
+                saw_passive = ps
+                    .SkillComponentPb
+                    .iter()
+                    .any(|s| s.SkillId == 5_021_008);
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_buff1 && saw_buff2, "Phantom 5021001 must carry buffs 5021000001 and 5021999002");
+    assert!(saw_passive, "Phantom 5021001 must carry PassiveGaSkill 5021008");
+    assert_eq!(
+        h.state.scene.as_ref().unwrap().entity(phantom_nid).unwrap().config.camp,
+        0,
+        "Phantom 5021001 must have Camp 0"
+    );
+
+    // 3. Simulate HookLockPointFinish (200006 end), then HookLockPoint (5021008), QTE success, TargetGearHit(502100406).
+    let hook_fin = world_puzzle::handle_hook_lock_point_finish_request(
+        &mut h.state,
+        HookLockPointFinishRequest { EntityId: hook_nid },
+    )
+    .expect("finish initial hook");
+    assert_eq!(hook_fin.ErrorCode, Some(ErrorCode::Success));
+    let hook_slash = world_puzzle::handle_hook_lock_point_request(
+        &mut h.state,
+        HookLockPointRequest { EntityId: hook_nid },
+    )
+    .expect("slash hook lock");
+    assert_eq!(hook_slash.ErrorCode, Some(ErrorCode::Success));
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(143_850_018)
+            .is_some(),
+        "143850018 must remain alive until LP 143850005 Node 3 DestroyEntity"
+    );
+
+    let qte_resp = world_puzzle::handle_entity_send_event_request(
+        &mut h.state,
+        EntitySendEventRequest {
+            EntityId: qte_nid,
+            EventKey: b"LevelQteSuccess".to_vec(),
+        },
+    )
+    .expect("LevelQteSuccess on 146850312");
+    assert_eq!(qte_resp.ErrorCode, Some(ErrorCode::Success));
+
+    let _ = h.drain_count();
+    let hit_resp = combat_sync::handle_target_gear_hit_request(
+        &mut h.state,
+        &mut events,
+        TargetGearHitRequest {
+            EntityId: target_nid,
+            BulletId: 502_100_406,
+            ..Default::default()
+        },
+    )
+    .expect("TargetGearHit on 143850017");
+    assert_eq!(hit_resp.ErrorCode, Some(ErrorCode::Success));
+
+    // 4. Verify 143850017 destroys self -> Node 8 -> Node 3 completes LP 143850005, EnableAll, cleanup.
+    let mut removes: Vec<EntityRemoveNotify> = Vec::new();
+    let mut post_restrs: Vec<OperationRestrictionNotify> = Vec::new();
+    while let Ok(frame) = h.rx.try_recv() {
+        if frame.len() < 3 {
+            continue;
+        }
+        if let Ok(msg) = crate::audit_tests::Message::decode(&frame[3..]) {
+            match msg.header.message_id() {
+                id if id == EntityRemoveNotify::MSG_ID => {
+                    if let Ok(v) =
+                        <EntityRemoveNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+                    {
+                        removes.push(v);
+                    }
+                }
+                id if id == OperationRestrictionNotify::MSG_ID => {
+                    if let Ok(v) =
+                        <OperationRestrictionNotify as sonoro_proto::PbMessage>::decode(&msg.payload)
+                    {
+                        post_restrs.push(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        removes
+            .iter()
+            .any(|r| r.RemoveInfos.iter().any(|info| info.EntityId == target_nid)),
+        "TargetGearHit(502100406) must DestroySelf 143850017: {removes:?}"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(143_850_017)
+            .is_none(),
+        "143850017 must be removed from scene"
+    );
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .completed_level_plays
+            .contains(&143_850_005),
+        "LP 143850005 must complete after 143850017 destruction"
+    );
+    assert_eq!(
+        post_restrs.last().map(|r| r.IsNull),
+        Some(true),
+        "Node 3 must emit EnableAll (OperationRestrictionNotify IsNull=true): {post_restrs:?}"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(143_850_018)
+            .is_none(),
+        "Node 3 must DestroyEntity 143850018"
+    );
+}
+
+#[test]
+fn audit_292_level_play_data_lifecycle_zaxis_refresh_and_client_actions() {
+    use sonoro_gamesv_logic::helpers::{level_play, quest_actions, quest_engine, quest_types::ActionCallbacks};
+    use sonoro_proto::enums::{BtType, GameCtxType};
+    use sonoro_proto::pb::{GameCtxPbCtxInfoOneof, LevelEventNotify, LevelPlayStateNotify};
+
+    // 1. Newly registered client actions must be binary-searchable.
+    for name in [
+        "GiantToggleModel",
+        "SetEntityClientVisible",
+        "SetTeleControl",
+        "StopMotorCruise",
+        "TriggerSystemRandomPlot",
+    ] {
+        assert!(
+            quest_engine::is_client_action_name_registered(name),
+            "{name} must be registered in CLIENT_EXECUTABLE_BT_ACTIONS"
+        );
+    }
+
+    let mut h = TestHarness::new("audit_292_lp_lifecycle", Some(8));
+    let mut events = EventQueue::new();
+    h.state.player_components.scene.last_scene_info.instance_id = 8;
+    {
+        use sonoro_gamesv_logic::component::entity::EntityComponentStorage;
+        use sonoro_gamesv_logic::component::entity::small::{ConfigComponent, ConfigType, EntityState, EntityType};
+        let sc = h.state.scene.as_mut().expect("scene");
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+        let storage = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 0,
+                config_id: 1501,
+                config_type: ConfigType::Character,
+                entity_type: EntityType::Player,
+                state: EntityState::Default,
+            },
+        );
+        let _ = sc.spawn(storage);
+    }
+    let _ = h.drain_count();
+    events.clear();
+
+    // 2. Verify LevelPlayData new fields parsed cleanly from real assets.
+    let lp_178 = h
+        .state
+        .assets
+        .tables
+        .level_play_data
+        .get_data_by_id(&178_750_001)
+        .expect("LP 178750001")
+        .into_owned();
+    assert!(lp_178.Data.AutoRestoreTreeAddedPlayerBuff);
+
+    let lp_110000003 = h
+        .state
+        .assets
+        .tables
+        .level_play_data
+        .get_data_by_id(&110_000_003)
+        .expect("LP 110000003")
+        .into_owned();
+    assert!(!lp_110000003.Data.LevelPlayOpenActions.is_empty());
+
+    let lp_131900003 = h
+        .state
+        .assets
+        .tables
+        .level_play_data
+        .get_data_by_id(&131_900_003)
+        .expect("LP 131900003")
+        .into_owned();
+    assert!(!lp_131900003.Data.LevelPlayCloseActions.is_empty());
+
+    let lp_110000000 = h
+        .state
+        .assets
+        .tables
+        .level_play_data
+        .get_data_by_id(&110_000_000)
+        .expect("LP 110000000")
+        .into_owned();
+    let rc_110 = lp_110000000.Data.LevelPlayRewardConfig.as_ref().unwrap();
+    assert_eq!(rc_110.FirstRewardId, 211);
+    assert!(!rc_110.FirstCompleteActions.is_empty());
+    assert!(lp_110000000.Data.LevelPlayRefreshConfig.is_some());
+
+    let lp_z = h
+        .state
+        .assets
+        .tables
+        .level_play_data
+        .get_data_by_id(&200_900_007)
+        .expect("LP 200900007")
+        .into_owned();
+    let zaxis = lp_z.Data.LevelPlayZaxis.as_ref().expect("LP 200900007 Zaxis");
+    assert_eq!((zaxis.Up, zaxis.Down), (10_000.0, 2_000.0));
+
+    // 3. AutoRestoreTreeAddedPlayerBuff tracks AddBuffToPlayer and strips buffs on LP completion.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_cbs = ActionCallbacks {
+            bt_type: BtType::BtTypeLevelPlay,
+            ..quest_engine::action_callbacks()
+        };
+        let add_buff = serde_json::json!({
+            "Name": "AddBuffToPlayer",
+            "Params": { "BuffIds": [640_018_020_i64] }
+        });
+        quest_actions::execute_action(&mut qctx, &mut lp_cbs, 178_750_001, 1, &add_buff)
+            .expect("AddBuffToPlayer in LP 178750001");
+    }
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .lp_added_player_buffs
+            .get(&178_750_001)
+            .is_some_and(|v| v.contains(&640_018_020)),
+        "AutoRestoreTreeAddedPlayerBuff must record added buff"
+    );
+    events.clear();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::complete_level_play(&mut lctx, 178_750_001).expect("complete LP 178750001");
+    }
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .lp_added_player_buffs
+            .get(&178_750_001)
+            .is_none(),
+        "complete_level_play must clear tracked lp_added_player_buffs"
+    );
+    assert!(
+        events.drain_all().any(|ev| matches!(
+            ev,
+            sonoro_gamesv_logic::events::Event::BuffRemovalById { buff_id: 640_018_020, .. }
+        )),
+        "complete_level_play must enqueue BuffRemovalById for AutoRestoreTreeAddedPlayerBuff"
+    );
+
+    // 4. LevelPlayCloseActions executes and emits LevelPlayDestroyAction LevelEventNotify.
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_level_play_enabled(&mut lctx, 131_900_003, false)
+            .expect("disable LP 131900003");
+    }
+    let close_evts: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+    assert!(
+        close_evts.iter().any(|ev| {
+            ev.GameCtx.as_ref().is_some_and(|g| {
+                g.CtxType == Some(GameCtxType::LevelPlayDestroyAction)
+                    && matches!(
+                        g.CtxInfo,
+                        Some(GameCtxPbCtxInfoOneof::LevelPlayDestroyAction(ref c))
+                            if c.LevelPlayId == 131_900_003
+                    )
+            })
+        }),
+        "disabling LP 131900003 must emit LevelPlayDestroyAction LevelEventNotify: {close_evts:?}"
+    );
+
+    // 5. SetReviveRegion Remove clears revive_region:{id} and region:revive_id.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_cbs = ActionCallbacks {
+            bt_type: BtType::BtTypeLevelPlay,
+            ..quest_engine::action_callbacks()
+        };
+        quest_actions::execute_action(
+            &mut qctx,
+            &mut lp_cbs,
+            140_000_004,
+            1,
+            &serde_json::json!({"Name": "SetReviveRegion", "Params": {"SetReviveType": "Add", "ReviveId": 14000004}}),
+        )
+        .expect("add revive region");
+        quest_actions::execute_action(
+            &mut qctx,
+            &mut lp_cbs,
+            140_000_004,
+            2,
+            &serde_json::json!({"Name": "SetReviveRegion", "Params": {"SetReviveType": "Remove", "ReviveId": 14000004}}),
+        )
+        .expect("remove revive region");
+    }
+    assert_eq!(
+        h.state.player_components.progress.info.get_key_int("revive_region:14000004"),
+        0
+    );
+    assert_eq!(
+        h.state.player_components.progress.info.get_key_int("region:revive_id"),
+        0
+    );
+
+    // 6. LevelPlayRefreshConfig sets lp_refresh_due and refreshes LP once due.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::complete_level_play(&mut lctx, 103_000_002).expect("complete LP 103000002");
+    }
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_refresh_due:103000002")
+            > 0,
+        "completing LP 103000002 (Completed RefreshConfig) must record lp_refresh_due"
+    );
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_refresh_due:103000002", sonoro_gamesv_logic::scene::now_millis() - 1000);
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::sync_on_login(&mut lctx).expect("sync_on_login refreshes due LP");
+    }
+    assert!(
+        !h.state
+            .player_components
+            .quest
+            .info
+            .completed_level_plays
+            .contains(&103_000_002),
+        "expired lp_refresh_due must clear completed_level_plays for 103000002"
+    );
+    let refresh_states: Vec<LevelPlayStateNotify> = h.drain_decoded(LevelPlayStateNotify::MSG_ID);
+    assert!(
+        refresh_states.iter().any(|s| s.Id == 103_000_002 && s.State == 2),
+        "refreshed LP 103000002 must push State=2: {refresh_states:?}"
+    );
+}
+
+#[test]
+fn audit_293_ping_visibility_buff_dirty_save_and_qte_hook_awake() {
+    use crate::network::handlers::{combat, fsm};
+    use sonoro_gamesv_logic::component::entity::EntityComponentStorage;
+    use sonoro_gamesv_logic::component::entity::small::{
+        ConfigComponent, ConfigType, EntityState, EntityType,
+    };
+    use sonoro_gamesv_logic::helpers::{quest_actions, quest_engine, quest_types::ActionCallbacks};
+    use sonoro_proto::enums::BtType;
+    use sonoro_proto::pb::{
+        ActorVisiblePush, AiBlackboardsPush, BlackboardParam, BlackboardParamValueOneof,
+        CombatCommon, CombatNotifyDataMessageOneof, CombatPushData, CombatPushDataMessageOneof,
+        CombatReceiveDataMessageOneof, CombatSendData, CombatSendDataMessageOneof,
+        CombatSendPackRequest, EntityAddNotify, FlowShowEntityNotify, TraceQuestNotify,
+    };
+
+    let mut h = TestHarness::new("audit_293_ping_and_bugs", Some(8));
+    let mut events = EventQueue::new();
+    h.state.player_components.scene.last_scene_info.instance_id = 8;
+
+    let (player_hdl, player_nid, custom_nid) = {
+        let sc = h.state.scene.as_mut().expect("scene");
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+        let player_hdl = sc.spawn(EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 0,
+                config_id: 1501,
+                config_type: ConfigType::Character,
+                entity_type: EntityType::Player,
+                state: EntityState::Default,
+            },
+        ));
+        let custom_hdl = sc.spawn(EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 2,
+                config_id: 197,
+                config_type: ConfigType::Level,
+                entity_type: EntityType::Custom,
+                state: EntityState::Default,
+            },
+        ));
+        (player_hdl, player_hdl.net_id, custom_hdl.net_id)
+    };
+    let _ = h.drain_count();
+    events.clear();
+
+    // 1. EntityType::Custom visibility must never emit ActorVisibleNotify.
+    let mut pack = Vec::new();
+    assert!(
+        h.state
+            .scene
+            .as_mut()
+            .unwrap()
+            .set_entity_visibility(custom_nid, true, &mut pack)
+    );
+    assert!(
+        !pack.iter().any(|d| matches!(
+            &d.Message,
+            Some(CombatReceiveDataMessageOneof::CombatNotifyData(cn))
+                if matches!(cn.Message, Some(CombatNotifyDataMessageOneof::ActorVisibleNotify(_)))
+        )),
+        "EntityType::Custom set_entity_visibility must not emit ActorVisibleNotify"
+    );
+    pack.clear();
+
+    fsm::handle_actor_visible_push(
+        &mut h.state,
+        Some(&CombatCommon {
+            EntityId: custom_nid,
+            ..Default::default()
+        }),
+        &mut pack,
+        ActorVisiblePush {
+            Id: custom_nid,
+            IsActorVisible: true,
+        },
+    );
+    assert!(
+        pack.is_empty(),
+        "EntityType::Custom ActorVisiblePush must not echo ActorVisibleNotify"
+    );
+
+    // 2. ClearEntityVisibleTag clears hidden status without pinning shown_entities or force-spawning.
+    let feibi_cfg_id = 106_900_006;
+    let feibi_multi_map =
+        quest_actions::is_multi_map_entity(&h.state.assets, i64::from(feibi_cfg_id));
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(feibi_cfg_id)
+            .is_none()
+    );
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_hidden_in_map(8, feibi_cfg_id, feibi_multi_map);
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_cbs = ActionCallbacks {
+            bt_type: BtType::BtTypeLevelPlay,
+            ..quest_engine::action_callbacks()
+        };
+        quest_actions::execute_action(
+            &mut qctx,
+            &mut lp_cbs,
+            106_000_005,
+            1,
+            &serde_json::json!({
+                "Name": "ClearEntityVisibleTag",
+                "Params": { "EntityIds": [feibi_cfg_id] }
+            }),
+        )
+        .expect("ClearEntityVisibleTag");
+    }
+    assert!(
+        !h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_hidden_in_map(8, feibi_cfg_id, feibi_multi_map),
+        "ClearEntityVisibleTag must clear hidden flag"
+    );
+    assert!(
+        !h.state
+            .player_components
+            .quest
+            .info
+            .is_entity_shown_in_map(8, feibi_cfg_id, feibi_multi_map),
+        "ClearEntityVisibleTag must not pin unspawned entity in shown_entities"
+    );
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(feibi_cfg_id)
+            .is_none(),
+        "ClearEntityVisibleTag must not force-spawn unspawned InSleep entity"
+    );
+    assert!(
+        h.drain_decoded::<EntityAddNotify>(EntityAddNotify::MSG_ID)
+            .is_empty()
+    );
+    assert!(
+        h.drain_decoded::<FlowShowEntityNotify>(FlowShowEntityNotify::MSG_ID)
+            .is_empty()
+    );
+
+    // 3. BuffChange without active buff/tag listener skips condition scans; idle step returns false.
+    assert!(
+        !quest_engine::events::has_active_buff_or_tag_listener(
+            &h.state.assets,
+            &h.state.player_components.quest.info,
+            Some(&h.state.player_components.progress.info),
+        ),
+        "fresh state without buff/tag quest/LP conditions must skip BuffChange scans"
+    );
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        assert!(
+            !quest_engine::tree::step_pending_control_nodes(&mut qctx)
+                .expect("step_pending_control_nodes"),
+            "step_pending_control_nodes must return false when nothing changed"
+        );
+    }
+    let _ = h.drain_count();
+    events.enqueue(sonoro_gamesv_logic::events::Event::BuffChange {
+        player_id: h.state.player_id,
+        entity: player_hdl,
+        buff_id: 1_311_600_141,
+        stack_count: 1,
+        is_add: true,
+        instigator: player_hdl,
+    });
+    crate::network::connection::drain_event_queue(&mut events, &mut h.state).unwrap();
+    assert!(
+        h.drain_decoded::<TraceQuestNotify>(TraceQuestNotify::MSG_ID)
+            .is_empty(),
+        "skipped BuffChange must not trigger TraceQuestNotify"
+    );
+
+    // 4. AiBlackboardsPush coalesces dirty progress saves and skips unchanged values.
+    let _ = h.state.dirty_saves.take_progress_dirty();
+    let push_bb = |h: &mut TestHarness, events: &mut EventQueue, val: i32| {
+        let _ = combat::handle_combat_send_pack_request(
+            &mut h.state,
+            events,
+            CombatSendPackRequest {
+                Data: vec![CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Push(CombatPushData {
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: player_nid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatPushDataMessageOneof::AiBlackboardsPush(
+                            AiBlackboardsPush {
+                                AiBlackboards: vec![BlackboardParam {
+                                    Key: b"audit_bb_key".to_vec(),
+                                    Value: Some(BlackboardParamValueOneof::IntValue(val)),
+                                    ..Default::default()
+                                }],
+                            },
+                        )),
+                    })),
+                }],
+                HostPlayerId: 0,
+            },
+        )
+        .expect("AiBlackboardsPush handle_combat_send_pack_request");
+    };
+    push_bb(&mut h, &mut events, 42);
+    assert!(
+        h.state.dirty_saves.take_progress_dirty(),
+        "changed AiBlackboardsPush must mark progress dirty"
+    );
+    push_bb(&mut h, &mut events, 42);
+    assert!(
+        !h.state.dirty_saves.take_progress_dirty(),
+        "unchanged AiBlackboardsPush must not mark progress dirty"
+    );
+    push_bb(&mut h, &mut events, 99);
+    events.enqueue(sonoro_gamesv_logic::events::Event::DirtySavesDue {
+        now_ms: sonoro_gamesv_logic::scene::now_millis() + 60_000,
+    });
+    crate::network::connection::drain_event_queue(&mut events, &mut h.state).unwrap();
+    assert!(
+        !h.state.dirty_saves.take_progress_dirty(),
+        "DirtySavesDue must flush progress_dirty"
+    );
+
+    // 5. Awakening LevelQteComponent entity 146850432 must also awaken referenced InSleep HookEntityId 146850430.
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(146_850_430)
+            .is_none(),
+        "146850430 starts unspawned (InSleep)"
+    );
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_cbs = ActionCallbacks {
+            bt_type: BtType::BtTypeLevelPlay,
+            ..quest_engine::action_callbacks()
+        };
+        quest_actions::execute_action(
+            &mut qctx,
+            &mut lp_cbs,
+            146_850_003,
+            5,
+            &serde_json::json!({
+                "Name": "AwakeEntity",
+                "Params": { "EntityIds": [146850432] }
+            }),
+        )
+        .expect("AwakeEntity 146850432");
+    }
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(146_850_430)
+            .is_some(),
+        "awakening QTE trigger 146850432 must also awaken referenced HookEntityId 146850430"
+    );
+}
+
+#[test]
+fn audit_294_lp_wait_repeater_flow_order_and_quest_rollback_suppression() {
+    use crate::network::handlers::{flow, quest};
+    use sonoro_gamesv_fs::quest_info::ActiveQuest;
+    use sonoro_gamesv_logic::component::entity::EntityComponentStorage;
+    use sonoro_gamesv_logic::component::entity::small::{
+        ConfigComponent, ConfigType, EntityState, EntityType,
+    };
+    use sonoro_gamesv_logic::helpers::level_play::{self, LevelPlayContext};
+    use sonoro_gamesv_logic::helpers::quest_engine;
+    use sonoro_gamesv_logic::schedulers::QuestTimerQueue;
+    use sonoro_proto::enums::BtType;
+    use sonoro_proto::pb::{
+        BtRollbackRequest, BtRollbackStartNotify, FlowEndRequest, QuestReviewInfoRequest,
+    };
+
+    let mut h = TestHarness::new("audit294", Some(8));
+    let mut events = EventQueue::new();
+
+    // 1. Single [Wait(10)] in LP 146850003 Node 76 must stay Running until due, then complete.
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.sent_lp_bt_trees.insert(146_850_003);
+        let role_hdl = sc
+            .spawn_with_net_id(
+                9_400_001,
+                EntityComponentStorage::new(
+                    9_400_001,
+                    ConfigComponent {
+                        camp: 1,
+                        config_id: 1603,
+                        entity_type: EntityType::Player,
+                        config_type: ConfigType::Character,
+                        state: EntityState::Default,
+                    },
+                ),
+            )
+            .unwrap();
+        sc.entities[role_hdl.index].visible = true;
+        sc.formation_info.cur_formation = 0;
+        sc.formation_info.formations[0].cur_role = 1603;
+        sc.formation_info.formations[0].roles[0] = Some(FormationRole {
+            entity_id: 9_400_001,
+            role_id: 1603,
+            on_stage_without_control: false,
+        });
+    }
+    let _ = h.drain_count();
+    if !h
+        .state
+        .player_components
+        .quest
+        .info
+        .progress
+        .entered_level_plays
+        .contains(&146_850_003)
+    {
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(146_850_003);
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        for fin_id in [5i32, 6, 2, 52, 51, 80] {
+            lp_ctx
+                .progress_comp
+                .as_deref_mut()
+                .unwrap()
+                .info
+                .mark_claim(&format!("lp_node:146850003:{fin_id}"));
+        }
+        level_play::step_entered_tree_by_id(&mut lp_ctx, 146_850_003).expect("step LP N73");
+        assert!(
+            lp_ctx
+                .scene
+                .has_pending_bt_wait_for_node(BtType::BtTypeLevelPlay, 146_850_003, 76),
+            "single [Wait(10)] in LP Action N76 must schedule pending bt_node_wait instead of finishing in 0ms"
+        );
+        assert!(
+            !lp_ctx
+                .progress_comp
+                .as_deref()
+                .unwrap()
+                .info
+                .has_claim("lp_node:146850003:76"),
+            "N76 must not mark finished in 0ms before Wait(10) elapses"
+        );
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::on_timers_due(
+            &mut qctx,
+            sonoro_gamesv_logic::scene::now_millis() + 15_000,
+        )
+        .expect("fire due N76 Wait(10)");
+    }
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("lp_node:146850003:76"),
+        "N76 must complete once its Wait(10) timer expires"
+    );
+
+    // 2. LP 146850003 N7 PlayFlow("剧情_2.4_祭坛", 1, 1, Async: true) must block N9 from entering N4 until FlowEndRequest.
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::start_flow_params_bt(
+            &mut qctx,
+            146_850_003,
+            7,
+            BtType::BtTypeLevelPlay,
+            "剧情_2.4_祭坛",
+            1,
+            1,
+            false,
+            true,
+        )
+        .expect("start async Flow 剧情_2.4_祭坛");
+    }
+    let async_flow_inc = h.state.scene.as_ref().unwrap().active_async_blocking_flow_inc_id;
+    assert_ne!(async_flow_inc, 0);
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        for fin_id in [7i32, 73] {
+            lp_ctx
+                .progress_comp
+                .as_deref_mut()
+                .unwrap()
+                .info
+                .mark_claim(&format!("lp_node:146850003:{fin_id}"));
+        }
+        level_play::step_entered_tree_by_id(&mut lp_ctx, 146_850_003)
+            .expect("step LP while Flow 537 active");
+        assert!(
+            !lp_ctx
+                .progress_comp
+                .as_deref()
+                .unwrap()
+                .info
+                .has_claim("lp_node:146850003:41")
+                && lp_ctx
+                    .scene
+                    .get_action_node_next_idx(BtType::BtTypeLevelPlay, 146_850_003, 43)
+                    .is_none(),
+            "N9 must NOT enter N4 while LP 146850003 async blocking flow is active"
+        );
+    }
+
+    // 3. Outer Quest 125000125 RangeLimiting (N206) must be suppressed while LP 146850003 async blocking flow is active.
+    let q125_nodes = h
+        .state
+        .assets
+        .quest_nodes
+        .get_owner_nodes(125_000_125)
+        .expect("quest 125000125 nodes");
+    let n206 = q125_nodes.iter().find(|n| n.id == 206).expect("Q125 N206").clone();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut ftimers = QuestTimerQueue::default();
+        let fail_res = quest_engine::eval_quest_failed_condition_for_bt_pub(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            125_000_125,
+            &n206,
+            Some([1_204_027.88, 1_164_815.38, -2_558.86]),
+            &mut ftimers,
+        )
+        .expect("eval Q125 N206 during LP blocking flow");
+        assert_eq!(
+            fail_res, None,
+            "outer quest RangeLimiting must NOT trigger during active LP async blocking flow"
+        );
+    }
+
+    // Ending async blocking flow advances LP 146850003 into N4 cleanly!
+    flow::handle_flow_end_request(
+        &mut h.state,
+        &mut events,
+        FlowEndRequest {
+            FlowIncId: async_flow_inc,
+            IsSkip: false,
+            ..Default::default()
+        },
+    )
+    .expect("end async flow");
+    assert_eq!(
+        h.state.scene.as_ref().unwrap().active_async_blocking_flow_inc_id,
+        0
+    );
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("lp_node:146850003:41"),
+        "ending Flow must allow N9 to enter N4 (completing N41)"
+    );
+
+    // 4. Phantom role transform exit grace: CheckCurrentRole Ne 5021 in N29/N37 must wait while 5021001 transforms.
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        let phantom_hdl = sc
+            .spawn_with_net_id(
+                9_400_502,
+                EntityComponentStorage::new(
+                    9_400_502,
+                    ConfigComponent {
+                        camp: 1,
+                        config_id: 5021001,
+                        entity_type: EntityType::Player,
+                        config_type: ConfigType::Character,
+                        state: EntityState::Default,
+                    },
+                ),
+            )
+            .unwrap();
+        sc.entities[phantom_hdl.index].visible = false;
+        sc.phantom_role_entity_ids = vec![9_400_502];
+    }
+    let now0 = sonoro_gamesv_logic::scene::now_millis();
+    assert!(
+        !h.state
+            .scene
+            .as_mut()
+            .unwrap()
+            .arm_or_check_role_exit_grace(146_850_003, 29, 5021, now0),
+        "first CheckCurrentRole Ne 5021 evaluation before role switch must hold (grace armed)"
+    );
+    h.state
+        .scene
+        .as_mut()
+        .unwrap()
+        .mark_role_exit_grace_entered(|rid| rid == 5021);
+    assert!(
+        h.state
+            .scene
+            .as_mut()
+            .unwrap()
+            .arm_or_check_role_exit_grace(146_850_003, 29, 5021, now0 + 50),
+        "after entering 5021 and subsequently exiting it, CheckCurrentRole Ne 5021 must immediately pass"
+    );
+
+    // 5. Foreground quest BtRollbackRequest echo within 1500ms after server rollback must be deduped.
+    h.state.player_components.quest.info.tracked_quest_id = 125_000_125;
+    h.state
+        .player_components
+        .quest
+        .info
+        .active_quests
+        .push(ActiveQuest {
+            quest_id: 125_000_125,
+            active_nodes: vec![125],
+            finished_nodes: vec![205],
+            ..Default::default()
+        });
+    if let Some(sc) = h.state.scene.as_mut() {
+        sc.last_server_rollback_quest_id = 125_000_125;
+        sc.last_server_rollback_ms = sonoro_gamesv_logic::scene::now_millis();
+    }
+    let _ = h.drain_count();
+    quest::handle_bt_rollback_request(
+        &mut h.state,
+        &mut events,
+        BtRollbackRequest {
+            TreeOwnerId: 125_000_125,
+            TreeIncId: 125_000_125,
+            Select: 1,
+        },
+    )
+    .expect("deduped foreground BtRollbackRequest");
+    assert!(
+        h.drain_decoded::<BtRollbackStartNotify>(BtRollbackStartNotify::MSG_ID)
+            .is_empty(),
+        "foreground quest client Select=1 echo within 1500ms of server rollback must not roll back twice"
+    );
+
+    // 6. Hot-path RPCs defer persistence via DirtySaveQueue instead of blocking on disk writes.
+    let _ = h.state.dirty_saves.take_progress_dirty();
+    quest::handle_quest_review_info_request(&mut h.state, QuestReviewInfoRequest {})
+        .expect("QuestReviewInfoRequest");
+    assert!(
+        h.state.dirty_saves.take_progress_dirty(),
+        "QuestReviewInfoRequest must mark DirtySaveQueue progress dirty"
+    );
+}
+
+#[test]
+fn audit_146850003_complete_flow_and_wuthering_relogin_restore() {
+    use sonoro_gamesv_logic::handlers::scene as scene_logic;
+    use sonoro_gamesv_logic::helpers::{level_play, level_play::LevelPlayContext, quest_actions, quest_engine, save_block};
+    use sonoro_gamesv_fs::scene_instance::ScenePlayer;
+    use sonoro_proto::pb::{
+        FlowServerSkipNotify, TeleportNotify,
+    };
+
+    // 1. N38 and N65 SetPlayerPos carry DisableAutoFade=true (DisableAutoFadeInScreen: true).
+    let mut h = TestHarness::new("audit146850003_e2e", Some(8));
+    let mut events = EventQueue::new();
+    let _ = h.drain_count();
+    let lp_nodes = h
+        .state
+        .assets
+        .level_play_nodes
+        .get_owner_nodes(146_850_003)
+        .expect("LP 146850003 nodes");
+    for nid in [38i32, 65] {
+        let node = lp_nodes.iter().find(|n| n.id == nid).expect("tele node");
+        let actions = node.data["Actions"].as_array().unwrap();
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        cbs.bt_type = BtType::BtTypeLevelPlay;
+        quest_actions::execute_action_list(&mut qctx, &mut cbs, 146_850_003, nid, actions)
+            .expect("execute SetPlayerPos node");
+        let tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+        assert!(
+            tps.iter().any(|tp| tp.DisableAutoFade),
+            "LP 146850003 N{nid} TeleportNotify must set DisableAutoFade=true: {tps:?}"
+        );
+    }
+
+    // 2. arm_or_check_role_exit_grace must NOT auto-expire after 2000ms before 5021 is entered.
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        let t0 = 1_000_000;
+        assert!(!sc.arm_or_check_role_exit_grace(146_850_003, 29, 5021, t0));
+        assert!(
+            !sc.arm_or_check_role_exit_grace(146_850_003, 29, 5021, t0 + 5_000),
+            "N29/N59/N47 must wait while camera pans / before 5021 transform enters"
+        );
+        sc.mark_role_exit_grace_entered(|rid| rid == 5021);
+        assert!(
+            sc.arm_or_check_role_exit_grace(146_850_003, 29, 5021, t0 + 5_100),
+            "once 5021 entered and exited, CheckCurrentRole Ne 5021 must pass"
+        );
+    }
+
+    // 3. LP N53 Wait(10) schedules timer and advances cleanly after wait completes, and
+    //    LP rollback while client_black_screen_open emits FadeOutScreen clear.
+    {
+        h.state.player_components.quest.info.progress.entered_level_plays = vec![146_850_003];
+        let _ = h.drain_count();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            for fin_id in [6i32, 11, 12, 29, 38, 5, 81, 68] {
+                lp_ctx
+                    .progress_comp
+                    .as_deref_mut()
+                    .unwrap()
+                    .info
+                    .mark_claim(&format!("lp_node:146850003:{fin_id}"));
+            }
+            level_play::step_entered_tree_by_id(&mut lp_ctx, 146_850_003)
+                .expect("step LP N53");
+            assert!(
+                lp_ctx
+                    .scene
+                    .has_pending_bt_wait_for_node(BtType::BtTypeLevelPlay, 146_850_003, 53),
+                "N53 Wait(10) must arm pending wait before AwakeEntity(146850380)"
+            );
+        }
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.mark_client_black_screen_open(sonoro_gamesv_logic::scene::now_millis(), true);
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut lp_ctx = LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::on_level_play_enabled(&mut lp_ctx, 146_850_003, false)
+                .expect("disable LP clears black screen");
+        }
+        let skips: Vec<FlowServerSkipNotify> = h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+        assert!(
+            skips.iter().any(|s| s.FadeOutScreen),
+            "closing LP while client_black_screen_open must push FadeOutScreen"
+        );
+    }
+
+    // 4. WuWa relogin restore:
+    //    (a) Quest 125000125 N125 inside N205 (DisableRollbackWhileReconnect: true) preserves
+    //        N125, entered LP 146850003, and custom player position across login!
+    let mut h_persist = TestHarness::new("audit_persist_125_n205", Some(8));
+    let mut ev_p = EventQueue::new();
+    let custom_pos = [1_205_000.0, 1_161_000.0, 4_200.0];
+    {
+        h_persist.state.player_components.quest.info.tracked_quest_id = 125_000_125;
+        let aq = h_persist
+            .state
+            .player_components
+            .quest
+            .info
+            .get_or_add_active_quest(125_000_125);
+        aq.active_nodes = vec![125];
+        aq.finished_nodes = vec![205, 74, 80, 93];
+        h_persist
+            .state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays = vec![146_850_003];
+        h_persist.state.scene = None;
+        h_persist
+            .state
+            .player_components
+            .scene
+            .last_scene_info
+            .instance_id = 8;
+        let mut sc = sonoro_gamesv_logic::scene::Scene::init(&h_persist.state.fs, 1, 8).unwrap();
+        sc.instance.players = vec![ScenePlayer {
+            id: 1,
+            group_type: 1,
+            location: custom_pos,
+            rotation: [0.0; 3],
+        }];
+        sc.save_persistent(&h_persist.state.fs).unwrap();
+    }
+    quest_engine::sync_on_login(&mut h_persist.state.quest_context(&mut ev_p))
+        .expect("sync_on_login persist");
+    assert!(
+        !h_persist
+            .state
+            .player_components
+            .quest
+            .login_restore
+            .reenter_quests
+            .contains(&125_000_125),
+        "DisableRollbackWhileReconnect=true block N205 must NOT roll back Quest 125000125"
+    );
+    let aq_after = h_persist
+        .state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(125_000_125)
+        .expect("active 125000125");
+    assert!(
+        aq_after.active_nodes.contains(&125),
+        "DisableRollbackWhileReconnect=true block N205 must preserve active node 125, got {:?}",
+        aq_after.active_nodes
+    );
+    assert!(
+        h_persist
+            .state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .contains(&146_850_003)
+    );
+
+    //    (b) Quest 139000025 N97 (no DisableRollbackWhileReconnect) DOES roll back AND applies
+    //        PosRollbackCfg on fresh login even when `location` is Some(last_scene_pos)!
+    let mut h_rb = TestHarness::new("audit_rollback_n97_with_loc", Some(8));
+    let mut ev_rb = EventQueue::new();
+    let q139_nodes = h_rb
+        .state
+        .assets
+        .quest_nodes
+        .get_owner_nodes(139_000_025)
+        .expect("139000025 nodes");
+    let child_in_97 = q139_nodes
+        .iter()
+        .find(|n| n.parent_id == 97 || save_block::find_enclosing_save_node(&q139_nodes, n.id) == Some(97) && n.id != 97)
+        .expect("child inside 97")
+        .id;
+    let range_pos = sonoro_gamesv_data::asset_indexes::entity_world_pos(
+        &h_rb
+            .state
+            .assets
+            .find_level_entity(8, 139_000_396)
+            .expect("139000396 range"),
+    )
+    .expect("139000396 pos");
+    let rollback_pos = sonoro_gamesv_data::asset_indexes::entity_world_pos(
+        &h_rb
+            .state
+            .assets
+            .find_level_entity(8, 139_000_397)
+            .expect("139000397 pos"),
+    )
+    .expect("139000397 pos");
+    {
+        h_rb.state.player_components.quest.info.tracked_quest_id = 139_000_025;
+        let aq = h_rb
+            .state
+            .player_components
+            .quest
+            .info
+            .get_or_add_active_quest(139_000_025);
+        aq.active_nodes = vec![child_in_97];
+        aq.finished_nodes = vec![];
+        h_rb.state.scene = None;
+    }
+    quest_engine::sync_on_login(&mut h_rb.state.quest_context(&mut ev_rb))
+        .expect("sync_on_login rollback 139");
+    assert!(
+        h_rb.state
+            .player_components
+            .quest
+            .login_restore
+            .pos_rollback
+            .is_some(),
+        "rollbackable save block 97 must queue PosRollbackCfg"
+    );
+    scene_logic::on_initial_scene_join(
+        Some(8),
+        Some(range_pos),
+        None,
+        None,
+        &mut ev_rb,
+        &h_rb.state.fs,
+        1,
+        &h_rb.state.assets,
+        &mut h_rb.state.player_components.scene,
+        &h_rb.state.player_components.basic,
+        &mut h_rb.state.player_components.role,
+        &mut h_rb.state.player_components.weapon,
+        &mut h_rb.state.player_components.echo,
+        &h_rb.state.player_components.quest,
+        &mut h_rb.state.scene,
+        &mut h_rb.state.buff_timers,
+        &mut h_rb.state.dirty_saves,
+    )
+    .expect("fresh login initial scene join with location=Some(range_pos)");
+    let final_loc = h_rb.state.scene.as_ref().unwrap().instance.players[0].location;
+    let dx = final_loc[0] - rollback_pos[0];
+    let dy = final_loc[1] - rollback_pos[1];
+    assert!(
+        dx * dx + dy * dy < 100.0,
+        "fresh login with Some(last_scene_pos) inside RangeEntityId must roll back to PositionEntityId ({rollback_pos:?}), got {final_loc:?}"
+    );
+}
+
+#[test]
+fn audit_data_driven_fade_keep_flags_and_lp_save_config_complete() {
+    use sonoro_gamesv_logic::helpers::{condition, level_play, quest_actions, quest_engine, quest_types, save_block};
+    use sonoro_gamesv_logic::scene::now_millis;
+    use sonoro_proto::enums::BtType;
+    use sonoro_proto::pb::FlowServerSkipNotify;
+
+    let mut h = TestHarness::new("audit_fade_keep_and_lp_sc", Some(8));
+    let mut events = EventQueue::new();
+
+    // 1. Wait { Params: { Min } } without Time parses exact duration.
+    let wait_min = serde_json::json!({"Name": "Wait", "Params": {"Min": 2.5}});
+    assert_eq!(quest_types::wait_action_delay_ms(&wait_min), 2500);
+
+    // 2. interrupt_active_flow_for_quest when client_black_screen_open == false must NOT emit spurious FadeOutScreen.
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.active_flow_inc_id = 77;
+        sc.active_flow_bt_type = BtType::BtTypeQuest;
+        sc.active_flow_quest_id = 139_000_027;
+        sc.active_flow_list_name = "Flow_Test_NoFade".to_owned();
+        sc.active_flow_id = 1;
+        sc.active_flow_state_id = 1;
+        sc.client_black_screen_open = false;
+    }
+    let _ = h.drain_count();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        assert_eq!(
+            quest_engine::interrupt_active_flow_for_quest(&mut qctx, 139_000_027),
+            Some(77)
+        );
+    }
+    let skips_no_fade: Vec<FlowServerSkipNotify> = h.drain_decoded(FlowServerSkipNotify::MSG_ID);
+    assert!(
+        !skips_no_fade.iter().any(|s| s.FadeOutScreen),
+        "Interrupting flow without open black screen must NOT emit spurious FadeOutScreen: {skips_no_fade:?}"
+    );
+
+    // 3. FadeInScreen with KeepFadeAfterTreeEnd + KeepFadeAfterTreeRollBack + Ease.Duration = 4.5s
+    //    is NOT prematurely cleared by 3.5s timer fallback or flow interruption.
+    let fade_keep_act = serde_json::json!({
+        "Name": "FadeInScreen",
+        "Params": {
+            "ScreenType": "Black",
+            "Ease": {"Type": 2, "Duration": 4.5},
+            "KeepFadeAfterTreeEnd": true,
+            "KeepFadeAfterTreeRollBack": true
+        }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        quest_actions::execute_action(&mut qctx, &mut cbs, 139_000_025, 1, &fade_keep_act)
+            .expect("execute FadeInScreen keep");
+        let sc = qctx.scene.as_deref().unwrap();
+        assert!(sc.client_black_screen_open);
+        assert!(sc.client_black_screen_keep_after_tree_end);
+        assert!(sc.client_black_screen_keep_after_tree_rollback);
+        assert!(sc.client_black_screen_min_hold_until_ms >= now_millis() + 4_000);
+        quest_engine::tree::on_timers_due(&mut qctx, now_millis() + 5_000)
+            .expect("timers due with KeepFadeAfterTreeEnd");
+        assert!(
+            qctx.scene.as_deref().unwrap().client_black_screen_open,
+            "KeepFadeAfterTreeEnd must suppress timer fallback black-screen clear"
+        );
+        qctx.scene.as_deref_mut().unwrap().set_active_flow(
+            88,
+            139_000_027,
+            1,
+            "Flow_Keep_Rb",
+            1,
+            1,
+        );
+        quest_engine::interrupt_active_flow_for_quest(&mut qctx, 139_000_027);
+        assert!(
+            qctx.scene.as_deref().unwrap().client_black_screen_open,
+            "KeepFadeAfterTreeRollBack must suppress interrupt_active_flow black-screen clear"
+        );
+    }
+    let _ = h.drain_count();
+
+    // 4. FadeInScreen with Ease.Duration = 4.5s (without KeepFade) respects min_hold_until_ms past 3500ms,
+    //    and auto-clears only once 4.5s elapses and no action/flow holds it.
+    let fade_4_5s = serde_json::json!({
+        "Name": "FadeInScreen",
+        "Params": {
+            "ScreenType": "Black",
+            "Ease": {"Type": 2, "Duration": 4.5}
+        }
+    });
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.clear_client_black_screen_flags();
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        let t0 = now_millis();
+        quest_actions::execute_action(&mut qctx, &mut cbs, 139_000_025, 1, &fade_4_5s)
+            .expect("execute FadeInScreen 4.5s");
+        quest_engine::tree::on_timers_due(&mut qctx, t0 + 3_600)
+            .expect("3600ms must not clear 4.5s FadeInScreen early");
+        assert!(
+            qctx.scene.as_deref().unwrap().client_black_screen_open,
+            "3.5s fallback must NOT close a 4.5s FadeInScreen before Ease.Duration elapses"
+        );
+        quest_engine::tree::on_timers_due(&mut qctx, t0 + 4_700)
+            .expect("4700ms clears elapsed auto-clearable fade");
+        assert!(
+            !qctx.scene.as_deref().unwrap().client_black_screen_open,
+            "black screen clears once Ease.Duration + idle fallback elapses"
+        );
+    }
+
+    // 5. Real LP 30850007 Node 2: optional RangeEntityId PosRollbackCfg + lp_save_entered reset on login restore
+    //    + SaveConfigEnterMethod == "FailureRollBack" for LevelPlay.
+    let lp_nodes = h
+        .state
+        .assets
+        .level_play_nodes
+        .get_owner_nodes(30_850_007)
+        .expect("30850007 nodes");
+    let rb_3085 = save_block::pos_rollback_of(&lp_nodes, 2).expect("LP 30850007 node 2 PosRollbackCfg");
+    assert_eq!(rb_3085.range_entity_id, 0);
+    assert_eq!(rb_3085.position_entity_id, 30_850_269);
+
+    h.state
+        .player_components
+        .quest
+        .info
+        .progress
+        .entered_level_plays
+        .push(30_850_007);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_act:30850007:2", 1);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lp_node:30850007:3", 1);
+    h.state
+        .player_components
+        .progress
+        .info
+        .mark_claim("lp_save_entered:30850007:2");
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        level_play::plan_lp_login_restore(&mut qctx).expect("plan_lp_login_restore 30850007");
+    }
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_act:30850007:2"),
+        0,
+        "plan_lp_login_restore must clear lp_act key"
+    );
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("lp_node:30850007:3"),
+        0,
+        "plan_lp_login_restore must clear lp_node int key inside block"
+    );
+    assert!(
+        !h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("lp_save_entered:30850007:2"),
+        "plan_lp_login_restore must clear lp_save_entered so InitConditionActions runs on re-entry"
+    );
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .login_restore
+            .pos_rollback_candidates
+            .contains(&rb_3085),
+        "LP PosRollbackCfg without RangeEntityId must be queued in pos_rollback_candidates"
+    );
+
+    h.state.scene.as_mut().unwrap().last_server_rollback_lp_id = 30_850_007;
+    let cond_rb: serde_json::Value = serde_json::json!({
+        "Type": 0,
+        "Conditions": [{"Type": "SaveConfigEnterMethod", "Compare": "Eq", "EnterMethod": "FailureRollBack"}]
+    });
+    {
+        let qctx = h.state.quest_context(&mut events);
+        let eval_ctx = qctx.make_eval_context_for_bt(BtType::BtTypeLevelPlay, 30_850_007);
+        assert!(
+            condition::eval_inline_condition_block(&eval_ctx, &cond_rb),
+            "SaveConfigEnterMethod FailureRollBack must evaluate true for LevelPlay when last_server_rollback_lp_id matches"
+        );
+    }
+}
+
+#[test]
+fn audit_all_remaining_official_quest_flags_end_to_end() {
+    use sonoro_gamesv_logic::helpers::{quest_actions, quest_engine};
+    use sonoro_gamesv_logic::scene::now_millis;
+    use sonoro_proto::pb::{OperationRestrictionNotify, TeleportDungeonActionNotify, TeleportNotify};
+
+    let mut h = TestHarness::new("audit_all_official_flags", Some(8));
+    let mut events = EventQueue::new();
+
+    // 1. FadeInScreen with FadeBackground + TypeOverride holds for sum of FadeInTime+FadeOutTime.
+    let fade_bg_act = serde_json::json!({
+        "Name": "FadeInScreen",
+        "Params": {
+            "TypeOverride": 0,
+            "Ease": {"Type": 2, "Duration": 0},
+            "FadeBackground": {
+                "Type": "Spine",
+                "SpineId": 750004,
+                "FadeInEffect": {"FadeInEffect": {"FadeInTime": 0.5, "FadeOutTime": 0.5}},
+                "FadeOutEffect": {"FadeOutEffect": {"FadeInTime": 1.0, "FadeOutTime": 1.0}}
+            }
+        }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        let t0 = now_millis();
+        quest_actions::execute_action(&mut qctx, &mut cbs, 139_000_025, 1, &fade_bg_act)
+            .expect("FadeInScreen FadeBackground");
+        let min_hold = qctx
+            .scene
+            .as_deref()
+            .unwrap()
+            .client_black_screen_min_hold_until_ms;
+        assert!(
+            min_hold >= t0 + 2_900,
+            "FadeBackground effect durations (3.0s total) must populate min_hold_until_ms"
+        );
+    }
+    h.state
+        .scene
+        .as_mut()
+        .unwrap()
+        .clear_client_black_screen_flags();
+    let _ = h.drain_count();
+
+    // 2. Wait with BanInput=true emits OperationRestrictionNotify { IsNull: false } and lifts on timer drain.
+    let ban_wait_list = vec![
+        serde_json::json!({"Name": "Wait", "Params": {"Time": 1.0, "BanInput": true}}),
+        serde_json::json!({"Name": "SetVar", "Params": {"VarLeft": {"Type": "Int", "Source": "Self", "Name": "ban_done"}, "VarRight": {"Type": "Int", "Source": "Constant", "Value": 1}}}),
+    ];
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        quest_actions::execute_action_list(&mut qctx, &mut cbs, 139_000_025, 1, &ban_wait_list)
+            .expect("Wait BanInput");
+        assert!(
+            qctx.scene.as_deref().unwrap().operation_restriction_active,
+            "Wait BanInput=true must activate operation restriction"
+        );
+    }
+    let rest_on: Vec<OperationRestrictionNotify> =
+        h.drain_decoded(OperationRestrictionNotify::MSG_ID);
+    assert!(rest_on.iter().any(|r| !r.IsNull));
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::on_timers_due(&mut qctx, now_millis() + 1_500)
+            .expect("lift BanInput restriction");
+        assert!(
+            !qctx.scene.as_deref().unwrap().operation_restriction_active,
+            "BanInput operation restriction must clear once Wait expires"
+        );
+    }
+    let rest_off: Vec<OperationRestrictionNotify> =
+        h.drain_decoded(OperationRestrictionNotify::MSG_ID);
+    assert!(rest_off.iter().any(|r| r.IsNull));
+
+    // 3. TeleportDungeon in multi-player co-op room with IsNeedSecondaryConfirmation=true emits TeleportDungeonActionNotify.
+    {
+        use sonoro_gamesv_fs::scene_instance::ScenePlayer;
+        let sc = h.state.scene.as_mut().unwrap();
+        if sc.instance.players.is_empty() {
+            sc.instance.players.push(ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0],
+            });
+        }
+        sc.instance.players.push(ScenePlayer {
+            id: 2,
+            group_type: 1,
+            location: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0],
+        });
+    }
+    let tp_confirm_act = serde_json::json!({
+        "Name": "TeleportDungeon",
+        "Params": {
+            "DungeonId": 1527,
+            "IsRegroup": true,
+            "ContinueSave": true,
+            "IsNeedSecondaryConfirmation": true,
+            "IsBanMapSound": true
+        }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        quest_actions::execute_action(&mut qctx, &mut cbs, 139_000_025, 1, &tp_confirm_act)
+            .expect("TeleportDungeon confirm");
+        assert!(qctx.scene.as_deref().unwrap().ban_map_sound_on_join);
+    }
+    let confirms: Vec<TeleportDungeonActionNotify> =
+        h.drain_decoded(TeleportDungeonActionNotify::MSG_ID);
+    assert_eq!(confirms.len(), 1);
+    assert!(confirms[0].IsNeedSecondaryConfirmation);
+    assert!(confirms[0].ContinueLastInst);
+    assert!(confirms[0].IsRegroup);
+
+    // 4. SetPlayerPos with TeammateTeleportConfig moves co-op teammates too.
+    let tp_team_act = serde_json::json!({
+        "Name": "SetPlayerPos",
+        "Params": {
+            "TelePortConfig": {"Type": 0, "TargetPos": {"X": 100.0, "Y": 200.0, "Z": 300.0, "A": 90.0}},
+            "TeammateTeleportConfig": {"Type": 0, "TimeOut": 0},
+            "OnlinePreciseTransport": true
+        }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        quest_actions::execute_action(&mut qctx, &mut cbs, 139_000_025, 1, &tp_team_act)
+            .expect("SetPlayerPos TeammateTeleportConfig");
+        let sc = qctx.scene.as_deref().unwrap();
+        assert_eq!(sc.instance.players[1].location, [100.0, 200.0, 300.0]);
+    }
+    let tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert_eq!(tps.len(), 1);
+
+    // 5. Real LP 657000000 node 10 StuckCheck schedules via next_quest_wake_delay_ms and clears cleanly.
+    let sc_lp_nodes = h
+        .state
+        .assets
+        .level_play_nodes
+        .get_owner_nodes(657_000_000)
+        .expect("657000000 nodes");
+    let n10 = sc_lp_nodes.iter().find(|n| n.id == 10).expect("node 10");
+    assert!(n10.data.get("StuckCheck").is_some());
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        let t0 = now_millis();
+        sc.arm_stuck_checks_for_node(
+            sonoro_proto::enums::BtType::BtTypeLevelPlay,
+            657_000_000,
+            10,
+            &n10.data,
+            t0,
+        );
+        assert!(
+            sc.next_quest_wake_delay_ms(t0).is_some(),
+            "Armed StuckCheck must schedule next_quest_wake_delay_ms"
+        );
+        sc.clear_stuck_checks_for_node(
+            sonoro_proto::enums::BtType::BtTypeLevelPlay,
+            657_000_000,
+            10,
+        );
+        assert!(sc.stuck_check_states.is_empty());
+    }
+}
+
+#[test]
+fn audit_four_edge_case_fixes_end_to_end() {
+    use crate::network::handlers::inst;
+    use sonoro_gamesv_data::lazy_node_store::NodeEntry;
+    use sonoro_gamesv_logic::helpers::{condition, quest_actions, quest_engine, save_block};
+    use sonoro_gamesv_logic::scene::now_millis;
+    use sonoro_gamesv_fs::scene_instance::ScenePlayer;
+    use sonoro_proto::enums::BtType;
+    use sonoro_proto::pb::{
+        LeaveSceneNotify, OperationRestrictionNotify, TeleportDungeonActionNotify,
+        TeleportDungeonActionRequest,
+    };
+
+    // 1. SaveConfigEnterMethod rollback state applies to Checkpoint #1 and resets upon entering Checkpoint #2,
+    //    without clearing the 1.5s RollbackQuestRequest dedupe marker.
+    let mut h = TestHarness::new("audit_four_edge_cases", Some(8));
+    let mut events = EventQueue::new();
+    let _ = h.drain_count();
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.last_server_rollback_quest_id = 990_000_001;
+        sc.last_server_rollback_dedupe_quest_id = 990_000_001;
+        sc.rollback_enter_quest_ckpt_id = 10;
+        sc.last_server_rollback_ms = now_millis();
+    }
+    let ckpt1 = NodeEntry {
+        id: 10,
+        parent_id: 0,
+        node_type: "SaveConfig".to_string(),
+        count: 0,
+        reward_id: 0,
+        data: serde_json::json!({"Id": 10, "Type": "SaveConfig", "SaveConfig": {}}),
+    };
+    let ckpt2 = NodeEntry {
+        id: 20,
+        parent_id: 0,
+        node_type: "SaveConfig".to_string(),
+        count: 0,
+        reward_id: 0,
+        data: serde_json::json!({"Id": 20, "Type": "SaveConfig", "SaveConfig": {}}),
+    };
+    let cond_rb = serde_json::json!({
+        "Type": 0,
+        "Conditions": [{"Type": "SaveConfigEnterMethod", "Compare": "Eq", "EnterMethod": "FailureRollBack"}]
+    });
+    let cond_first = serde_json::json!({
+        "Type": 0,
+        "Conditions": [{"Type": "SaveConfigEnterMethod", "Compare": "Eq", "EnterMethod": "FirstTime"}]
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::check_node_occupation_and_save_pub(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            990_000_001,
+            &ckpt1,
+            true,
+        )
+        .expect("enter ckpt1");
+        let eval_c1 = qctx.make_eval_context_for_bt(BtType::BtTypeQuest, 990_000_001);
+        assert!(condition::eval_inline_condition_block(&eval_c1, &cond_rb));
+        assert!(!condition::eval_inline_condition_block(&eval_c1, &cond_first));
+
+        quest_engine::tree::check_node_occupation_and_save_pub(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            990_000_001,
+            &ckpt2,
+            true,
+        )
+        .expect("enter ckpt2");
+        let eval_c2 = qctx.make_eval_context_for_bt(BtType::BtTypeQuest, 990_000_001);
+        assert!(!condition::eval_inline_condition_block(&eval_c2, &cond_rb));
+        assert!(condition::eval_inline_condition_block(&eval_c2, &cond_first));
+        assert_eq!(
+            qctx.scene.as_deref().unwrap().last_server_rollback_dedupe_quest_id,
+            990_000_001
+        );
+    }
+
+    // 2. BanInput lift deadlines are owner-scoped: stale Quest A deadlines cannot clear Quest B's restriction,
+    //    and clear_deferred_actions_for_bt clears Quest A's pending BanInput lift cleanly.
+    let _ = h.drain_count();
+    let t0 = now_millis();
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.arm_ban_input_lift(BtType::BtTypeQuest, 101, t0 + 100);
+        sc.arm_ban_input_lift(BtType::BtTypeQuest, 202, t0 + 5_000);
+        sc.operation_restriction_active = true;
+        sc.operation_restriction_owner_quest = 202;
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::on_timers_due(&mut qctx, t0 + 200).expect("pop stale 101");
+        let sc = qctx.scene.as_deref().unwrap();
+        assert!(
+            sc.operation_restriction_active && sc.operation_restriction_owner_quest == 202,
+            "Stale Quest 101 BanInput lift must not clear Quest 202 restriction"
+        );
+    }
+    assert!(
+        h.drain_decoded::<OperationRestrictionNotify>(OperationRestrictionNotify::MSG_ID)
+            .is_empty()
+    );
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.arm_ban_input_lift(BtType::BtTypeQuest, 303, t0 + 9_000);
+        sc.clear_deferred_actions_for_bt(BtType::BtTypeQuest, 303);
+        assert!(
+            !sc.ban_input_lift_deadlines.iter().any(|&(_, oid, _)| oid == 303),
+            "clear_deferred_actions_for_bt must drop owner BanInput lift deadlines"
+        );
+    }
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::on_timers_due(&mut qctx, t0 + 6_000).expect("pop owner 202");
+        assert!(!qctx.scene.as_deref().unwrap().operation_restriction_active);
+    }
+    let off_ev: Vec<OperationRestrictionNotify> = h.drain_decoded(OperationRestrictionNotify::MSG_ID);
+    assert!(off_ev.iter().any(|n| n.IsNull));
+
+    // 3. Co-op TeleportDungeon with IsNeedSecondaryConfirmation=true declines cleanly when IsConfirm=false,
+    //    and transitions dungeon when confirmed via TeleportDungeonActionRequest { IsConfirm: true }.
+    {
+        let sc = h.state.scene.as_mut().unwrap();
+        if sc.instance.players.is_empty() {
+            sc.instance.players.push(ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0],
+            });
+        }
+        if sc.instance.players.len() < 2 {
+            sc.instance.players.push(ScenePlayer {
+                id: 2,
+                group_type: 1,
+                location: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0],
+            });
+        }
+    }
+    let tp_confirm_act = serde_json::json!({
+        "Name": "TeleportDungeon",
+        "Params": {
+            "DungeonId": 1527,
+            "IsRegroup": true,
+            "ContinueSave": true,
+            "IsNeedSecondaryConfirmation": true,
+            "IsBanMapSound": true
+        }
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        quest_actions::execute_action(&mut qctx, &mut cbs, 139_000_025, 1, &tp_confirm_act)
+            .expect("emit confirm 1");
+    }
+    let c1: Vec<TeleportDungeonActionNotify> = h.drain_decoded(TeleportDungeonActionNotify::MSG_ID);
+    assert_eq!(c1.len(), 1);
+    assert!(c1[0].IncId > 0);
+    inst::handle_teleport_dungeon_action_request(
+        &mut h.state,
+        &mut events,
+        TeleportDungeonActionRequest {
+            IncId: c1[0].IncId,
+            IsConfirm: false,
+            ..Default::default()
+        },
+    )
+    .expect("decline tp");
+    assert_eq!(h.state.scene.as_ref().unwrap().instance_id, 8);
+    assert!(!h.state.scene.as_ref().unwrap().ban_map_sound_on_join);
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut cbs = quest_engine::action_callbacks();
+        quest_actions::execute_action(&mut qctx, &mut cbs, 139_000_025, 1, &tp_confirm_act)
+            .expect("emit confirm 2");
+    }
+    let c2: Vec<TeleportDungeonActionNotify> = h.drain_decoded(TeleportDungeonActionNotify::MSG_ID);
+    assert_eq!(c2.len(), 1);
+    let _ = h.drain_count();
+    inst::handle_teleport_dungeon_action_request(
+        &mut h.state,
+        &mut events,
+        TeleportDungeonActionRequest {
+            IncId: c2[0].IncId,
+            IsConfirm: true,
+            ..Default::default()
+        },
+    )
+    .expect("confirm tp");
+    let leaves: Vec<LeaveSceneNotify> = h.drain_decoded(LeaveSceneNotify::MSG_ID);
+    assert_eq!(leaves.len(), 1);
+    crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+    assert_eq!(h.state.scene.as_ref().unwrap().instance_id, 1527);
+    assert!(h.state.scene.as_ref().unwrap().pending_confirm_dungeon_teleport.is_none());
+
+    // 4. Inner IsTemp save block inside outer DisableRollbackWhileReconnect=true still discards on login.
+    let nested_nodes = vec![
+        NodeEntry {
+            id: 1,
+            parent_id: 0,
+            node_type: "SaveConfig".to_string(),
+            count: 0,
+            reward_id: 0,
+            data: serde_json::json!({
+                "Id": 1,
+                "Type": "SaveConfig",
+                "SaveConfig": {"DisableRollbackWhileReconnect": true}
+            }),
+        },
+        NodeEntry {
+            id: 2,
+            parent_id: 1,
+            node_type: "SaveConfig".to_string(),
+            count: 0,
+            reward_id: 0,
+            data: serde_json::json!({
+                "Id": 2,
+                "Type": "SaveConfig",
+                "SaveConfig": {"IsTemp": true}
+            }),
+        },
+        NodeEntry {
+            id: 3,
+            parent_id: 2,
+            node_type: "Action".to_string(),
+            count: 0,
+            reward_id: 0,
+            data: serde_json::json!({"Id": 3, "ParentId": 2, "Type": "Action"}),
+        },
+        NodeEntry {
+            id: 4,
+            parent_id: 1,
+            node_type: "Action".to_string(),
+            count: 0,
+            reward_id: 0,
+            data: serde_json::json!({"Id": 4, "ParentId": 1, "Type": "Action"}),
+        },
+        NodeEntry {
+            id: 5,
+            parent_id: 2,
+            node_type: "Action".to_string(),
+            count: 0,
+            reward_id: 0,
+            data: serde_json::json!({"Id": 5, "ParentId": 2, "Type": "Action"}),
+        },
+    ];
+    let temp_discard = save_block::plan_login_discard(&nested_nodes, &[3], &[1, 2, 5]);
+    assert_eq!(temp_discard.blocks, vec![2]);
+    assert_eq!(temp_discard.reenter, vec![3]);
+    assert_eq!(temp_discard.unfinish, vec![5]);
+    let outer_preserved = save_block::plan_login_discard(&nested_nodes, &[4], &[1, 2, 5]);
+    assert!(outer_preserved.is_empty());
+}
+
+#[test]
+fn audit_lp_restore_defers_loading_and_resets_check_condition_group_entities() {
+    use sonoro_gamesv_logic::helpers::{level_play, quest_engine};
+    use sonoro_proto::pb::{FlowStartNotify, SceneLoadingFinishRequest};
+
+    let mut h = TestHarness::new("audit_lp_loading_and_cg_reset", Some(8));
+    let mut events = EventQueue::new();
+    {
+        use sonoro_gamesv_fs::scene_instance::ScenePlayer;
+        let sc = h.state.scene.as_mut().unwrap();
+        sc.scene_loading_finished = false;
+        if let Some(p0) = sc.instance.players.first_mut() {
+            p0.location = [1_207_936.1, 1_162_659.6, 1_469.8];
+        } else {
+            sc.instance.players.push(ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: [1_207_936.1, 1_162_659.6, 1_469.8],
+                rotation: [0.0, 0.0, 0.0],
+            });
+        }
+    }
+    // Simulate player logging in at Node 6 of LP 146850003 (`entered_level_plays=[146850003]`) with player
+    // positioned inside Node 6's ReachArea and stale map_id=0 `"激活"` on InSleep entity 143850102.
+    {
+        h.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(146_850_003);
+        let p = &mut h.state.player_components.progress.info;
+        p.set_key_int("lp_state:146850003", 2);
+        p.mark_claim("lp_bt:146850003");
+        for nid in [1, 8, 9, 6] {
+            p.set_key_int(&format!("lp_act:146850003:{nid}"), 1);
+        }
+        h.state
+            .player_components
+            .quest
+            .info
+            .set_entity_state_in_map(0, 143_850_102, "关卡.Common.状态.激活", false);
+    }
+    let _ = h.drain_count();
+    quest_engine::sync_on_login(&mut h.state.quest_context(&mut events))
+        .expect("PushDataComplete sync_on_login before load");
+    {
+        let sc = h.state.scene.as_ref().unwrap();
+        assert!(
+            sc.lp_post_load_sync_pending,
+            "PushDataComplete while loading must defer live LP execution to SceneLoadingFinish"
+        );
+        assert!(
+            !level_play::is_lp_node_marked_pub(
+                Some(&h.state.player_components.progress),
+                146_850_003,
+                6,
+            ),
+            "LP 146850003 Node 6 ReachArea must NOT complete during loading screen before SceneLoadingFinish"
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_act:146850003:11"),
+            0,
+            "LP 146850003 must NOT step Wait(10) node 11 during loading screen before SceneLoadingFinish"
+        );
+    }
+    let pre_load_flows: Vec<FlowStartNotify> = h.drain_decoded(FlowStartNotify::MSG_ID);
+    assert!(
+        pre_load_flows.is_empty(),
+        "FlowStartNotify must not fire while scene_loading_finished == false: {pre_load_flows:?}"
+    );
+
+    // SceneLoadingFinish arrives -> deferred LP execution runs after load cleanly.
+    crate::network::handlers::scene::handle_scene_loading_finish_request(
+        &mut h.state,
+        &mut events,
+        SceneLoadingFinishRequest::default(),
+    )
+    .expect("SceneLoadingFinish");
+    assert!(
+        !h.state.scene.as_ref().unwrap().lp_post_load_sync_pending,
+        "lp_post_load_sync_pending must clear after SceneLoadingFinish"
+    );
+    assert!(
+        level_play::is_lp_node_marked_pub(
+            Some(&h.state.player_components.progress),
+            146_850_003,
+            6,
+        ),
+        "LP 146850003 Node 6 must complete after SceneLoadingFinish"
+    );
+    let post_load_flows: Vec<FlowStartNotify> = h.drain_decoded(FlowStartNotify::MSG_ID);
+    assert!(
+        !post_load_flows.is_empty(),
+        "Node 6 FinishActions PlayFlow must start once SceneLoadingFinish completes"
+    );
+
+    // Rollback/cleanup (`on_bt_rollback_with_select` & fresh entry) must reset `143850102` `"激活"`
+    // via CheckConditionGroup/CompareEntityState + AwakeEntity cleanup.
+    {
+        h.state
+            .player_components
+            .progress
+            .info
+            .set_key_int("lp_act:146850003:12", 1);
+        h.state
+            .player_components
+            .quest
+            .info
+            .set_entity_state_in_map(0, 143_850_102, "关卡.Common.状态.激活", false);
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_level_play_enabled(&mut lp_ctx, 146_850_003, false)
+            .expect("disable LP 146850003");
+    }
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 143_850_102, false)
+            .is_none(),
+        "cleanup of LP 146850003 must clear stale map_id=0 state on 143850102 via CheckConditionGroup"
+    );
+
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_state_in_map(0, 143_850_102, "关卡.Common.状态.激活", false);
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+        level_play::on_level_play_enabled(&mut lp_ctx, 146_850_003, true)
+            .expect("fresh enable LP 146850003");
+    }
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .get_entity_state_in_map(8, 143_850_102, false)
+            .is_none(),
+        "fresh entry into LP 146850003 must clear stale InSleep 143850102 state override"
+    );
+}
+
+#[test]
+fn audit_quest_125_n205_relogin_lp_146850003_sleep_trigger_and_qte_failure() {
+    use crate::network::handlers::{scene as net_scene, world_puzzle};
+    use sonoro_gamesv_fs::scene_instance::ScenePlayer;
+    use sonoro_gamesv_logic::commands::entity as entity_cmd;
+    use sonoro_gamesv_logic::handlers as logic_handlers;
+    use sonoro_gamesv_logic::handlers::scene as scene_logic;
+    use sonoro_gamesv_logic::helpers::{level_play, quest_actions, quest_engine};
+    use sonoro_proto::enums::ErrorCode;
+    use sonoro_proto::pb::{
+        EntitySendEventRequest, JoinSceneNotify, SceneLoadingFinishRequest, TeleportNotify,
+    };
+
+    // 1. Preserved DisableRollbackWhileReconnect=true Quest 125000125 Node 205 must NOT
+    //    re-run SaveConfig.EnterActions on relogin (no SetPlayerPos(1212767.3,...) or DisableLP 146850003).
+    {
+        let mut h1 = TestHarness::new("audit_125_n205_relogin_no_reenter", Some(8));
+        let mut ev1 = EventQueue::new();
+        let saved_pos = [1_207_704.6_f32, 1_164_050.6, 2_435.7];
+        {
+            h1.state.player_components.quest.info.tracked_quest_id = 125_000_125;
+            let aq = h1
+                .state
+                .player_components
+                .quest
+                .info
+                .get_or_add_active_quest(125_000_125);
+            aq.active_nodes = vec![125];
+            aq.finished_nodes = vec![58];
+            h1.state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays = vec![146_850_003];
+            let pi = &mut h1.state.player_components.progress.info;
+            pi.set_key_int("lp_state:146850003", 2);
+            pi.mark_claim("lp_bt:146850003");
+            pi.mark_claim("lp_node:146850003:6");
+            pi.mark_claim("lp_save_entered:146850003:8");
+            pi.set_key_int("lp_act:146850003:12", 1);
+
+            h1.state.scene = None;
+            h1.state
+                .player_components
+                .scene
+                .last_scene_info
+                .instance_id = 8;
+            let mut sc = sonoro_gamesv_logic::scene::Scene::init(&h1.state.fs, 1, 8).unwrap();
+            sc.instance.players = vec![ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: saved_pos,
+                rotation: [0.0; 3],
+            }];
+            sc.save_persistent(&h1.state.fs).unwrap();
+        }
+        quest_engine::sync_on_login(&mut h1.state.quest_context(&mut ev1))
+            .expect("sync_on_login q125");
+        scene_logic::on_initial_scene_join(
+            Some(8),
+            Some(saved_pos),
+            None,
+            None,
+            &mut ev1,
+            &h1.state.fs,
+            1,
+            &h1.state.assets,
+            &mut h1.state.player_components.scene,
+            &h1.state.player_components.basic,
+            &mut h1.state.player_components.role,
+            &mut h1.state.player_components.weapon,
+            &mut h1.state.player_components.echo,
+            &h1.state.player_components.quest,
+            &mut h1.state.scene,
+            &mut h1.state.buff_timers,
+            &mut h1.state.dirty_saves,
+        )
+        .expect("on_initial_scene_join q125");
+        {
+            let mut sc = h1.state.scene.take().expect("scene");
+            scene_logic::notify_join_scene(
+                None,
+                &mut ev1,
+                &h1.state.fs,
+                &h1.state.assets,
+                &mut h1.state.conn,
+                1,
+                &mut h1.state.player_components.scene,
+                &h1.state.player_components.basic,
+                &mut h1.state.player_components.role,
+                &mut h1.state.player_components.weapon,
+                &mut h1.state.player_components.motor,
+                &mut h1.state.player_components.echo,
+                &mut h1.state.player_components.inventory,
+                &mut h1.state.player_components.map,
+                &mut h1.state.player_components.quest,
+                &mut h1.state.player_components.progress,
+                &mut sc,
+                &mut h1.state.buff_timers,
+            )
+            .expect("notify_join_scene q125");
+            h1.state.scene = Some(sc);
+        }
+        let _ = h1.drain_count();
+        net_scene::handle_scene_loading_finish_request(
+            &mut h1.state,
+            &mut ev1,
+            SceneLoadingFinishRequest::default(),
+        )
+        .expect("SceneLoadingFinish q125");
+        quest_engine::on_condition_state_changed(&mut h1.state.quest_context(&mut ev1))
+            .expect("on_condition_state_changed q125");
+
+        let teleports: Vec<TeleportNotify> = h1.drain_decoded(TeleportNotify::MSG_ID);
+        assert!(
+            !teleports.iter().any(|tp| {
+                tp.Pos.as_ref().is_some_and(|p| {
+                    (p.X - 1_212_767.3).abs() < 500.0 && (p.Y - 1_163_894.3).abs() < 500.0
+                })
+            }),
+            "preserved Q125000125 Node 205 must NOT teleport player back to Node 205 entry: {teleports:?}"
+        );
+        assert!(
+            h1.state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays
+                .contains(&146_850_003),
+            "LP 146850003 must remain active across Node 205 relogin"
+        );
+        assert!(
+            h1.state
+                .player_components
+                .quest
+                .info
+                .find_active_quest(125_000_125)
+                .is_some_and(|aq| aq.active_nodes.contains(&125)),
+            "Quest 125000125 Node 125 must remain active"
+        );
+    }
+
+    // 2. Unawakened InSleep trigger/QTE entities (146850278, 146850040) cannot leak into
+    //    JoinSceneNotify or SpatialSpawnsCheck (or pre-spawn hidden with MyRoleTrigger active).
+    {
+        let mut h2 = TestHarness::new("audit_lp146_sleep_trigger_leak", Some(8));
+        let pid2 = h2.state.player_id;
+        let mut ev2 = EventQueue::new();
+        let qte_area_pos = [1_208_024.1_f32, 1_162_708.2, 1_424.7];
+        {
+            let sc = h2.state.scene.as_mut().unwrap();
+            if let Some(p0) = sc.instance.players.first_mut() {
+                p0.id = pid2;
+                p0.location = qte_area_pos;
+            } else {
+                sc.instance.players.push(ScenePlayer {
+                    id: pid2,
+                    group_type: 1,
+                    location: qte_area_pos,
+                    rotation: [0.0; 3],
+                });
+            }
+            h2.state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays
+                .push(146_850_003);
+            h2.state
+                .player_components
+                .progress
+                .info
+                .set_key_int("lp_state:146850003", 2);
+            h2.state
+                .player_components
+                .progress
+                .info
+                .mark_claim("ent_self_ev:146850278:LevelQteFailure");
+            let mut qctx = h2.state.quest_context(&mut ev2);
+            quest_actions::ensure_quest_entity_awakened(&mut qctx, 146_850_278);
+            quest_actions::ensure_quest_entity_awakened(&mut qctx, 146_850_040);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::on_level_play_enabled(&mut lp_ctx, 146_850_003, false)
+                .expect("disable LP 146850003");
+        }
+        assert!(
+            !h2.state
+                .player_components
+                .quest
+                .info
+                .is_entity_shown_in_map(8, 146_850_278, false)
+                && !h2
+                    .state
+                    .player_components
+                    .quest
+                    .info
+                    .is_entity_shown_in_map(8, 146_850_040, false),
+            "LP 146850003 cleanup must unmark shown InSleep triggers 146850278 & 146850040"
+        );
+        assert!(
+            !h2.state
+                .player_components
+                .progress
+                .info
+                .has_claim("ent_self_ev:146850278:LevelQteFailure"),
+            "LP cleanup must clear stale QTE self-event claim on 146850278"
+        );
+        {
+            let mut rt = h2.state.as_runtime(
+                &mut ev2,
+                Some(crate::network::handlers::activity::push_activity_update_notify),
+            );
+            logic_handlers::dispatch_event(&mut rt, Event::SpatialSpawnsCheck { player_id: pid2 })
+                .expect("SpatialSpawnsCheck near 146850278");
+        }
+        {
+            let mut qctx = h2.state.quest_context(&mut ev2);
+            quest_actions::ensure_quest_entity_pre_spawned_hidden(&mut qctx, 146_850_278);
+        }
+        {
+            let sc = h2.state.scene.as_ref().unwrap();
+            assert!(
+                sc.find_entity_net_id_by_config_id(146_850_278).is_none()
+                    && sc.find_entity_net_id_by_config_id(146_850_040).is_none(),
+                "unawakened InSleep triggers must not respawn via SpatialSpawnsCheck or pre-spawn hidden"
+            );
+        }
+
+        // Direct orphan InSleep 146850278 in persisted scene must be removed before JoinSceneNotify AoiData.
+        {
+            let mut sc = h2.state.scene.take().unwrap();
+            let mut no_sink = sonoro_gamesv_logic::sink::NoopSink;
+            let _ = entity_cmd::spawn_with_location_and_progress(
+                &mut ev2,
+                &mut sc,
+                &h2.state.fs,
+                &h2.state.assets,
+                &mut no_sink,
+                &h2.state.player_components.basic,
+                146_850_278,
+                Some(false),
+                Some(false),
+                Some(8),
+                Some(qte_area_pos),
+                true,
+                &h2.state.player_components.progress.info,
+                true,
+                true,
+            );
+            assert!(sc.find_entity_net_id_by_config_id(146_850_278).is_some());
+            let _ = h2.drain_count();
+            scene_logic::notify_join_scene(
+                None,
+                &mut ev2,
+                &h2.state.fs,
+                &h2.state.assets,
+                &mut h2.state.conn,
+                pid2,
+                &mut h2.state.player_components.scene,
+                &h2.state.player_components.basic,
+                &mut h2.state.player_components.role,
+                &mut h2.state.player_components.weapon,
+                &mut h2.state.player_components.motor,
+                &mut h2.state.player_components.echo,
+                &mut h2.state.player_components.inventory,
+                &mut h2.state.player_components.map,
+                &mut h2.state.player_components.quest,
+                &mut h2.state.player_components.progress,
+                &mut sc,
+                &mut h2.state.buff_timers,
+            )
+            .expect("notify_join_scene removes unawakened InSleep 146850278");
+            assert!(
+                sc.find_entity_net_id_by_config_id(146_850_278).is_none(),
+                "notify_join_scene must remove unawakened InSleep 146850278 from scene"
+            );
+            h2.state.scene = Some(sc);
+        }
+        let joins: Vec<JoinSceneNotify> = h2.drain_decoded(JoinSceneNotify::MSG_ID);
+        assert_eq!(joins.len(), 1);
+        let aoi = joins[0]
+            .SceneInfo
+            .as_ref()
+            .and_then(|si| si.AoiData.as_ref())
+            .expect("AoiData");
+        assert!(
+            !aoi.Entities.iter().any(|e| e.ConfigId == 146_850_278),
+            "JoinSceneNotify AoiData must NOT include unawakened InSleep 146850278 even hidden"
+        );
+
+        // 3. Proper AwakeEntity + LevelQteFailure on 146850278 records QTE 900018 failure cleanly.
+        {
+            let mut qctx = h2.state.quest_context(&mut ev2);
+            quest_actions::ensure_quest_entity_awakened(&mut qctx, 146_850_018);
+            quest_actions::ensure_quest_entity_awakened(&mut qctx, 146_850_278);
+        }
+        let qte_nid = h2
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(146_850_278)
+            .expect("awakened 146850278");
+        let resp = world_puzzle::handle_entity_send_event_request(
+            &mut h2.state,
+            EntitySendEventRequest {
+                EntityId: qte_nid,
+                EventKey: b"LevelQteFailure".to_vec(),
+            },
+        )
+        .expect("LevelQteFailure 146850278");
+        assert_eq!(resp.ErrorCode, Some(ErrorCode::Success));
+        assert_eq!(
+            h2.state.player_components.progress.info.get_key_int("qte:open"),
+            0
+        );
+        assert_eq!(
+            h2.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("qte:result:900018"),
+            0
+        );
+        assert!(
+            h2.state
+                .player_components
+                .progress
+                .info
+                .has_claim("ent_self_ev:146850278:LevelQteFailure"),
+            "LevelQteFailure must record ent_self_ev:146850278:LevelQteFailure"
+        );
+    }
+
+    // 4. Discarded SaveBlock with SetPlayerPos in SaveConfig.EnterActions (Quest 125000125 Node 149)
+    //    pre-positions player in on_initial_scene_join without redundant TeleportNotify on SceneLoadingFinish.
+    {
+        let mut h4 = TestHarness::new("audit_q125_n149_preposition", Some(903));
+        let mut ev4 = EventQueue::new();
+        {
+            let aq = h4
+                .state
+                .player_components
+                .quest
+                .info
+                .get_or_add_active_quest(125_000_125);
+            aq.active_nodes = vec![48];
+            aq.finished_nodes = vec![149, 123];
+            h4.state.scene = None;
+            h4.state
+                .player_components
+                .scene
+                .last_scene_info
+                .instance_id = 903;
+            let mut sc = sonoro_gamesv_logic::scene::Scene::init(&h4.state.fs, 1, 903).unwrap();
+            sc.instance.players = vec![ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: [100.0, 200.0, 300.0],
+                rotation: [0.0; 3],
+            }];
+            sc.save_persistent(&h4.state.fs).unwrap();
+        }
+        quest_engine::sync_on_login(&mut h4.state.quest_context(&mut ev4))
+            .expect("sync_on_login n149");
+        assert!(
+            h4.state
+                .player_components
+                .quest
+                .login_restore
+                .reenter_quests
+                .contains(&125_000_125)
+        );
+        assert_eq!(
+            h4.state
+                .player_components
+                .quest
+                .login_restore
+                .pos_rollback_fallback,
+            Some((903, [43_561.9, -54_526.8, 67_067.5], Some([0.0, 0.0, -64.6])))
+        );
+        scene_logic::on_initial_scene_join(
+            Some(903),
+            None,
+            None,
+            None,
+            &mut ev4,
+            &h4.state.fs,
+            1,
+            &h4.state.assets,
+            &mut h4.state.player_components.scene,
+            &h4.state.player_components.basic,
+            &mut h4.state.player_components.role,
+            &mut h4.state.player_components.weapon,
+            &mut h4.state.player_components.echo,
+            &h4.state.player_components.quest,
+            &mut h4.state.scene,
+            &mut h4.state.buff_timers,
+            &mut h4.state.dirty_saves,
+        )
+        .expect("on_initial_scene_join n149 pre-pos");
+        let loc_before_join = h4.state.scene.as_ref().unwrap().instance.players[0].location;
+        assert!(
+            (loc_before_join[0] - 43_561.9).abs() < 1.0
+                && (loc_before_join[1] - (-54_526.8)).abs() < 1.0
+                && (loc_before_join[2] - 67_067.5).abs() < 1.0,
+            "SaveConfig.EnterActions SetPlayerPos must pre-position before JoinSceneNotify, got {loc_before_join:?}"
+        );
+        {
+            let mut sc = h4.state.scene.take().unwrap();
+            scene_logic::notify_join_scene(
+                None,
+                &mut ev4,
+                &h4.state.fs,
+                &h4.state.assets,
+                &mut h4.state.conn,
+                1,
+                &mut h4.state.player_components.scene,
+                &h4.state.player_components.basic,
+                &mut h4.state.player_components.role,
+                &mut h4.state.player_components.weapon,
+                &mut h4.state.player_components.motor,
+                &mut h4.state.player_components.echo,
+                &mut h4.state.player_components.inventory,
+                &mut h4.state.player_components.map,
+                &mut h4.state.player_components.quest,
+                &mut h4.state.player_components.progress,
+                &mut sc,
+                &mut h4.state.buff_timers,
+            )
+            .expect("notify_join_scene 903");
+            h4.state.scene = Some(sc);
+        }
+        let _ = h4.drain_count();
+        net_scene::handle_scene_loading_finish_request(
+            &mut h4.state,
+            &mut ev4,
+            SceneLoadingFinishRequest::default(),
+        )
+        .expect("SceneLoadingFinish n149");
+        let post_tp: Vec<TeleportNotify> = h4.drain_decoded(TeleportNotify::MSG_ID);
+        assert!(
+            !post_tp.iter().any(|tp| {
+                tp.Pos.as_ref().is_some_and(|p| {
+                    (p.X - 43_561.9).abs() < 50.0 && (p.Y - (-54_526.8)).abs() < 50.0
+                })
+            }),
+            "pre-positioned login must NOT emit redundant TeleportNotify after SceneLoadingFinish: {post_tp:?}"
+        );
+    }
+}
+
+#[test]
+fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
+    use crate::network::handlers::{flow, scene as net_scene};
+    use sonoro_gamesv_logic::helpers::prologue_quest::PROLOGUE_QUEST_ID;
+    use sonoro_gamesv_logic::helpers::{level_play, quest_actions, quest_engine};
+    use sonoro_proto::pb::{
+        FlowEndRequest, FlowStartNotify, SceneLoadingFinishRequest, TeleportFinishRequest,
+    };
+
+    // 1. Non-entered LP leaked InSleep QTE/trigger (146850278) & already-triggered entered QTE
+    //    must both be cleaned by sanitize_leaked_lp_shown_entities.
+    {
+        let mut h1 = TestHarness::new("audit_lp146_non_entered_leak", Some(8));
+        h1.state
+            .player_components
+            .quest
+            .info
+            .finish_quest(PROLOGUE_QUEST_ID);
+        let aq = h1
+            .state
+            .player_components
+            .quest
+            .info
+            .get_or_add_active_quest(125_000_125);
+        aq.active_nodes = vec![125];
+        aq.finished_nodes = vec![58];
+        let mm_278 = quest_actions::is_multi_map_entity(&h1.state.assets, 146_850_278);
+        h1.state
+            .player_components
+            .quest
+            .info
+            .set_entity_shown_in_map(8, 146_850_278, mm_278);
+        // Also simulate legacy unscoped shown_entities pollution.
+        h1.state
+            .player_components
+            .quest
+            .info
+            .set_entity_shown_in_map(8, 146_850_278, false);
+        assert!(
+            h1.state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays
+                .is_empty()
+        );
+        let removed_non_entered = level_play::sanitize_leaked_lp_shown_entities(
+            &h1.state.assets,
+            &mut h1.state.player_components.quest,
+            Some(&h1.state.player_components.progress),
+            Some(8),
+        );
+        assert!(
+            removed_non_entered.contains(&146_850_278)
+                && !h1
+                    .state
+                    .player_components
+                    .quest
+                    .info
+                    .is_entity_shown_in_map(8, 146_850_278, mm_278)
+                && !h1
+                    .state
+                    .player_components
+                    .quest
+                    .info
+                    .is_entity_shown_in_map(8, 146_850_278, false),
+            "non-entered LP InSleep QTE 146850278 must be cleaned from shown_entities: {removed_non_entered:?}"
+        );
+
+        // Entered LP where Node 6 finished and QTE 146850278 already fired must also unmark 146850278 on login.
+        h1.state
+            .player_components
+            .quest
+            .info
+            .progress
+            .entered_level_plays
+            .push(146_850_003);
+        h1.state
+            .player_components
+            .quest
+            .info
+            .set_entity_shown_in_map(8, 146_850_278, mm_278);
+        let pi = &mut h1.state.player_components.progress.info;
+        pi.mark_claim("lp_bt:146850003");
+        pi.mark_claim("lp_save_entered:146850003:8");
+        pi.mark_claim("lp_node:146850003:6");
+        pi.mark_claim("ent_self_ev:146850278:LevelQteFailure");
+        let removed_fired = level_play::sanitize_leaked_lp_shown_entities(
+            &h1.state.assets,
+            &mut h1.state.player_components.quest,
+            Some(&h1.state.player_components.progress),
+            Some(8),
+        );
+        assert!(
+            removed_fired.contains(&146_850_278)
+                && !h1
+                    .state
+                    .player_components
+                    .quest
+                    .info
+                    .is_entity_shown_in_map(8, 146_850_278, mm_278),
+            "already-triggered InSleep QTE 146850278 must be cleaned on relogin: {removed_fired:?}"
+        );
+    }
+
+    // 2. Relogin with Quest 125000125 N125 active while LP 146850003 is not yet entered:
+    //    must clean leaked 146850278 before JoinSceneNotify and auto-enter LP 146850003 on SceneLoadingFinish.
+    {
+        let mut h2 = TestHarness::new("audit_lp146_login_reenter_q125_n125", Some(8));
+        let pid2 = h2.state.player_id;
+        let mut ev2 = EventQueue::new();
+        let saved_pos = [1_207_196.25_f32, 1_164_551.375, 2_828.818];
+        let mm_278 = quest_actions::is_multi_map_entity(&h2.state.assets, 146_850_278);
+        {
+            h2.state
+                .player_components
+                .quest
+                .info
+                .finish_quest(PROLOGUE_QUEST_ID);
+            h2.state.player_components.quest.info.tracked_quest_id = 125_000_125;
+            let aq = h2
+                .state
+                .player_components
+                .quest
+                .info
+                .get_or_add_active_quest(125_000_125);
+            aq.active_nodes = vec![125];
+            aq.finished_nodes = vec![58];
+            h2.state
+                .player_components
+                .quest
+                .info
+                .set_entity_shown_in_map(8, 146_850_278, mm_278);
+            h2.state.scene = None;
+            h2.state
+                .player_components
+                .scene
+                .last_scene_info
+                .instance_id = 8;
+            let mut sc = sonoro_gamesv_logic::scene::Scene::init(&h2.state.fs, pid2, 8).unwrap();
+            sc.instance.players = vec![ScenePlayer {
+                id: pid2,
+                group_type: 1,
+                location: saved_pos,
+                rotation: [0.0; 3],
+            }];
+            sc.save_persistent(&h2.state.fs).unwrap();
+        }
+        quest_engine::sync_on_login(&mut h2.state.quest_context(&mut ev2))
+            .expect("sync_on_login before join");
+        assert!(
+            !h2.state
+                .player_components
+                .quest
+                .info
+                .is_entity_shown_in_map(8, 146_850_278, mm_278),
+            "quest_engine::sync_on_login must strip leaked 146850278 before JoinSceneNotify"
+        );
+        scene_logic::on_initial_scene_join(
+            Some(8),
+            Some(saved_pos),
+            None,
+            None,
+            &mut ev2,
+            &h2.state.fs,
+            pid2,
+            &h2.state.assets,
+            &mut h2.state.player_components.scene,
+            &h2.state.player_components.basic,
+            &mut h2.state.player_components.role,
+            &mut h2.state.player_components.weapon,
+            &mut h2.state.player_components.echo,
+            &h2.state.player_components.quest,
+            &mut h2.state.scene,
+            &mut h2.state.buff_timers,
+            &mut h2.state.dirty_saves,
+        )
+        .expect("on_initial_scene_join");
+        {
+            let mut sc = h2.state.scene.take().expect("scene");
+            let mut no_sink = sonoro_gamesv_logic::sink::NoopSink;
+            let _ = entity_cmd::spawn_with_location_and_progress(
+                &mut ev2,
+                &mut sc,
+                &h2.state.fs,
+                &h2.state.assets,
+                &mut no_sink,
+                &h2.state.player_components.basic,
+                146_850_278,
+                Some(false),
+                Some(false),
+                Some(8),
+                Some([1_208_024.1, 1_162_708.2, 1_424.7]),
+                true,
+                &h2.state.player_components.progress.info,
+                true,
+                true,
+            );
+            scene_logic::notify_join_scene(
+                None,
+                &mut ev2,
+                &h2.state.fs,
+                &h2.state.assets,
+                &mut h2.state.conn,
+                pid2,
+                &mut h2.state.player_components.scene,
+                &h2.state.player_components.basic,
+                &mut h2.state.player_components.role,
+                &mut h2.state.player_components.weapon,
+                &mut h2.state.player_components.motor,
+                &mut h2.state.player_components.echo,
+                &mut h2.state.player_components.inventory,
+                &mut h2.state.player_components.map,
+                &mut h2.state.player_components.quest,
+                &mut h2.state.player_components.progress,
+                &mut sc,
+                &mut h2.state.buff_timers,
+            )
+            .expect("notify_join_scene");
+            h2.state.scene = Some(sc);
+        }
+        let _ = h2.drain_count();
+        net_scene::handle_scene_loading_finish_request(
+            &mut h2.state,
+            &mut ev2,
+            SceneLoadingFinishRequest::default(),
+        )
+        .expect("SceneLoadingFinish");
+        assert!(
+            h2.state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays
+                .contains(&146_850_003),
+            "SceneLoadingFinish must auto-enter active CheckLevelPlay LP 146850003"
+        );
+        assert!(
+            h2.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(146_850_278)
+                .is_none(),
+            "fresh LP 146850003 enter must despawn any stale InSleep 146850278"
+        );
+        assert_eq!(
+            h2.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_act:146850003:6"),
+            1,
+            "fresh enter near altar must activate Node 6"
+        );
+    }
+
+    // 3. Node 6 FinishActions: AwakeEntity([146850278]) must stay deferred while SetPlayerPos teleport
+    //    is in flight and while async dialog PlayFlow("剧情_2_4_七丘主线_副本玩法_上", 3, 1) is open,
+    //    then spawn immediately on FlowEndRequest (or after bounded 8s fallback timeout).
+    for test_fallback_timeout in [false, true] {
+        let mut h3 = TestHarness::new("audit_lp146_n6_qte_defer", Some(8));
+        let pid3 = h3.state.player_id;
+        let mut ev3 = EventQueue::new();
+        {
+            let sc = h3.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = true;
+            let n6_pos = [1_207_930.88, 1_162_657.38, 1_469.81];
+            if let Some(p0) = sc.instance.players.first_mut() {
+                p0.id = pid3;
+                p0.location = n6_pos;
+            } else {
+                sc.instance.players.push(ScenePlayer {
+                    id: pid3,
+                    group_type: 1,
+                    location: n6_pos,
+                    rotation: [0.0; 3],
+                });
+            }
+        }
+        let lp_nodes = h3
+            .state
+            .assets
+            .level_play_nodes
+            .get_owner_nodes(146_850_003)
+            .expect("LP 146850003 nodes");
+        let n6_finish = lp_nodes
+            .iter()
+            .find(|n| n.id == 6)
+            .and_then(|n| n.data.get("FinishActions"))
+            .and_then(|v| v.as_array())
+            .expect("Node 6 FinishActions")
+            .clone();
+        {
+            let mut qctx = h3.state.quest_context(&mut ev3);
+            let mut cbs = quest_engine::action_callbacks();
+            cbs.bt_type = BtType::BtTypeLevelPlay;
+            quest_actions::execute_action_list(&mut qctx, &mut cbs, 146_850_003, 6, &n6_finish)
+                .expect("execute Node 6 FinishActions");
+        }
+        let flow_starts: Vec<FlowStartNotify> = h3.drain_decoded(FlowStartNotify::MSG_ID);
+        let dlg_flow = flow_starts
+            .iter()
+            .find(|f| f.FlowId == 3 && f.StateId == 1)
+            .expect("Node 6 must start async Flow(3, 1)");
+        let dlg_inc_id = dlg_flow.FlowIncId;
+        assert!(
+            h3.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(146_850_278)
+                .is_none(),
+            "QTE 146850278 must not spawn immediately when Node 6 FinishActions starts"
+        );
+
+        // Advance Wait(5) -> fires SetPlayerPos (marks client teleport in flight) + queues Wait(8).
+        {
+            let mut qctx = h3.state.quest_context(&mut ev3);
+            let far = sonoro_gamesv_logic::scene::now_millis() + 6_000;
+            quest_engine::tree::on_timers_due(&mut qctx, far).expect("Wait(5) due");
+        }
+        // Advance Wait(8) while teleport is STILL in flight and async dialog is STILL active.
+        {
+            let mut qctx = h3.state.quest_context(&mut ev3);
+            let past_wait8 = sonoro_gamesv_logic::scene::now_millis() + 10_000;
+            quest_engine::tree::on_timers_due(&mut qctx, past_wait8).expect("Wait(8) due");
+        }
+        assert!(
+            h3.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(146_850_278)
+                .is_none(),
+            "QTE 146850278 must defer while teleport and dialog are still active"
+        );
+
+        // TeleportFinishRequest clears teleport-in-flight, yet async dialog is STILL open -> still deferred!
+        teleport::handle_teleport_finish_request(
+            &mut h3.state,
+            &mut ev3,
+            TeleportFinishRequest::default(),
+        )
+        .expect("TeleportFinishRequest");
+        assert!(
+            h3.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(146_850_278)
+                .is_none(),
+            "QTE 146850278 must wait for async dialog FlowEndRequest after TeleportFinishRequest"
+        );
+
+        if !test_fallback_timeout {
+            flow::handle_flow_end_request(
+                &mut h3.state,
+                &mut ev3,
+                FlowEndRequest {
+                    FlowIncId: dlg_inc_id,
+                    IsSkip: false,
+                    ..Default::default()
+                },
+            )
+            .expect("FlowEndRequest for dialog");
+        } else {
+            let mut qctx = h3.state.quest_context(&mut ev3);
+            let past_cap = sonoro_gamesv_logic::scene::now_millis() + 10_000;
+            quest_engine::tree::on_timers_due(&mut qctx, past_cap).expect("fallback timeout");
+        }
+        assert!(
+            h3.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(146_850_278)
+                .is_some(),
+            "QTE 146850278 must spawn once dialog ends or fallback timeout expires (fallback={test_fallback_timeout})"
+        );
+    }
+
+    // 4. Node 70 timeout (on_fail_timer_due) must roll back LP 146850003 to Node 8 (146850499),
+    //    despawn 146850278, and keep 146850003 entered instead of permanently disabling it.
+    {
+        let mut h4 = TestHarness::new("audit_lp146_n70_timeout_rollback", Some(8));
+        let pid4 = h4.state.player_id;
+        let mm_278 = quest_actions::is_multi_map_entity(&h4.state.assets, 146_850_278);
+        let mut ev4 = EventQueue::new();
+        {
+            let sc = h4.state.scene.as_mut().unwrap();
+            sc.sent_lp_bt_trees.insert(146_850_003);
+            let stuck_pos = [1_207_196.25, 1_164_551.375, 2_828.818];
+            if let Some(p0) = sc.instance.players.first_mut() {
+                p0.id = pid4;
+                p0.location = stuck_pos;
+            } else {
+                sc.instance.players.push(ScenePlayer {
+                    id: pid4,
+                    group_type: 1,
+                    location: stuck_pos,
+                    rotation: [0.0; 3],
+                });
+            }
+            h4.state
+                .player_components
+                .quest
+                .info
+                .finish_quest(PROLOGUE_QUEST_ID);
+            h4.state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays
+                .push(146_850_003);
+            let pi = &mut h4.state.player_components.progress.info;
+            pi.set_key_int("lp_state:146850003", 2);
+            pi.mark_claim("lp_bt:146850003");
+            pi.mark_claim("lp_save_entered:146850003:8");
+            pi.mark_claim("lp_node:146850003:6");
+            pi.set_key_int("lp_act:146850003:69", 1);
+            pi.set_key_int("lp_act:146850003:70", 1);
+            let mut qctx = h4.state.quest_context(&mut ev4);
+            quest_actions::ensure_quest_entity_awakened(&mut qctx, 146_850_278);
+        }
+        assert!(
+            h4.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(146_850_278)
+                .is_some()
+        );
+        {
+            let mut qctx = h4.state.quest_context(&mut ev4);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            let triggered = level_play::on_fail_timer_due(&mut lp_ctx, 146_850_003, 70)
+                .expect("on_fail_timer_due Node 70");
+            assert!(triggered, "Node 70 timeout must trigger rollback");
+        }
+        assert!(
+            h4.state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays
+                .contains(&146_850_003),
+            "Node 70 timeout rollback must keep LP 146850003 entered"
+        );
+        assert!(
+            h4.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(146_850_278)
+                .is_none()
+                && !h4
+                    .state
+                    .player_components
+                    .quest
+                    .info
+                    .is_entity_shown_in_map(8, 146_850_278, mm_278)
+                && !h4
+                    .state
+                    .player_components
+                    .quest
+                    .info
+                    .is_entity_shown_in_map(8, 146_850_278, false),
+            "Node 70 timeout rollback must despawn and unmark 146850278"
+        );
+        let pos_after = h4.state.scene.as_ref().unwrap().instance.players[0].location;
+        assert!(
+            (pos_after[0] - 1_209_649.5).abs() < 5.0
+                && (pos_after[1] - 1_163_099.6).abs() < 5.0,
+            "Node 70 timeout rollback must return player to FailedTeleport 146850499, got {pos_after:?}"
+        );
+        assert_eq!(
+            h4.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_act:146850003:6"),
+            1,
+            "Node 70 timeout rollback must re-activate Node 6 from SaveBlock Node 8"
+        );
+    }
+}
+
+
+
 
 
 

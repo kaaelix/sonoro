@@ -141,11 +141,7 @@ fn claim_id_list(
             }
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(granted_map)
 }
 
@@ -167,8 +163,7 @@ pub fn handle_activity_first_read_request(
     events: &mut EventQueue,
     req: ActivityFirstReadRequest,
 ) -> Result<ActivityFirstReadResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("act_read:{}", req.ActivityId),
     )
@@ -192,8 +187,7 @@ pub fn handle_activity_pre_open_request(
     events: &mut EventQueue,
     req: ActivityPreOpenRequest,
 ) -> Result<ActivityPreOpenResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("act:preopen:{}", req.ActivityId),
     )
@@ -292,8 +286,9 @@ pub fn handle_activity_pay_shop_buy_request(
                 }
             } else if !costs.is_empty() {
                 let ok = consume::consume_costs(
-                    &mut state.conn,
-                    &state.fs,
+        &mut state.conn,
+        Some(&mut state.dirty_saves),
+        &state.fs,
                     &mut state.player_components.basic,
                     &mut state.player_components.inventory,
                     &costs,
@@ -314,11 +309,7 @@ pub fn handle_activity_pay_shop_buy_request(
             .add_key_int(&format!("act_shop:{}", bi.Id), i64::from(bi.Count));
         bought_out.push(bi);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(ActivityPayShopBuyResponse {
         ErrorCode: Some(ErrorCode::Success),
         BuyItems: bought_out,
@@ -381,11 +372,7 @@ pub fn handle_sign_activity_request(
                 *item_map.entry(it.item_id).or_insert(0) += it.count;
             }
         }
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(SignActivityResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -449,8 +436,7 @@ pub fn handle_turntable_complete_request(
     state: &mut State,
     req: TurntableCompleteRequest,
 ) -> Result<TurntableCompleteResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("turntable:done:{}", req.EntityId),
     )
@@ -659,8 +645,7 @@ pub fn handle_h5_circum_fluence_activity_read_request(
     state: &mut State,
     _req: H5CircumFluenceActivityReadRequest,
 ) -> Result<H5CircumFluenceActivityReadResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "h5:cf_read",
     )
@@ -672,8 +657,7 @@ pub fn handle_h5_view_activity_read_request(
     state: &mut State,
     req: H5ViewActivityReadRequest,
 ) -> Result<H5ViewActivityReadResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("h5:view_read:{}", req.ActivityId),
     )
@@ -689,8 +673,7 @@ pub fn handle_artemis_node_update_request(
     state: &mut State,
     req: ArtemisNodeUpdateRequest,
 ) -> Result<ArtemisNodeUpdateResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("artemis:{}:{}", req.ActivityId, req.Index),
     )
@@ -802,11 +785,7 @@ pub fn handle_building_un_lock_request(
         info.set_key_int(&key, 1);
     }
     let like = info.add_key_int("bld:like", 10) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(BuildingUnLockResponse {
         ErrorCode: Some(ErrorCode::Success),
         PeopleLike: like,
@@ -820,11 +799,7 @@ pub fn handle_building_level_up_request(
     let info = &mut state.player_components.progress.info;
     let lv = info.add_key_int(&format!("bld:lv:{}", req.BuildingId), 1) as i32;
     let like = info.add_key_int("bld:like", 15) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(BuildingLevelUpResponse {
         BuildingInfo: Some(BuildingInfo {
             BuildingId: req.BuildingId,
@@ -850,8 +825,7 @@ pub fn handle_cornice_challenge_trans_request(
     state: &mut State,
     req: CorniceChallengeTransRequest,
 ) -> Result<CorniceChallengeTransResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "cornice:cur_lp",
         i64::from(req.LevelPlayId),
@@ -922,11 +896,7 @@ pub fn handle_mul_cornice_meeting_reward_request(
                     );
                 }
             }
-            state
-                .player_components
-                .progress
-                .save(&state.fs)
-                .map_err(|e| e.to_string())?;
+            state.dirty_saves.mark_progress_dirty();
         }
     }
     Ok(MulCorniceMeetingRewardResponse {
@@ -1006,8 +976,7 @@ pub fn handle_edge_runner_function_pre_unlock_request(
     state: &mut State,
     req: EdgeRunnerFunctionPreUnlockRequest,
 ) -> Result<EdgeRunnerFunctionPreUnlockResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("edgerunner:fn:{}", req.FuncId),
     )
@@ -1093,11 +1062,7 @@ pub fn handle_func_show_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(FuncShowResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1245,6 +1210,7 @@ fn deliver_giant_items(
     }
     let consumed = consume::consume_costs(
         &mut state.conn,
+        Some(&mut state.dirty_saves),
         &state.fs,
         &mut state.player_components.basic,
         &mut state.player_components.inventory,
@@ -1255,8 +1221,7 @@ fn deliver_giant_items(
         return Ok(err_res(ErrorCode::ErrGiantItemNotEnough));
     }
 
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &key,
         i64::from(new_stable),
@@ -1563,8 +1528,7 @@ pub fn handle_area_terminal_pin_operation_request(
     state: &mut State,
     req: AreaTerminalPinOperationRequest,
 ) -> Result<AreaTerminalPinOperationResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("misc:area_pin:{}", req.Id),
         i64::from(req.OpType),
@@ -1580,8 +1544,7 @@ pub fn handle_bath_change_camera_request(
     req: BathChangeCameraRequest,
 ) -> Result<BathChangeCameraResponse, String> {
     let cam = req.Camera.unwrap_or(BathCameraType::Third) as i64;
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "misc:bath_cam",
         cam,
@@ -1601,11 +1564,7 @@ pub fn handle_bath_photo_request(
         .progress
         .info
         .add_key_int("misc:bath_photos", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(BathPhotoResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1650,7 +1609,7 @@ pub fn handle_place_item_on_board_request(
         "misc:board_item:{}:{}",
         req.TargetBoardEntityId, req.PlacementEntityId
     );
-    pb_kv::save_msg(&state.fs, &mut state.player_components.progress, &key, &req)
+    pb_kv::save_msg(&mut state.dirty_saves, &mut state.player_components.progress, &key, &req)
         .map_err(|e| e.to_string())?;
     if board_cfg > 0 && item_cfg > 0 {
         if req.ToPlace != 0 {
@@ -1665,11 +1624,7 @@ pub fn handle_place_item_on_board_request(
                 .info
                 .set_key_str(&format!("jigsaw:place:{board_cfg}:{item_cfg}"), "");
         }
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     if let Some(sc) = state.scene.as_mut()
         && let Some(st) = sc.entity_mut(board_net)
@@ -1793,8 +1748,7 @@ pub fn handle_commit_board_request(
     state: &mut State,
     req: CommitBoardRequest,
 ) -> Result<CommitBoardResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("misc:board_commit:{}", req.BoardEntityId),
     )
@@ -1850,11 +1804,7 @@ pub fn handle_construct_trap_request(
         .progress
         .info
         .add_key_int("trap_ent:next", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(ConstructTrapResponse {
         ErrorCode: Some(ErrorCode::Success),
         Id: nid,
@@ -1865,8 +1815,7 @@ pub fn handle_deconstruct_trap_request(
     state: &mut State,
     req: DeconstructTrapRequest,
 ) -> Result<DeconstructTrapResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("misc:trap_decon:{}", req.Id),
     )
@@ -1915,8 +1864,7 @@ pub fn handle_drop_catch_level_finish_request(
 ) -> Result<DropCatchLevelFinishResponse, String> {
     let key = format!("dc:score:{}", req.DropCatchId);
     if i64::from(req.Score) > state.player_components.progress.info.get_key_int(&key) {
-        pb_kv::persist_int(
-            &state.fs,
+        pb_kv::persist_int(&mut state.dirty_saves,
             &mut state.player_components.progress,
             &key,
             i64::from(req.Score),
@@ -1943,8 +1891,7 @@ pub fn handle_encircle_challenge_start_request(
     state: &mut State,
     req: EncircleChallengeStartRequest,
 ) -> Result<EncircleChallengeStartResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "encircle:cur",
         i64::from(req.ChallengeId),
@@ -1959,8 +1906,7 @@ pub fn handle_encircle_challenge_complete_request(
     state: &mut State,
     req: EncircleChallengeCompleteRequest,
 ) -> Result<EncircleChallengeCompleteResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("encircle:done:{}", req.ChallengeId),
     )
@@ -1974,8 +1920,7 @@ pub fn handle_exhibition_item_save_request(
     state: &mut State,
     req: ExhibitionItemSaveRequest,
 ) -> Result<ExhibitionItemSaveResponse, String> {
-    pb_kv::save_msg(
-        &state.fs,
+    pb_kv::save_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "misc:exhibition",
         &req,
@@ -2009,11 +1954,7 @@ pub fn handle_exhibition_item_save_request(
             );
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     super::world_puzzle::flush_quest_condition_changed(state);
     Ok(ExhibitionItemSaveResponse {
         ErrCode: Some(ErrorCode::Success),
@@ -2024,8 +1965,7 @@ pub fn handle_farm_gold_level_diff_request(
     state: &mut State,
     req: FarmGoldLevelDiffRequest,
 ) -> Result<FarmGoldLevelDiffResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("fg:diff:{}", req.InstId),
         i64::from(req.Diff),
@@ -2065,11 +2005,7 @@ pub fn handle_farm_gold_result_request(
         .progress
         .info
         .add_key_int("fg:runs", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FarmGoldResultResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2079,8 +2015,7 @@ pub fn handle_fix_tool_request(
     state: &mut State,
     req: FixToolRequest,
 ) -> Result<FixToolResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("misc:fix_tool:{}", req.EntityId),
         i64::from(req.FixTool),
@@ -2097,7 +2032,7 @@ pub fn handle_flower_pollution_request(
     req: FlowerPollutionRequest,
 ) -> Result<FlowerPollutionResponse, String> {
     let key = format!("misc:flower:{}", req.TargetEntityId);
-    pb_kv::save_msg(&state.fs, &mut state.player_components.progress, &key, &req)
+    pb_kv::save_msg(&mut state.dirty_saves, &mut state.player_components.progress, &key, &req)
         .map_err(|e| e.to_string())?;
     let target_state = std::str::from_utf8(&req.SwitchToTargetState)
         .unwrap_or("")
@@ -2134,8 +2069,7 @@ pub fn handle_flower_pollution_spline_push(
     push: FlowerPollutionSplinePush,
 ) -> Result<(), String> {
     let key = format!("flower_poll:{}", push.ManagerEntityId);
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &key,
         if push.IsRemovePollution {
@@ -2179,7 +2113,7 @@ pub fn handle_flower_pollution_spline_push(
             .progress
             .info
             .set_key_str(&sp_key, &csv);
-        let _ = state.player_components.progress.save(&state.fs);
+        state.dirty_saves.mark_progress_dirty();
     }
     if let Some(scene) = state.scene.as_mut()
         && let Some(&idx) = scene.net_id_map.get(&push.ManagerEntityId)
@@ -2629,11 +2563,7 @@ pub fn handle_foundation_request(
                 info.set_key_int(&format!("controlled_foundation_match_idx:{item_cfg}"), 0);
             }
         }
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     if let (Some(sc), Some(inet)) = (state.scene.as_mut(), item_net)
         && let Some(st) = sc.entity_mut(inet)
@@ -2672,8 +2602,7 @@ pub fn handle_foundation_core_operate_request(
     state: &mut State,
     req: FoundationCoreOperateRequest,
 ) -> Result<FoundationCoreOperateResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("misc:foundation_core:{}", req.FoundationEntityIncId),
         if req.IsTakeOut { 0 } else { 1 },
@@ -2771,11 +2700,7 @@ pub fn handle_foundation_core_operate_request(
         let info = &mut state.player_components.progress.info;
         info.set_key_int("misc:hand_core_box", 0);
         info.set_key_int("misc:hand_core_src", 0);
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let _ = state.conn.push_msg(
             EntityFoundationCoreChangeNotify::MSG_ID,
             &EntityFoundationCoreChangeNotify {
@@ -2867,11 +2792,7 @@ pub fn handle_foundation_core_operate_request(
     let info = &mut state.player_components.progress.info;
     info.set_key_int("misc:hand_core_box", i64::from(resolved_box_id));
     info.set_key_int("misc:hand_core_src", i64::from(cfg_id));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let _ = state.conn.push_msg(
         EntityFoundationCoreChangeNotify::MSG_ID,
         &EntityFoundationCoreChangeNotify {
@@ -2925,7 +2846,7 @@ pub fn handle_pulling_foundation_request(
     req: PullingFoundationRequest,
 ) -> Result<PullingFoundationResponse, String> {
     let key = format!("misc:pull_foundation:{}", req.EntityId);
-    pb_kv::save_msg(&state.fs, &mut state.player_components.progress, &key, &req)
+    pb_kv::save_msg(&mut state.dirty_saves, &mut state.player_components.progress, &key, &req)
         .map_err(|e| e.to_string())?;
     let (found_cfg, found_net, item_cfg, inst_id, map_id) = match state.scene.as_ref() {
         Some(sc) => {
@@ -2979,11 +2900,7 @@ pub fn handle_pulling_foundation_request(
             &format!("pull_foundation_idx:{found_cfg}"),
             if item_cfg > 0 { i64::from(match_index) } else { 0 },
         );
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     if let Some(sc) = state.scene.as_mut()
         && let Some(st) = sc.entity_mut(found_net)
@@ -3016,7 +2933,7 @@ pub fn handle_golem_crack_update_request(
 ) -> Result<GolemCrackUpdateResponse, String> {
     if let Some(info) = &req.GolemCrackLevelInfo {
         let key = format!("misc:golem:{}:{}", req.ActivityId, info.id);
-        pb_kv::save_msg(&state.fs, &mut state.player_components.progress, &key, info)
+        pb_kv::save_msg(&mut state.dirty_saves, &mut state.player_components.progress, &key, info)
             .map_err(|e| e.to_string())?;
     }
     Ok(GolemCrackUpdateResponse {
@@ -3028,8 +2945,7 @@ pub fn handle_harvest_activity_level_diff_request(
     state: &mut State,
     req: HarvestActivityLevelDiffRequest,
 ) -> Result<HarvestActivityLevelDiffResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("harv:diff:{}", req.InstId),
         i64::from(req.Diff),
@@ -3071,11 +2987,7 @@ pub fn handle_harvest_activity_result_request(
         .progress
         .info
         .add_key_int("harv:runs", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(HarvestActivityResultResponse::default())
 }
 
@@ -3083,8 +2995,7 @@ pub fn handle_inspiration_unlock_choice_request(
     state: &mut State,
     req: InspirationUnlockChoiceRequest,
 ) -> Result<InspirationUnlockChoiceResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("insp:{}:{}", req.ChapterId, req.ChoiceId),
     )
@@ -3104,8 +3015,9 @@ pub fn handle_invest_request(
             count: req.Amount,
         }];
         let ok = consume::consume_costs(
-            &mut state.conn,
-            &state.fs,
+        &mut state.conn,
+        Some(&mut state.dirty_saves),
+        &state.fs,
             &mut state.player_components.basic,
             &mut state.player_components.inventory,
             &costs,
@@ -3147,11 +3059,7 @@ pub fn handle_invest_request(
             });
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let eval_level = ((req.Amount / 25) + (total_lvl / 3)).clamp(1, 5);
     let heat = (req.Amount / 5).max(10);
     Ok(InvestResponse {
@@ -3169,8 +3077,7 @@ pub fn handle_life_point_challenge_start_request(
     state: &mut State,
     req: LifePointChallengeStartRequest,
 ) -> Result<LifePointChallengeStartResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "misc:lifepoint_cur",
         i64::from(req.Id),
@@ -3185,8 +3092,7 @@ pub fn handle_line_cross_challenge_start_request(
     state: &mut State,
     req: LineCrossChallengeStartRequest,
 ) -> Result<LineCrossChallengeStartResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "misc:linecross_cur",
         i64::from(req.Id),
@@ -3201,8 +3107,7 @@ pub fn handle_match_three_star_request(
     state: &mut State,
     req: MatchThreeStarRequest,
 ) -> Result<MatchThreeStarResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("misc:m3_role:{}", req.LevelId),
         i64::from(req.JoinRole),
@@ -3219,7 +3124,7 @@ pub fn handle_match_three_end_request(
     req: MatchThreeEndRequest,
 ) -> Result<MatchThreeEndResponse, String> {
     let key = format!("misc:m3_end:{}", req.LevelId);
-    pb_kv::save_msg(&state.fs, &mut state.player_components.progress, &key, &req)
+    pb_kv::save_msg(&mut state.dirty_saves, &mut state.player_components.progress, &key, &req)
         .map_err(|e| e.to_string())?;
     Ok(MatchThreeEndResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -3231,8 +3136,7 @@ pub fn handle_mini_write_letter_save_content_request(
     state: &mut State,
     req: MiniWriteLetterSaveContentRequest,
 ) -> Result<MiniWriteLetterSaveContentResponse, String> {
-    pb_kv::save_msg(
-        &state.fs,
+    pb_kv::save_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "misc:letter",
         &req,
@@ -3247,8 +3151,7 @@ pub fn handle_mix_drink_role_invite_request(
     state: &mut State,
     req: MixDrinkRoleInviteRequest,
 ) -> Result<MixDrinkRoleInviteResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("mix_inv:{}", req.RoleId),
     )
@@ -3273,7 +3176,7 @@ pub fn handle_mix_drink_settle_request(
     req: MixDrinkSettleRequest,
 ) -> Result<MixDrinkSettleResponse, String> {
     let key = format!("misc:mix_settle:{}", req.RequireId);
-    pb_kv::save_msg(&state.fs, &mut state.player_components.progress, &key, &req)
+    pb_kv::save_msg(&mut state.dirty_saves, &mut state.player_components.progress, &key, &req)
         .map_err(|e| e.to_string())?;
     Ok(MixDrinkSettleResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -3313,11 +3216,7 @@ pub fn handle_mow_tower_settlement_request(
     let high_key = format!("mow:high:{level_id}");
     let high_score = (info.get_key_int(&high_key).max(0) as i32).max(total);
     info.set_key_int(&high_key, i64::from(high_score));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let _ = state.conn.push_msg(
         MowTowerResultNotify::MSG_ID,
         &MowTowerResultNotify {
@@ -3338,8 +3237,7 @@ pub fn handle_open_system_board_result_request(
     state: &mut State,
     req: OpenSystemBoardResultRequest,
 ) -> Result<OpenSystemBoardResultResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("misc:sys_board:{}", req.IncId),
         i64::from(req.Result),
@@ -3416,8 +3314,7 @@ pub fn handle_parkour_challenge_trans_request(
             .info
             .set_key_int(&format!("lp_state:{lp_id}"), 2);
     }
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "parkour:cur",
         i64::from(req.ChallengeId),
@@ -3437,11 +3334,7 @@ pub fn handle_photo_fight_settle_request(
         .progress
         .info
         .add_key_int("pf:settle_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhotoFightSettleResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -3481,8 +3374,7 @@ pub fn handle_renju_exit_matched_action_request(
     state: &mut State,
     req: RenjuExitMatchedActionRequest,
 ) -> Result<RenjuExitMatchedActionResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("misc:renju_exit:{}", req.EntityId),
     )
@@ -3572,11 +3464,7 @@ pub fn handle_renju_reset_request(
                 }
             }
         }
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     if let Some(sc) = state.scene.as_mut() {
         let board_net = if sc.net_id_map.contains_key(&req.EntityId) {
@@ -3649,11 +3537,7 @@ pub fn handle_risk_harvest_settle_request(
         .progress
         .info
         .add_key_int("harv:settle_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RiskHarvestSettleResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -3663,8 +3547,7 @@ pub fn handle_sun_spirit_action_operation_end_push(
     state: &mut State,
     push: SunSpiritActionOperationEndPush,
 ) -> Result<(), String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("sun_spirit:op:{}", push.IncId),
         i64::from(push.Index),
@@ -3686,11 +3569,7 @@ pub fn handle_tetris_finish_request(
     let info = &mut state.player_components.progress.info;
     if i64::from(req.Score) > info.get_key_int("tetris:best") {
         info.set_key_int("tetris:best", i64::from(req.Score));
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     let mut events = EventQueue::new();
     {
@@ -3722,7 +3601,7 @@ pub fn handle_tetris_update_request(
 ) -> Result<TetrisUpdateResponse, String> {
     if let Some(info) = &req.TetrisLevelInfo {
         let key = format!("misc:tetris:{}", req.ActivityId);
-        pb_kv::save_msg(&state.fs, &mut state.player_components.progress, &key, info)
+        pb_kv::save_msg(&mut state.dirty_saves, &mut state.player_components.progress, &key, info)
             .map_err(|e| e.to_string())?;
     }
     Ok(TetrisUpdateResponse {
@@ -3740,11 +3619,7 @@ pub fn handle_vacuum_cleaner_request(
         .progress
         .info
         .add_key_int(&format!("misc:vacuum:{}", req.AdsorbEntityIncId), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     super::world_puzzle::apply_inhaled_item_results(state, &req.EntityIncIds);
     Ok(VacuumCleanerResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -3760,11 +3635,7 @@ pub fn handle_zither_play_note_push(
         .progress
         .info
         .add_key_int("misc:zither_notes", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut events = EventQueue::new();
     {
         let mut qctx = state.quest_context(&mut events);
@@ -3779,8 +3650,7 @@ pub fn handle_zither_play_state_request(
     req: ZitherPlayStateRequest,
 ) -> Result<ZitherPlayStateResponse, String> {
     let st = req.State.map(|s| s as i64).unwrap_or(0);
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "misc:zither_state",
         st,
@@ -3800,8 +3670,7 @@ pub fn handle_active_dragon_pool_request(
         .progress
         .info
         .set_key_int(&format!("dragon_pool:active:{}", req.DragonPoolId), 1);
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("dragon_pool:active:{}", req.DragonPoolId),
     )
@@ -3843,11 +3712,7 @@ pub fn handle_map_travel_soar_reward_request(
             )
             .map_err(|e| e.to_string())?;
         }
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(MapTravelSoarRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -3883,11 +3748,7 @@ pub fn handle_map_travel_task_reward_request(
             )
             .map_err(|e| e.to_string())?;
         }
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(MapTravelTaskRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -3898,8 +3759,7 @@ pub fn handle_farm_gold_level_play_request(
     state: &mut State,
     req: FarmGoldLevelPlayRequest,
 ) -> Result<FarmGoldLevelPlayResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("farm_gold:lp:{}:{}", req.ActivityId, req.InstId),
         1,

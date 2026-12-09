@@ -12,6 +12,7 @@ use crate::component::player::{
 };
 use crate::helpers::consume::{self, CostItem};
 use crate::helpers::reward::{self, RewardContext, RewardItem};
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
 
 pub struct CraftContext<'a, S: PushSink + ?Sized> {
@@ -22,6 +23,7 @@ pub struct CraftContext<'a, S: PushSink + ?Sized> {
     pub inventory_comp: &'a mut PlayerInventoryComponent,
     pub weapon_comp: &'a mut PlayerWeaponComponent,
     pub echo_comp: &'a mut PlayerEchoComponent,
+    pub dirty_saves: Option<&'a mut DirtySaveQueue>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,6 +64,7 @@ pub fn consume_and_grant<S: PushSink + ?Sized>(
     }
     let paid = consume::consume_costs(
         ctx.sink,
+        ctx.dirty_saves.as_deref_mut(),
         ctx.fs,
         ctx.basic_comp,
         ctx.inventory_comp,
@@ -84,6 +87,7 @@ pub fn consume_and_grant<S: PushSink + ?Sized>(
         weapon_comp: ctx.weapon_comp,
         echo_comp: ctx.echo_comp,
         progress_comp: None,
+        dirty_saves: ctx.dirty_saves.as_deref_mut(),
     };
     let _ = reward::grant_items(
         &mut rctx,
@@ -147,6 +151,7 @@ pub fn grant_drop_and_collect_items<S: PushSink + ?Sized>(
         weapon_comp: ctx.weapon_comp,
         echo_comp: ctx.echo_comp,
         progress_comp: None,
+        dirty_saves: ctx.dirty_saves.as_deref_mut(),
     };
     let preview = reward::preview_drop_items(ctx.assets, drop_id);
     if !preview.is_empty() {

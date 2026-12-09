@@ -117,6 +117,7 @@ pub(crate) fn enqueue_scene_transfer(
         &mut state.conn,
         state.scene.as_mut(),
         &mut state.player_components.quest,
+        Some(&mut state.dirty_saves),
         target_inst_id,
     );
     let _ = state.conn.push_msg(
@@ -127,18 +128,7 @@ pub(crate) fn enqueue_scene_transfer(
             TransitionOption: Some(Default::default()),
         },
     );
-    if let Some(scene) = state.scene.as_ref() {
-        scene
-            .save_last_scene(&state.player_components.scene, &state.fs)
-            .map_err(|e| e.to_string())?;
-    } else {
-        comp_util::save_struct(
-            &state.fs,
-            &state.player_components.scene.last_scene_info,
-            &format!("player/{}/last_scene", state.player_id),
-        )
-        .map_err(|e| e.to_string())?;
-    }
+    state.dirty_saves.mark_last_scene_dirty();
     events.enqueue(Event::InitialSceneJoin {
         player_id: state.player_id,
         map_config_id: state.assets.resolve_map_config_id(target_inst_id),
@@ -146,6 +136,7 @@ pub(crate) fn enqueue_scene_transfer(
         location: Some(location),
         rotation: Some([0.0, 0.0, yaw]),
         pending_flow: None,
+        transition_option: None,
     });
     Ok(())
 }
@@ -154,9 +145,13 @@ pub fn handle_teleport_data_request(
     state: &mut State,
     _req: TeleportDataRequest,
 ) -> Result<TeleportDataResponse, String> {
+    let pre_4_0 = sonoro_gamesv_logic::helpers::client_compat::is_player_pre_4_0(state.player_id);
     let mut ids = state.player_components.map.info.unlocked_teleporters.clone();
     for tp in &state.assets.tables.teleporter.items {
-        if tp.Type == 3 && !ids.contains(&tp.Id) {
+        if tp.Type == 3
+            && !(pre_4_0 && sonoro_gamesv_logic::helpers::client_compat::is_v4_only_teleporter(tp.Id))
+            && !ids.contains(&tp.Id)
+        {
             ids.push(tp.Id);
         }
     }
@@ -171,7 +166,7 @@ pub fn handle_teleport_finish_request(
     events: &mut EventQueue,
     _req: TeleportFinishRequest,
 ) -> Result<TeleportFinishResponse, String> {
-    if let Some(scene) = state.scene.as_mut() {
+    let has_post_tp = if let Some(scene) = state.scene.as_mut() {
         scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
         if let Some(loc) = scene
             .instance
@@ -186,8 +181,17 @@ pub fn handle_teleport_finish_request(
                 player_id: state.player_id,
             });
         }
-    }
+        scene.mark_due_teleport_actions()
+    } else {
+        false
+    };
     super::flow::clear_client_black_screen_if_idle(state);
+    if has_post_tp {
+        let now_ms = sonoro_gamesv_logic::scene::now_millis();
+        let mut qctx = state.quest_context(events);
+        let _ = quest_engine::tree::on_timers_due(&mut qctx, now_ms);
+        let _ = quest_engine::tree::finalize_progression(&mut qctx);
+    }
     Ok(TeleportFinishResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -359,12 +363,13 @@ pub fn handle_teleport_transfer_request(
     if is_nexus || is_wiped {
         let mut scene = state.scene.take();
         if let Some(sc) = scene.as_mut() {
-            role_helper::revive_and_heal_formation(
+            role_helper::revive_and_heal_formation_with_dirty(
                 &mut state.conn,
                 sc,
                 &mut state.player_components.role,
                 events,
                 &state.fs,
+                Some(&mut state.dirty_saves),
             );
         }
         state.scene = scene;
@@ -414,12 +419,7 @@ pub fn handle_add_temporary_teleport_request(
         last.inst_id = inst_id;
         tp.inst_id = inst_id;
     }
-    comp_util::save_struct(
-        &state.fs,
-        &state.player_components.map.info,
-        &format!("player/{}/{}", state.player_id, MapInfo::DATA_PATH),
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_map_dirty();
 
     let _ = state.conn.push_msg(
         AddTemporaryTeleportInfoNotify::MSG_ID,
@@ -443,12 +443,7 @@ pub fn handle_remove_temporary_teleport_request(
         .info
         .remove_temp_teleport(req.TemporaryTeleportId);
     if removed {
-        comp_util::save_struct(
-            &state.fs,
-            &state.player_components.map.info,
-            &format!("player/{}/{}", state.player_id, MapInfo::DATA_PATH),
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_map_dirty();
         let _ = state.conn.push_msg(
             RemoveTemporaryTeleportNotify::MSG_ID,
             &RemoveTemporaryTeleportNotify {
@@ -575,6 +570,65 @@ pub fn handle_teleport_to_target_request(
     Ok(TeleportToTargetResponse {
         ErrCode: Some(ErrorCode::Success),
     })
+}
+
+pub fn gm_teleport_to_teleporter(
+    state: &mut State,
+    events: &mut EventQueue,
+    tp_id: i32,
+) -> Result<String, String> {
+    let resp = handle_teleport_transfer_request(
+        state,
+        events,
+        TeleportTransferRequest { Id: tp_id },
+    )?;
+    if resp.ErrorCode != Some(ErrorCode::Success) {
+        return Err(format!(
+            "teleport failed ({:?}) for teleporter {tp_id}",
+            resp.ErrorCode.unwrap_or(ErrorCode::RequestParamError)
+        ));
+    }
+    Ok(format!(
+        "Teleported to Tp #{tp_id} (Map {}, {:.0}, {:.0}, {:.0})",
+        resp.MapId, resp.PosX, resp.PosY, resp.PosZ
+    ))
+}
+
+pub fn gm_teleport_to_coords(
+    state: &mut State,
+    events: &mut EventQueue,
+    x: f32,
+    y: f32,
+    z: f32,
+) -> Result<String, String> {
+    let cur_inst_id = state.player_components.scene.last_scene_info.instance_id;
+    let cur_map_id = state.assets.resolve_map_config_id(cur_inst_id);
+    let yaw = state
+        .scene
+        .as_ref()
+        .and_then(|s| s.entity(s.current_role_entity_id()))
+        .and_then(|e| e.position.as_ref())
+        .map_or(0.0, |p| p.rotation[2]);
+    let spawn = SpawnTransform {
+        x,
+        y,
+        z,
+        yaw,
+        gravity: [0.0, 0.0, -1.0],
+        has_gravity_config: false,
+    };
+    teleport_player_to_spawn(
+        state,
+        events,
+        cur_inst_id,
+        cur_map_id,
+        spawn,
+        TeleportReason::Transfer,
+        None,
+    )?;
+    Ok(format!(
+        "Teleported on Map {cur_map_id} to ({x:.1}, {y:.1}, {z:.1})"
+    ))
 }
 
 #[cfg(test)]

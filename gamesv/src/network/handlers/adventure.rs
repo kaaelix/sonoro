@@ -790,11 +790,7 @@ pub fn handle_get_adventure_reward_request(
     req: GetAdventureRewardRequest,
 ) -> Result<GetAdventureRewardResponse, String> {
     if claim_single_adventure_task(state, req.Id)? {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(GetAdventureRewardResponse {
         Id: req.Id,
@@ -816,11 +812,7 @@ pub fn handle_mul_get_adventure_reward_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
 
     Ok(MulGetAdventureRewardResponse {
@@ -918,11 +910,7 @@ pub fn handle_get_chapter_reward_request(
 
     let k = format!("adv_chap:{chap_id}");
     if state.player_components.progress.info.mark_claim(&k) {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         if let Some(cfg) = v1_chap {
             if cfg.DropIds > 0 {
                 let mut rctx = state.reward_context();
@@ -959,11 +947,7 @@ pub fn handle_add_chapter_result_request(
 ) -> Result<AddChapterResultResponse, String> {
     let k = format!("chap_res:{}:{}:{}", req.ActivityId, req.ChapterId, req.ResultId);
     let _ = state.player_components.progress.info.mark_claim(&k);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(AddChapterResultResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -984,11 +968,7 @@ pub fn handle_chapter_result_reward_request(
         req.ActivityId, req.ChapterId, req.ResultId
     );
     if state.player_components.progress.info.mark_claim(&k) {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_items(
             &mut rctx,
@@ -1042,11 +1022,7 @@ pub fn handle_received_silent_first_award_request(
     let k = format!("silent_first:{}", req.Id);
     let mut item_map = BTreeMap::new();
     if state.player_components.progress.info.mark_claim(&k) {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut granted = Vec::new();
         let mut rctx = state.reward_context();
         reward::grant_table_reward(
@@ -1191,11 +1167,7 @@ pub fn handle_weekly_framework_score_reward_request(
         .map_err(|e| e.to_string())?;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(WeeklyFrameworkScoreRewardResponse {
         ErrorCode: Some(ErrorCode::Success),

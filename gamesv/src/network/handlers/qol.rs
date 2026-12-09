@@ -53,11 +53,7 @@ pub fn handle_role_favor_unlock_request(
     let itype = req.ItemType.map_or(0, |t| t as i32);
     let k = format!("favor_unlock:{}:{itype}:{}", req.RoleId, req.UnLockId);
     let _ = state.player_components.progress.info.mark_claim(&k);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoleFavorUnLockResponse {
         RoleId: req.RoleId,
         ItemType: req.ItemType,
@@ -117,11 +113,7 @@ pub fn handle_role_gift_reward_request(
                 .info
                 .mark_claim(&format!("role_gift:{act_id}"));
         }
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut granted_count = 0usize;
         if let Some((_, drop_id)) = cfg_match
             && drop_id > 0
@@ -166,11 +158,7 @@ pub fn handle_role_motion_unlock_request(
 ) -> Result<RoleMotionUnLockResponse, String> {
     let k = format!("role_motion:{}:{}", req.RoleId, req.UnLockId);
     let _ = state.player_components.progress.info.mark_claim(&k);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoleMotionUnLockResponse {
         RoleId: req.RoleId,
         UnLockId: req.UnLockId,
@@ -184,11 +172,7 @@ pub fn handle_role_train_request(
 ) -> Result<RoleTrainResponse, String> {
     let k = format!("role_train:{}:{}", req.RoleId, req.TrainType);
     let _ = state.player_components.progress.info.add_key_int(&k, 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoleTrainResponse {
         GreatSucc: true,
         ErrorCode: Some(ErrorCode::Success),
@@ -205,11 +189,7 @@ pub fn handle_role_update_develop_target_request(
         .progress
         .info
         .set_key_int(&k, i64::from(req.PlanId));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RoleUpdateDevelopTargetResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -285,11 +265,7 @@ pub fn handle_short_message_read_request(
 ) -> Result<ShortMessageReadResponse, String> {
     let k = format!("sm:read:{}", req.ConfigId);
     let _ = state.player_components.progress.info.mark_claim(&k);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if req.ConfigId > 0 {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_phone_message_read(&mut qctx, req.ConfigId);
@@ -306,11 +282,7 @@ pub fn handle_short_message_received_request(
 ) -> Result<ShortMessageReceivedResponse, String> {
     let k = format!("sm:recv:{}", req.ConfigId);
     if state.player_components.progress.info.mark_claim(&k) {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_table_reward(
             &mut rctx,
@@ -347,11 +319,7 @@ pub fn handle_short_message_reply_request(
         .progress
         .info
         .set_key_int(&k, i64::from(req.SelectId));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if req.ConfigId > 0 {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_phone_message_event(&mut qctx, req.ConfigId, req.ConfigId);
@@ -378,11 +346,7 @@ pub fn handle_short_message_update_request(
         .progress
         .info
         .set_key_int(&format!("sm:last:{}", req.ConfigId), i64::from(req.LastConfigId));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if req.IsFinish && req.ConfigId > 0 {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_phone_message_event(&mut qctx, req.ConfigId, req.ConfigId);
@@ -401,11 +365,7 @@ pub fn handle_short_message_chat_charm_change_request(
         .progress
         .info
         .set_key_int("sm:charm", i64::from(req.ChatCharmId));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(ShortMessageChatCharmChangeResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -420,11 +380,7 @@ pub fn handle_short_message_chat_theme_change_request(
         .progress
         .info
         .set_key_int("sm:theme", i64::from(req.ChatThemeId));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(ShortMessageChatThemeChangeResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -444,11 +400,7 @@ pub fn handle_short_message_show_change_request(
         .progress
         .info
         .set_key_int("sm:bubble", i64::from(req.BubbleId));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(ShortMessageShowChangeResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -464,11 +416,7 @@ pub fn handle_birthday_card_role_request(
         .progress
         .info
         .set_key_int(&k, i64::from(req.RoleID));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(BirthDayCardRoleResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -510,11 +458,7 @@ pub fn handle_birthday_reward_request(
             .progress
             .info
             .set_key_int("birthday:reward_year", i64::from(req.YearId));
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         let granted_count = if drop_id > 0 {
             reward::grant_drop_package_popup(&mut rctx, drop_id, 19500)
@@ -646,11 +590,8 @@ pub fn handle_battle_pass_enter_push(
     _req: BattlePassEnterPush,
 ) -> Result<(), String> {
     let _ = state.player_components.progress.info.mark_claim("bp:entered");
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())
+    state.dirty_saves.mark_progress_dirty();
+    Ok(())
 }
 
 pub fn handle_battle_pass_level_up_request(
@@ -674,12 +615,14 @@ pub fn handle_battle_pass_level_up_request(
     let ok = {
         let State {
             conn,
+            dirty_saves,
             fs,
             player_components,
             ..
         } = state;
         consume::consume_costs(
             conn,
+            Some(dirty_saves),
             fs,
             &mut player_components.basic,
             &mut player_components.inventory,
@@ -698,11 +641,7 @@ pub fn handle_battle_pass_level_up_request(
         .progress
         .info
         .set_key_int("bp:level", i64::from(next));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     state.conn.push(
         BattlePassExpUpdateNotify::MSG_ID,
         &BattlePassExpUpdateNotify {
@@ -782,11 +721,7 @@ pub fn handle_battle_pass_take_reward_request(
     }
     let k = format!("bp:clm:{t_val}:{}", req.Level);
     if state.player_components.progress.info.mark_claim(&k) {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let bp_id = current_battle_pass_id(&state.assets);
         grant_bp_level_or_fallback(state, bp_id, req.Level, is_pay)?;
     }
@@ -828,11 +763,7 @@ pub fn handle_battle_pass_take_all_reward_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(BattlePassTakeAllRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -918,11 +849,7 @@ pub fn handle_battle_pass_recurring_take_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
 
     Ok(BattlePassRecurringTakeResponse {
@@ -1035,11 +962,7 @@ pub fn handle_battle_pass_task_take_request(
             .progress
             .info
             .set_key_int("bp:exp", i64::from(cur_exp));
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         state.conn.push(
             BattlePassExpUpdateNotify::MSG_ID,
             &BattlePassExpUpdateNotify {
@@ -1113,11 +1036,7 @@ pub fn handle_month_card_request(
         granted_today = true;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     if granted_today {
         let mut rctx = state.reward_context();
@@ -1304,11 +1223,7 @@ pub fn handle_week_card_reward_request(
     }
     let k = format!("week_card:{}", req.WeekCardContentId);
     if state.player_components.progress.info.mark_claim(&k) {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_items(
             &mut rctx,
@@ -1821,11 +1736,7 @@ fn execute_pay_gift_purchase(
             .info
             .set_key_int(&end_key, new_end);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if let Some(pay_status) = bp_paid_notify {
         state.conn.push(
             BattlePassPaidNotify::MSG_ID,
@@ -1950,11 +1861,7 @@ pub fn handle_pay_item_request(
         .progress
         .info
         .add_key_int("topup:score", i64::from(total_count));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut rctx = state.reward_context();
     reward::grant_items(
         &mut rctx,
@@ -2131,11 +2038,7 @@ pub fn handle_gacha_accumulate_reward_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(GachaAccumulateRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -2204,11 +2107,7 @@ pub fn handle_total_top_up_reward_request(
 
     let k = format!("topup:clm:{}", req.TotalTopUpRewardId);
     if state.player_components.progress.info.mark_claim(&k) {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_table_reward(
             &mut rctx,
@@ -2310,11 +2209,7 @@ pub fn handle_influence_reward_request(
     }
 
     let next_idx = state.player_components.progress.info.add_key_int(&k, 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut rctx = state.reward_context();
     reward::grant_items(
         &mut rctx,
@@ -2396,11 +2291,7 @@ pub fn handle_storage_info_update_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(StorageInfoUpdateResponse {
         ErrorCode: Some(ErrorCode::Success),

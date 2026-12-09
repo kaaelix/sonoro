@@ -121,17 +121,20 @@ fn try_spawn_level_entity_near_player<S: crate::sink::PushSink + ?Sized>(
     let scene = qctx.scene.as_deref_mut()?;
     let cfg_i32 = i32::try_from(cfg_id).ok()?;
     if let Some(existing) = scene.find_entity_net_id_by_config_id(cfg_i32) {
+        // NPCs/monsters normally have be_controlled_player_id set (the player is their logic
+        // master), so that alone must not count as "needs restore" for non scene items;
+        // otherwise every controller tick re-sends EntityIsVisible/ActorVisible for them.
         let needs_restore = scene.entity(existing).is_some_and(|st| {
             !st.visible
                 || !st.actor_visible
-                || st.world_item.be_controlled_player_id.is_some()
-                || st
-                    .world_item
-                    .scene_item
-                    .as_ref()
-                    .and_then(|si| si.manipulatable_state)
-                    .is_some()
+                || st.world_item.scene_item.as_ref().is_some_and(|si| {
+                    si.manipulatable_state.is_some()
+                        || st.world_item.be_controlled_player_id.is_some()
+                })
         });
+        let was_hidden = scene
+            .entity(existing)
+            .is_some_and(|st| !st.visible || !st.actor_visible);
         if needs_restore {
             let map_id = assets.resolve_map_config_id(scene.instance_id);
             let ecfg = assets.find_level_entity(map_id, cfg_id);
@@ -164,7 +167,10 @@ fn try_spawn_level_entity_near_player<S: crate::sink::PushSink + ?Sized>(
                 qctx.sink.push(MovePackageNotify::MSG_ID, &notify);
             }
             let mut cpack = Vec::new();
-            if scene.set_entity_visibility(existing, true, &mut cpack) && !cpack.is_empty() {
+            if was_hidden
+                && scene.set_entity_visibility(existing, true, &mut cpack)
+                && !cpack.is_empty()
+            {
                 qctx.sink.push(
                     CombatReceivePackNotify::MSG_ID,
                     &CombatReceivePackNotify { Data: cpack },
@@ -201,7 +207,9 @@ fn try_spawn_level_entity_near_player<S: crate::sink::PushSink + ?Sized>(
     )
     .ok()
     .flatten()?;
-    Some(handle.net_id)
+    let net_id = handle.net_id;
+    crate::helpers::quest_actions::ensure_slash_hook_phantom_preloaded_for_entity(qctx, cfg_id);
+    Some(net_id)
 }
 
 fn next_fixed_daily_due_ms(now_ms: i64, hours: i64, minutes: i64, seconds: i64) -> i64 {
@@ -358,11 +366,11 @@ fn tick_respawn_cooldowns<S: crate::sink::PushSink + ?Sized>(
         progress_dirty = true;
         let _ = try_spawn_level_entity_near_player(qctx, i64::from(cfg_id), None);
     }
-    if scene_dirty && let Some(scene) = qctx.scene.as_deref() {
-        let _ = scene.save_instance(qctx.fs);
+    if scene_dirty && qctx.scene.is_some() {
+        let _ = qctx.save_scene_instance_dirty();
     }
     if progress_dirty {
-        let _ = qctx.quest_comp.save(qctx.fs);
+        let _ = qctx.save_quest_dirty();
     }
     progress_dirty
 }
@@ -1203,8 +1211,8 @@ pub fn tick_time_schedules<S: crate::sink::PushSink + ?Sized>(
         }
     }
 
-    if changed && let Some(prog) = qctx.progress_comp.as_deref_mut() {
-        prog.save(qctx.fs)?;
+    if changed && qctx.progress_comp.is_some() {
+        qctx.save_progress_dirty()?;
     }
     Ok(())
 }
@@ -1255,8 +1263,191 @@ pub fn tick_world_controllers<S: crate::sink::PushSink + ?Sized>(
         sc.world_controller_next_due_ms = next_due_ms;
     }
 
-    if changed && let Some(prog) = qctx.progress_comp.as_deref_mut() {
-        prog.save(qctx.fs)?;
+    if changed && qctx.progress_comp.is_some() {
+        qctx.save_progress_dirty()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::component::entity::EntityComponentStorage;
+    use crate::component::entity::small::{
+        ConfigComponent, ConfigType, EntityState, EntityType, PositionComponent, SceneItemComponent,
+    };
+    use crate::component::player::{
+        PlayerBasicComponent, PlayerEchoComponent, PlayerInventoryComponent, PlayerMapComponent,
+        PlayerProgressComponent, PlayerQuestComponent, PlayerWeaponComponent,
+    };
+    use crate::sink::VecPushSink;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn visible_npc_with_player_control_does_not_spam_visibility_or_move() {
+        let dir = std::env::temp_dir().join(format!(
+            "wuwa_world_ctrl_vis_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = sonoro_common::fs::FileSystem::open(dir.to_str().unwrap()).unwrap();
+        let assets = Assets::default();
+        let mut sink = VecPushSink::default();
+        let mut events = crate::event_queue::EventQueue::default();
+        let mut basic = PlayerBasicComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut inv = PlayerInventoryComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut wep = PlayerWeaponComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut echo = PlayerEchoComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut map = PlayerMapComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut quest = PlayerQuestComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut prog = PlayerProgressComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut scene = Scene::from_parts(
+            1,
+            8,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+
+        let mut npc = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 0,
+                config_id: 106_900_006,
+                config_type: ConfigType::Level,
+                entity_type: EntityType::Npc,
+                state: EntityState::Default,
+            },
+        );
+        npc.visible = true;
+        npc.actor_visible = true;
+        npc.world_item.be_controlled_player_id = Some(1);
+        npc.position = Some(PositionComponent {
+            location: [100.0, 200.0, 300.0],
+            rotation: [0.0, 0.0, 0.0],
+        });
+        let npc_nid = scene.spawn(npc).net_id;
+
+        let mut sitem = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 0,
+                config_id: 880_000_001,
+                config_type: ConfigType::Level,
+                entity_type: EntityType::SceneItem,
+                state: EntityState::Default,
+            },
+        );
+        sitem.visible = true;
+        sitem.actor_visible = true;
+        sitem.world_item.be_controlled_player_id = Some(1);
+        sitem.world_item.scene_item = Some(SceneItemComponent::default());
+        sitem.position = Some(PositionComponent {
+            location: [400.0, 500.0, 600.0],
+            rotation: [0.0, 0.0, 0.0],
+        });
+        let sitem_nid = scene.spawn(sitem).net_id;
+
+        let mut qctx = QuestContext {
+            assets: &assets,
+            fs: &fs,
+            sink: &mut sink,
+            scene: Some(&mut scene),
+            scene_comp: None,
+            events: &mut events,
+            basic_comp: &mut basic,
+            inventory_comp: &mut inv,
+            weapon_comp: &mut wep,
+            echo_comp: &mut echo,
+            map_comp: &mut map,
+            quest_comp: &mut quest,
+            role_comp: None,
+            guide_comp: None,
+            mail_comp: None,
+            progress_comp: Some(&mut prog),
+            dirty_saves: None,
+            activity_notify: None,
+        };
+
+        // Visible NPC controlled by player must emit zero packets.
+        assert_eq!(
+            try_spawn_level_entity_near_player(&mut qctx, 106_900_006, None),
+            Some(npc_nid)
+        );
+        assert!(
+            qctx.sink.packets.is_empty(),
+            "already-visible NPC must not re-send visibility or move packets: {}",
+            qctx.sink.packets.len()
+        );
+
+        // Held SceneItem resets control without re-sending visibility since it was already visible.
+        assert_eq!(
+            try_spawn_level_entity_near_player(&mut qctx, 880_000_001, Some([400.0, 500.0, 600.0])),
+            Some(sitem_nid)
+        );
+        assert!(
+            qctx.scene
+                .as_deref()
+                .unwrap()
+                .entity(sitem_nid)
+                .unwrap()
+                .world_item
+                .be_controlled_player_id
+                .is_none()
+        );
+        assert!(
+            !qctx
+                .sink
+                .packets
+                .iter()
+                .any(|p| p.msg_id == CombatReceivePackNotify::MSG_ID)
+        );
+
+        // Hidden NPC restores visibility and emits CombatReceivePackNotify.
+        qctx.sink.packets.clear();
+        qctx.scene
+            .as_deref_mut()
+            .unwrap()
+            .entity_mut(npc_nid)
+            .unwrap()
+            .visible = false;
+        assert_eq!(
+            try_spawn_level_entity_near_player(&mut qctx, 106_900_006, None),
+            Some(npc_nid)
+        );
+        assert!(
+            qctx.sink
+                .packets
+                .iter()
+                .any(|p| p.msg_id == CombatReceivePackNotify::MSG_ID)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

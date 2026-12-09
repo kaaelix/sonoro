@@ -23,6 +23,7 @@ use crate::component::player::{
 };
 use crate::helpers::quest_types::{ActivityNotifyFn, QuestContext};
 use crate::helpers::{calabash, condition, energy, phantom_projector, quest_engine};
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
 
 #[allow(clippy::too_many_arguments)]
@@ -40,6 +41,7 @@ pub fn push_data<S: PushSink + ?Sized>(
     mail_comp: &mut PlayerMailComponent,
     progress_comp: &PlayerProgressComponent,
     instance_id: i32,
+    dirty_saves: &mut DirtySaveQueue,
     activity_notify: Option<ActivityNotifyFn<S>>,
 ) -> io::Result<()> {
     let role_configs: Vec<RoleConfigInfo> = role_comp
@@ -154,11 +156,12 @@ pub fn push_data<S: PushSink + ?Sized>(
         },
     );
 
-    energy::sync_and_save(fs, basic_comp)?;
+    let _ = fs;
+    energy::sync_and_save(dirty_saves, basic_comp)?;
     energy::push_energy_notify(sink, basic_comp);
 
     if mail_comp.info.prune_expired(now_sec) {
-        mail_comp.save(fs)?;
+        dirty_saves.mark_mail_dirty();
     }
 
     sink.push(

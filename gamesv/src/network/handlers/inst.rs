@@ -100,7 +100,7 @@ pub fn handle_enter_inst_request(
                 _ => {}
             }
         }
-        let _ = state.player_components.progress.save(&state.fs);
+        state.dirty_saves.mark_progress_dirty();
     }
     let mut qctx = state.quest_context(events);
     quest_engine::enter_inst(&mut qctx, req.InstanceId, req.PosEntityId)
@@ -153,12 +153,24 @@ pub fn handle_teleport_dungeon_action_request(
     let key = format!("inst:tp_action:{}", req.IncId);
     let pc = &mut state.player_components.progress;
     pc.info.set_key_int(&key, i64::from(req.IsConfirm));
-    pc.save(&state.fs).map_err(|e| e.to_string())?;
-    if req.IsConfirm && state.scene.is_some() {
-        let mut qctx = state.quest_context(events);
-        if let Err(err) = quest_engine::on_scene_loading_finish(&mut qctx) {
-            tracing::warn!("onSceneLoadingFinish hook error: {err}");
+    state.dirty_saves.mark_progress_dirty();
+    let pending = state
+        .scene
+        .as_mut()
+        .and_then(|s| s.take_pending_confirm_dungeon_teleport(req.IncId));
+    if req.IsConfirm {
+        if state.scene.is_some() {
+            let mut qctx = state.quest_context(events);
+            if let Some(pending) = pending {
+                if let Err(err) = quest_actions::apply_confirmed_dungeon_teleport(&mut qctx, pending) {
+                    tracing::warn!("apply_confirmed_dungeon_teleport hook error: {err}");
+                }
+            } else if let Err(err) = quest_engine::on_scene_loading_finish(&mut qctx) {
+                tracing::warn!("onSceneLoadingFinish hook error: {err}");
+            }
         }
+    } else if let Some(scene) = state.scene.as_mut() {
+        scene.ban_map_sound_on_join = false;
     }
     Ok(TeleportDungeonActionResponse {
         Code: Some(ErrorCode::Success),
@@ -211,7 +223,7 @@ pub fn handle_change_data_layer_finish_request(
     let key = format!("inst:datalayer:{}", req.InstId);
     let pc = &mut state.player_components.progress;
     pc.info.set_key_int(&key, 1);
-    pc.save(&state.fs).map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if state.scene.is_some() {
         let mut qctx = state.quest_context(events);
         if let Err(err) = quest_engine::on_condition_state_changed(&mut qctx) {
@@ -256,7 +268,7 @@ pub fn handle_level_play_open_request(
     let key = format!("lp:open:{}", req.LevelPlayId);
     let pc = &mut state.player_components.progress;
     let _ = pc.info.mark_claim(&key);
-    pc.save(&state.fs).map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(LevelPlayOpenResponse {
         ErrorCode: Some(ErrorCode::Success),
         LevelPlayId: req.LevelPlayId,
@@ -463,7 +475,7 @@ pub fn handle_level_play_reward_request(
     if waveplate_cost > 0 {
         let ok = energy::consume_waveplate(
             &mut state.conn,
-            &state.fs,
+            &mut state.dirty_saves,
             &mut state.player_components.basic,
             waveplate_cost,
         )
@@ -478,12 +490,14 @@ pub fn handle_level_play_reward_request(
         let ok = {
             let State {
                 conn,
+                dirty_saves,
                 fs,
                 player_components,
                 ..
             } = state;
             consume::consume_costs(
                 conn,
+                Some(dirty_saves),
                 fs,
                 &mut player_components.basic,
                 &mut player_components.inventory,
@@ -512,11 +526,7 @@ pub fn handle_level_play_reward_request(
             .info
             .set_key_int(&format!("lp_reward_claimed:{matched_lp_id}"), 1);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let world_level = state.player_components.basic.info.attributes.cur_world_level;
     let mut granted_any = false;
@@ -584,11 +594,7 @@ pub fn handle_level_play_reward_request(
             "关卡.Common.状态.激活",
             quest_actions::is_multi_map_entity(&state.assets, resolved_cfg_id),
         );
-        state
-            .player_components
-            .quest
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_quest_dirty();
         if let Some(scene) = state.scene.as_mut()
             && let Some(net_id) = scene.find_entity_net_id_by_config_id(cfg_id32)
             && let Some(upd) = scene.update_entity_state_tag(
@@ -628,21 +634,13 @@ pub fn handle_level_play_reward_request(
             .quest
             .info
             .mark_level_play_completed(matched_lp_id);
-        state
-            .player_components
-            .quest
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_quest_dirty();
         state
             .player_components
             .progress
             .info
             .set_key_int(&format!("lp_state:{matched_lp_id}"), 3);
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         if !was_completed {
             if was_entered {
                 let _ = state.conn.push_msg(
@@ -813,7 +811,7 @@ pub fn handle_level_play_switch_sport_mode_request(
     let mode = req.NewSportMode.map_or(0, |m| m as i32);
     let pc = &mut state.player_components.progress;
     pc.info.set_key_int("lp:sport_mode", i64::from(mode));
-    pc.save(&state.fs).map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(LevelPlaySwitchSportModeResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -827,12 +825,13 @@ pub fn handle_single_inst_rechallenge_request(
     let Some(mut scene) = state.scene.take() else {
         return Err("missing active scene".to_string());
     };
-    role_helper::revive_and_heal_formation(
+    role_helper::revive_and_heal_formation_with_dirty(
         &mut state.conn,
         &mut scene,
         &mut state.player_components.role,
         events,
         &state.fs,
+        Some(&mut state.dirty_saves),
     );
     let inst_id = scene.instance_id;
     let player_id = scene.player_id;
@@ -885,6 +884,7 @@ pub fn handle_single_inst_rechallenge_request(
             &mut state.conn,
             state.scene.as_mut(),
             &mut state.player_components.quest,
+            Some(&mut state.dirty_saves),
             8,
         );
         let _ = state.conn.push_msg(
@@ -902,6 +902,7 @@ pub fn handle_single_inst_rechallenge_request(
             pending_flow: None,
             location: None,
             rotation: None,
+            transition_option: None,
         });
     }
 
@@ -918,12 +919,13 @@ pub fn handle_apply_rechallenge_request(
     let Some(mut scene) = state.scene.take() else {
         return Err("missing active scene".to_string());
     };
-    role_helper::revive_and_heal_formation(
+    role_helper::revive_and_heal_formation_with_dirty(
         &mut state.conn,
         &mut scene,
         &mut state.player_components.role,
         events,
         &state.fs,
+        Some(&mut state.dirty_saves),
     );
     state.scene = Some(scene);
     Ok(ApplyRechallengeResponse {
@@ -940,7 +942,7 @@ pub fn handle_inst_fight_end_push(
         let key = format!("inst:fight_end:{}", req.InstId);
         let pc = &mut state.player_components.progress;
         let _ = pc.info.mark_claim(&key);
-        pc.save(&state.fs).map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     let mut qctx = state.quest_context(events);
     if let Err(err) = quest_engine::on_condition_state_changed(&mut qctx) {

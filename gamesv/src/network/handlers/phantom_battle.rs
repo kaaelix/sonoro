@@ -72,11 +72,7 @@ pub fn handle_phantom_battle_card_group_add_request(
         &format!("pb_deck:{}:{idx}:cards", req.ActivityId),
         &format_ids_csv(&req.EquipCardIds),
     );
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhantomBattleCardGroupAddResponse {
         ErrorCode: Some(ErrorCode::Success),
         PhantomBattleCardGroupInfo: Some(PhantomBattleCardGroupInfo {
@@ -98,11 +94,7 @@ pub fn handle_phantom_battle_card_group_update_request(
     let ckey = format!("pb_deck:{}:{}:cards", req.ActivityId, req.Index);
     info.set_key_str(&ckey, &format_ids_csv(&req.EquipCardIds));
     let name = info.get_key_str(&nkey).as_bytes().to_vec();
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhantomBattleCardGroupUpdateResponse {
         ErrorCode: Some(ErrorCode::Success),
         PhantomBattleCardGroupInfo: Some(PhantomBattleCardGroupInfo {
@@ -124,11 +116,7 @@ pub fn handle_phantom_battle_card_group_name_request(
     let ckey = format!("pb_deck:{}:{}:cards", req.ActivityId, req.Index);
     info.set_key_str(&nkey, &String::from_utf8_lossy(&req.Name));
     let cards = parse_ids_csv(info.get_key_str(&ckey));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhantomBattleCardGroupNameResponse {
         ErrorCode: Some(ErrorCode::Success),
         PhantomBattleCardGroupInfo: Some(PhantomBattleCardGroupInfo {
@@ -169,11 +157,7 @@ pub fn handle_phantom_battle_card_group_delete_request(
             ..Default::default()
         });
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhantomBattleCardGroupDeleteResponse {
         ErrorCode: Some(ErrorCode::Success),
         LastUseCardGroupIndex: 0,
@@ -186,7 +170,7 @@ pub fn handle_phantom_battle_card_unlock_request(
     req: PhantomBattleCardUnlockRequest,
 ) -> Result<PhantomBattleCardUnlockResponse, String> {
     pb_kv::persist_claim(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("pb_card:{}", req.CardId),
     )
@@ -201,7 +185,7 @@ pub fn handle_phantom_battle_card_out_look_up_request(
     req: PhantomBattleCardOutLookUpRequest,
 ) -> Result<PhantomBattleCardOutLookUpResponse, String> {
     pb_kv::persist_claim(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("pb:card_outlook:{}", req.CardId),
     )
@@ -250,11 +234,7 @@ pub fn handle_phantom_battle_start_request(
     if active_ch > 0 {
         info.mark_claim(&format!("pb:challenge:{active_ch}"));
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if state.scene.is_some() {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
@@ -274,11 +254,7 @@ pub fn handle_phantom_battle_bvb_loading_finish_request(
     info.mark_claim("bvb:event:WaitForGameBegin");
     info.mark_claim("bvb:event:PlayerTurnStart");
     info.set_key_str("bvb:last_event", "PlayerTurnStart");
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if state.scene.is_some() {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
@@ -293,7 +269,7 @@ pub fn handle_phantom_battle_npc_show_over_request(
     _req: PhantomBattleNpcShowOverRequest,
 ) -> Result<PhantomBattleNpcShowOverResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "pb:npc_shown",
         1,
@@ -311,11 +287,7 @@ pub fn handle_phantom_battle_re_challenge_request(
     let info = &mut state.player_components.progress.info;
     info.set_key_int("pb:challenge", i64::from(req.ChallengeId));
     info.set_key_int("pb:round", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhantomBattleReChallengeResponse {
         ChallengeId: req.ChallengeId,
         CardGroupId: 0,
@@ -339,11 +311,7 @@ pub fn handle_phantom_battle_round_over_request(
         .progress
         .info
         .get_key_int("pb:challenge") as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let is_final = round >= 3;
     let npc_cur_life = (30 - (round.clamp(0, 3) as i32) * 10).max(0);
     let _ = state.conn.push_msg(
@@ -373,7 +341,7 @@ pub fn handle_phantom_battle_enter_slot_request(
     req: PhantomBattleEnterSlotRequest,
 ) -> Result<PhantomBattleEnterSlotResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("pb:slot:{}", req.SlotIndex),
         i64::from(req.CardUid),
@@ -394,7 +362,7 @@ pub fn handle_phantom_battle_leave_slot_request(
 ) -> Result<PhantomBattleLeaveSlotResponse, String> {
     let key = format!("pb:slot:{}", req.SlotIndex);
     let uid = state.player_components.progress.info.get_key_int(&key) as i32;
-    pb_kv::persist_int(&state.fs, &mut state.player_components.progress, &key, 0)
+    pb_kv::persist_int(&mut state.dirty_saves, &mut state.player_components.progress, &key, 0)
         .map_err(|e| e.to_string())?;
     Ok(PhantomBattleLeaveSlotResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -417,11 +385,7 @@ pub fn handle_phantom_battle_slot_instead_request(
     let tv = info.get_key_int(&tkey);
     info.set_key_int(&skey, tv);
     info.set_key_int(&tkey, sv);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhantomBattleSlotInsteadResponse {
         StartSlotIndex: req.StartSlotIndex,
         TargetSlotIndex: req.TargetSlotIndex,
@@ -459,11 +423,7 @@ pub fn handle_phantom_battle_back_library_request(
         .progress
         .info
         .add_key_int("pb:lib_num", 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhantomBattleBackLibraryResponse {
         CardUid: req.CardUid,
         CurCardLibraryNum: lib_num,
@@ -480,11 +440,7 @@ pub fn handle_phantom_battle_back_slot_card_library_request(
         .progress
         .info
         .add_key_int("pb:lib_num", 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PhantomBattleBackSlotCardLibraryResponse {
         CardUid: req.CardUid,
         CurCardLibraryNum: lib_num,
@@ -505,11 +461,7 @@ pub fn handle_phantom_battle_call_card_request(
         info.set_key_int("bvb:last_cost", count.min(8));
         info.set_key_int("bvb:can_evolve", 1);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if state.scene.is_some() {
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
@@ -733,7 +685,7 @@ pub fn handle_phantom_battle_select_target_request(
 ) -> Result<PhantomBattleSelectTargetResponse, String> {
     let first_uid = req.FighterUId.first().copied().unwrap_or(0);
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "pb:target_uid",
         i64::from(first_uid),
@@ -772,11 +724,8 @@ fn claim_pb_reward_ids_with_fallback(
             .map_err(|e| e.to_string())?;
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())
+    state.dirty_saves.mark_progress_dirty();
+    Ok(())
 }
 
 fn claim_pb_reward_ids(
@@ -900,11 +849,7 @@ pub fn handle_phantom_battle_repeated_task_reward_request(
         .map_err(|e| e.to_string())?;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(PhantomBattleRepeatedTaskRewardResponse {
         ErrorCode: Some(ErrorCode::Success),

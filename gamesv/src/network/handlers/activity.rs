@@ -265,11 +265,7 @@ pub fn activate_activity_guide_quests(
     }
 
     if added_opened && !activated_any {
-        state
-            .player_components
-            .quest
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_quest_dirty();
     }
     Ok(activated_any)
 }

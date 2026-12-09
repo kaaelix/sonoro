@@ -49,11 +49,7 @@ pub fn handle_join_scene_notify_confirm_request(
     }
     let key = format!("scene:join_confirm:{}", req.SceneTraceId);
     state.player_components.progress.info.mark_claim(&key);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(JoinSceneNotifyConfirmResponse {})
 }
 
@@ -103,8 +99,8 @@ pub fn handle_update_scene_date_request(
         let mut qctx = state.quest_context(events);
         quest_engine::set_scene_time(&mut qctx, hour, minute, false).map_err(|e| e.to_string())?;
     }
-    if let Some(s) = state.scene.as_mut() {
-        s.save_instance(&state.fs).map_err(|e| e.to_string())?;
+    if state.scene.is_some() {
+        state.dirty_saves.mark_scene_instance_dirty();
     }
     Ok(UpdateSceneDateResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -314,8 +310,13 @@ pub fn complete_scene_loading_finish(
             {
                 let mut qctx = state.quest_context(events);
                 quest_actions::sync_world_state_on_join(&mut qctx).map_err(|e| e.to_string())?;
+                quest_engine::on_scene_loading_finish(&mut qctx).map_err(|e| e.to_string())?;
                 if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx) {
                     level_play::sync_on_login(&mut lp_ctx).map_err(|e| e.to_string())?;
+                }
+                if inst_id != 8 {
+                    quest_engine::events::on_dungeon_event(&mut qctx, inst_id, false)
+                        .map_err(|e| e.to_string())?;
                 }
             }
             if inst_id == 8 && !plan.skip_initial_map_push {
@@ -348,26 +349,26 @@ pub fn complete_scene_loading_finish(
             }
         } else if inst_id != 8 {
             let mut qctx = state.quest_context(events);
+            quest_engine::on_scene_loading_finish(&mut qctx).map_err(|e| e.to_string())?;
             if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx) {
                 level_play::sync_dungeon_level_plays(&mut lp_ctx).map_err(|e| e.to_string())?;
             }
+            quest_engine::events::on_dungeon_event(&mut qctx, inst_id, false)
+                .map_err(|e| e.to_string())?;
+        } else {
+            let mut qctx = state.quest_context(events);
+            quest_engine::on_scene_loading_finish(&mut qctx).map_err(|e| e.to_string())?;
         }
         if enqueue_spatial && plan.player_loc.is_some() {
             events.enqueue(Event::SpatialSpawnsCheck {
                 player_id: state.player_id,
             });
         }
-        {
-            let mut qctx = state.quest_context(events);
-            quest_engine::on_scene_loading_finish(&mut qctx).map_err(|e| e.to_string())?;
-            if inst_id != 8 {
-                quest_engine::events::on_dungeon_event(&mut qctx, inst_id, false)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
         if let Some(tp) = plan.deferred_teleport {
             if let Some(sc) = state.scene.as_mut() {
-                sc.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
+                let now_ms = sonoro_gamesv_logic::scene::now_millis();
+                sc.arm_teleport_fall_immunity(now_ms, 6_000);
+                sc.mark_client_teleport_in_flight(now_ms);
             }
             let _ = state
                 .conn
@@ -532,9 +533,7 @@ fn apply_vehicle_transition(
                 veh.occupied = is_entering;
             }
             let cfg_id = i64::from(storage.config.config_id);
-            scene
-                .save_entity_by_net_id(&state.fs, target_nid)
-                .map_err(|e| e.to_string())?;
+            state.dirty_saves.mark_entity_dirty(target_nid);
             let loc = scene
                 .instance
                 .players
@@ -604,7 +603,7 @@ fn apply_vehicle_transition(
                 .set_key_int("motor:entity_id", 0);
         }
     }
-    let _ = state.player_components.progress.save(&state.fs);
+    state.dirty_saves.mark_progress_dirty();
 
     let mut qctx = state.quest_context(events);
     if let Err(err) =
@@ -687,11 +686,7 @@ pub fn handle_vehicle_change_passenger_request(
             i64::from(req.RoleId),
         );
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let _ = state.conn.push_msg(
         VehiclePassengerUpdateNotify::MSG_ID,
         &VehiclePassengerUpdateNotify {
@@ -728,11 +723,7 @@ pub fn handle_vehicle_remove_passenger_request(
             }
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let _ = state.conn.push_msg(
         VehiclePassengerUpdateNotify::MSG_ID,
         &VehiclePassengerUpdateNotify {
@@ -756,11 +747,7 @@ pub fn handle_vehicle_enter_sharing_request(
         .progress
         .info
         .set_key_int("vehicle:sharing", if req.IsEnter { 1 } else { 0 });
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(VehicleEnterSharingResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -918,13 +905,9 @@ pub fn handle_awake_item_vehicle_request(
             let veh = storage.vehicle.get_or_insert_with(VehicleComponent::default);
             veh.source = Some(VehicleSource::VehicleSourceGongduolaSummon);
         }
-        let _ = scene.save_entity_by_net_id(&state.fs, veh_nid);
+        state.dirty_saves.mark_entity_dirty(veh_nid);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut qctx = state.quest_context(events);
     quest_engine::events::on_condition_state_changed(&mut qctx).map_err(|e| e.to_string())?;
     Ok(AwakeItemVehicleResponse {
@@ -970,7 +953,7 @@ pub fn handle_entity_enter_vehicle_request(
                         .progress
                         .info
                         .set_key_int(&format!("vehicle:npc_seat:{npc_cfg}"), -1);
-                    let _ = state.player_components.progress.save(&state.fs);
+                    state.dirty_saves.mark_progress_dirty();
                 }
             }
             return Ok(EntityEnterVehicleResponse {
@@ -1010,7 +993,7 @@ pub fn handle_entity_enter_vehicle_request(
             &format!("vehicle:npc_seat:{npc_cfg}"),
             if req.IsEntering { i64::from(req.Seat) } else { -1 },
         );
-        let _ = state.player_components.progress.save(&state.fs);
+        state.dirty_saves.mark_progress_dirty();
     }
     let player_driving = veh_cfg > 0
         && state
@@ -1030,9 +1013,7 @@ pub fn handle_entity_enter_vehicle_request(
         if let Some(veh) = storage.vehicle.as_mut() {
             veh.occupied = player_driving;
         }
-        scene
-            .save_entity_by_net_id(&state.fs, veh_nid)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_entity_dirty(veh_nid);
     }
 
     let exit_type = if req.IsEntering {
@@ -1482,23 +1463,10 @@ fn try_unlock_teleporter_for_interaction(state: &mut State, entity_id: i64) -> R
     }
 
     if quest_dirty {
-        state
-            .player_components
-            .quest
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_quest_dirty();
     }
     if changed {
-        comp_util::save_struct(
-            &state.fs,
-            &state.player_components.map.info,
-            &format!(
-                "player/{}/{}",
-                state.player_id,
-                sonoro_gamesv_fs::map_info::MapInfo::DATA_PATH
-            ),
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_map_dirty();
         if !newly_unlocked_tps.is_empty() {
             let _ = state.conn.push_msg(
                 TeleportUpdateNotify::MSG_ID,
@@ -1518,6 +1486,19 @@ pub fn handle_entity_interact_request(
     req: EntityInteractRequest,
 ) -> Result<EntityInteractResponse, String> {
     if let Some(err_code) = normal_interact_request_error(state, req.EntityId, req.OptionIndex) {
+        if err_code == ErrorCode::ErrSceneEntityNotExist
+            && state.scene.as_ref().is_some_and(|s| {
+                s.was_recently_consumed_interact_entity(
+                    req.EntityId,
+                    sonoro_gamesv_logic::scene::now_millis(),
+                )
+            })
+        {
+            return Ok(EntityInteractResponse {
+                ErrorCode: Some(ErrorCode::Success),
+                Interacting: false,
+            });
+        }
         return Ok(EntityInteractResponse {
             ErrorCode: Some(err_code),
             Interacting: false,
@@ -1544,23 +1525,39 @@ pub fn handle_entity_interact_request(
     if try_unlock_teleporter_for_interaction(state, req.EntityId)? {
         let mut scene = state.scene.take();
         if let Some(sc) = scene.as_mut() {
-            role_helper::revive_and_heal_formation(
+            role_helper::revive_and_heal_formation_with_dirty(
                 &mut state.conn,
                 sc,
                 &mut state.player_components.role,
                 events,
                 &state.fs,
+                Some(&mut state.dirty_saves),
             );
         }
         state.scene = scene;
     }
 
-    let mut qctx = state.quest_context(events);
-    let handled = quest_engine::events::on_interact_handled(&mut qctx, req.EntityId, req.OptionIndex)
-        .map_err(|e| e.to_string())?;
-    if !handled && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx) {
-        let _ = level_play::on_entity_interact_fallback(&mut lp_ctx, req.EntityId)
+    let existed_before = state
+        .scene
+        .as_ref()
+        .is_some_and(|s| s.entity(req.EntityId).is_some());
+    {
+        let mut qctx = state.quest_context(events);
+        let handled = quest_engine::events::on_interact_handled(&mut qctx, req.EntityId, req.OptionIndex)
             .map_err(|e| e.to_string())?;
+        if !handled && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx) {
+            let _ = level_play::on_entity_interact_fallback(&mut lp_ctx, req.EntityId)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if existed_before
+        && let Some(sc) = state.scene.as_mut()
+        && sc.entity(req.EntityId).is_none()
+    {
+        sc.record_consumed_interact_entity(
+            req.EntityId,
+            sonoro_gamesv_logic::scene::now_millis(),
+        );
     }
 
     Ok(EntityInteractResponse {
@@ -1652,12 +1649,13 @@ pub fn handle_entity_dynamic_interact_request(
     if try_unlock_teleporter_for_interaction(state, req.EntityId)? {
         let mut scene = state.scene.take();
         if let Some(sc) = scene.as_mut() {
-            role_helper::revive_and_heal_formation(
+            role_helper::revive_and_heal_formation_with_dirty(
                 &mut state.conn,
                 sc,
                 &mut state.player_components.role,
                 events,
                 &state.fs,
+                Some(&mut state.dirty_saves),
             );
         }
         state.scene = scene;
@@ -1819,7 +1817,7 @@ pub fn handle_entity_pos_abnormal_request(
                 i64::from(val.to_bits()),
             );
         }
-        let _ = state.player_components.progress.save(&state.fs);
+        state.dirty_saves.mark_progress_dirty();
         let _ = state.conn.push_msg(
             EntityPosResetNotify::MSG_ID,
             &EntityPosResetNotify { EntityId: cfg_id },

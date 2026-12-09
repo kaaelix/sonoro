@@ -316,10 +316,11 @@ pub fn handle_phantom_level_up_request(
     consume::append_int_map(&mut cost_items, &consumes);
     let paid = {
         let fs = &state.fs;
+        let dirty_saves = &mut state.dirty_saves;
         let conn = &mut state.conn;
         let basic_comp = &mut state.player_components.basic;
         let inventory_comp = &mut state.player_components.inventory;
-        consume::consume_costs(conn, fs, basic_comp, inventory_comp, &cost_items)
+        consume::consume_costs(conn, Some(dirty_saves), fs, basic_comp, inventory_comp, &cost_items)
             .map_err(|e| e.to_string())?
     };
     if !paid {
@@ -415,12 +416,7 @@ pub fn handle_phantom_level_up_request(
         target_item.to_proto(req.IncId)
     };
 
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_all_dirty();
 
     let changed_roles = shared::roles_equipping_echo(&state.player_components.echo, req.IncId);
     if !changed_roles.is_empty() {
@@ -606,18 +602,14 @@ pub fn handle_phantom_identify_request(
 
     {
         let fs = &state.fs;
+        let dirty_saves = &mut state.dirty_saves;
         let conn = &mut state.conn;
         let basic_comp = &mut state.player_components.basic;
         let inventory_comp = &mut state.player_components.inventory;
-        let _ = consume::consume_costs(conn, fs, basic_comp, inventory_comp, cost_slice)
+        let _ = consume::consume_costs(conn, Some(dirty_saves), fs, basic_comp, inventory_comp, cost_slice)
             .map_err(|e| e.to_string())?;
     }
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_all_dirty();
 
     let changed_roles = shared::roles_equipping_echo(&state.player_components.echo, req.IncrId);
     if !changed_roles.is_empty() {
@@ -689,10 +681,11 @@ pub fn handle_phantom_polish_request(
     consume::append_int_map(&mut costs, &rarity_cfg.PolishCost);
     let paid = {
         let fs = &state.fs;
+        let dirty_saves = &mut state.dirty_saves;
         let conn = &mut state.conn;
         let basic_comp = &mut state.player_components.basic;
         let inventory_comp = &mut state.player_components.inventory;
-        consume::consume_costs(conn, fs, basic_comp, inventory_comp, &costs)
+        consume::consume_costs(conn, Some(dirty_saves), fs, basic_comp, inventory_comp, &costs)
             .map_err(|e| e.to_string())?
     };
     if !paid {
@@ -723,12 +716,7 @@ pub fn handle_phantom_polish_request(
     }
     let update_proto = target_item.to_proto(req.IncrId);
 
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_all_dirty();
 
     let changed_roles = shared::roles_equipping_echo(&state.player_components.echo, req.IncrId);
     if !changed_roles.is_empty() {
@@ -810,10 +798,11 @@ pub fn handle_phantom_batch_polish_request(
 
     let paid = {
         let fs = &state.fs;
+        let dirty_saves = &mut state.dirty_saves;
         let conn = &mut state.conn;
         let basic_comp = &mut state.player_components.basic;
         let inventory_comp = &mut state.player_components.inventory;
-        consume::consume_costs(conn, fs, basic_comp, inventory_comp, &costs)
+        consume::consume_costs(conn, Some(dirty_saves), fs, basic_comp, inventory_comp, &costs)
             .map_err(|e| e.to_string())?
     };
     if !paid {
@@ -864,12 +853,7 @@ pub fn handle_phantom_batch_polish_request(
         shared::append_roles_equipping_echo(&state.player_components.echo, inc_id, &mut changed_roles);
     }
 
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_all_dirty();
 
     if !changed_roles.is_empty() {
         shared::push_role_prop_update(state, &changed_roles)?;
@@ -983,10 +967,11 @@ pub fn handle_phantom_vice_polish_request(
     consume::append_int_map(&mut costs, &vice_cfg.Cost);
     let paid = {
         let fs = &state.fs;
+        let dirty_saves = &mut state.dirty_saves;
         let conn = &mut state.conn;
         let basic_comp = &mut state.player_components.basic;
         let inventory_comp = &mut state.player_components.inventory;
-        consume::consume_costs(conn, fs, basic_comp, inventory_comp, &costs)
+        consume::consume_costs(conn, Some(dirty_saves), fs, basic_comp, inventory_comp, &costs)
             .map_err(|e| e.to_string())?
     };
     if !paid {
@@ -1015,12 +1000,7 @@ pub fn handle_phantom_vice_polish_request(
         item.lock_prop_index = req.LockPropIndex;
     }
 
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_all_dirty();
 
     Ok(PhantomVicePolishResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1054,12 +1034,7 @@ pub fn handle_phantom_vice_polish_ack_request(
         item.to_proto(req.IncrId)
     };
 
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_all_dirty();
 
     if req.Ack {
         let changed_roles = shared::roles_equipping_echo(&state.player_components.echo, req.IncrId);

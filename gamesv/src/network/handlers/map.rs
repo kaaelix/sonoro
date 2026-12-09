@@ -37,13 +37,9 @@ use super::State;
 
 const LAHAI_ROI_DUNGEON_ID: i32 = 906;
 
-fn save_map_info(state: &State) -> Result<(), String> {
-    comp_util::save_struct(
-        &state.fs,
-        &state.player_components.map.info,
-        &format!("player/{}/{}", state.player_id, MapInfo::DATA_PATH),
-    )
-    .map_err(|e| e.to_string())
+fn save_map_info(state: &mut State) -> Result<(), String> {
+    state.dirty_saves.mark_map_dirty();
+    Ok(())
 }
 
 fn append_custom_marks(state: &State) -> Vec<sonoro_proto::pb::MarkPointInfo> {
@@ -412,11 +408,7 @@ pub fn handle_explore_score_reward_request(
     req: ExploreScoreRewardRequest,
 ) -> Result<ExploreScoreRewardResponse, String> {
     if claim_explore_score_step(state, req.AreaId, req.ExploreProgress)? {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let _ = state.conn.push_msg(
             ExploreLevelNotify::MSG_ID,
             &ExploreLevelNotify {
@@ -440,11 +432,7 @@ pub fn handle_mul_explore_score_reward_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let _ = state.conn.push_msg(
             ExploreLevelNotify::MSG_ID,
             &ExploreLevelNotify {
@@ -726,11 +714,7 @@ pub(crate) fn detach_entity_from_scene_ranges(
         }
     }
     if progress_dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     {
         let mut qctx = state.quest_context(&mut events);
@@ -1250,10 +1234,8 @@ pub fn handle_player_access_range_request(
     }
     if progress_dirty {
         state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+            .dirty_saves
+            .mark_progress(sonoro_gamesv_logic::scene::now_millis());
     }
     Ok(PlayerAccessRangeResponse {
         AccessRangeResult: Some(AccessRangeResultMessage {
@@ -1474,11 +1456,7 @@ pub fn handle_entity_access_range_request(
     }
 
     if progress_dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(EntityAccessRangeResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1519,11 +1497,7 @@ pub fn handle_init_range_request(
         });
     }
     if progress_dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(InitRangeResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1740,6 +1714,7 @@ pub fn handle_map_travel_level_up_request(
     if exp_item_id > 0 && need_exp > 0 {
         let ok = consume::consume_costs(
             &mut state.conn,
+            Some(&mut state.dirty_saves),
             &state.fs,
             &mut state.player_components.basic,
             &mut state.player_components.inventory,
@@ -1761,11 +1736,7 @@ pub fn handle_map_travel_level_up_request(
         info.set_key_int("map_travel:lv", i64::from(next_lvl));
         info.set_key_int("map_travel:lvl", i64::from(next_lvl));
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let mut rctx = state.reward_context();
     if reward_drop_id > 0 {
@@ -1808,11 +1779,7 @@ pub fn handle_map_travel_full_reward_request(
         .info
         .mark_claim("map_travel:full_reward")
     {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let cfg_key = state
             .assets
             .reward_index
@@ -1880,11 +1847,7 @@ pub fn handle_mul_map_travel_soar_reward_request(
         .map_err(|e| e.to_string())?;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(MulMapTravelSoarRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1926,11 +1889,7 @@ pub fn handle_mul_map_travel_task_reward_request(
         .map_err(|e| e.to_string())?;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(MulMapTravelTaskRewardResponse {
         ErrorCode: Some(ErrorCode::Success),

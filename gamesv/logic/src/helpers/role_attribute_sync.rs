@@ -14,6 +14,7 @@ use crate::component::player::{PlayerEchoComponent, PlayerRoleComponent, PlayerW
 use crate::fsm::types::wake_reason;
 use crate::helpers::{attributes, buff, role_stats};
 use crate::scene::Scene;
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
 
 #[allow(clippy::too_many_arguments)]
@@ -26,6 +27,31 @@ pub fn refresh_role<S: PushSink + ?Sized>(
     weapon_comp: &PlayerWeaponComponent,
     echo_comp: &PlayerEchoComponent,
     role_id: i32,
+) -> io::Result<()> {
+    refresh_role_with_dirty(
+        sink,
+        fs,
+        scene,
+        assets,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        role_id,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn refresh_role_with_dirty<S: PushSink + ?Sized>(
+    sink: &mut S,
+    fs: &FileSystem,
+    scene: &mut Scene,
+    assets: &Assets,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &PlayerWeaponComponent,
+    echo_comp: &PlayerEchoComponent,
+    role_id: i32,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
 ) -> io::Result<()> {
     let mut target_idx = None;
     for idx in 0..scene.entities.len() {
@@ -51,6 +77,7 @@ pub fn refresh_role<S: PushSink + ?Sized>(
             )
             .map_err(io::Error::other)?;
         }
+        scene.apply_active_cheat_attrs_at(idx);
         // Snapshot reset cleared buff deltas from attributes; clear stale tracking and re-sync.
         if let Some(buffs) = scene.entities[idx].buffs.as_mut() {
             buffs.set_applied_buff_mods(Vec::new());
@@ -62,7 +89,11 @@ pub fn refresh_role<S: PushSink + ?Sized>(
             buff::sync_shield_attribute(&mut buff_pack, net_id, buffs, attr_comp);
         }
         scene.mark_fsm_dirty(net_id, wake_reason::ATTRIBUTE);
-        scene.save_entity_by_net_id(fs, net_id)?;
+        if let Some(ds) = dirty_saves.as_deref_mut() {
+            ds.mark_entity_dirty(net_id);
+        } else {
+            scene.save_entity_by_net_id(fs, net_id)?;
+        }
         target_idx = Some(idx);
         break;
     }

@@ -1,5 +1,4 @@
 use sonoro_gamesv_logic::event_queue::EventQueue;
-use sonoro_gamesv_logic::helpers::pb_kv;
 use sonoro_gamesv_logic::scene::now_millis;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
@@ -254,30 +253,44 @@ fn handle_combat_push(
                 let full_k = format!("ent_bb:{cfg_id}:{pkey}");
                 match &param.Value {
                     Some(BlackboardParamValueOneof::IntValue(v)) => {
-                        info.set_key_int(&full_k, i64::from(*v));
-                        dirty = true;
+                        let next = i64::from(*v);
+                        if info.get_key_int(&full_k) != next {
+                            info.set_key_int(&full_k, next);
+                            dirty = true;
+                        }
                     }
                     Some(BlackboardParamValueOneof::LongValue(v)) => {
-                        info.set_key_int(&full_k, *v);
-                        dirty = true;
+                        if info.get_key_int(&full_k) != *v {
+                            info.set_key_int(&full_k, *v);
+                            dirty = true;
+                        }
                     }
                     Some(BlackboardParamValueOneof::BooleanValue(v)) => {
-                        info.set_key_int(&full_k, i64::from(*v));
-                        dirty = true;
+                        let next = i64::from(*v);
+                        if info.get_key_int(&full_k) != next {
+                            info.set_key_int(&full_k, next);
+                            dirty = true;
+                        }
                     }
                     Some(BlackboardParamValueOneof::StringValue(s)) => {
-                        info.set_key_str(&full_k, &String::from_utf8_lossy(s));
-                        dirty = true;
+                        let next = String::from_utf8_lossy(s);
+                        if info.get_key_str(&full_k) != next.as_ref() {
+                            info.set_key_str(&full_k, &next);
+                            dirty = true;
+                        }
                     }
                     Some(BlackboardParamValueOneof::FloatValue(f)) if f.is_finite() => {
-                        info.set_key_int(&full_k, (*f * 1000.0) as i64);
-                        dirty = true;
+                        let next = (*f * 1000.0) as i64;
+                        if info.get_key_int(&full_k) != next {
+                            info.set_key_int(&full_k, next);
+                            dirty = true;
+                        }
                     }
                     _ => {}
                 }
             }
             if dirty {
-                let _ = state.player_components.progress.save(&state.fs);
+                state.dirty_saves.mark_progress(now_millis());
             }
             if let Some(coop) = state.coop_service.as_ref()
                 && !p.AiBlackboards.is_empty()
@@ -314,7 +327,10 @@ fn handle_combat_push(
         }
         CombatPushDataMessageOneof::TriggerExitSkillPush(p) => {
             let key = format!("skill:exit_trig:{}:{}", p.EnterEntityId, p.LeaveEntityId);
-            let _ = pb_kv::persist_int(&state.fs, &mut state.player_components.progress, &key, 1);
+            if state.player_components.progress.info.get_key_int(&key) != 1 {
+                state.player_components.progress.info.set_key_int(&key, 1);
+                state.dirty_saves.mark_progress(now_millis());
+            }
         }
         CombatPushDataMessageOneof::RoleTrialSceneRollbackPush(_) => {
             let mut qctx = state.quest_context(events);

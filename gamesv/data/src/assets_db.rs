@@ -1310,6 +1310,61 @@ impl AssetsDb {
         Ok(out)
     }
 
+    /// Queries positive `HookEntityId` targets referenced by `TriggerHookPointSkill` actions
+    /// inside an entity's `ComponentsData` (e.g. QTE trigger entities that drive slash hooks).
+    pub fn query_level_entity_qte_hook_targets(
+        &self,
+        entity_id: i64,
+    ) -> Result<Vec<i32>, SqliteError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = guard
+            .conn
+            .prepare_cached("SELECT data FROM level_entities WHERE entity_id = ?1")?;
+        let mut rows = stmt.query(params![entity_id]).map_err(SqliteError::from)?;
+        let mut out = Vec::new();
+        fn collect_hook_targets(val: &serde_json::Value, out: &mut Vec<i32>) {
+            match val {
+                serde_json::Value::Object(obj) => {
+                    if obj.get("Type").and_then(|v| v.as_str()) == Some("TriggerHookPointSkill")
+                        && let Some(hid) = obj
+                            .get("HookEntityId")
+                            .and_then(|v| v.as_i64())
+                            .and_then(|v| i32::try_from(v).ok())
+                            .filter(|&v| v > 0)
+                        && !out.contains(&hid)
+                    {
+                        out.push(hid);
+                    }
+                    for v in obj.values() {
+                        collect_hook_targets(v, out);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for v in arr {
+                        collect_hook_targets(v, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        while let Some(row) = rows.next().map_err(SqliteError::from)? {
+            let raw: String = row.get(0).map_err(SqliteError::from)?;
+            if !raw.contains("TriggerHookPointSkill") {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if let Some(comps) = val.get("ComponentsData") {
+                collect_hook_targets(comps, &mut out);
+            }
+        }
+        Ok(out)
+    }
+
     /// Returns candidate `level_entities.idx` values on `map_id` that may have large-AOI barriers
     /// or `SceneActorRefComponent` / `AirWallSpawnerComponent` (either directly in entity JSON or
     /// inherited from `BlueprintType` / `template_configs`).

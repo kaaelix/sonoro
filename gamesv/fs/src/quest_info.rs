@@ -463,6 +463,20 @@ impl QuestInfo {
         });
     }
 
+    /// Drops any persisted state override of `entity_id` for `map_id`, so the entity respawns
+    /// with its configured default state. Returns true if a record was removed.
+    pub fn clear_entity_state_in_map(&mut self, map_id: i32, entity_id: i64, multi_map: bool) -> bool {
+        let effective_map = if multi_map && map_id > 0 { map_id } else { 0 };
+        let before = self.world.entity_states.len();
+        self.world.entity_states.retain(|r| {
+            !(r.entity_id == entity_id
+                && (r.map_id == effective_map
+                    || r.map_id == 0
+                    || (map_id > 0 && r.map_id == map_id)))
+        });
+        self.world.entity_states.len() != before
+    }
+
     pub fn get_entity_state(&self, entity_id: i64) -> Option<&str> {
         self.world
             .entity_states
@@ -918,5 +932,23 @@ mod tests {
         info.set_area_state(25, true);
         info.set_area_time(25, 17, 40, true);
         assert!(info.mark_photo_node_completed(1, 2));
+    }
+}
+
+#[cfg(test)]
+mod entity_state_tests {
+    use super::*;
+
+    #[test]
+    fn clear_entity_state_in_map_only_drops_target_map_record() {
+        let mut info = QuestInfo::default();
+        info.set_entity_state_in_map(903, 159000003, "\u{5173}\u{5361}.Common.\u{72b6}\u{6001}.\u{6fc0}\u{6d3b}", true);
+        info.set_entity_state_in_map(8, 159000003, "keep_map8", true);
+        info.set_entity_state_in_map(903, 159850001, "keep_other", true);
+        assert!(info.clear_entity_state_in_map(903, 159000003, true));
+        assert_eq!(info.get_entity_state_in_map(903, 159000003, true), None);
+        assert_eq!(info.get_entity_state_in_map(8, 159000003, true), Some("keep_map8"));
+        assert_eq!(info.get_entity_state_in_map(903, 159850001, true), Some("keep_other"));
+        assert!(!info.clear_entity_state_in_map(903, 159000003, true));
     }
 }

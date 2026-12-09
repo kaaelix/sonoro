@@ -24,10 +24,9 @@ const FINISHED_BY_DEFAULT: &[i32] = &[10116, 10193, 10194, 10120, 10175, 10270, 
 const DEFAULT_TUTORIAL_REWARD_ASTRITE: i32 = 1;
 const TUTORIAL_DROP_PACKAGE_ID: i32 = 100001;
 
-fn save_guide_info(state: &State) -> Result<(), String> {
-    let path = format!("player/{}/{}", state.player_id, GuideInfo::DATA_PATH);
-    comp_util::save_struct(&state.fs, &state.player_components.guide.info, &path)
-        .map_err(|e| e.to_string())
+fn save_guide_info(state: &mut State) -> Result<(), String> {
+    state.dirty_saves.mark_guide_dirty();
+    Ok(())
 }
 
 pub fn handle_guide_info_request(
@@ -227,12 +226,7 @@ pub fn handle_illustrated_read_request(
         .info
         .mark_illustrated_read(entry_type as i32, req.Id)
     {
-        PlayerCosmeticComponent::save(
-            &state.fs,
-            state.player_id,
-            &state.player_components.cosmetic.info,
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_cosmetic_dirty();
     }
     Ok(IllustratedReadResponse {
         ErrorCode: Some(ErrorCode::Success),

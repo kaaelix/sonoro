@@ -87,15 +87,12 @@ pub fn handle_change_summon_entity_state_request(
             &format!("summon_state:{}", req.SummonEntityId),
             i64::from(req.TagId),
         );
-        if let Err(err) = state.player_components.progress.save(&state.fs) {
-            tracing::warn!(
-                "change_summon_entity_state progress save failed for {}: {err}",
-                req.SummonEntityId
-            );
-        }
+        state
+            .dirty_saves
+            .mark_progress(sonoro_gamesv_logic::scene::now_millis());
         let State {
             conn,
-            fs,
+            dirty_saves,
             assets,
             scene: scene_opt,
             coop_service,
@@ -115,7 +112,7 @@ pub fn handle_change_summon_entity_state_request(
                 }
             }
             scene.mark_fsm_dirty(req.SummonEntityId, wake_reason::TAG);
-            let _ = scene.save_entity_by_net_id(fs, req.SummonEntityId);
+            dirty_saves.mark_entity_dirty(req.SummonEntityId);
             if req.TagId != 0 {
                 let handle = EntityHandle {
                     index: idx,
@@ -269,37 +266,21 @@ pub fn handle_client_current_role_report_request_with_state(
     state: &mut State,
     req: ClientCurrentRoleReportRequest,
 ) -> ClientCurrentRoleReportResponse {
-    if req.CurrentEntityId != 0
-        && let Some(scene) = state.scene.as_mut()
-        && let Some(&idx) = scene.net_id_map.get(&req.CurrentEntityId)
+    let switched_role = if let Some(scene) = state.scene.as_mut()
+        && let Some(role_id) = super::role::apply_reported_role_entity(scene, req.CurrentEntityId)
     {
-        let role_id = scene.entities[idx].config.config_id;
-        if role_id > 0 {
-            let f_idx = scene.formation_info.cur_formation as usize;
-            if let Some(form) = scene.formation_info.formations.get_mut(f_idx)
-                && form
-                    .roles
-                    .iter()
-                    .flatten()
-                    .any(|slot| slot.role_id == role_id)
-            {
-                let prev_role = form.cur_role;
-                form.cur_role = role_id;
-                if prev_role != role_id {
-                    for ent in &mut scene.entities {
-                        if ent.config.config_id == prev_role {
-                            ent.visible = false;
-                        } else if ent.config.config_id == role_id {
-                            ent.visible = true;
-                        }
-                    }
-                    let _ = scene.save_persistent(&state.fs);
-                    if let Some(coop) = state.coop_service.as_ref() {
-                        coop.update_active_role(state.player_id, role_id);
-                    }
-                }
-            }
+        state
+            .dirty_saves
+            .mark_scene_persistent(sonoro_gamesv_logic::scene::now_millis());
+        if let Some(coop) = state.coop_service.as_ref() {
+            coop.update_active_role(state.player_id, role_id);
         }
+        Some(role_id)
+    } else {
+        None
+    };
+    if switched_role.is_some() {
+        super::role::flush_role_condition_changed(state);
     }
     ClientCurrentRoleReportResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -419,7 +400,9 @@ pub fn handle_ai_blackboards_request_with_state(
         }
     }
     if dirty {
-        let _ = state.player_components.progress.save(&state.fs);
+        state
+            .dirty_saves
+            .mark_progress(sonoro_gamesv_logic::scene::now_millis());
     }
     if let Some(coop) = state.coop_service.as_ref()
         && !req.AiBlackboards.is_empty()

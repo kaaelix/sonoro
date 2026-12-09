@@ -18,6 +18,7 @@ use crate::helpers::attributes::{
 };
 use crate::helpers::role as role_helper;
 use crate::scene::Scene;
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,9 +34,17 @@ fn heal_and_revive_team<S: PushSink + ?Sized>(
     fs: &FileSystem,
     role_comp: &mut PlayerRoleComponent,
     sink: &mut S,
+    dirty_saves: &mut DirtySaveQueue,
 ) {
     let player_id = scene.player_id;
-    role_helper::revive_and_heal_formation(sink, scene, role_comp, events, fs);
+    role_helper::revive_and_heal_formation_with_dirty(
+        sink,
+        scene,
+        role_comp,
+        events,
+        fs,
+        Some(dirty_saves),
+    );
     respond(events, player_id, "revived and healed active formation");
 }
 
@@ -52,8 +61,9 @@ pub mod heal {
         fs: &FileSystem,
         role_comp: &mut PlayerRoleComponent,
         sink: &mut S,
+        dirty_saves: &mut DirtySaveQueue,
     ) {
-        heal_and_revive_team(events, scene, fs, role_comp, sink);
+        heal_and_revive_team(events, scene, fs, role_comp, sink, dirty_saves);
     }
 }
 
@@ -70,8 +80,9 @@ pub mod revive {
         fs: &FileSystem,
         role_comp: &mut PlayerRoleComponent,
         sink: &mut S,
+        dirty_saves: &mut DirtySaveQueue,
     ) {
-        heal_and_revive_team(events, scene, fs, role_comp, sink);
+        heal_and_revive_team(events, scene, fs, role_comp, sink, dirty_saves);
     }
 }
 
@@ -84,16 +95,17 @@ pub mod max_attribute {
     pub fn call<S: PushSink + ?Sized>(
         events: &mut EventQueue,
         scene: &mut Scene,
-        fs: &FileSystem,
+        _fs: &FileSystem,
         sink: &mut S,
+        dirty_saves: &mut DirtySaveQueue,
         config_id_str: &str,
         attr: i32,
     ) -> io::Result<()> {
         apply_attribute_command(
             events,
             scene,
-            fs,
             sink,
+            dirty_saves,
             config_id_str,
             attr,
             AttrMode::Max,
@@ -112,16 +124,17 @@ pub mod empty_attribute {
     pub fn call<S: PushSink + ?Sized>(
         events: &mut EventQueue,
         scene: &mut Scene,
-        fs: &FileSystem,
+        _fs: &FileSystem,
         sink: &mut S,
+        dirty_saves: &mut DirtySaveQueue,
         config_id_str: &str,
         attr: i32,
     ) -> io::Result<()> {
         apply_attribute_command(
             events,
             scene,
-            fs,
             sink,
+            dirty_saves,
             config_id_str,
             attr,
             AttrMode::Empty,
@@ -137,11 +150,13 @@ pub mod set_attribute {
     pub const ALIAS: &str = "set";
     pub const DESCRIPTION: &str = "set the inputted attribute to the inputted value.\nusage: set_attribute [config_id|team] [EAttributeType] [value]\nconfig_id is a number, for example 1108 is hiyuki's config id. use \"team\" to apply to all current team members.\nEAttributeType is a number.\nvalue is a number";
 
+    #[allow(clippy::too_many_arguments)]
     pub fn call<S: PushSink + ?Sized>(
         events: &mut EventQueue,
         scene: &mut Scene,
-        fs: &FileSystem,
+        _fs: &FileSystem,
         sink: &mut S,
+        dirty_saves: &mut DirtySaveQueue,
         config_id_str: &str,
         attr: i32,
         value: i32,
@@ -149,8 +164,8 @@ pub mod set_attribute {
         apply_attribute_command(
             events,
             scene,
-            fs,
             sink,
+            dirty_saves,
             config_id_str,
             attr,
             AttrMode::Set,
@@ -164,8 +179,8 @@ pub mod set_attribute {
 fn apply_attribute_command<S: PushSink + ?Sized>(
     events: &mut EventQueue,
     scene: &mut Scene,
-    fs: &FileSystem,
     sink: &mut S,
+    dirty_saves: &mut DirtySaveQueue,
     config_id_str: &str,
     attr: i32,
     mode: AttrMode,
@@ -175,7 +190,7 @@ fn apply_attribute_command<S: PushSink + ?Sized>(
     let mut data = Vec::new();
     let ids = resolve_config_ids(config_id_str, &scene.formation_info);
     for config_id in ids {
-        apply_attr_change(&mut data, scene, fs, config_id, attr, mode, value)?;
+        apply_attr_change(&mut data, scene, dirty_saves, config_id, attr, mode, value)?;
     }
     sink.push(
         CombatReceivePackNotify::MSG_ID,
@@ -208,7 +223,7 @@ fn resolve_config_ids(config_id_str: &str, formation_info: &FormationInfo) -> Ve
 fn apply_attr_change(
     data: &mut Vec<CombatReceiveData>,
     scene: &mut Scene,
-    fs: &FileSystem,
+    dirty_saves: &mut DirtySaveQueue,
     config_id: i32,
     attr: i32,
     mode: AttrMode,
@@ -270,7 +285,7 @@ fn apply_attr_change(
                 },
             )),
         });
-        entity.save(fs, scene.player_id, scene.instance_id)?;
+        dirty_saves.mark_entity_dirty(net_id);
         dirty_net_ids.push(net_id);
     }
 

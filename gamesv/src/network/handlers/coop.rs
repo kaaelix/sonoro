@@ -133,12 +133,7 @@ pub fn handle_world_enter_permissions_request(
     let perm = req.Type.unwrap_or(WorldEnterPermission::ConfirmJoin);
     let basic = &mut state.player_components.basic;
     basic.info.attributes.world_permission = perm.to_i32();
-    comp_util::save_struct(
-        &state.fs,
-        &basic.info,
-        &format!("player/{}/basic_info", basic.player_id),
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_basic_dirty();
     if let Some(coop) = state.coop_service.as_ref() {
         coop.set_permission(state.player_id, perm);
     }
@@ -166,6 +161,7 @@ pub fn handle_apply_join_world_request(
 
 pub fn handle_agree_join_result_request(
     state: &mut State,
+    events: &mut sonoro_gamesv_logic::event_queue::EventQueue,
     req: AgreeJoinResultRequest,
 ) -> Result<AgreeJoinResultResponse, String> {
     let code = if let Some(coop) = state.coop_service.as_ref() {
@@ -174,6 +170,10 @@ pub fn handle_agree_join_result_request(
     } else {
         ErrorCode::PlayerLoggedOut
     };
+    if code == ErrorCode::Success && req.Result {
+        let mut qctx = state.quest_context(events);
+        let _ = sonoro_gamesv_logic::helpers::quest_engine::on_switch_online_mode(&mut qctx);
+    }
     Ok(AgreeJoinResultResponse {
         ErrorCode: Some(code),
         ..Default::default()
@@ -182,6 +182,7 @@ pub fn handle_agree_join_result_request(
 
 pub fn handle_leave_world_team_request(
     state: &mut State,
+    events: &mut sonoro_gamesv_logic::event_queue::EventQueue,
     req: LeaveWorldTeamRequest,
 ) -> Result<LeaveWorldTeamResponse, String> {
     let target = if req.PlayerId > 0 {
@@ -191,6 +192,8 @@ pub fn handle_leave_world_team_request(
     };
     if let Some(coop) = state.coop_service.as_ref() {
         coop.leave_or_kick_room(target, req.Reason.unwrap_or(WorldTeamLeaveReason::Initiative));
+        let mut qctx = state.quest_context(events);
+        let _ = sonoro_gamesv_logic::helpers::quest_engine::on_switch_online_mode(&mut qctx);
     }
     Ok(LeaveWorldTeamResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -199,6 +202,7 @@ pub fn handle_leave_world_team_request(
 
 pub fn handle_kick_world_team_request(
     state: &mut State,
+    events: &mut sonoro_gamesv_logic::event_queue::EventQueue,
     req: KickWorldTeamRequest,
 ) -> Result<KickWorldTeamResponse, String> {
     let Some(coop) = state.coop_service.as_ref() else {
@@ -212,6 +216,8 @@ pub fn handle_kick_world_team_request(
         });
     }
     coop.leave_or_kick_room(req.PlayerId, WorldTeamLeaveReason::BeKick);
+    let mut qctx = state.quest_context(events);
+    let _ = sonoro_gamesv_logic::helpers::quest_engine::on_switch_online_mode(&mut qctx);
     Ok(KickWorldTeamResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -417,7 +423,7 @@ pub fn handle_set_match_team_match_flag_request(
     req: SetMatchTeamMatchFlagRequest,
 ) -> Result<SetMatchTeamMatchFlagResponse, String> {
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "coop:match_flag",
         i64::from(req.IsMatch),
@@ -525,11 +531,7 @@ pub fn handle_team_parkour_reward_request(
         .cloned();
     let key = format!("team_pk:{}:{}", req.ActivityId, req.RewardId);
     if state.player_components.progress.info.mark_claim(&key) {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         if let Some(ref row) = reward_row
             && row.Reward > 0
@@ -596,11 +598,7 @@ pub fn handle_coop_role_reward_request(
             info.set_key_int(&rw_key, i64::from(cur_rw));
             cur_lv
         };
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         if row.Reward > 0 {
             let mut rctx = state.reward_context();
             reward::grant_drop_package_popup(&mut rctx, row.Reward, 19500)
@@ -676,11 +674,7 @@ pub fn handle_coop_sp_reward_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(CoopSpRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -696,9 +690,7 @@ pub fn handle_world_level_down_request(
     if attrs.cur_world_level > 1 && attrs.cur_world_level == attrs.origin_world_level {
         attrs.cur_world_level -= 1;
         attrs.world_level_time_stamp = energy::now_seconds() as i32;
-        let path = format!("player/{}/basic_info", state.player_components.basic.player_id);
-        comp_util::save_struct(&state.fs, &state.player_components.basic.info, &path)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_basic_dirty();
         let mut qctx = state.quest_context(events);
         if let Err(err) = quest_engine::events::on_difficulty_changed(&mut qctx) {
             tracing::warn!(target: "coop", "on_world_level_down failed: {err}");
@@ -722,9 +714,7 @@ pub fn handle_world_level_regain_request(
     let changed = attrs.cur_world_level != attrs.origin_world_level;
     attrs.cur_world_level = attrs.origin_world_level;
     attrs.world_level_time_stamp = energy::now_seconds() as i32;
-    let path = format!("player/{}/basic_info", state.player_components.basic.player_id);
-    comp_util::save_struct(&state.fs, &state.player_components.basic.info, &path)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_basic_dirty();
     if changed {
         let mut qctx = state.quest_context(events);
         if let Err(err) = quest_engine::events::on_difficulty_changed(&mut qctx) {
@@ -784,7 +774,7 @@ pub fn handle_world_blackboard_request(
         };
         if !is_scalar {
             pb_kv::save_msg(
-                &state.fs,
+                &mut state.dirty_saves,
                 &mut state.player_components.progress,
                 &format!("world_bb_pb:{raw_key}"),
                 &param,
@@ -795,11 +785,7 @@ pub fn handle_world_blackboard_request(
         dirty = true;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         if let Some(coop) = state.coop_service.as_ref()
             && !synced_params.is_empty()
         {

@@ -61,11 +61,7 @@ pub fn handle_set_quest_resource_state_request(
         .progress
         .info
         .set_key_int("quest:res_state", i64::from(req.QuestResourceState));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     tracing::info!(
         "player({}) reported QuestResourceState={}",
         state.player_id,
@@ -265,7 +261,7 @@ pub fn handle_third_party_share_request(
     _req: ThirdPartyShareRequest,
 ) -> Result<ThirdPartyShareResponse, String> {
     pb_kv::persist_claim(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "misc:third_party_share",
     )
@@ -277,7 +273,7 @@ pub fn handle_third_party_share_request(
         .get_key_int("misc:third_party_share_cnt")
         .saturating_add(1);
     pb_kv::persist_int(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "misc:third_party_share_cnt",
         count,
@@ -339,12 +335,7 @@ pub fn handle_illustrated_unlock_request(
         req.Id,
         create_time,
     );
-    PlayerCosmeticComponent::save(
-        &state.fs,
-        state.player_id,
-        &state.player_components.cosmetic.info,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_cosmetic_dirty();
 
     Ok(IllustratedUnlockResponse {
         Entry: Some(IllustratedEntry {
@@ -393,11 +384,7 @@ pub fn handle_entity_patrol_start_request(
             .info
             .set_key_int(&format!("patrol:dir:{}", req.EntityId), dir_val);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(EntityPatrolStartResponse {
         Code: Some(ErrorCode::Success),
     })
@@ -413,11 +400,7 @@ pub fn handle_landing_damage_request(
         .progress
         .info
         .add_key_int("combat:fall_dmg_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     if state
         .scene
@@ -506,11 +489,7 @@ pub fn handle_scene_block_change_push(
         dirty = true;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(())
 }
@@ -525,11 +504,7 @@ pub fn handle_map_open_push(
         .progress
         .info
         .add_key_int("ui:map_open_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut qctx = state.quest_context(events);
     let _ = quest_engine::on_condition_state_changed(&mut qctx);
     Ok(())
@@ -562,11 +537,7 @@ pub fn handle_scene_block_split_switch_state_push(
             .progress
             .info
             .set_key_int("quest:block_state", i64::from(st.to_i32()));
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         tracing::info!(
             "player({}) reported SceneBlockSwitchState={:?}",
             state.player_id,

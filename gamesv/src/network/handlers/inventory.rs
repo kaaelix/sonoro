@@ -72,12 +72,7 @@ pub fn handle_item_lock_request(
     let func_value = if req.ItemId == 1 { 1 } else { 0 };
     if let Some(item) = state.player_components.weapon.weapon_map.get_mut(&req.IncrId) {
         item.func_value = func_value;
-        PlayerWeaponComponent::save_all(
-            &state.fs,
-            state.player_components.weapon.player_id,
-            &state.player_components.weapon.weapon_map,
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_weapon_dirty(req.IncrId);
         state.conn.push(
             ItemFuncValueUpdateNotify::MSG_ID,
             &ItemFuncValueUpdateNotify {
@@ -96,12 +91,7 @@ pub fn handle_item_lock_request(
         });
     };
     item.func_value = func_value;
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_components.echo.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_dirty(req.IncrId);
     state.conn.push(
         ItemFuncValueUpdateNotify::MSG_ID,
         &ItemFuncValueUpdateNotify {
@@ -121,20 +111,10 @@ fn apply_item_func_value_update(
 ) -> Result<ErrorCode, String> {
     if let Some(item) = state.player_components.echo.echo_map.get_mut(&incr_id) {
         item.func_value = new_func;
-        PlayerEchoComponent::save_all(
-            &state.fs,
-            state.player_components.echo.player_id,
-            &state.player_components.echo.echo_map,
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_echo_dirty(incr_id);
     } else if let Some(weapon) = state.player_components.weapon.weapon_map.get_mut(&incr_id) {
         weapon.func_value = new_func;
-        PlayerWeaponComponent::save_all(
-            &state.fs,
-            state.player_components.weapon.player_id,
-            &state.player_components.weapon.weapon_map,
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_weapon_dirty(incr_id);
     } else {
         return Ok(ErrorCode::ErrPhantomItemNotExist);
     }
@@ -346,23 +326,20 @@ fn grant_gift_rewards(state: &mut State, raw_items: &[reward::RewardItem]) -> Re
                 } else {
                     let new_role = RoleInfo::create_default(&state.assets, entry.item_id)
                         .map_err(|e| e.to_string())?;
+                    let item_id = entry.item_id;
                     state
                         .player_components
                         .role
                         .role_map
-                        .insert(entry.item_id, new_role.clone());
-                    let role_path = format!(
-                        "player/{}/role/{}",
-                        state.player_components.role.player_id, entry.item_id
-                    );
-                    comp_util::save_struct(&state.fs, &new_role, &role_path)
-                        .map_err(|e| e.to_string())?;
-                    if role_helper::ensure_role_weapon(
+                        .insert(item_id, new_role.clone());
+                    state.dirty_saves.mark_role_dirty(item_id);
+                    if role_helper::ensure_role_weapon_with_dirty(
                         &state.fs,
                         &state.assets,
                         &mut state.player_components.role,
                         &mut state.player_components.weapon,
                         entry.item_id,
+                        Some(&mut state.dirty_saves),
                     )
                     .unwrap_or(false)
                         && let Some(rinfo) = state.player_components.role.role_map.get(&entry.item_id)
@@ -496,12 +473,14 @@ pub fn handle_item_use_request(
             let consumed = {
                 let State {
                     conn,
+                    dirty_saves,
                     fs,
                     player_components,
                     ..
                 } = state;
                 consume::consume_costs(
                     conn,
+                    Some(dirty_saves),
                     fs,
                     &mut player_components.basic,
                     &mut player_components.inventory,
@@ -516,11 +495,11 @@ pub fn handle_item_use_request(
             }
             let State {
                 conn,
-                fs,
+                dirty_saves,
                 player_components,
                 ..
             } = state;
-            let _ = energy::add_waveplate(conn, fs, &mut player_components.basic, waveplate_gain)
+            let _ = energy::add_waveplate(conn, dirty_saves, &mut player_components.basic, waveplate_gain)
                 .map_err(|e| e.to_string())?;
             let mut qctx = state.quest_context(events);
             quest_engine::on_use_item(&mut qctx, item_id, count).map_err(|e| e.to_string())?;
@@ -544,12 +523,14 @@ pub fn handle_item_use_request(
             let consumed = {
                 let State {
                     conn,
+                    dirty_saves,
                     fs,
                     player_components,
                     ..
                 } = state;
                 consume::consume_costs(
                     conn,
+                    Some(dirty_saves),
                     fs,
                     &mut player_components.basic,
                     &mut player_components.inventory,
@@ -593,12 +574,14 @@ pub fn handle_item_use_request(
             let consumed = {
                 let State {
                     conn,
+                    dirty_saves,
                     fs,
                     player_components,
                     ..
                 } = state;
                 consume::consume_costs(
                     conn,
+                    Some(dirty_saves),
                     fs,
                     &mut player_components.basic,
                     &mut player_components.inventory,
@@ -668,12 +651,14 @@ pub fn handle_item_use_request(
             let consumed = {
                 let State {
                     conn,
+                    dirty_saves,
                     fs,
                     player_components,
                     ..
                 } = state;
                 consume::consume_costs(
                     conn,
+                    Some(dirty_saves),
                     fs,
                     &mut player_components.basic,
                     &mut player_components.inventory,
@@ -730,11 +715,7 @@ pub fn handle_item_use_request(
                 }
             }
             if unlocked_formula {
-                state
-                    .player_components
-                    .progress
-                    .save(&state.fs)
-                    .map_err(|e| e.to_string())?;
+                state.dirty_saves.mark_progress_dirty();
             }
         }
     }
@@ -809,12 +790,14 @@ pub fn handle_item_gift_use_request(
     let consumed = {
         let State {
             conn,
+            dirty_saves,
             fs,
             player_components,
             ..
         } = state;
         consume::consume_costs(
             conn,
+            Some(dirty_saves),
             fs,
             &mut player_components.basic,
             &mut player_components.inventory,
@@ -983,12 +966,14 @@ pub fn handle_item_decompose_request(
         let ok = {
             let State {
                 conn,
+                dirty_saves,
                 fs,
                 player_components,
                 ..
             } = state;
             consume::consume_costs(
                 conn,
+                Some(dirty_saves),
                 fs,
                 &mut player_components.basic,
                 &mut player_components.inventory,
@@ -1023,12 +1008,7 @@ pub fn handle_item_decompose_request(
     }
 
     if !incr_weapons.is_empty() {
-        PlayerWeaponComponent::save_all(
-            &state.fs,
-            state.player_components.weapon.player_id,
-            &state.player_components.weapon.weapon_map,
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_weapon_all_dirty();
         state.conn.push(
             WeaponItemRemoveNotify::MSG_ID,
             &WeaponItemRemoveNotify {
@@ -1037,12 +1017,7 @@ pub fn handle_item_decompose_request(
         );
     }
     if !incr_echoes.is_empty() {
-        PlayerEchoComponent::save_all(
-            &state.fs,
-            state.player_components.echo.player_id,
-            &state.player_components.echo.echo_map,
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_echo_all_dirty();
         state.conn.push(
             PhantomItemRemoveNotify::MSG_ID,
             &PhantomItemRemoveNotify {
@@ -1192,11 +1167,11 @@ pub fn handle_get_inst_exchange_reward_request(
         let ok = {
             let State {
                 conn,
-                fs,
+                dirty_saves,
                 player_components,
                 ..
             } = state;
-            energy::consume_waveplate(conn, fs, &mut player_components.basic, waveplate_cost)
+            energy::consume_waveplate(conn, dirty_saves, &mut player_components.basic, waveplate_cost)
                 .map_err(|e| e.to_string())?
         };
         if !ok {
@@ -1210,11 +1185,7 @@ pub fn handle_get_inst_exchange_reward_request(
         .progress
         .info
         .add_key_int("inst_exchange_count", i64::from(cnt));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let world_level = state.player_components.basic.info.attributes.cur_world_level;
     let resolved_drop_id = matched_ex
@@ -1342,12 +1313,14 @@ pub fn handle_hand_in_item_request(
         let ok = {
             let State {
                 conn,
+                dirty_saves,
                 fs,
                 player_components,
                 ..
             } = state;
             consume::consume_costs(
                 conn,
+                Some(dirty_saves),
                 fs,
                 &mut player_components.basic,
                 &mut player_components.inventory,
@@ -1406,12 +1379,14 @@ pub fn handle_new_hand_in_item_request(
         let ok = {
             let State {
                 conn,
+                dirty_saves,
                 fs,
                 player_components,
                 ..
             } = state;
             consume::consume_costs(
                 conn,
+                Some(dirty_saves),
                 fs,
                 &mut player_components.basic,
                 &mut player_components.inventory,
@@ -1434,11 +1409,7 @@ pub fn handle_new_hand_in_item_request(
             .progress
             .info
             .add_key_int("handin_pm:cnt", 1);
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
 
         let mut qctx = state.quest_context(events);
         quest_engine::events::on_condition_event(
@@ -1520,12 +1491,14 @@ pub fn handle_hand_in_ming_su_request(
         let ok = {
             let State {
                 conn,
+                dirty_saves,
                 fs,
                 player_components,
                 ..
             } = state;
             consume::consume_costs(
                 conn,
+                Some(dirty_saves),
                 fs,
                 &mut player_components.basic,
                 &mut player_components.inventory,
@@ -1555,11 +1528,7 @@ pub fn handle_hand_in_ming_su_request(
             .progress
             .info
             .set_key_int(&lvl_k, new_lvl as i64);
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         if gains > 0 {
             let mut qctx = state.quest_context(events);
             if let Err(err) = quest_engine::on_condition_state_changed(&mut qctx) {
@@ -1580,11 +1549,7 @@ pub fn handle_hand_in_ming_su_request(
         .progress
         .info
         .add_key_int(&lvl_k, 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut qctx = state.quest_context(events);
     if let Err(err) = quest_engine::on_condition_state_changed(&mut qctx) {
         tracing::warn!("on_hand_in_ming_su hook error: {err}");
@@ -1623,11 +1588,7 @@ pub fn handle_ming_su_hand_reward_request(
     }
     let clm_k = format!("mingsu:clm:{}:{cur_lvl}", req.DragonPoolId);
     if state.player_components.progress.info.mark_claim(&clm_k) {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let drop_id = pool
             .as_ref()
             .and_then(|p| p.DropIds.get((cur_lvl - 1) as usize).copied())

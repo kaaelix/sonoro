@@ -1,3 +1,39 @@
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct GmNames {
+    #[serde(default)]
+    weapons: HashMap<String, String>,
+    #[serde(default)]
+    items: HashMap<String, String>,
+    #[serde(default)]
+    roles: HashMap<String, String>,
+    #[serde(default)]
+    echoes: HashMap<String, String>,
+    #[serde(default)]
+    fetters: HashMap<String, String>,
+    #[serde(default)]
+    monsters: HashMap<String, String>,
+}
+
+static GM_NAMES: OnceLock<GmNames> = OnceLock::new();
+
+fn names() -> &'static GmNames {
+    GM_NAMES.get_or_init(|| {
+        serde_json::from_str(include_str!("gm_names_en.json")).unwrap_or(GmNames {
+            weapons: HashMap::new(),
+            items: HashMap::new(),
+            roles: HashMap::new(),
+            echoes: HashMap::new(),
+            fetters: HashMap::new(),
+            monsters: HashMap::new(),
+        })
+    })
+}
+
 pub fn is_ascii_printable(s: &str) -> bool {
     s.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
@@ -328,4 +364,92 @@ pub fn item_kind_name(main_type: i32, item_type: i32) -> &'static str {
         9 => "Tide / Bundle",
         _ => "Misc Item",
     }
+}
+
+pub fn weapon_name(item_id: i32, weapon_type: i32, quality: i32) -> String {
+    let key = item_id.to_string();
+    if let Some(name) = names().weapons.get(&key)
+        && !name.is_empty()
+    {
+        return name.clone();
+    }
+    let wtype = weapon_type_name(weapon_type);
+    if quality > 0 {
+        format!("{quality}★ {wtype} #{item_id}")
+    } else {
+        format!("{wtype} #{item_id}")
+    }
+}
+
+pub fn item_name(item_id: i32, main_type: i32, item_type: i32) -> String {
+    let key = item_id.to_string();
+    if let Some(name) = names().items.get(&key)
+        && !name.is_empty()
+    {
+        return name.clone();
+    }
+    if let Some(name) = names().weapons.get(&key)
+        && !name.is_empty()
+    {
+        return name.clone();
+    }
+    format!("{} #{item_id}", item_kind_name(main_type, item_type))
+}
+
+pub fn role_name(role_id: i32, raw_abp: &str) -> String {
+    let key = role_id.to_string();
+    if let Some(name) = names().roles.get(&key)
+        && !name.is_empty()
+    {
+        return name.clone();
+    }
+    if let Some(idx) = raw_abp.find("ABP_Performance_") {
+        let rest = &raw_abp[idx + "ABP_Performance_".len()..];
+        let short = rest.split('_').next().unwrap_or("");
+        if !short.is_empty() {
+            return format!("{short} (#{role_id})");
+        }
+    }
+    format!("Resonator #{role_id}")
+}
+
+pub fn echo_name(monster_id: i32, item_id: i32, rarity: i32) -> String {
+    let mkey = monster_id.to_string();
+    if let Some(name) = names().echoes.get(&mkey)
+        && !name.is_empty()
+    {
+        return name.clone();
+    }
+    if let Some(name) = names().monsters.get(&mkey)
+        && !name.is_empty()
+    {
+        return name.clone();
+    }
+    let cost = match rarity {
+        0 => "Cost 1 Echo",
+        1 => "Cost 3 Echo",
+        2 => "Cost 4 Overlord Echo",
+        3 => "Cost 4 Calamity Echo",
+        _ => "Echo",
+    };
+    format!("{cost} #{item_id}")
+}
+
+pub fn fetter_name(fetter_id: i32) -> String {
+    let key = fetter_id.to_string();
+    if let Some(name) = names().fetters.get(&key)
+        && !name.is_empty()
+    {
+        return name.clone();
+    }
+    format!("Sonata #{fetter_id}")
+}
+
+pub fn monster_name(monster_id: i32) -> Option<&'static str> {
+    let key = monster_id.to_string();
+    names()
+        .monsters
+        .get(&key)
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
 }

@@ -9,7 +9,7 @@ use sonoro_gamesv_data::asset_indexes::{entity_world_pos, entity_world_rot};
 use sonoro_gamesv_data::lazy_node_store::NodeEntry;
 use sonoro_gamesv_data::tables::entity_components::range::ShapeConfig;
 use sonoro_gamesv_data::tables::level_entity_config::LevelEntityConfig;
-use sonoro_gamesv_data::tables::level_play_data::LevelPlayData;
+use sonoro_gamesv_data::tables::level_play_data::{LevelPlayData, LevelPlayZaxisConfig};
 use sonoro_gamesv_fs::quest_info::append_unique_int;
 use sonoro_gamesv_fs::quest_info::remove_int_value;
 use sonoro_proto::enums::{
@@ -20,10 +20,12 @@ use sonoro_proto::pb::{
     BtRollbackStartNotify, BtVarUpdateNotify, ChildQuestNodeInfo, ChildQuestNodeProgress,
     ChildQuestNodeProgressProgressOneof, EnterLevelPlayNotify, EntityAddNotify,
     EntityRemoveDynamicInteractNotify, EntityRemoveInfo,
-    EntityRemoveNotify, FailRollbackData, KillProgress, LeaveLevelPlayNotify, LevelPlayFirstNotify,
-    LevelPlayInfo, LevelPlayInfoNotify, LevelPlayStateNotify, NodeInfo, NodeInfoExtraInfoOneof,
-    TimerInfoPb, TreeInfo, UpdateNodeProgressNotify, UpdateNodeStatusNotify, UpdateTimerInfoNotify,
-    VarDefinePb, VarDefinePbValueOneof,
+    EntityRemoveNotify, FailRollbackData, GameCtxPbCtxInfoOneof, KillProgress,
+    LeaveLevelPlayNotify, LevelPlayDestroyActionCtxPb, LevelPlayFirstNotify, LevelPlayInfo,
+    LevelPlayInfoNotify, LevelPlayOpenActionCtxPb, LevelPlayRewardActionCtxPb,
+    LevelPlayStateNotify, NodeInfo, NodeInfoExtraInfoOneof, TimerInfoPb, TreeInfo,
+    UpdateNodeProgressNotify, UpdateNodeStatusNotify, UpdateTimerInfoNotify, VarDefinePb,
+    VarDefinePbValueOneof,
 };
 
 use crate::component::entity::small::{
@@ -101,6 +103,27 @@ impl Drop for PassiveQuestLpSyncGuard {
 #[inline]
 fn is_lp_repeater_transient() -> bool {
     LP_REPEATER_TRANSIENT_DEPTH.with(|d| d.get() > 0)
+}
+
+fn run_lp_fix_processor<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp_id: i32,
+    node: &NodeEntry,
+    allowed_timings: &[&str],
+    push_updates: bool,
+) -> io::Result<quest_engine::FixProcessorOutcome> {
+    if is_lp_repeater_transient() || node.data.get("FixProcessor").is_none() {
+        return Ok(quest_engine::FixProcessorOutcome::default());
+    }
+    let mut qctx = ctx.as_quest_ctx();
+    quest_engine::run_node_fix_processor_for_bt(
+        &mut qctx,
+        BtType::BtTypeLevelPlay,
+        lp_id,
+        node,
+        allowed_timings,
+        push_updates,
+    )
 }
 
 /// Returns `true` when every leaf `ChildQuest` in the `Repeater` subtree is a
@@ -404,6 +427,8 @@ fn next_lp_action_slice_end(
 
 fn clear_lp_scene_runtime_state(scene: &mut Scene, lp_id: i32) -> Vec<crate::scene::DynamicInteractOption> {
     scene.sent_lp_bt_trees.remove(&lp_id);
+    scene.lp_open_actions_fired.remove(&lp_id);
+    scene.lp_added_player_buffs.remove(&lp_id);
     scene.lp_timers.cancel_quest(lp_id);
     scene.fail_timers.cancel_quest(lp_id);
     scene.lp_fail_timers.cancel_quest(lp_id);
@@ -418,6 +443,8 @@ fn clear_lp_scene_runtime_state(scene: &mut Scene, lp_id: i32) -> Vec<crate::sce
     scene.clear_deferred_actions_for_bt(BtType::BtTypeLevelPlay, lp_id);
     scene.clear_lp_killed_entities(lp_id);
     scene.clear_repeater_state_for_bt(BtType::BtTypeLevelPlay, lp_id);
+    scene.clear_role_exit_grace_for_owner(lp_id);
+    scene.clear_fix_actions_for_bt(BtType::BtTypeLevelPlay, lp_id);
     let mut removed = Vec::new();
     let mut i = scene.dynamic_interact_options.len();
     while i > 0 {
@@ -445,6 +472,220 @@ fn push_removed_dynamic_interacts<S: PushSink + ?Sized>(
     }
 }
 
+fn restore_lp_added_player_buffs<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp_id: i32,
+) {
+    if let Some(buffs) = ctx.scene.lp_added_player_buffs.remove(&lp_id)
+        && !buffs.is_empty()
+    {
+        let mut qctx = ctx.as_quest_ctx();
+        quest_actions::remove_player_buffs_by_ids(&mut qctx, &buffs);
+    }
+}
+
+fn run_lp_lifecycle_actions<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp_id: i32,
+    ctx_type: GameCtxType,
+    ctx_info: GameCtxPbCtxInfoOneof,
+    actions: &[Value],
+) {
+    if actions.is_empty() {
+        return;
+    }
+    let arr = Value::Array(actions.to_vec());
+    run_level_play_actions(ctx, lp_id, 0, Some(&arr), None);
+    let mut qctx = ctx.as_quest_ctx();
+    quest_engine::triggers::push_entity_level_events(&mut qctx, ctx_type, ctx_info, actions);
+}
+
+fn run_lp_open_actions_if_needed<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp: &LevelPlayData,
+) {
+    if lp.Data.LevelPlayOpenActions.is_empty()
+        || !ctx.scene.lp_open_actions_fired.insert(lp.LevelPlayId)
+    {
+        return;
+    }
+    run_lp_lifecycle_actions(
+        ctx,
+        lp.LevelPlayId,
+        GameCtxType::LevelPlayOpenAction,
+        GameCtxPbCtxInfoOneof::LevelPlayOpenAction(LevelPlayOpenActionCtxPb {
+            LevelPlayId: lp.LevelPlayId,
+        }),
+        &lp.Data.LevelPlayOpenActions,
+    );
+}
+
+fn run_lp_close_actions<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp_id: i32,
+) {
+    ctx.scene.lp_open_actions_fired.remove(&lp_id);
+    if let Some(lp) = ctx
+        .assets
+        .tables
+        .level_play_data
+        .get_data_by_id(&lp_id)
+        .map(|c| c.into_owned())
+        && !lp.Data.LevelPlayCloseActions.is_empty()
+    {
+        run_lp_lifecycle_actions(
+            ctx,
+            lp_id,
+            GameCtxType::LevelPlayDestroyAction,
+            GameCtxPbCtxInfoOneof::LevelPlayDestroyAction(LevelPlayDestroyActionCtxPb {
+                LevelPlayId: lp_id,
+            }),
+            &lp.Data.LevelPlayCloseActions,
+        );
+    }
+}
+
+fn compute_lp_refresh_due_ms(rc_val: &Value, now_ms: i64) -> Option<i64> {
+    let rc = rc_val.as_object()?;
+    match json_str(rc.get("Type"))? {
+        "FixedDateTime" => {
+            if json_str(rc.get("UpdateType")) == Some("Weekly") {
+                let daily_rule = serde_json::json!({
+                    "Type": "FixedDateTime",
+                    "Hours": 4,
+                    "Minutes": 0,
+                    "Seconds": 0,
+                });
+                let next_daily =
+                    crate::helpers::world_controllers::compute_refresh_due_ms(&daily_rule, now_ms, 86_400)?;
+                Some(next_daily.saturating_add(6 * 86_400_000))
+            } else {
+                let daily_rule = serde_json::json!({
+                    "Type": "FixedDateTime",
+                    "Hours": 4,
+                    "Minutes": 0,
+                    "Seconds": 0,
+                });
+                crate::helpers::world_controllers::compute_refresh_due_ms(&daily_rule, now_ms, 86_400)
+            }
+        }
+        "Completed" | "ChildDestroy" => {
+            let secs = i64::from(json_int(rc.get("MinRefreshCd")).unwrap_or(0)).max(1);
+            Some(now_ms.saturating_add(secs * 1000))
+        }
+        "CustomRefresh" => {
+            let secs = i64::from(json_int(rc.get("CompletedRefreshTime")).unwrap_or(0)).max(1);
+            Some(now_ms.saturating_add(secs * 1000))
+        }
+        "CustomOnlineRefresh" => {
+            let single = rc.get("SingleOnlineRefresh").and_then(Value::as_object);
+            let secs = single
+                .and_then(|s| json_int(s.get("CompletedRefreshTime")).or_else(|| json_int(s.get("AwardedRefreshTime"))))
+                .unwrap_or(0);
+            if secs <= 0 {
+                return None;
+            }
+            Some(now_ms.saturating_add(i64::from(secs) * 1000))
+        }
+        "ChildDestroyOrAwarded" => {
+            let cd = rc
+                .get("ChildDestroyRefreshCd")
+                .and_then(|v| v.get("MinRefreshCd"))
+                .and_then(|v| json_int(Some(v)))
+                .or_else(|| {
+                    rc.get("AwardedRefreshCd")
+                        .and_then(|v| v.get("MinRefreshCd"))
+                        .and_then(|v| json_int(Some(v)))
+                })
+                .unwrap_or(0);
+            if cd <= 0 {
+                return None;
+            }
+            Some(now_ms.saturating_add(i64::from(cd) * 1000))
+        }
+        _ => None,
+    }
+}
+
+fn refresh_due_level_plays<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+) -> io::Result<()> {
+    let now_ms = now_millis();
+    let due_lps: Vec<i32> = ctx
+        .progress_comp
+        .as_deref()
+        .map(|pc| {
+            pc.info
+                .dynamic
+                .ints
+                .iter()
+                .filter_map(|e| {
+                    let rest = e.key.strip_prefix("lp_refresh_due:")?;
+                    (e.val > 0 && now_ms >= e.val)
+                        .then(|| rest.parse::<i32>().ok())
+                        .flatten()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if due_lps.is_empty() {
+        return Ok(());
+    }
+
+    let mut pc_dirty = false;
+    for lp_id in due_lps {
+        let refresh_key = format!("lp_refresh_due:{lp_id}");
+        if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            pc.info.set_key_int(&refresh_key, 0);
+            pc.info.set_key_int(&format!("lp_state:{lp_id}"), 2);
+            clear_lp_bt_booted(ctx, lp_id, &mut pc_dirty);
+            clear_lp_awake_node(ctx, lp_id, None, &mut pc_dirty);
+            pc_dirty = true;
+        }
+        if let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id) {
+            for node in nodes.iter() {
+                clear_lp_node_finished(ctx, lp_id, node.id, &mut pc_dirty);
+            }
+        }
+        let _ = clear_lp_scene_runtime_state(ctx.scene, lp_id);
+        let lp_idx = ctx
+            .assets
+            .tables
+            .level_play_data
+            .items
+            .iter()
+            .position(|x| x.LevelPlayId == lp_id);
+        if let Some(idx) = lp_idx {
+            let lp = &ctx.assets.tables.level_play_data.items[idx];
+            if let Some(rc) = &lp.Data.LevelPlayRewardConfig {
+                if rc.RewardEntityId > 0 {
+                    let _ = remove_int_value(&mut ctx.quest_comp.info.opened_chests, rc.RewardEntityId);
+                }
+                for ch in &lp.Data.Children {
+                    if let Ok(cid) = ch.parse::<i32>() {
+                        let _ = remove_int_value(&mut ctx.quest_comp.info.opened_chests, cid);
+                    }
+                }
+            }
+        }
+        ctx.quest_comp.info.completed_level_plays.retain(|&id| id != lp_id);
+        let _ = remove_int_value(&mut ctx.quest_comp.info.progress.entered_level_plays, lp_id);
+        ctx.sink.push(
+            LevelPlayStateNotify::MSG_ID,
+            &LevelPlayStateNotify {
+                State: 2,
+                CompleteNumber: 0,
+                Id: lp_id,
+            },
+        );
+    }
+    if pc_dirty && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
+    }
+    ctx.save_quest_dirty()?;
+    Ok(())
+}
+
 pub struct LevelPlayContext<'a, S: PushSink + ?Sized> {
     pub assets: &'a Assets,
     pub fs: &'a FileSystem,
@@ -462,6 +703,7 @@ pub struct LevelPlayContext<'a, S: PushSink + ?Sized> {
     pub guide_comp: Option<&'a mut PlayerGuideComponent>,
     pub mail_comp: Option<&'a mut PlayerMailComponent>,
     pub progress_comp: Option<&'a mut PlayerProgressComponent>,
+    pub dirty_saves: Option<&'a mut crate::schedulers::DirtySaveQueue>,
     pub activity_notify: Option<ActivityNotifyFn<S>>,
 }
 
@@ -492,6 +734,7 @@ impl<'a, S: PushSink + ?Sized> LevelPlayContext<'a, S> {
             guide_comp: qctx.guide_comp.as_deref_mut(),
             mail_comp: qctx.mail_comp.as_deref_mut(),
             progress_comp: qctx.progress_comp.as_deref_mut(),
+            dirty_saves: qctx.dirty_saves.as_deref_mut(),
             activity_notify: qctx.activity_notify,
         })
     }
@@ -514,6 +757,7 @@ impl<'a, S: PushSink + ?Sized> LevelPlayContext<'a, S> {
             guide_comp: self.guide_comp.as_deref_mut(),
             mail_comp: self.mail_comp.as_deref_mut(),
             progress_comp: self.progress_comp.as_deref_mut(),
+            dirty_saves: self.dirty_saves.as_deref_mut(),
             activity_notify: self.activity_notify,
         }
     }
@@ -528,6 +772,54 @@ impl<'a, S: PushSink + ?Sized> LevelPlayContext<'a, S> {
             weapon_comp: self.weapon_comp,
             echo_comp: self.echo_comp,
             progress_comp: self.progress_comp.as_deref_mut(),
+            dirty_saves: self.dirty_saves.as_deref_mut(),
+        }
+    }
+
+    pub fn save_quest_dirty(&mut self) -> io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_quest_dirty();
+            Ok(())
+        } else {
+            self.quest_comp.save(self.fs)
+        }
+    }
+
+    pub fn save_progress_dirty(&mut self) -> io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_progress_dirty();
+            Ok(())
+        } else if let Some(pc) = self.progress_comp.as_deref() {
+            pc.save(self.fs)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn save_map_dirty(&mut self) -> io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_map_dirty();
+            Ok(())
+        } else {
+            self.map_comp.save(self.fs)
+        }
+    }
+
+    pub fn save_scene_instance_dirty(&mut self) -> io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_scene_instance_dirty();
+            Ok(())
+        } else {
+            self.scene.save_instance(self.fs)
+        }
+    }
+
+    pub fn save_entity_dirty(&mut self, entity: crate::events::EntityHandle) -> io::Result<()> {
+        if let Some(ds) = self.dirty_saves.as_deref_mut() {
+            ds.mark_entity_dirty(entity.net_id);
+            Ok(())
+        } else {
+            self.scene.save_entity(self.fs, entity)
         }
     }
 
@@ -989,6 +1281,26 @@ fn resolve_level_play_anchor_pos<S: PushSink + ?Sized>(
         .and_then(|cfg| entity_world_pos(&cfg))
 }
 
+fn is_pos_within_lp_bounds(
+    anchor: [f32; 3],
+    pos: [f32; 3],
+    radius: f32,
+    zaxis: Option<&LevelPlayZaxisConfig>,
+) -> bool {
+    let dx = pos[0] - anchor[0];
+    let dy = pos[1] - anchor[1];
+    let dz = pos[2] - anchor[2];
+    if let Some(z) = zaxis
+        && (z.Up > 0.0 || z.Down > 0.0)
+    {
+        if (z.Up > 0.0 && dz > z.Up) || (z.Down > 0.0 && dz < -z.Down) {
+            return false;
+        }
+        return (dx * dx + dy * dy) <= (radius * radius);
+    }
+    (dx * dx + dy * dy + dz * dz) <= (radius * radius)
+}
+
 fn current_player_pos<S: PushSink + ?Sized>(ctx: &LevelPlayContext<'_, S>) -> Option<[f32; 3]> {
     let cur_eid = ctx.scene.current_role_entity_id();
     if cur_eid > 0
@@ -1446,6 +1758,72 @@ fn can_enter_level_play<S: PushSink + ?Sized>(
     true
 }
 
+fn extract_phantom_role_exit_check(
+    assets: &Assets,
+    scene: &Scene,
+    val: &Value,
+) -> Option<i32> {
+    let obj = val.as_object()?;
+    if json_str(obj.get("Type")) == Some("CheckCurrentRole") {
+        let cmp = json_str(obj.get("Compare")).unwrap_or("Eq");
+        if matches!(cmp, "Ne" | "NotEq" | "!=")
+            && let Some(role_id) = json_int(obj.get("RoleId"))
+            && role_id > 0
+        {
+            let is_phantom_in_scene = scene.phantom_role_entity_ids.iter().copied().any(|eid| {
+                scene.entity(eid).is_some_and(|s| {
+                    s.config.config_id == role_id
+                        || crate::helpers::condition::resolve_role_base_id(
+                            Some(assets),
+                            s.config.config_id,
+                        ) == role_id
+                })
+            });
+            if is_phantom_in_scene {
+                return Some(role_id);
+            }
+        }
+        return None;
+    }
+    if json_str(obj.get("Type")) == Some("CheckConditionGroup")
+        && let Some(inner) = obj.get("Condition")
+    {
+        return extract_phantom_role_exit_check(assets, scene, inner);
+    }
+    if json_int(obj.get("Type")).unwrap_or(0) == 0
+        && let Some(conds) = obj.get("Conditions").and_then(Value::as_array)
+    {
+        for c in conds {
+            if let Some(rid) = extract_phantom_role_exit_check(assets, scene, c) {
+                return Some(rid);
+            }
+        }
+    }
+    None
+}
+
+fn apply_lp_phantom_role_exit_grace<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp_id: i32,
+    node_id: i32,
+    cond_val: &Value,
+    raw_ok: bool,
+) -> bool {
+    let Some(role_id) = extract_phantom_role_exit_check(ctx.assets, ctx.scene, cond_val) else {
+        return raw_ok;
+    };
+    if !raw_ok {
+        let assets = ctx.assets;
+        ctx.scene.mark_role_exit_grace_entered(|rid| {
+            rid == role_id
+                || crate::helpers::condition::resolve_role_base_id(Some(assets), rid) == role_id
+        });
+        return false;
+    }
+    ctx.scene
+        .arm_or_check_role_exit_grace(lp_id, node_id, role_id, now_millis())
+}
+
 fn is_lp_child_quest_satisfied_now<S: PushSink + ?Sized>(
     ctx: &mut LevelPlayContext<'_, S>,
     lp_id: i32,
@@ -1464,13 +1842,21 @@ fn is_lp_child_quest_satisfied_now<S: PushSink + ?Sized>(
         };
         return is_player_within_reach_area(ctx, lp_id, &node.data, cond, pos);
     }
-    let qctx = ctx.as_quest_ctx();
-    quest_engine::triggers::eval_child_condition_auto_bt(
-        &qctx,
-        BtType::BtTypeLevelPlay,
-        lp_id,
-        node,
-    )
+    let raw_ok = {
+        let qctx = ctx.as_quest_ctx();
+        quest_engine::triggers::eval_child_condition_auto_bt(
+            &qctx,
+            BtType::BtTypeLevelPlay,
+            lp_id,
+            node,
+        )
+    };
+    let cond_val = Value::Object(cond.clone());
+    let ok = apply_lp_phantom_role_exit_grace(ctx, lp_id, node.id, &cond_val, raw_ok);
+    if ok && raw_ok {
+        ctx.scene.clear_role_exit_grace_for_node(lp_id, node.id);
+    }
+    ok
 }
 
 fn build_level_play_tree_info<S: PushSink + ?Sized>(
@@ -1582,6 +1968,39 @@ fn push_level_play_behavior_tree_info<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn ensure_lp_bt_tree_synced<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp_id: i32,
+    nodes: &[NodeEntry],
+) -> bool {
+    if ctx.scene.sent_lp_bt_trees.contains(&lp_id) {
+        return true;
+    }
+    if let Some(lp) = ctx.assets.tables.level_play_data.get_data_by_id(&lp_id)
+        && !matches_scene_instance(ctx.assets, &lp, ctx.scene.instance_id)
+    {
+        return false;
+    }
+    ctx.sink.push(
+        LevelPlayStateNotify::MSG_ID,
+        &LevelPlayStateNotify {
+            Id: lp_id,
+            State: 2,
+            CompleteNumber: 0,
+        },
+    );
+    ctx.sink.push(
+        EnterLevelPlayNotify::MSG_ID,
+        &EnterLevelPlayNotify {
+            Id: lp_id,
+            State: 2,
+            CanGetReward: can_get_level_play_reward(ctx, lp_id),
+        },
+    );
+    let _ = push_level_play_behavior_tree_info(ctx, lp_id, nodes);
+    true
+}
+
 fn finish_lp_non_child_node<S: PushSink + ?Sized>(
     ctx: &mut LevelPlayContext<'_, S>,
     lp_id: i32,
@@ -1591,11 +2010,12 @@ fn finish_lp_non_child_node<S: PushSink + ?Sized>(
     mut deferred_bt_vars: Option<&mut Vec<DeferredBtVar>>,
 ) {
     ctx.scene.release_occupations_for_node_bt(BtType::BtTypeLevelPlay, lp_id, node.id);
+    ctx.scene.clear_stuck_checks_for_node(BtType::BtTypeLevelPlay, lp_id, node.id);
     if node.reward_id > 0 {
         let _ = reward::grant_drop_package(&mut ctx.as_reward_ctx(), node.reward_id, 6003);
     }
     mark_lp_node_finished(ctx, lp_id, node.id, dirty_pc);
-    if push_updates {
+    if push_updates && ctx.scene.sent_lp_bt_trees.contains(&lp_id) {
         ctx.sink.push(
             UpdateNodeStatusNotify::MSG_ID,
             &UpdateNodeStatusNotify {
@@ -1639,6 +2059,9 @@ fn reset_lp_subtree_finished_nodes<S: PushSink + ?Sized>(
             .release_occupations_for_node_bt(BtType::BtTypeLevelPlay, lp_id, n.id);
         ctx.scene
             .remove_action_node_next_idx(BtType::BtTypeLevelPlay, lp_id, n.id);
+        ctx.scene
+            .clear_fix_actions_for_node(BtType::BtTypeLevelPlay, lp_id, n.id);
+        ctx.scene.clear_role_exit_grace_for_node(lp_id, n.id);
         let mut qctx = ctx.as_quest_ctx();
         quest_engine::remove_do_interact_options_for_bt_node(
             &mut qctx,
@@ -1720,7 +2143,7 @@ fn deactivate_other_lp_selector_slots<S: PushSink + ?Sized>(
             lp_id,
             cid,
         );
-        if push_updates && was_active {
+        if push_updates && was_active && ctx.scene.sent_lp_bt_trees.contains(&lp_id) {
             ctx.sink.push(
                 UpdateNodeStatusNotify::MSG_ID,
                 &UpdateNodeStatusNotify {
@@ -1754,6 +2177,8 @@ fn deactivate_lp_subtree<S: PushSink + ?Sized>(
         let cancelled_fail = ctx.scene.lp_fail_timers.cancel(lp_id, n.id);
         ctx.scene.release_occupations_for_node_bt(BtType::BtTypeLevelPlay, lp_id, n.id);
         ctx.scene.remove_action_node_next_idx(BtType::BtTypeLevelPlay, lp_id, n.id);
+        ctx.scene.clear_fix_actions_for_node(BtType::BtTypeLevelPlay, lp_id, n.id);
+        ctx.scene.clear_role_exit_grace_for_node(lp_id, n.id);
         let was_active = is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, n.id);
         notify_lp_node_timer_stopped(
             ctx,
@@ -1767,6 +2192,7 @@ fn deactivate_lp_subtree<S: PushSink + ?Sized>(
         );
         set_lp_node_active(ctx, lp_id, n.id, false, dirty_pc);
         let is_child = n.node_type == "ChildQuest";
+        let tree_synced = ctx.scene.sent_lp_bt_trees.contains(&lp_id);
         let mut qctx = ctx.as_quest_ctx();
         quest_engine::remove_do_interact_options_for_bt_node(
             &mut qctx,
@@ -1774,7 +2200,7 @@ fn deactivate_lp_subtree<S: PushSink + ?Sized>(
             lp_id,
             n.id,
         );
-        if push_updates {
+        if push_updates && tree_synced {
             if was_active && is_child {
                 let _ = quest_engine::push_bt_child_node_status(
                     &mut qctx,
@@ -1810,6 +2236,7 @@ fn complete_lp_child_quest<S: PushSink + ?Sized>(
     deferred_bt_vars: Option<&mut Vec<DeferredBtVar>>,
 ) -> io::Result<()> {
     let cancelled = ctx.scene.lp_timers.cancel(lp_id, node.id);
+    ctx.scene.clear_stuck_checks_for_node(BtType::BtTypeLevelPlay, lp_id, node.id);
     if is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, node.id) {
         return Ok(());
     }
@@ -1818,9 +2245,24 @@ fn complete_lp_child_quest<S: PushSink + ?Sized>(
         && !is_lp_repeater_transient()
         && let Some(pc) = ctx.progress_comp.as_deref_mut()
     {
-        let _ = pc.save(ctx.fs);
+        let _ = ctx.save_progress_dirty();
         *dirty_pc = false;
     }
+
+    let can_push = if push_updates {
+        if ctx.scene.sent_lp_bt_trees.contains(&lp_id) {
+            true
+        } else {
+            let nodes = ctx
+                .assets
+                .level_play_nodes
+                .get_owner_nodes(lp_id)
+                .unwrap_or_default();
+            ensure_lp_bt_tree_synced(ctx, lp_id, &nodes)
+        }
+    } else {
+        false
+    };
 
     if cancelled || quest_engine::triggers::child_quest_timer_type_opt(node).is_some() {
         let nodes = ctx
@@ -1828,7 +2270,7 @@ fn complete_lp_child_quest<S: PushSink + ?Sized>(
             .level_play_nodes
             .get_owner_nodes(lp_id)
             .unwrap_or_default();
-        notify_lp_node_timer_stopped(ctx, lp_id, &nodes, node, cancelled, false, true, push_updates);
+        notify_lp_node_timer_stopped(ctx, lp_id, &nodes, node, cancelled, false, true, can_push);
     }
 
     {
@@ -1839,7 +2281,7 @@ fn complete_lp_child_quest<S: PushSink + ?Sized>(
             lp_id,
             node.id,
         );
-        if push_updates {
+        if can_push {
             quest_engine::push_bt_child_node_status(
                 &mut qctx,
                 BtType::BtTypeLevelPlay,
@@ -1858,9 +2300,12 @@ fn complete_lp_child_quest<S: PushSink + ?Sized>(
             node.id,
             obj.get("FinishActions"),
             deferred_bt_vars,
-            push_updates.then_some(GameCtxType::ChildQuestNodeFinishAction),
+            can_push.then_some(GameCtxType::ChildQuestNodeFinishAction),
         );
     }
+    let _ = run_lp_fix_processor(ctx, lp_id, node, &["OnFinishAction"], can_push)?;
+    ctx.scene
+        .clear_fix_actions_for_node(BtType::BtTypeLevelPlay, lp_id, node.id);
     Ok(())
 }
 
@@ -1922,7 +2367,7 @@ fn activate_lp_node_if_needed<S: PushSink + ?Sized>(
         return;
     }
     set_lp_node_active(ctx, lp_id, node_id, true, dirty_pc);
-    if push_updates {
+    if push_updates && ctx.scene.sent_lp_bt_trees.contains(&lp_id) {
         ctx.sink.push(
             UpdateNodeStatusNotify::MSG_ID,
             &UpdateNodeStatusNotify {
@@ -2118,6 +2563,22 @@ fn step_level_play_node<S: PushSink + ?Sized>(
         }
     }
 
+    if matches!(
+        node.node_type.as_str(),
+        "Sequence" | "Select" | "Parallel" | "ParallelSelect" | "ConditionSelector" | "Repeater"
+    ) {
+        let _ = run_lp_fix_processor(
+            ctx,
+            lp_id,
+            node,
+            &["Default", "OnActivated"],
+            push_updates && !defer_bt_notifies,
+        )?;
+        if ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
+            return Ok(LpStepResult::TreeEnded);
+        }
+    }
+
     match node.node_type.as_str() {
         "Sequence" => {
             activate_lp_node_if_needed(ctx, lp_id, node.id, false, dirty_pc);
@@ -2129,6 +2590,14 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                         || (child.node_type == "QuestSucceed") != pass_succeed
                     {
                         continue;
+                    }
+                    if !is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, child.id)
+                        && !is_lp_node_or_subtree_active(ctx, lp_id, nodes, child.id)
+                        && ctx
+                            .scene
+                            .has_active_blocking_flow_for_bt(BtType::BtTypeLevelPlay, lp_id)
+                    {
+                        return Ok(LpStepResult::Running);
                     }
                     let res = step_level_play_node(
                         ctx,
@@ -2408,7 +2877,7 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                 is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, node.id);
             mark_lp_node_finished(ctx, lp_id, node.id, dirty_pc);
             if *dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-                let _ = pc.save(ctx.fs);
+                let _ = ctx.save_progress_dirty();
                 *dirty_pc = false;
             }
             let finishes_tree =
@@ -2499,8 +2968,20 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                             || fc.contains_key("CheckEntityState")
                             || fc.contains_key("DataLayer")
                             || fc.contains_key("CheckDataLayer")
+                            || fc.contains_key("CompareVar")
+                            || fc.contains_key("EntityDeathCondition")
+                            || fc.contains_key("TimeRange")
+                            || fc.contains_key("PlayerMotionStateCondition")
+                            || fc.contains_key("PlayerMovementModeCondition")
+                            || fc.contains_key("CheckDungeonFailure")
+                            || fc.contains_key("EntityAlert")
+                            || fc.contains_key("SneakPlayCondition")
                             || json_bool(fc.get("IsTransferFailure")).unwrap_or(false)
                             || json_bool(fc.get("IsTeamDeathFailure")).unwrap_or(false)
+                            || json_bool(fc.get("IsNonAiTeamDeathFailure")).unwrap_or(false)
+                            || json_bool(fc.get("IsLeaveDungeonFailure")).unwrap_or(false)
+                            || json_bool(fc.get("SwitchGameDifficulty")).unwrap_or(false)
+                            || json_bool(fc.get("CanGiveUp")).unwrap_or(false)
                     });
                 if auto_failed || (in_sequence && !has_passive_fc) {
                     Some(FailReason::DefaultFail)
@@ -2542,16 +3023,13 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                     .get_action_node_next_idx(BtType::BtTypeLevelPlay, lp_id, node.id)
                     .unwrap_or(0);
                 let split_on_wait = !is_lp_repeater_transient()
-                    && act_items.len() > 1
-                    && act_items[..act_items.len() - 1]
-                        .iter()
-                        .enumerate()
-                        .any(|(i, a)| {
-                            crate::helpers::quest_types::wait_action_delay_ms(a) > 0
-                                || crate::helpers::quest_types::switch_sub_levels_teleport_defer_ms(
-                                    &act_items, i,
-                                ) > 0
-                        });
+                    && !act_items.is_empty()
+                    && act_items.iter().enumerate().any(|(i, a)| {
+                        crate::helpers::quest_types::wait_action_delay_ms(a) > 0
+                            || crate::helpers::quest_types::switch_sub_levels_teleport_defer_ms(
+                                &act_items, i,
+                            ) > 0
+                    });
                 let has_sync_flow_before_end = act_items.len() > 1
                     && act_items[..act_items.len() - 1]
                         .iter()
@@ -2616,12 +3094,14 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                     }
                     let slice = &act_items[cursor..=end_idx];
                     let items_val = Value::Array(slice.to_vec());
-                    let exec_res = run_level_play_actions_res(
+                    let exec_res = run_level_play_actions_res_full(
                         ctx,
                         lp_id,
                         node.id,
                         Some(&items_val),
                         deferred_bt_vars.as_deref_mut(),
+                        None,
+                        push_updates,
                     );
                     if is_action_with_result {
                         if exec_res.is_err()
@@ -2648,7 +3128,7 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                         set_lp_node_active(ctx, lp_id, node.id, true, dirty_pc);
                         return Ok(LpStepResult::Running);
                     }
-                    if split_on_wait && wait_delay_ms > 0 && cursor < act_items.len() {
+                    if split_on_wait && wait_delay_ms > 0 {
                         ctx.scene.enqueue_bt_node_wait(
                             now_millis() + wait_delay_ms,
                             BtType::BtTypeLevelPlay,
@@ -2785,6 +3265,8 @@ fn step_level_play_node<S: PushSink + ?Sized>(
         }
         "ConditionSelector" => {
             let mut active_slot_cid: Option<i32> = None;
+            let pending_client_results =
+                json_bool(node.data.get("PendingClientResults")).unwrap_or(false);
             if let Some(Value::Array(slots)) = node.data.get("Slots") {
                 let existing_active = slots.iter().find_map(|slot| {
                     let cid = slot
@@ -2847,6 +3329,19 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                             return Ok(res);
                         }
                         LpStepResult::Failed => {
+                            let paused_in_slot = pending_client_results && {
+                                let paused = ctx
+                                    .scene
+                                    .paused_action_node_ids_for_bt(BtType::BtTypeLevelPlay, lp_id);
+                                crate::helpers::save_block::has_paused_node_in_subtree(
+                                    nodes,
+                                    cid,
+                                    &paused,
+                                )
+                            };
+                            if paused_in_slot {
+                                return Ok(LpStepResult::Running);
+                            }
                             failed_active = Some(cid);
                         }
                     }
@@ -2978,15 +3473,20 @@ fn step_level_play_node<S: PushSink + ?Sized>(
             let mut exit_slot_attempts = 0u8;
             while *steps < MAX_STEPS_PER_ADVANCE {
                 let cur_cnt = ctx.scene.repeater_counts.get(&cd_key).copied().unwrap_or(0);
-                let ec_ok = node.data.get("ExitCondition").is_some_and(|ec| {
-                    let qctx = ctx.as_quest_ctx();
-                    quest_engine::triggers::eval_inline_condition_bt(
-                        &qctx,
-                        BtType::BtTypeLevelPlay,
-                        lp_id,
-                        ec,
-                    )
-                });
+                let ec_ok = if let Some(ec) = node.data.get("ExitCondition") {
+                    let raw_ok = {
+                        let qctx = ctx.as_quest_ctx();
+                        quest_engine::triggers::eval_inline_condition_bt(
+                            &qctx,
+                            BtType::BtTypeLevelPlay,
+                            lp_id,
+                            ec,
+                        )
+                    };
+                    apply_lp_phantom_role_exit_grace(ctx, lp_id, node.id, ec, raw_ok)
+                } else {
+                    false
+                };
                 let max_ok = max_repeat > 0 && cur_cnt >= max_repeat;
                 let exit_ok = ec_ok || max_ok;
                 let exit_slot_cid = if ec_ok
@@ -3007,6 +3507,7 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                 if exit_ok && exit_slot_cid.is_none() {
                     ctx.scene.lp_repeater_cooldowns.remove(&cd_key);
                     ctx.scene.repeater_counts.remove(&cd_key);
+                    ctx.scene.clear_role_exit_grace_for_node(lp_id, node.id);
                     deactivate_lp_subtree(ctx, lp_id, nodes, node.id, push_updates, dirty_pc);
                     finish_lp_non_child_node(
                         ctx,
@@ -3153,9 +3654,25 @@ fn step_level_play_node<S: PushSink + ?Sized>(
         }
         "ChildQuest" => {
             let was_active = is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node.id);
+            let show_tip_before =
+                json_bool(node.data.get("ShowTipBeforeEnterActions")).unwrap_or(false);
+            let mut tip_already_pushed = false;
             let mut defer_same_tick_reach = false;
             let mut pending_timer_notify: Option<(String, i64)> = None;
+            let mut enter_finish_cond = false;
             if !was_active {
+                if show_tip_before && !defer_bt_notifies && push_updates {
+                    let mut qctx = ctx.as_quest_ctx();
+                    let _ = quest_engine::push_bt_child_node_status(
+                        &mut qctx,
+                        BtType::BtTypeLevelPlay,
+                        lp_id,
+                        node,
+                        NodeStatus::Activate,
+                        ChildQuestNodeStatus::Progress,
+                    );
+                    tip_already_pushed = true;
+                }
                 if let Some(ea) = node.data.get("EnterActions") {
                     if let Some(arr) = ea.as_array() {
                         defer_same_tick_reach = arr.iter().any(|act| {
@@ -3201,6 +3718,17 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                         pending_timer_notify = Some((timer_type.to_string(), flow_due_ms));
                     }
                 }
+                let enter_fp = run_lp_fix_processor(
+                    ctx,
+                    lp_id,
+                    node,
+                    &["OnStartAction", "OnActivated"],
+                    push_updates && !defer_bt_notifies,
+                )?;
+                if ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
+                    return Ok(LpStepResult::TreeEnded);
+                }
+                enter_finish_cond = enter_fp.finish_condition;
             }
 
             let is_reach_area = quest_engine::get_child_condition_pub(&node.data)
@@ -3208,10 +3736,28 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                 == Some("ReachArea");
             let scene_loading = ctx.scene.pending_transition_instance_id.is_some()
                 || (is_reach_area && ctx.scene.is_scene_loading_or_transitioning());
-            if (was_active || (!defer_same_tick_reach && !scene_loading))
-                && is_lp_child_quest_satisfied_now(ctx, lp_id, node, player_pos_opt)
-            {
-                if !was_active && !defer_bt_notifies && push_updates {
+            let can_eval_now = was_active || (!defer_same_tick_reach && !scene_loading);
+            let mut satisfied_now = enter_finish_cond
+                || (can_eval_now && is_lp_child_quest_satisfied_now(ctx, lp_id, node, player_pos_opt));
+            if !satisfied_now && can_eval_now {
+                let fp = run_lp_fix_processor(
+                    ctx,
+                    lp_id,
+                    node,
+                    &["OnProgress", "Default"],
+                    push_updates && !defer_bt_notifies,
+                )?;
+                if ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
+                    return Ok(LpStepResult::TreeEnded);
+                }
+                if fp.finish_condition {
+                    satisfied_now = true;
+                } else if fp.ran_any {
+                    satisfied_now = is_lp_child_quest_satisfied_now(ctx, lp_id, node, player_pos_opt);
+                }
+            }
+            if satisfied_now {
+                if !was_active && !tip_already_pushed && !defer_bt_notifies && push_updates {
                     let mut qctx = ctx.as_quest_ctx();
                     let _ = quest_engine::push_bt_child_node_status(
                         &mut qctx,
@@ -3238,6 +3784,13 @@ fn step_level_play_node<S: PushSink + ?Sized>(
 
             if !was_active {
                 set_lp_node_active(ctx, lp_id, node.id, true, dirty_pc);
+                ctx.scene.arm_stuck_checks_for_node(
+                    BtType::BtTypeLevelPlay,
+                    lp_id,
+                    node.id,
+                    &node.data,
+                    now_millis(),
+                );
                 if let Some(cond) = quest_engine::get_child_condition_pub(&node.data)
                     && matches!(json_str(cond.get("Type")), Some("Kill" | "MonsterCreator"))
                 {
@@ -3260,14 +3813,16 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                     newly_activated.push(node.clone());
                 } else if push_updates {
                     let mut qctx = ctx.as_quest_ctx();
-                    let _ = quest_engine::push_bt_child_node_status(
-                        &mut qctx,
-                        BtType::BtTypeLevelPlay,
-                        lp_id,
-                        node,
-                        NodeStatus::Activate,
-                        ChildQuestNodeStatus::Progress,
-                    );
+                    if !tip_already_pushed {
+                        let _ = quest_engine::push_bt_child_node_status(
+                            &mut qctx,
+                            BtType::BtTypeLevelPlay,
+                            lp_id,
+                            node,
+                            NodeStatus::Activate,
+                            ChildQuestNodeStatus::Progress,
+                        );
+                    }
                     let _ = quest_engine::push_do_interact_options_for_bt_node(
                         qctx.scene.as_deref_mut().expect("scene present"),
                         qctx.sink,
@@ -3476,32 +4031,18 @@ fn step_level_play_tree<S: PushSink + ?Sized>(
     if nodes.is_empty() || ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
         return Ok(());
     }
-    seed_unset_lp_score_targets(ctx, lp_id, nodes, push_updates);
     let Some(_guard) = LpAdvanceGuard::try_enter(lp_id) else {
         mark_lp_pending_readvance(lp_id);
         return Ok(());
     };
     let _ = take_lp_pending_readvance(lp_id);
 
-    if push_updates && !ctx.scene.sent_lp_bt_trees.contains(&lp_id) {
-        ctx.sink.push(
-            LevelPlayStateNotify::MSG_ID,
-            &LevelPlayStateNotify {
-                Id: lp_id,
-                State: 2,
-                CompleteNumber: 0,
-            },
-        );
-        ctx.sink.push(
-            EnterLevelPlayNotify::MSG_ID,
-            &EnterLevelPlayNotify {
-                Id: lp_id,
-                State: 2,
-                CanGetReward: can_get_level_play_reward(ctx, lp_id),
-            },
-        );
-        let _ = push_level_play_behavior_tree_info(ctx, lp_id, nodes);
-    }
+    let effective_push = if push_updates {
+        ensure_lp_bt_tree_synced(ctx, lp_id, nodes)
+    } else {
+        false
+    };
+    seed_unset_lp_score_targets(ctx, lp_id, nodes, effective_push);
 
     let Some(root) = find_lp_root_node(nodes).or_else(|| nodes.first()) else {
         return Ok(());
@@ -3523,7 +4064,7 @@ fn step_level_play_tree<S: PushSink + ?Sized>(
             nodes,
             root,
             false,
-            push_updates,
+            effective_push,
             player_pos_opt,
             &mut newly_activated,
             &mut newly_actions,
@@ -3531,8 +4072,8 @@ fn step_level_play_tree<S: PushSink + ?Sized>(
             &mut dirty_pc,
             &mut steps,
         )?;
-        if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-            pc.save(ctx.fs)?;
+        if dirty_pc && ctx.progress_comp.is_some() {
+            ctx.save_progress_dirty()?;
         }
         if res == LpStepResult::Completed
             && !ctx.quest_comp.info.completed_level_plays.contains(&lp_id)
@@ -3582,6 +4123,7 @@ fn enter_and_start_level_play<S: PushSink + ?Sized>(
                 Id: lp_id,
             },
         );
+        run_lp_open_actions_if_needed(ctx, lp);
     }
 
     let nodes = ctx
@@ -3600,6 +4142,8 @@ fn enter_and_start_level_play<S: PushSink + ?Sized>(
     let mut dirty_pc = false;
 
     if !is_lp_bt_booted(ctx.progress_comp.as_deref(), lp_id) {
+        let node_refs: Vec<&NodeEntry> = nodes.iter().collect();
+        let _ = reset_lp_sleep_entities_on_fresh_enter(ctx, lp, &node_refs);
         mark_lp_bt_booted(ctx, lp_id, &mut dirty_pc);
         let mut newly_activated = Vec::new();
         let mut newly_actions = Vec::new();
@@ -3625,8 +4169,8 @@ fn enter_and_start_level_play<S: PushSink + ?Sized>(
                 &mut steps,
             )?
         };
-        if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-            pc.save(ctx.fs)?;
+        if dirty_pc && ctx.progress_comp.is_some() {
+            ctx.save_progress_dirty()?;
         }
 
         if !already_synced && !ctx.scene.sent_lp_bt_trees.contains(&lp_id) {
@@ -3770,13 +4314,14 @@ fn lp_action_node_signaled_failure<S: PushSink + ?Sized>(
     })
 }
 
-fn run_level_play_actions_res_with_ctx<S: PushSink + ?Sized>(
+fn run_level_play_actions_res_full<S: PushSink + ?Sized>(
     ctx: &mut LevelPlayContext<'_, S>,
     owner_id: i32,
     node_id: i32,
     actions_opt: Option<&Value>,
     deferred_bt_vars: Option<&mut Vec<DeferredBtVar>>,
     bt_level_event_ctx: Option<GameCtxType>,
+    client_level_events_pushed: bool,
 ) -> io::Result<()> {
     let Some(Value::Array(items)) = actions_opt else {
         return Ok(());
@@ -3791,9 +4336,30 @@ fn run_level_play_actions_res_with_ctx<S: PushSink + ?Sized>(
         ctx_type,
         full_actions: items.clone(),
         start_offset: 0,
+        condition_index: None,
     });
+    cbs.client_level_events_pushed = client_level_events_pushed;
     let mut qctx = ctx.as_quest_ctx();
     quest_actions::execute_action_list(&mut qctx, &mut cbs, owner_id, node_id, items)
+}
+
+fn run_level_play_actions_res_with_ctx<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    owner_id: i32,
+    node_id: i32,
+    actions_opt: Option<&Value>,
+    deferred_bt_vars: Option<&mut Vec<DeferredBtVar>>,
+    bt_level_event_ctx: Option<GameCtxType>,
+) -> io::Result<()> {
+    run_level_play_actions_res_full(
+        ctx,
+        owner_id,
+        node_id,
+        actions_opt,
+        deferred_bt_vars,
+        bt_level_event_ctx,
+        false,
+    )
 }
 
 fn run_level_play_actions_res<S: PushSink + ?Sized>(
@@ -3962,6 +4528,9 @@ fn complete_level_play_inner<S: PushSink + ?Sized>(
     ctx.scene.clear_lp_killed_entities(level_play_id);
     ctx.scene
         .clear_repeater_state_for_bt(BtType::BtTypeLevelPlay, level_play_id);
+    ctx.scene
+        .clear_fix_actions_for_bt(BtType::BtTypeLevelPlay, level_play_id);
+    ctx.scene.lp_rollback_history.remove(&level_play_id);
     if ctx.quest_comp.info.completed_level_plays.contains(&level_play_id) {
         return Ok(());
     }
@@ -3972,8 +4541,8 @@ fn complete_level_play_inner<S: PushSink + ?Sized>(
             if is_lp_node_active(ctx.progress_comp.as_deref(), level_play_id, node.id) {
                 let mut dirty = false;
                 set_lp_node_active(ctx, level_play_id, node.id, false, &mut dirty);
-                if dirty && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-                    let _ = pc.save(ctx.fs);
+                if dirty && ctx.progress_comp.is_some() {
+                    let _ = ctx.save_progress_dirty();
                 }
             }
             {
@@ -4017,11 +4586,27 @@ fn complete_level_play_inner<S: PushSink + ?Sized>(
         level_play_id,
     );
     ctx.quest_comp.info.mark_level_play_completed(level_play_id);
-    ctx.quest_comp.save(ctx.fs)?;
+    ctx.save_quest_dirty()?;
+
+    let lp_opt = ctx
+        .assets
+        .tables
+        .level_play_data
+        .get_data_by_id(&level_play_id)
+        .map(|c| c.into_owned());
+    restore_lp_added_player_buffs(ctx, level_play_id);
+    run_lp_close_actions(ctx, level_play_id);
 
     if let Some(pc) = ctx.progress_comp.as_deref_mut() {
         pc.info.set_key_int(&format!("lp_state:{level_play_id}"), 3);
-        pc.save(ctx.fs)?;
+        if let Some(lp) = lp_opt.as_ref()
+            && lp.Data.Type != "Quest"
+            && let Some(rc_val) = lp.Data.LevelPlayRefreshConfig.as_ref()
+            && let Some(due_ms) = compute_lp_refresh_due_ms(rc_val, now_millis())
+        {
+            pc.info.set_key_int(&format!("lp_refresh_due:{level_play_id}"), due_ms);
+        }
+        ctx.save_progress_dirty()?;
     }
 
     if was_entered {
@@ -4040,11 +4625,7 @@ fn complete_level_play_inner<S: PushSink + ?Sized>(
         },
     );
 
-    if let Some(lp) = ctx
-        .assets
-        .tables
-        .level_play_data
-        .get_data_by_id(&level_play_id)
+    if let Some(lp) = lp_opt.as_ref()
         && let Some(rc) = &lp.Data.LevelPlayRewardConfig
         && rc.RewardEntityId > 0
     {
@@ -4346,8 +4927,8 @@ fn check_level_play_kill_progress<S: PushSink + ?Sized>(
         }
     }
 
-    if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty_pc && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
 
     for lp_id in step_ids {
@@ -4373,7 +4954,7 @@ fn record_world_respawn_cooldown<S: PushSink + ?Sized>(
     ctx.scene
         .instance
         .set_respawn_cooldown(cfg_id, now_ms, now_ms + duration_ms);
-    ctx.scene.save_instance(ctx.fs)
+    ctx.save_scene_instance_dirty()
 }
 
 fn resolve_valid_vision_capture_id(assets: &Assets, resolved: &ResolvedEntityConfig) -> i32 {
@@ -4486,7 +5067,7 @@ pub fn spawn_vision_capture_phantom<S: PushSink + ?Sized>(
     });
 
     let entity = ctx.scene.spawn(storage);
-    let _ = ctx.scene.save_entity(ctx.fs, entity);
+    let _ = ctx.save_entity_dirty(entity);
 
     let player_id = ctx.scene.player_id;
     if let Some(s) = ctx.scene.entity(entity.net_id) {
@@ -4568,7 +5149,7 @@ pub fn on_entity_killed<S: PushSink + ?Sized>(
                     cfg_id,
                     multi_map,
                 ) {
-                    let _ = ctx.quest_comp.save(ctx.fs);
+                    let _ = ctx.save_quest_dirty();
                 }
             }
             let default_ms = if is_boss {
@@ -4640,6 +5221,8 @@ pub fn on_get_reward_treasure_box<S: PushSink + ?Sized>(
     }
 
     let mut completed_lp_id = None;
+    let mut first_reward_id = 0;
+    let mut reward_complete_actions = Vec::new();
     if cfg_id > 0 {
         for &lp_idx in ctx
             .assets
@@ -4650,16 +5233,24 @@ pub fn on_get_reward_treasure_box<S: PushSink + ?Sized>(
             if !matches_scene_instance(ctx.assets, lp, ctx.scene.instance_id) {
                 continue;
             }
-            if let Some(rc) = &lp.Data.LevelPlayRewardConfig
-                && reward_id == 0
-                && rc.RewardId > 0
-            {
-                reward_id = rc.RewardId;
+            if let Some(rc) = &lp.Data.LevelPlayRewardConfig {
+                if reward_id == 0 && rc.RewardId > 0 {
+                    reward_id = rc.RewardId;
+                }
+                if rc.FirstRewardId > 0 {
+                    first_reward_id = rc.FirstRewardId;
+                }
+                if !rc.RewardCompleteActions.is_empty() {
+                    reward_complete_actions = rc.RewardCompleteActions.clone();
+                }
             }
             completed_lp_id = Some(lp.LevelPlayId);
             break;
         }
     }
+
+    let is_first_lp_clear = completed_lp_id
+        .is_some_and(|lp_id| !ctx.quest_comp.info.completed_level_plays.contains(&lp_id));
 
     let _ = reward::grant_treasure_box_reward(
         &mut ctx.as_reward_ctx(),
@@ -4667,6 +5258,14 @@ pub fn on_get_reward_treasure_box<S: PushSink + ?Sized>(
         reward_id,
         crate::helpers::reward::CHEST_REWARD_REASON,
     )?;
+    if is_first_lp_clear && first_reward_id > 0 {
+        let _ = reward::grant_treasure_box_reward(
+            &mut ctx.as_reward_ctx(),
+            chest_type_id,
+            first_reward_id,
+            crate::helpers::reward::CHEST_REWARD_REASON,
+        )?;
+    }
 
     if cfg_id > 0 {
         let map_id = ctx.scene.instance_id;
@@ -4678,7 +5277,7 @@ pub fn on_get_reward_treasure_box<S: PushSink + ?Sized>(
             "关卡.Common.状态.激活",
             quest_actions::is_multi_map_entity(ctx.assets, cfg64),
         );
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
 
     if let Some(upd) = ctx.scene.update_entity_state_tag(
@@ -4696,6 +5295,17 @@ pub fn on_get_reward_treasure_box<S: PushSink + ?Sized>(
     }
 
     if let Some(lp_id) = completed_lp_id {
+        if !reward_complete_actions.is_empty() {
+            run_lp_lifecycle_actions(
+                ctx,
+                lp_id,
+                GameCtxType::LevelPlayRewardAction,
+                GameCtxPbCtxInfoOneof::LevelPlayRewardAction(LevelPlayRewardActionCtxPb {
+                    LevelPlayId: lp_id,
+                }),
+                &reward_complete_actions,
+            );
+        }
         complete_level_play(ctx, lp_id)?;
     }
     Ok(())
@@ -4935,20 +5545,21 @@ pub fn on_timer_due<S: PushSink + ?Sized>(
         return Ok(false);
     };
     let mut dirty_pc = false;
+    ctx.scene.lp_rollback_history.remove(&lp_id);
     complete_lp_child_quest(ctx, lp_id, &node, true, &mut dirty_pc, None)?;
-    if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty_pc && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
     let player_pos = current_player_pos(ctx);
     step_level_play_tree(ctx, lp_id, &nodes, true, player_pos)?;
     Ok(true)
 }
 
-pub fn on_fail_timer_due<S: PushSink + ?Sized>(
+fn prepare_lp_fail_node_trigger<S: PushSink + ?Sized>(
     ctx: &mut LevelPlayContext<'_, S>,
     lp_id: i32,
     node_id: i32,
-) -> io::Result<bool> {
+) -> bool {
     if lp_id <= 0
         || node_id <= 0
         || ctx.quest_comp.info.completed_level_plays.contains(&lp_id)
@@ -4959,23 +5570,55 @@ pub fn on_fail_timer_due<S: PushSink + ?Sized>(
             .entered_level_plays
             .contains(&lp_id)
     {
-        return Ok(false);
+        return false;
     }
     let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id) else {
-        return Ok(false);
+        return false;
     };
     if let Some(node) = find_lp_node_by_id(&nodes, node_id) {
         if !is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node.id)
             && !is_lp_subtree_active(ctx.progress_comp.as_deref(), lp_id, &nodes, node.parent_id)
         {
-            return Ok(false);
+            return false;
         }
         if let Some(fa) = node.data.get("FinishActions") {
             run_level_play_actions(ctx, lp_id, node.id, Some(fa), None);
         }
     }
+    true
+}
+
+pub fn on_fail_node_triggered<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp_id: i32,
+    node_id: i32,
+    reason: FailReason,
+) -> io::Result<bool> {
+    if !prepare_lp_fail_node_trigger(ctx, lp_id, node_id) {
+        return Ok(false);
+    }
+    on_bt_rollback(ctx, lp_id, node_id, reason)?;
+    Ok(true)
+}
+
+pub fn on_transfer_fail_disable<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp_id: i32,
+    node_id: i32,
+) -> io::Result<bool> {
+    if !prepare_lp_fail_node_trigger(ctx, lp_id, node_id) {
+        return Ok(false);
+    }
     on_level_play_enabled(ctx, lp_id, false)?;
     Ok(true)
+}
+
+pub fn on_fail_timer_due<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp_id: i32,
+    node_id: i32,
+) -> io::Result<bool> {
+    on_fail_node_triggered(ctx, lp_id, node_id, FailReason::TimeoutFail)
 }
 
 fn collect_lp_kill_wave_awake_ids(
@@ -5155,10 +5798,7 @@ fn try_enter_non_spawnable_lp_at_pos<S: PushSink + ?Sized>(
         return Ok(false);
     };
     let enter_r = lp.Data.EnterRadius as f32;
-    let dx = player_pos[0] - anchor[0];
-    let dy = player_pos[1] - anchor[1];
-    let dz = player_pos[2] - anchor[2];
-    if (dx * dx + dy * dy + dz * dz) <= (enter_r * enter_r) {
+    if is_pos_within_lp_bounds(anchor, player_pos, enter_r, lp.Data.LevelPlayZaxis.as_ref()) {
         enter_and_start_level_play(ctx, lp, Some(player_pos), dirty_entered)?;
         return Ok(true);
     }
@@ -5205,11 +5845,95 @@ fn sync_passive_quest_level_plays_at_pos<S: PushSink + ?Sized>(
             }
         }
         if dirty_entered {
-            ctx.quest_comp.save(ctx.fs)?;
+            ctx.save_quest_dirty()?;
         }
         if !entered_any {
             break;
         }
+    }
+    Ok(())
+}
+
+fn collect_active_quest_checked_level_play_ids(
+    assets: &Assets,
+    quest_comp: &PlayerQuestComponent,
+    out: &mut Vec<i32>,
+) {
+    for aq in &quest_comp.info.active_quests {
+        if aq.active_nodes.is_empty() {
+            continue;
+        }
+        let Ok(qnodes) = assets.quest_nodes.get_owner_nodes(aq.quest_id) else {
+            continue;
+        };
+        for &nid in &aq.active_nodes {
+            let Some(qnode) = find_lp_node_by_id(&qnodes, nid) else {
+                continue;
+            };
+            if qnode.node_type != "ChildQuest" {
+                continue;
+            }
+            let Some(cond) = quest_engine::get_child_condition_pub(&qnode.data) else {
+                continue;
+            };
+            if json_str(cond.get("Type")) != Some("CheckLevelPlay") {
+                continue;
+            }
+            append_condition_level_play_ids(out, cond);
+        }
+    }
+}
+
+fn sync_active_quest_checked_level_plays_at_pos<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    player_pos_opt: Option<[f32; 3]>,
+) -> io::Result<()> {
+    let mut candidate_lps = Vec::new();
+    collect_active_quest_checked_level_play_ids(ctx.assets, ctx.quest_comp, &mut candidate_lps);
+    if candidate_lps.is_empty() {
+        return Ok(());
+    }
+    let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
+    let mut dirty_entered = false;
+    for lp_id in candidate_lps {
+        if pre_4_0 && crate::helpers::client_compat::is_v4_only_level_play(lp_id) {
+            continue;
+        }
+        if ctx.quest_comp.info.completed_level_plays.contains(&lp_id)
+            || ctx
+                .quest_comp
+                .info
+                .progress
+                .entered_level_plays
+                .contains(&lp_id)
+        {
+            continue;
+        }
+        let Some(lp) = ctx
+            .assets
+            .tables
+            .level_play_data
+            .get_data_by_id(&lp_id)
+            .map(|c| c.into_owned())
+        else {
+            continue;
+        };
+        if !can_enter_level_play(ctx, &lp, player_pos_opt) {
+            continue;
+        }
+        if lp.Data.EnterRadius > 0
+            && let Some(player_pos) = player_pos_opt
+            && let Some(anchor) = resolve_level_play_anchor_pos(ctx, &lp)
+        {
+            let enter_r = lp.Data.EnterRadius as f32;
+            if !is_pos_within_lp_bounds(anchor, player_pos, enter_r, lp.Data.LevelPlayZaxis.as_ref()) {
+                continue;
+            }
+        }
+        enter_and_start_level_play(ctx, &lp, player_pos_opt, &mut dirty_entered)?;
+    }
+    if dirty_entered {
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -5249,7 +5973,7 @@ pub fn sync_dungeon_level_plays<S: PushSink + ?Sized>(
         enter_and_start_level_play(ctx, &lp, player_pos, &mut dirty_entered)?;
     }
     if dirty_entered {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -5260,6 +5984,7 @@ pub fn leave_off_map_level_plays<S: PushSink + ?Sized>(
     sink: &mut S,
     mut scene_opt: Option<&mut Scene>,
     quest_comp: &mut PlayerQuestComponent,
+    dirty_saves: Option<&mut crate::schedulers::DirtySaveQueue>,
     target_instance_id: i32,
 ) -> io::Result<()> {
     let entered_snap = quest_comp.info.progress.entered_level_plays.clone();
@@ -5285,7 +6010,11 @@ pub fn leave_off_map_level_plays<S: PushSink + ?Sized>(
         }
     }
     if dirty {
-        quest_comp.save(fs)?;
+        if let Some(ds) = dirty_saves {
+            ds.mark_quest_dirty();
+        } else {
+            quest_comp.save(fs)?;
+        }
     }
     Ok(())
 }
@@ -5397,9 +6126,6 @@ pub fn sanitize_leaked_lp_shown_entities(
 ) -> Vec<i32> {
     let mut removed = Vec::new();
     let entered_snap = quest_comp.info.progress.entered_level_plays.clone();
-    if entered_snap.is_empty() {
-        return removed;
-    }
 
     let mut active_targets = HashSet::new();
     collect_active_target_entity_ids(assets, quest_comp, progress_comp, &mut active_targets);
@@ -5738,7 +6464,18 @@ pub fn sanitize_leaked_lp_shown_entities(
             });
             let unreached_future =
                 rec.has_any_awake && !rec.any_active_awake && rec.max_reached_awake_seq.is_none();
-            if (destroyed_in_past || unreached_future)
+            let already_triggered_qte = quest_actions::is_qte_entity(assets, &lcfg)
+                && progress_comp.is_some_and(|pc| {
+                    let s_key = format!("ent_self_ev:{eid}:LevelQteSuccess");
+                    let f_key = format!("ent_self_ev:{eid}:LevelQteFailure");
+                    let t_key = format!("trig:cnt:{eid}");
+                    pc.info.has_claim(&s_key)
+                        || pc.info.has_claim(&f_key)
+                        || pc.info.get_key_int(&s_key) != 0
+                        || pc.info.get_key_int(&f_key) != 0
+                        || pc.info.get_key_int(&t_key) > 0
+                });
+            if (destroyed_in_past || unreached_future || already_triggered_qte)
                 && quest_comp
                     .info
                     .unmark_entity_shown_in_map(lp_map_id, eid, multi_map)
@@ -5748,10 +6485,287 @@ pub fn sanitize_leaked_lp_shown_entities(
             }
         }
     }
+
+    let mut non_entered_candidates: Vec<(i32, i32, bool)> = Vec::new();
+    for rec in &quest_comp.info.world.scoped_shown_entities {
+        let map_ok = scene_instance_filter.is_none_or(|inst| {
+            rec.map_id == inst || assets.resolve_map_config_id(inst) == rec.map_id
+        });
+        if map_ok && rec.entity_id > 0 {
+            let triple = (rec.map_id, rec.entity_id, true);
+            if !non_entered_candidates.contains(&triple) {
+                non_entered_candidates.push(triple);
+            }
+        }
+    }
+    let default_shown_map = scene_instance_filter.unwrap_or(8);
+    for &eid in &quest_comp.info.world.shown_entities {
+        if eid > 0 {
+            let triple = (default_shown_map, eid, false);
+            if !non_entered_candidates.contains(&triple) {
+                non_entered_candidates.push(triple);
+            }
+        }
+    }
+    let entered_set: HashSet<i32> = quest_comp
+        .info
+        .progress
+        .entered_level_plays
+        .iter()
+        .copied()
+        .collect();
+    for (map_id, eid, from_scoped) in non_entered_candidates {
+        if checked_quest_maps.insert(map_id) {
+            quest_engine::collect_active_quest_targets_in_map(
+                assets,
+                quest_comp,
+                map_id,
+                &mut active_targets,
+            );
+            let resolved = assets.resolve_map_config_id(map_id);
+            if checked_quest_maps.insert(resolved) {
+                quest_engine::collect_active_quest_targets_in_map(
+                    assets,
+                    quest_comp,
+                    resolved,
+                    &mut active_targets,
+                );
+            }
+        }
+        if active_targets.contains(&eid) {
+            continue;
+        }
+        let Some(lcfg) = assets.find_level_entity(map_id, i64::from(eid)) else {
+            continue;
+        };
+        if !lcfg.InSleep {
+            continue;
+        }
+        let mut owners = assets.find_entity_owners(map_id, i64::from(eid));
+        if owners.is_empty() {
+            let resolved = assets.resolve_map_config_id(map_id);
+            if resolved != map_id {
+                owners = assets.find_entity_owners(resolved, i64::from(eid));
+            }
+        }
+        let mut lp_owners = Vec::new();
+        let mut quest_owners = Vec::new();
+        for owner in owners {
+            match owner {
+                sonoro_gamesv_data::assets_db::EntityOwnerRef::LevelPlay(lpid) => {
+                    lp_owners.push(lpid);
+                }
+                sonoro_gamesv_data::assets_db::EntityOwnerRef::Quest(qid) => {
+                    quest_owners.push(qid);
+                }
+                sonoro_gamesv_data::assets_db::EntityOwnerRef::Entity { .. } => {}
+            }
+        }
+        if lp_owners.is_empty() {
+            continue;
+        }
+        if lp_owners.iter().any(|lpid| entered_set.contains(lpid)) {
+            continue;
+        }
+        let is_trigger_or_qte = quest_actions::is_trigger_or_qte_entity(assets, &lcfg);
+        if lp_owners
+            .iter()
+            .any(|lpid| quest_comp.info.completed_level_plays.contains(lpid))
+            && !is_trigger_or_qte
+        {
+            continue;
+        }
+        if quest_owners
+            .iter()
+            .any(|&qid| quest_comp.info.has_active_quest(qid) || quest_comp.info.has_finished_quest(qid))
+        {
+            continue;
+        }
+        let multi_map = from_scoped && quest_actions::is_multi_map_entity(assets, i64::from(eid));
+        if quest_comp
+            .info
+            .unmark_entity_shown_in_map(map_id, eid, multi_map)
+            && !removed.contains(&eid)
+        {
+            removed.push(eid);
+        }
+    }
     removed
 }
 
+fn plan_single_lp_login_restore(
+    assets: &Assets,
+    scene: Option<&mut Scene>,
+    quest_comp: &mut PlayerQuestComponent,
+    progress_comp: Option<&mut PlayerProgressComponent>,
+    lp_id: i32,
+) -> Option<(Vec<i32>, Vec<i32>)> {
+    if lp_id <= 0 || quest_comp.info.completed_level_plays.contains(&lp_id) {
+        return None;
+    }
+    let Ok(nodes) = assets.level_play_nodes.get_owner_nodes(lp_id) else {
+        return None;
+    };
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut active_nodes = Vec::new();
+    let mut finished_nodes = Vec::new();
+    for node in nodes.iter() {
+        if is_lp_node_active(progress_comp.as_deref(), lp_id, node.id) {
+            active_nodes.push(node.id);
+        }
+        if is_level_play_node_marked(progress_comp.as_deref(), lp_id, node.id) {
+            finished_nodes.push(node.id);
+        }
+    }
+    let paused_nodes = scene
+        .as_deref()
+        .map(|s| s.paused_action_node_ids_for_bt(BtType::BtTypeLevelPlay, lp_id))
+        .unwrap_or_default();
+    let discard = crate::helpers::save_block::plan_login_discard_with_extra(
+        &nodes,
+        &active_nodes,
+        &finished_nodes,
+        &paused_nodes,
+    );
+    if discard.is_empty() {
+        return None;
+    }
+    if let Some(sc) = scene {
+        sc.lp_timers.cancel_quest(lp_id);
+        sc.lp_fail_timers.cancel_quest(lp_id);
+        sc.clear_save_nodes_for_bt(BtType::BtTypeLevelPlay, lp_id);
+        for &nid in &paused_nodes {
+            if discard.reenter.contains(&nid) {
+                sc.remove_action_node_next_idx(BtType::BtTypeLevelPlay, lp_id, nid);
+            }
+        }
+        for &nid in discard.reenter.iter().chain(discard.unfinish.iter()) {
+            sc.release_occupations_for_node(lp_id, nid);
+        }
+    }
+    let mut reset_nodes =
+        Vec::with_capacity(discard.reenter.len() + discard.unfinish.len() + discard.blocks.len());
+    for &nid in discard
+        .reenter
+        .iter()
+        .chain(discard.unfinish.iter())
+        .chain(discard.blocks.iter())
+    {
+        if !reset_nodes.contains(&nid) {
+            reset_nodes.push(nid);
+        }
+    }
+    if let Some(pc) = progress_comp {
+        let lp_bt_key = format!("lp_bt:{lp_id}");
+        for &nid in &reset_nodes {
+            let active_key = lp_key("lp_act", lp_id, nid);
+            if pc.info.get_key_int(&active_key) != 0 {
+                pc.info.set_key_int(&active_key, 0);
+            }
+            let node_key = lp_key("lp_node", lp_id, nid);
+            pc.info.remove_claim(&node_key);
+            if pc.info.get_key_int(&node_key) != 0 {
+                pc.info.set_key_int(&node_key, 0);
+            }
+            let save_key = lp_key("lp_save_entered", lp_id, nid);
+            pc.info.remove_claim(&save_key);
+        }
+        if pc.info.get_key_int(&lp_bt_key) == 0 && !reset_nodes.is_empty() {
+            pc.info.set_key_int(&lp_bt_key, 1);
+        }
+    }
+    let expected_inst_id = assets.tables.level_play_data.get_data_by_id(&lp_id).map_or(8, |lp| {
+        if lp.Data.InstanceId > 0 {
+            lp.Data.InstanceId
+        } else if lp.Data.LevelId > 0 {
+            lp.Data.LevelId
+        } else {
+            8
+        }
+    });
+    for &block_id in &discard.blocks {
+        if let Some(rb) = crate::helpers::save_block::pos_rollback_of(&nodes, block_id) {
+            quest_comp.login_restore.push_pos_rollback_candidate(rb);
+        } else if let Some((pos, rot)) =
+            crate::helpers::save_block::enter_action_set_player_pos(&nodes, block_id)
+        {
+            quest_comp
+                .login_restore
+                .push_pos_rollback_fallback(expected_inst_id, pos, rot);
+        }
+    }
+    tracing::info!(
+        target: "level_play",
+        "login restore: lp {lp_id} resumes at save block(s) {:?}; re-entering {} node(s), forgetting {} finished",
+        discard.blocks,
+        discard.reenter.len(),
+        discard.unfinish.len()
+    );
+    Some((discard.blocks, reset_nodes))
+}
+
+pub fn plan_lp_login_restore<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) -> io::Result<()> {
+    let entered = ctx.quest_comp.info.progress.entered_level_plays.clone();
+    let mut restored_any = false;
+    for lp_id in entered {
+        let scene_ref = ctx.scene.as_deref_mut();
+        let prog_ref = ctx.progress_comp.as_deref_mut();
+        if let Some((blocks, reset_nodes)) =
+            plan_single_lp_login_restore(ctx.assets, scene_ref, ctx.quest_comp, prog_ref, lp_id)
+        {
+            restored_any = true;
+            if let Some(existing) = ctx
+                .quest_comp
+                .login_restore
+                .reenter_level_play_blocks
+                .iter_mut()
+                .find(|(id, _, _)| *id == lp_id)
+            {
+                for b in blocks {
+                    if !existing.1.contains(&b) {
+                        existing.1.push(b);
+                    }
+                }
+                for r in reset_nodes {
+                    if !existing.2.contains(&r) {
+                        existing.2.push(r);
+                    }
+                }
+            } else {
+                ctx.quest_comp
+                    .login_restore
+                    .reenter_level_play_blocks
+                    .push((lp_id, blocks, reset_nodes));
+            }
+        }
+    }
+    if restored_any && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
+    }
+    Ok(())
+}
+
 pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) -> io::Result<()> {
+    ctx.scene.lp_post_load_sync_pending = false;
+    sync_on_login_inner(ctx, true)
+}
+
+pub fn push_login_level_plays_before_load<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+) -> io::Result<()> {
+    ctx.scene.lp_post_load_sync_pending = true;
+    sync_on_login_inner(ctx, false)
+}
+
+fn sync_on_login_inner<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    execute_live: bool,
+) -> io::Result<()> {
+    refresh_due_level_plays(ctx)?;
     let target_inst_id = ctx.scene.instance_id;
     leave_off_map_level_plays(
         ctx.assets,
@@ -5759,6 +6773,7 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
         ctx.sink,
         Some(&mut *ctx.scene),
         ctx.quest_comp,
+        ctx.dirty_saves.as_deref_mut(),
         target_inst_id,
     )?;
     let mut dirty_entered = false;
@@ -5822,11 +6837,9 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
             } else {
                 enter_r + 1500.0
             };
-            let dx = player_pos[0] - anchor[0];
-            let dy = player_pos[1] - anchor[1];
-            let dz = player_pos[2] - anchor[2];
-            if (dx * dx + dy * dy + dz * dz) > (leave_r * leave_r) {
+            if !is_pos_within_lp_bounds(anchor, player_pos, leave_r, lp.Data.LevelPlayZaxis.as_ref()) {
                 ctx.scene.lp_fail_timers.cancel_quest(lp_id);
+                restore_lp_added_player_buffs(ctx, lp_id);
                 let removed = clear_lp_scene_runtime_state(ctx.scene, lp_id);
                 push_removed_dynamic_interacts(ctx.sink, removed);
                 if remove_int_value(&mut ctx.quest_comp.info.progress.entered_level_plays, lp_id) {
@@ -5873,8 +6886,162 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
         if let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id)
             && !nodes.is_empty()
         {
+            if !execute_live {
+                if !already_synced {
+                    let _ = push_level_play_behavior_tree_info(ctx, lp_id, &nodes);
+                    ctx.scene.sent_lp_bt_trees.insert(lp_id);
+                }
+                continue;
+            }
+            let mut rollback_entry = ctx
+                .quest_comp
+                .login_restore
+                .reenter_level_play_blocks
+                .iter()
+                .position(|(id, _, _)| *id == lp_id)
+                .map(|idx| {
+                    let (_, blocks, reset_nodes) = ctx
+                        .quest_comp
+                        .login_restore
+                        .reenter_level_play_blocks
+                        .swap_remove(idx);
+                    (blocks, reset_nodes)
+                });
+            if rollback_entry.is_none()
+                && !already_synced
+                && let Some((blocks, reset_nodes)) = plan_single_lp_login_restore(
+                    ctx.assets,
+                    Some(&mut *ctx.scene),
+                    ctx.quest_comp,
+                    ctx.progress_comp.as_deref_mut(),
+                    lp_id,
+                )
+            {
+                dirty_entered = true;
+                rollback_entry = Some((blocks, reset_nodes));
+            }
             if !already_synced {
                 let _ = push_level_play_behavior_tree_info(ctx, lp_id, &nodes);
+            }
+            if let Some((blocks, reset_node_ids)) = rollback_entry {
+                dirty_entered = true;
+                let reset_refs: Vec<&NodeEntry> = nodes
+                    .iter()
+                    .filter(|n| reset_node_ids.contains(&n.id))
+                    .collect();
+                if !reset_refs.is_empty() {
+                    let _ = reset_lp_entities_on_cleanup(
+                        ctx,
+                        lp_id,
+                        &reset_refs,
+                        false,
+                        &HashSet::new(),
+                    );
+                }
+                for block_id in blocks {
+                    if let Some(block_node) = nodes.iter().find(|n| n.id == block_id)
+                        && let Some(save_obj) = block_node.data.get("SaveConfig").and_then(Value::as_object)
+                    {
+                        let save_key = lp_key("lp_save_entered", lp_id, block_id);
+                        let newly_entered = ctx
+                            .progress_comp
+                            .as_deref_mut()
+                            .is_none_or(|pc| pc.info.mark_claim(&save_key));
+                        ctx.scene
+                            .mark_save_node_entered_for_bt(BtType::BtTypeLevelPlay, lp_id, block_id);
+                        if newly_entered && ctx.progress_comp.is_some() {
+                            let _ = ctx.save_progress_dirty();
+                        }
+                        if let Some(Value::Array(init_acts)) = save_obj.get("InitConditionActions")
+                            && !init_acts.is_empty()
+                        {
+                            let mut qctx = ctx.as_quest_ctx();
+                            let mut cbs = quest_engine::action_callbacks();
+                            cbs.bt_type = BtType::BtTypeLevelPlay;
+                            for (cond_idx, entry) in init_acts.iter().enumerate() {
+                                let Some(obj) = entry.as_object() else {
+                                    continue;
+                                };
+                                if obj.get("Name").is_some() {
+                                    let _ = quest_actions::execute_action(
+                                        &mut qctx,
+                                        &mut cbs,
+                                        lp_id,
+                                        block_id,
+                                        entry,
+                                    );
+                                    continue;
+                                }
+                                let cond_ok = {
+                                    let eval_ctx = qctx.make_eval_context_for_bt(
+                                        BtType::BtTypeLevelPlay,
+                                        lp_id,
+                                    );
+                                    obj.get("Condition").is_none_or(|c| {
+                                        c.is_null() || condition::eval_inline_condition_block(&eval_ctx, c)
+                                    })
+                                };
+                                if cond_ok
+                                    && let Some(Value::Array(acts)) =
+                                        obj.get("Action").or_else(|| obj.get("Actions"))
+                                {
+                                    let cond_i32 = i32::try_from(cond_idx).ok();
+                                    cbs.bt_level_event = Some(crate::scene::PendingBtLevelEventMeta {
+                                        ctx_type: GameCtxType::CompositionConditionEnterAction,
+                                        full_actions: acts.clone(),
+                                        start_offset: 0,
+                                        condition_index: cond_i32,
+                                    });
+                                    let _ = quest_engine::triggers::push_bt_level_events_first_slice_with_cond(
+                                        &mut qctx,
+                                        BtType::BtTypeLevelPlay,
+                                        lp_id,
+                                        block_id,
+                                        GameCtxType::CompositionConditionEnterAction,
+                                        cond_i32,
+                                        acts,
+                                    );
+                                    let _ = quest_actions::execute_action_list(
+                                        &mut qctx,
+                                        &mut cbs,
+                                        lp_id,
+                                        block_id,
+                                        acts,
+                                    );
+                                    cbs.bt_level_event = None;
+                                }
+                            }
+                        }
+                        if let Some(acts) = save_obj.get("EnterActions").and_then(Value::as_array)
+                            && !acts.is_empty()
+                        {
+                            let mut qctx = ctx.as_quest_ctx();
+                            let mut cbs = quest_engine::action_callbacks();
+                            cbs.bt_type = BtType::BtTypeLevelPlay;
+                            cbs.bt_level_event = Some(crate::scene::PendingBtLevelEventMeta {
+                                ctx_type: GameCtxType::CompositionEnterAction,
+                                full_actions: acts.clone(),
+                                start_offset: 0,
+                                condition_index: None,
+                            });
+                            let _ = quest_engine::triggers::push_bt_level_events_first_slice(
+                                &mut qctx,
+                                BtType::BtTypeLevelPlay,
+                                lp_id,
+                                block_id,
+                                GameCtxType::CompositionEnterAction,
+                                acts,
+                            );
+                            let _ = quest_actions::execute_action_list(
+                                &mut qctx,
+                                &mut cbs,
+                                lp_id,
+                                block_id,
+                                acts,
+                            );
+                        }
+                    }
+                }
             }
             for node in nodes.iter() {
                 if is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node.id) {
@@ -5895,10 +7062,14 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut LevelPlayContext<'_, S>) ->
         }
     }
     if dirty_entered {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
-    sync_dungeon_level_plays(ctx)?;
-    sync_passive_quest_level_plays_at_pos(ctx, pos)?;
+    if execute_live {
+        sync_dungeon_level_plays(ctx)?;
+        sync_passive_quest_level_plays_at_pos(ctx, pos)?;
+        sync_active_quest_checked_level_plays_at_pos(ctx, pos)?;
+        ctx.scene.login_prepositioned_pos = None;
+    }
     Ok(())
 }
 
@@ -5950,6 +7121,7 @@ pub fn on_player_move<S: PushSink + ?Sized>(
     y: f32,
     z: f32,
 ) -> io::Result<()> {
+    refresh_due_level_plays(ctx)?;
     let player_pos = [x, y, z];
     let mut dirty_entered = false;
 
@@ -5990,12 +7162,12 @@ pub fn on_player_move<S: PushSink + ?Sized>(
             && lp.Data.Type != "Quest"
             && let Some(anchor) = resolve_level_play_anchor_pos(ctx, &lp)
         {
-            let dx = x - anchor[0];
-            let dy = y - anchor[1];
-            let dz = z - anchor[2];
-            if (dx * dx + dy * dy + dz * dz) > (leave_r * leave_r) {
+            if !is_pos_within_lp_bounds(anchor, player_pos, leave_r, lp.Data.LevelPlayZaxis.as_ref()) {
+                restore_lp_added_player_buffs(ctx, lp_id);
+                run_lp_close_actions(ctx, lp_id);
                 let removed = clear_lp_scene_runtime_state(ctx.scene, lp_id);
                 push_removed_dynamic_interacts(ctx.sink, removed);
+                quest_actions::clear_operation_restriction_on_scene(ctx.scene, ctx.sink);
                 ctx.sink
                     .push(LeaveLevelPlayNotify::MSG_ID, &LeaveLevelPlayNotify { Id: lp_id });
                 dirty_entered = true;
@@ -6041,29 +7213,7 @@ pub fn on_player_move<S: PushSink + ?Sized>(
             }
         }
     }
-    for aq in &ctx.quest_comp.info.active_quests {
-        if aq.active_nodes.is_empty() {
-            continue;
-        }
-        let Ok(qnodes) = ctx.assets.quest_nodes.get_owner_nodes(aq.quest_id) else {
-            continue;
-        };
-        for &nid in &aq.active_nodes {
-            let Some(qnode) = find_lp_node_by_id(&qnodes, nid) else {
-                continue;
-            };
-            if qnode.node_type != "ChildQuest" {
-                continue;
-            }
-            let Some(cond) = quest_engine::get_child_condition_pub(&qnode.data) else {
-                continue;
-            };
-            if json_str(cond.get("Type")) != Some("CheckLevelPlay") {
-                continue;
-            }
-            append_condition_level_play_ids(&mut candidate_lps, cond);
-        }
-    }
+    collect_active_quest_checked_level_play_ids(ctx.assets, ctx.quest_comp, &mut candidate_lps);
 
     let pre_4_0 = crate::helpers::client_compat::is_player_pre_4_0(ctx.basic_comp.player_id);
     for &lp_id in &candidate_lps {
@@ -6095,10 +7245,7 @@ pub fn on_player_move<S: PushSink + ?Sized>(
             && let Some(anchor) = resolve_level_play_anchor_pos(ctx, &lp)
         {
             let enter_r = lp.Data.EnterRadius as f32;
-            let dx = x - anchor[0];
-            let dy = y - anchor[1];
-            let dz = z - anchor[2];
-            if (dx * dx + dy * dy + dz * dz) > (enter_r * enter_r) {
+            if !is_pos_within_lp_bounds(anchor, player_pos, enter_r, lp.Data.LevelPlayZaxis.as_ref()) {
                 continue;
             }
         }
@@ -6121,10 +7268,7 @@ pub fn on_player_move<S: PushSink + ?Sized>(
             } else {
                 enter_r + 1500.0
             };
-            let dx = x - anchor[0];
-            let dy = y - anchor[1];
-            let dz = z - anchor[2];
-            if (dx * dx + dy * dy + dz * dz) > (leave_r * leave_r) {
+            if !is_pos_within_lp_bounds(anchor, player_pos, leave_r, lp.Data.LevelPlayZaxis.as_ref()) {
                 ctx.scene.suppressed_auto_enter_lps.remove(&lp_id);
             }
         }
@@ -6182,8 +7326,8 @@ pub fn on_player_move<S: PushSink + ?Sized>(
                 reach_done = true;
             }
         }
-        if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-            pc.save(ctx.fs)?;
+        if dirty_pc && ctx.progress_comp.is_some() {
+            ctx.save_progress_dirty()?;
         }
         if reach_done {
             step_level_play_tree(ctx, lp_id, &nodes, true, Some(player_pos))?;
@@ -6230,7 +7374,7 @@ pub fn on_player_move<S: PushSink + ?Sized>(
     }
 
     if dirty_entered {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -6283,20 +7427,20 @@ fn is_lp_descendant_or_self(nodes: &[NodeEntry], node_id: i32, ancestor_id: i32)
     false
 }
 
-fn collect_check_entity_state_ids(node: &NodeEntry, out: &mut Vec<i32>) {
-    let Some(cond) = quest_engine::get_child_condition_pub(&node.data) else {
-        return;
-    };
-    if json_str(cond.get("Type")) != Some("CheckEntityState") {
-        return;
-    }
-    if let Some(eid) = json_int(cond.get("EntityId"))
+fn collect_entity_state_ids_in_map(map: &serde_json::Map<String, Value>, out: &mut Vec<i32>) {
+    if matches!(
+        json_str(map.get("Type")),
+        Some("CheckEntityState" | "CompareEntityState")
+    ) && let Some(eid) = json_int(map.get("EntityId"))
         && eid > 0
         && !out.contains(&eid)
     {
         out.push(eid);
     }
-    if let Some(arr) = cond.get("Conditions").and_then(Value::as_array) {
+    if let Some(sub) = map.get("Condition") {
+        collect_entity_state_ids_in_value(sub, out);
+    }
+    if let Some(Value::Array(arr)) = map.get("Conditions") {
         for item in arr {
             if let Some(eid) = json_int(item.get("EntityId"))
                 && eid > 0
@@ -6304,7 +7448,212 @@ fn collect_check_entity_state_ids(node: &NodeEntry, out: &mut Vec<i32>) {
             {
                 out.push(eid);
             }
+            collect_entity_state_ids_in_value(item, out);
         }
+    }
+}
+
+fn collect_entity_state_ids_in_value(val: &Value, out: &mut Vec<i32>) {
+    match val {
+        Value::Object(map) => collect_entity_state_ids_in_map(map, out),
+        Value::Array(arr) => {
+            for item in arr {
+                collect_entity_state_ids_in_value(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_check_entity_state_ids(node: &NodeEntry, out: &mut Vec<i32>) {
+    if let Some(cond) = quest_engine::get_child_condition_pub(&node.data) {
+        collect_entity_state_ids_in_map(cond, out);
+    }
+    if let Some(fcond) = node.data.get("FailedCondition") {
+        collect_entity_state_ids_in_value(fcond, out);
+    }
+}
+
+fn unmark_despawn_and_clear_sleep_runtime<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    sleep_ids: &[i32],
+) {
+    if sleep_ids.is_empty() {
+        return;
+    }
+    let map_id = ctx.scene.instance_id;
+    let mut unmarked_any = false;
+    for &cid in sleep_ids {
+        let multi_map = quest_actions::is_multi_map_entity(ctx.assets, i64::from(cid));
+        if ctx
+            .quest_comp
+            .info
+            .unmark_entity_shown_in_map(map_id, cid, multi_map)
+        {
+            unmarked_any = true;
+        }
+    }
+    if unmarked_any {
+        let _ = ctx.save_quest_dirty();
+    }
+
+    let sleep_net_ids: Vec<i64> = ctx
+        .scene
+        .entities
+        .iter()
+        .filter(|ent| {
+            let cid = ent.config.config_id;
+            cid > 0 && sleep_ids.contains(&cid)
+        })
+        .map(|ent| ent.net_id)
+        .collect();
+    if !sleep_net_ids.is_empty() {
+        let removing_occupied = sleep_net_ids.iter().any(|&nid| {
+            ctx.scene
+                .entity(nid)
+                .and_then(|s| s.vehicle.as_ref())
+                .is_some_and(|v| v.occupied)
+        });
+        if removing_occupied && let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            crate::helpers::role::dismount_active_vehicle_with_dirty(
+                ctx.sink,
+                Some(ctx.scene),
+                pc,
+                ctx.assets,
+                ctx.fs,
+                ctx.basic_comp.player_id,
+                ctx.dirty_saves.as_deref_mut(),
+            );
+        }
+        for nid in sleep_net_ids {
+            ctx.scene.player_range_states.remove(&nid);
+            remove_entity_from_scene_and_notify(ctx, nid);
+        }
+    }
+
+    let mut cleared_cooldown = false;
+    for &cid in sleep_ids {
+        if cid > 0 {
+            ctx.scene.instance.clear_respawn_cooldown(cid);
+            cleared_cooldown = true;
+        }
+    }
+    if cleared_cooldown {
+        let _ = ctx.save_scene_instance_dirty();
+    }
+
+    if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        let matches_qte_or_trig = |key: &str| {
+            sleep_ids.iter().any(|&cid| {
+                key == format!("ent_self_ev:{cid}:LevelQteSuccess")
+                    || key == format!("ent_self_ev:{cid}:LevelQteFailure")
+                    || key == format!("trig:cnt:{cid}")
+            })
+        };
+        let prev_i = pc.info.dynamic.ints.len();
+        let prev_c = pc.info.dynamic.claims.len();
+        pc.info.dynamic.ints.retain(|e| !matches_qte_or_trig(&e.key));
+        pc.info.dynamic.claims.retain(|c| !matches_qte_or_trig(c));
+        if pc.info.dynamic.ints.len() != prev_i || pc.info.dynamic.claims.len() != prev_c {
+            let _ = ctx.save_progress_dirty();
+        }
+    }
+}
+
+fn reset_lp_sleep_entities_on_fresh_enter<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    lp: &LevelPlayData,
+    nodes: &[&NodeEntry],
+) -> io::Result<()> {
+    let mut cfg_ids = Vec::new();
+    for r in lp.Data.Children.iter().chain(lp.Data.Reference.iter()) {
+        if let Some(cid) = parse_lp_ref_id(r)
+            && cid > 0
+            && !cfg_ids.contains(&cid)
+        {
+            cfg_ids.push(cid);
+        }
+    }
+    for node in nodes {
+        let mut awake = Vec::new();
+        sonoro_gamesv_data::lazy_flow_store::collect_awake_entity_ids(&node.data, &mut awake);
+        for cid in awake {
+            if cid > 0 && !cfg_ids.contains(&cid) {
+                cfg_ids.push(cid);
+            }
+        }
+    }
+    let map_id = ctx.scene.instance_id;
+    let mut active_quest_targets = HashSet::new();
+    quest_engine::collect_active_quest_targets_in_map(
+        ctx.assets,
+        ctx.quest_comp,
+        map_id,
+        &mut active_quest_targets,
+    );
+    let resolved = ctx.assets.resolve_map_config_id(map_id);
+    if resolved != map_id {
+        quest_engine::collect_active_quest_targets_in_map(
+            ctx.assets,
+            ctx.quest_comp,
+            resolved,
+            &mut active_quest_targets,
+        );
+    }
+    let sleep_ids: Vec<i32> = cfg_ids
+        .into_iter()
+        .filter(|&cid| {
+            !active_quest_targets.contains(&cid)
+                && ctx
+                    .assets
+                    .find_level_entity(map_id, i64::from(cid))
+                    .is_some_and(|cfg| cfg.InSleep)
+        })
+        .collect();
+    if sleep_ids.is_empty() {
+        return Ok(());
+    }
+    clear_lp_persisted_entity_states_and_motion(ctx, &sleep_ids);
+    unmark_despawn_and_clear_sleep_runtime(ctx, &sleep_ids);
+    Ok(())
+}
+
+fn clear_lp_persisted_entity_states_and_motion<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    entity_ids: &[i32],
+) {
+    if entity_ids.is_empty() {
+        return;
+    }
+    let map_id = ctx.scene.instance_id;
+    let mut cleared_state = false;
+    let mut cleared_motion = false;
+    for &eid in entity_ids {
+        let eid64 = i64::from(eid);
+        let multi_map = quest_actions::is_multi_map_entity(ctx.assets, eid64);
+        if ctx
+            .quest_comp
+            .info
+            .clear_entity_state_in_map(map_id, eid64, multi_map)
+        {
+            cleared_state = true;
+        }
+        if let Some(pc) = ctx.progress_comp.as_deref_mut()
+            && crate::helpers::entity_motion::clear_entity_motion_and_hook_progress(
+                &mut pc.info,
+                Some(ctx.assets),
+                map_id,
+                eid64,
+            )
+        {
+            cleared_motion = true;
+        }
+    }
+    if cleared_state {
+        let _ = ctx.save_quest_dirty();
+    }
+    if cleared_motion && ctx.progress_comp.is_some() {
+        let _ = ctx.save_progress_dirty();
     }
 }
 
@@ -6321,51 +7670,16 @@ fn reset_lp_entities_on_cleanup<S: PushSink + ?Sized>(
 
     for node in nodes_to_reset {
         collect_check_entity_state_ids(node, &mut state_entity_ids);
-        if !despawn_all_sleep_children
-            && let Some(arr) = node.data.get("EnterActions").and_then(Value::as_array)
-        {
-            for act in arr {
-                if json_str(act.get("Name")) == Some("AwakeEntity")
-                    && let Some(ids) = act
-                        .get("Params")
-                        .and_then(|p| p.get("EntityIds"))
-                        .and_then(Value::as_array)
+        if !despawn_all_sleep_children {
+            let mut awake = Vec::new();
+            sonoro_gamesv_data::lazy_flow_store::collect_awake_entity_ids(&node.data, &mut awake);
+            for cid in awake {
+                if cid > 0
+                    && !preserved_awake_ids.contains(&cid)
+                    && !despawn_cfg_ids.contains(&cid)
                 {
-                    for v in ids {
-                        if let Some(cid) = json_int(Some(v))
-                            && cid > 0
-                            && !preserved_awake_ids.contains(&cid)
-                            && !despawn_cfg_ids.contains(&cid)
-                        {
-                            despawn_cfg_ids.push(cid);
-                        }
-                    }
+                    despawn_cfg_ids.push(cid);
                 }
-            }
-        }
-    }
-
-    {
-        let map_id = ctx.scene.instance_id;
-        let mut qctx = ctx.as_quest_ctx();
-        for &eid in &state_entity_ids {
-            let eid64 = i64::from(eid);
-            if qctx
-                .quest_comp
-                .info
-                .get_entity_state_in_map(
-                    map_id,
-                    eid64,
-                    quest_actions::is_multi_map_entity(qctx.assets, eid64),
-                )
-                .is_some_and(|st| st != "关卡.Common.状态.常态" && st != "关卡.Common.状态.完成")
-            {
-                let _ = quest_actions::apply_entity_state_change(
-                    &mut qctx,
-                    &mut cbs,
-                    eid,
-                    "关卡.Common.状态.常态",
-                );
             }
         }
     }
@@ -6387,6 +7701,70 @@ fn reset_lp_entities_on_cleanup<S: PushSink + ?Sized>(
             {
                 despawn_cfg_ids.push(cid);
             }
+        }
+    }
+
+    let sleep_reset_ids: Vec<i32> = despawn_cfg_ids
+        .iter()
+        .copied()
+        .filter(|&cid| {
+            ctx.assets
+                .find_level_entity(ctx.scene.instance_id, i64::from(cid))
+                .is_some_and(|cfg| cfg.InSleep)
+        })
+        .collect();
+
+    {
+        let map_id = ctx.scene.instance_id;
+        let mut qctx = ctx.as_quest_ctx();
+        for &eid in &state_entity_ids {
+            if sleep_reset_ids.contains(&eid) {
+                continue;
+            }
+            let eid64 = i64::from(eid);
+            let multi_map = quest_actions::is_multi_map_entity(qctx.assets, eid64);
+            let had_non_default = qctx
+                .quest_comp
+                .info
+                .get_entity_state_in_map(map_id, eid64, multi_map)
+                .is_some_and(|st| st != "关卡.Common.状态.常态" && st != "关卡.Common.状态.完成");
+            let cleared = qctx
+                .quest_comp
+                .info
+                .clear_entity_state_in_map(map_id, eid64, multi_map);
+            if had_non_default || cleared {
+                let _ = quest_actions::apply_entity_state_change_transient(
+                    &mut qctx,
+                    &mut cbs,
+                    eid,
+                    "关卡.Common.状态.常态",
+                );
+                let _ = qctx.save_quest_dirty();
+            }
+        }
+    }
+    let mut clear_ids = state_entity_ids;
+    for &cid in &sleep_reset_ids {
+        if !clear_ids.contains(&cid) {
+            clear_ids.push(cid);
+        }
+    }
+    clear_lp_persisted_entity_states_and_motion(ctx, &clear_ids);
+    if !sleep_reset_ids.is_empty() {
+        let map_id = ctx.scene.instance_id;
+        let mut unmarked_any = false;
+        for &cid in &sleep_reset_ids {
+            let multi_map = quest_actions::is_multi_map_entity(ctx.assets, i64::from(cid));
+            if ctx
+                .quest_comp
+                .info
+                .unmark_entity_shown_in_map(map_id, cid, multi_map)
+            {
+                unmarked_any = true;
+            }
+        }
+        if unmarked_any {
+            let _ = ctx.save_quest_dirty();
         }
     }
 
@@ -6416,13 +7794,14 @@ fn reset_lp_entities_on_cleanup<S: PushSink + ?Sized>(
             .is_some_and(|v| v.occupied)
     });
     if removing_occupied && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        crate::helpers::role::dismount_active_vehicle(
+        crate::helpers::role::dismount_active_vehicle_with_dirty(
             ctx.sink,
             Some(ctx.scene),
             pc,
             ctx.assets,
             ctx.fs,
             ctx.basic_comp.player_id,
+            ctx.dirty_saves.as_deref_mut(),
         );
     }
     for nid in sleep_net_ids {
@@ -6436,10 +7815,17 @@ fn reset_lp_entities_on_cleanup<S: PushSink + ?Sized>(
         }
     }
     if cleared_cooldown {
-        let _ = ctx.scene.save_instance(ctx.fs);
+        let _ = ctx.save_scene_instance_dirty();
     }
     if let Some(pc) = ctx.progress_comp.as_deref_mut() {
         let matches_reset_cid = |key: &str| {
+            let is_qte_self_ev = despawn_cfg_ids.iter().any(|&cid| {
+                key == format!("ent_self_ev:{cid}:LevelQteSuccess")
+                    || key == format!("ent_self_ev:{cid}:LevelQteFailure")
+            });
+            if is_qte_self_ev {
+                return true;
+            }
             let is_lp_motion = key.starts_with("world_pos:")
                 || key.starts_with("quest_spline")
                 || key.starts_with("scene_item_spline")
@@ -6457,8 +7843,115 @@ fn reset_lp_entities_on_cleanup<S: PushSink + ?Sized>(
         pc.info.dynamic.ints.retain(|e| !matches_reset_cid(&e.key));
         pc.info.dynamic.claims.retain(|c| !matches_reset_cid(c));
         if pc.info.dynamic.ints.len() != prev_i || pc.info.dynamic.claims.len() != prev_c {
-            let _ = pc.save(ctx.fs);
+            let _ = ctx.save_progress_dirty();
         }
+    }
+    Ok(())
+}
+
+fn clear_lp_black_screen_if_open<S: PushSink + ?Sized>(
+    scene: &mut Scene,
+    sink: &mut S,
+    is_rollback: bool,
+) {
+    let keep_fade = scene.client_black_screen_keep_after_tree_end
+        || (is_rollback && scene.client_black_screen_keep_after_tree_rollback);
+    if scene.client_black_screen_open
+        && !keep_fade
+        && !scene.has_any_active_blocking_flow()
+        && !scene.is_scene_loading_or_transitioning()
+        && !scene.has_any_paused_action_node()
+    {
+        scene.clear_client_black_screen_flags();
+        scene.record_fade_out_pushed();
+        sink.push(
+            sonoro_proto::pb::FlowServerSkipNotify::MSG_ID,
+            &sonoro_proto::pb::FlowServerSkipNotify {
+                FadeOutScreen: true,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+fn disable_level_play_with_reason<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    level_play_id: i32,
+    is_rollback: bool,
+) -> io::Result<()> {
+    let lp_state_key = format!("lp_state:{level_play_id}");
+    let mut pc_dirty = false;
+    if let Some(pc) = ctx.progress_comp.as_deref_mut()
+        && pc.info.get_key_int(&lp_state_key) != 0
+    {
+        pc.info.set_key_int(&lp_state_key, 0);
+        pc_dirty = true;
+    }
+    ctx.scene
+        .clear_server_rollback_enter_state(BtType::BtTypeLevelPlay, level_play_id);
+    ctx.scene
+        .clear_deferred_actions_for_bt(BtType::BtTypeLevelPlay, level_play_id);
+    clear_lp_bt_booted(ctx, level_play_id, &mut pc_dirty);
+    clear_lp_awake_node(ctx, level_play_id, None, &mut pc_dirty);
+    cancel_and_notify_all_lp_timers(ctx, level_play_id, true);
+    restore_lp_added_player_buffs(ctx, level_play_id);
+    run_lp_close_actions(ctx, level_play_id);
+    let removed_dyn = clear_lp_scene_runtime_state(ctx.scene, level_play_id);
+    push_removed_dynamic_interacts(ctx.sink, removed_dyn);
+    quest_actions::clear_operation_restriction_on_scene(ctx.scene, ctx.sink);
+    clear_lp_black_screen_if_open(ctx.scene, ctx.sink, is_rollback);
+
+    let nodes = ctx
+        .assets
+        .level_play_nodes
+        .get_owner_nodes(level_play_id)
+        .unwrap_or_default();
+    let node_refs: Vec<&NodeEntry> = nodes.iter().collect();
+    for &node in &node_refs {
+        if is_lp_node_active(ctx.progress_comp.as_deref(), level_play_id, node.id) {
+            let mut qctx = ctx.as_quest_ctx();
+            quest_engine::remove_do_interact_options_for_bt_node(
+                &mut qctx,
+                BtType::BtTypeLevelPlay,
+                level_play_id,
+                node.id,
+            );
+        }
+        clear_lp_node_finished(ctx, level_play_id, node.id, &mut pc_dirty);
+    }
+    let _ = reset_lp_entities_on_cleanup(
+        ctx,
+        level_play_id,
+        &node_refs,
+        true,
+        &HashSet::new(),
+    );
+
+    let mut dirty = false;
+    if remove_int_value(
+        &mut ctx.quest_comp.info.progress.entered_level_plays,
+        level_play_id,
+    ) {
+        dirty = true;
+        ctx.scene.sent_lp_bt_trees.remove(&level_play_id);
+        ctx.sink.push(
+            LevelPlayStateNotify::MSG_ID,
+            &LevelPlayStateNotify {
+                State: 0,
+                CompleteNumber: 0,
+                Id: level_play_id,
+            },
+        );
+        ctx.sink.push(
+            LeaveLevelPlayNotify::MSG_ID,
+            &LeaveLevelPlayNotify { Id: level_play_id },
+        );
+    }
+    if pc_dirty {
+        ctx.save_progress_dirty()?;
+    }
+    if dirty {
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -6471,75 +7964,10 @@ pub fn on_level_play_enabled<S: PushSink + ?Sized>(
     if level_play_id <= 0 {
         return Ok(());
     }
-    let lp_state_key = format!("lp_state:{level_play_id}");
     if !enabled {
-        let mut pc_dirty = false;
-        if let Some(pc) = ctx.progress_comp.as_deref_mut()
-            && pc.info.get_key_int(&lp_state_key) != 0
-        {
-            pc.info.set_key_int(&lp_state_key, 0);
-            pc_dirty = true;
-        }
-        clear_lp_bt_booted(ctx, level_play_id, &mut pc_dirty);
-        clear_lp_awake_node(ctx, level_play_id, None, &mut pc_dirty);
-        cancel_and_notify_all_lp_timers(ctx, level_play_id, true);
-        let removed_dyn = clear_lp_scene_runtime_state(ctx.scene, level_play_id);
-        push_removed_dynamic_interacts(ctx.sink, removed_dyn);
-
-        let nodes = ctx
-            .assets
-            .level_play_nodes
-            .get_owner_nodes(level_play_id)
-            .unwrap_or_default();
-        let node_refs: Vec<&NodeEntry> = nodes.iter().collect();
-        for &node in &node_refs {
-            if is_lp_node_active(ctx.progress_comp.as_deref(), level_play_id, node.id) {
-                let mut qctx = ctx.as_quest_ctx();
-                quest_engine::remove_do_interact_options_for_bt_node(
-                    &mut qctx,
-                    BtType::BtTypeLevelPlay,
-                    level_play_id,
-                    node.id,
-                );
-            }
-            clear_lp_node_finished(ctx, level_play_id, node.id, &mut pc_dirty);
-        }
-        let _ = reset_lp_entities_on_cleanup(
-            ctx,
-            level_play_id,
-            &node_refs,
-            true,
-            &HashSet::new(),
-        );
-
-        let mut dirty = false;
-        if remove_int_value(
-            &mut ctx.quest_comp.info.progress.entered_level_plays,
-            level_play_id,
-        ) {
-            dirty = true;
-            ctx.scene.sent_lp_bt_trees.remove(&level_play_id);
-            ctx.sink.push(
-                LevelPlayStateNotify::MSG_ID,
-                &LevelPlayStateNotify {
-                    State: 0,
-                    CompleteNumber: 0,
-                    Id: level_play_id,
-                },
-            );
-            ctx.sink.push(
-                LeaveLevelPlayNotify::MSG_ID,
-                &LeaveLevelPlayNotify { Id: level_play_id },
-            );
-        }
-        if pc_dirty && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-            pc.save(ctx.fs)?;
-        }
-        if dirty {
-            ctx.quest_comp.save(ctx.fs)?;
-        }
-        return Ok(());
+        return disable_level_play_with_reason(ctx, level_play_id, false);
     }
+    let lp_state_key = format!("lp_state:{level_play_id}");
 
     let mut pc_dirty = false;
     if let Some(pc) = ctx.progress_comp.as_deref_mut()
@@ -6564,11 +7992,11 @@ pub fn on_level_play_enabled<S: PushSink + ?Sized>(
     {
         enter_and_start_level_play(ctx, &lp, current_player_pos(ctx), &mut dirty)?;
     }
-    if pc_dirty && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if pc_dirty && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
     if dirty {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -6636,16 +8064,16 @@ pub fn on_dynamic_interact<S: PushSink + ?Sized>(
             }
         }
         if !all_done {
-            if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-                pc.save(ctx.fs)?;
+            if dirty_pc && ctx.progress_comp.is_some() {
+                ctx.save_progress_dirty()?;
             }
             return Ok(true);
         }
     }
 
     complete_lp_child_quest(ctx, lp_id, &node, true, &mut dirty_pc, None)?;
-    if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty_pc && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
     step_level_play_tree(ctx, lp_id, &nodes, true, None)?;
     Ok(true)
@@ -6699,8 +8127,8 @@ pub fn on_var_changed<S: PushSink + ?Sized>(
             complete_lp_child_quest(ctx, lp_id, node, true, &mut dirty_pc, None)?;
             changed = true;
         }
-        if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-            pc.save(ctx.fs)?;
+        if dirty_pc && ctx.progress_comp.is_some() {
+            ctx.save_progress_dirty()?;
         }
         if changed {
             step_level_play_tree(ctx, lp_id, &nodes, true, None)?;
@@ -6826,17 +8254,23 @@ pub fn on_entity_state_changed<S: PushSink + ?Sized>(
                     });
             if mentions_entity {
                 ctx.scene.suppressed_auto_enter_lps.remove(&lp_id);
+                ctx.scene.lp_rollback_history.remove(&lp_id);
                 enter_and_start_level_play(ctx, &lp, player_pos, &mut dirty_entered)?;
             }
         }
         if dirty_entered {
-            ctx.quest_comp.save(ctx.fs)?;
+            ctx.save_quest_dirty()?;
         }
     }
 
     let entered = ctx.quest_comp.info.progress.entered_level_plays.clone();
     for lp_id in entered {
         if ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
+            continue;
+        }
+        if let Some(lp) = ctx.assets.tables.level_play_data.get_data_by_id(&lp_id)
+            && !matches_scene_instance(ctx.assets, &lp, ctx.scene.instance_id)
+        {
             continue;
         }
         let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id) else {
@@ -6869,8 +8303,8 @@ pub fn on_entity_state_changed<S: PushSink + ?Sized>(
                 changed = true;
             }
         }
-        if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-            pc.save(ctx.fs)?;
+        if dirty_pc && ctx.progress_comp.is_some() {
+            ctx.save_progress_dirty()?;
         }
         if changed {
             step_level_play_tree(ctx, lp_id, &nodes, true, None)?;
@@ -6918,6 +8352,17 @@ pub fn on_bt_timer_end_with_type<S: PushSink + ?Sized>(
     if ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
         return Ok(false);
     }
+    if !ctx
+        .quest_comp
+        .info
+        .progress
+        .entered_level_plays
+        .contains(&lp_id)
+        && let Some(lp) = ctx.assets.tables.level_play_data.get_data_by_id(&lp_id)
+        && !matches_scene_instance(ctx.assets, &lp, ctx.scene.instance_id)
+    {
+        return Ok(false);
+    }
     let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id) else {
         return Ok(false);
     };
@@ -6946,8 +8391,8 @@ pub fn on_bt_timer_end_with_type<S: PushSink + ?Sized>(
             break;
         }
     }
-    if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty_pc && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
     if progressed {
         step_level_play_tree(ctx, lp_id, &nodes, true, None)?;
@@ -6989,8 +8434,8 @@ pub fn on_level_sequence_mark_reached<S: PushSink + ?Sized>(
                 changed = true;
             }
         }
-        if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-            pc.save(ctx.fs)?;
+        if dirty_pc && ctx.progress_comp.is_some() {
+            ctx.save_progress_dirty()?;
         }
         if changed {
             step_level_play_tree(ctx, lp_id, &nodes, true, None)?;
@@ -7008,15 +8453,17 @@ pub fn on_give_up_level_play<S: PushSink + ?Sized>(
         return Ok(());
     }
     if let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        crate::helpers::role::dismount_active_vehicle(
+        crate::helpers::role::dismount_active_vehicle_with_dirty(
             ctx.sink,
             Some(ctx.scene),
             pc,
             ctx.assets,
             ctx.fs,
             ctx.basic_comp.player_id,
+            ctx.dirty_saves.as_deref_mut(),
         );
     }
+    restore_lp_added_player_buffs(ctx, lp_id);
     let nodes = ctx
         .assets
         .level_play_nodes
@@ -7036,9 +8483,14 @@ pub fn on_give_up_level_play<S: PushSink + ?Sized>(
         })
     };
     if let Some(fnode) = fail_node
-        && let Some(fa) = fnode.data.get("FinishActions")
+        && let Some(Value::Array(items)) = fnode.data.get("FinishActions")
+        && !items.is_empty()
     {
-        run_level_play_actions(ctx, lp_id, fnode.id, Some(fa), None);
+        let mut cbs = quest_engine::action_callbacks::<S>();
+        cbs.bt_type = BtType::BtTypeLevelPlay;
+        cbs.defer_flow_transition = true;
+        let mut qctx = ctx.as_quest_ctx();
+        let _ = quest_actions::execute_action_list(&mut qctx, &mut cbs, lp_id, fnode.id, items);
         step_level_play_tree(ctx, lp_id, &nodes, true, current_player_pos(ctx))?;
         if ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
             return Ok(());
@@ -7071,15 +8523,41 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
     }
     let now_ms = now_millis();
     let (prev_lp, prev_fn, prev_ms) = ctx.scene.last_lp_rollback;
-    let rapid_repeat = prev_lp == lp_id
+    let last_rapid = prev_lp == lp_id
         && prev_fn == fail_node_id
         && now_ms.saturating_sub(prev_ms) < 2_000;
-    if rapid_repeat {
+    let (hist_rapid, next_win_start, next_count) =
+        match ctx.scene.lp_rollback_history.get(&lp_id).copied() {
+            Some((h_fn, h_last_ms, h_win_start, h_count))
+                if now_ms.saturating_sub(h_win_start) <= 15_000 =>
+            {
+                let same_node_rapid =
+                    h_fn == fail_node_id && now_ms.saturating_sub(h_last_ms) < 2_500;
+                let too_many_in_window = h_count >= 3;
+                (
+                    same_node_rapid || too_many_in_window,
+                    h_win_start,
+                    h_count.saturating_add(1),
+                )
+            }
+            _ => (false, now_ms, 1),
+        };
+    if last_rapid || hist_rapid {
         ctx.scene.suppressed_auto_enter_lps.insert(lp_id);
-        on_level_play_enabled(ctx, lp_id, false)?;
+        ctx.scene.lp_rollback_history.remove(&lp_id);
+        disable_level_play_with_reason(ctx, lp_id, true)?;
         return Ok(());
     }
 
+    if reason != FailReason::GiveUpFail {
+        ctx.scene.last_server_rollback_lp_id = lp_id;
+        ctx.scene.rollback_enter_lp_ckpt_id = 0;
+        ctx.scene.last_server_rollback_ms = now_ms;
+    } else {
+        ctx.scene
+            .clear_server_rollback_enter_state(BtType::BtTypeLevelPlay, lp_id);
+    }
+    restore_lp_added_player_buffs(ctx, lp_id);
     ctx.scene.lp_timers.cancel_quest(lp_id);
     ctx.scene.lp_fail_timers.cancel_quest(lp_id);
     ctx.scene.release_occupations_for_tree_bt(
@@ -7093,6 +8571,11 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
     ctx.scene.clear_lp_killed_entities(lp_id);
     ctx.scene
         .clear_repeater_state_for_bt(BtType::BtTypeLevelPlay, lp_id);
+    ctx.scene
+        .clear_fix_actions_for_bt(BtType::BtTypeLevelPlay, lp_id);
+    ctx.scene
+        .clear_stuck_checks_for_bt(BtType::BtTypeLevelPlay, lp_id);
+    clear_lp_black_screen_if_open(ctx.scene, ctx.sink, true);
 
     let nodes = ctx
         .assets
@@ -7105,21 +8588,46 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
     } else {
         None
     };
-    let mut latest_ckpt_id = 0i32;
-    let mut latest_ckpt_seq: Option<usize> = None;
-    for (nseq, node) in nodes.iter().enumerate() {
-        if !is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, node.id)
-            && !is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node.id)
-        {
-            continue;
+    let allow_temp_ckpt = crate::helpers::save_block::should_allow_temp_checkpoint(
+        (fail_node_id > 0)
+            .then(|| find_lp_node_by_id(&nodes, fail_node_id))
+            .flatten(),
+    );
+    let mut latest_ckpt_id = if fail_node_id > 0 {
+        crate::helpers::save_block::find_enclosing_checkpoint(
+            &nodes,
+            fail_node_id,
+            allow_temp_ckpt,
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut latest_ckpt_seq: Option<usize> =
+        (latest_ckpt_id > 0).then(|| seq_of(latest_ckpt_id)).flatten();
+    if latest_ckpt_id == 0 {
+        for (nseq, node) in nodes.iter().enumerate() {
+            if !is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, node.id)
+                && !is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node.id)
+                && !ctx.progress_comp.as_deref().is_some_and(|pc| {
+                    pc.info.has_claim(&lp_key("lp_save_entered", lp_id, node.id))
+                })
+                && !is_lp_subtree_active(ctx.progress_comp.as_deref(), lp_id, &nodes, node.id)
+            {
+                continue;
+            }
+            if node.data.get("SaveConfig").is_some_and(|v| !v.is_null())
+                && (allow_temp_ckpt || !crate::helpers::save_block::is_temp_save_block(&nodes, node.id))
+                && fail_seq.is_none_or(|fs| nseq <= fs)
+                && latest_ckpt_seq.is_none_or(|bs| nseq > bs)
+            {
+                latest_ckpt_id = node.id;
+                latest_ckpt_seq = Some(nseq);
+            }
         }
-        if node.data.get("SaveConfig").is_some_and(|v| !v.is_null())
-            && fail_seq.is_none_or(|fs| nseq <= fs)
-            && latest_ckpt_seq.is_none_or(|bs| nseq > bs)
-        {
-            latest_ckpt_id = node.id;
-            latest_ckpt_seq = Some(nseq);
-        }
+    }
+    if reason != FailReason::GiveUpFail && ctx.scene.last_server_rollback_lp_id == lp_id {
+        ctx.scene.rollback_enter_lp_ckpt_id = latest_ckpt_id;
     }
     if (latest_ckpt_id == 0 || reason == FailReason::GiveUpFail) && reason != FailReason::DefaultFail {
         if reason == FailReason::GiveUpFail {
@@ -7133,18 +8641,23 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
                 ctx.scene.suppressed_auto_enter_lps.insert(lp_id);
             }
             if let Some(pc) = ctx.progress_comp.as_deref_mut() {
-                crate::helpers::role::dismount_active_vehicle(
+                crate::helpers::role::dismount_active_vehicle_with_dirty(
                     ctx.sink,
                     Some(ctx.scene),
                     pc,
                     ctx.assets,
                     ctx.fs,
                     ctx.basic_comp.player_id,
+                    ctx.dirty_saves.as_deref_mut(),
                 );
             }
             for node in nodes.iter() {
                 if (!is_level_play_node_marked(ctx.progress_comp.as_deref(), lp_id, node.id)
-                    && !is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node.id))
+                    && !is_lp_node_active(ctx.progress_comp.as_deref(), lp_id, node.id)
+                    && !ctx.progress_comp.as_deref().is_some_and(|pc| {
+                        pc.info.has_claim(&lp_key("lp_save_entered", lp_id, node.id))
+                    })
+                    && !is_lp_subtree_active(ctx.progress_comp.as_deref(), lp_id, &nodes, node.id))
                     || node.data.get("SaveConfig").is_none_or(Value::is_null)
                 {
                     continue;
@@ -7157,6 +8670,21 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
                 {
                     let mut qctx = ctx.as_quest_ctx();
                     let mut cbs = quest_engine::action_callbacks();
+                    cbs.bt_type = BtType::BtTypeLevelPlay;
+                    cbs.bt_level_event = Some(crate::scene::PendingBtLevelEventMeta {
+                        ctx_type: GameCtxType::CompositionEnterAction,
+                        full_actions: acts.clone(),
+                        start_offset: 0,
+                        condition_index: None,
+                    });
+                    let _ = quest_engine::triggers::push_bt_level_events_first_slice(
+                        &mut qctx,
+                        BtType::BtTypeLevelPlay,
+                        lp_id,
+                        node.id,
+                        GameCtxType::CompositionEnterAction,
+                        acts,
+                    );
                     let _ = quest_actions::execute_action_list(
                         &mut qctx,
                         &mut cbs,
@@ -7181,15 +8709,21 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
                 false,
                 &HashSet::new(),
             );
-            if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-                pc.save(ctx.fs)?;
+            if dirty_pc && ctx.progress_comp.is_some() {
+                ctx.save_progress_dirty()?;
             }
         }
-        on_level_play_enabled(ctx, lp_id, false)?;
+        if reason != FailReason::GiveUpFail {
+            ctx.scene
+                .lp_rollback_history
+                .insert(lp_id, (fail_node_id, now_ms, next_win_start, next_count));
+        }
+        disable_level_play_with_reason(ctx, lp_id, true)?;
         return Ok(());
     }
 
-    let teleported = apply_rollback_teleport_if_any(ctx, &nodes, fail_node_id, latest_ckpt_id)?;
+    let (teleported, force_closed_node_id) =
+        apply_rollback_teleport_if_any(ctx, &nodes, fail_node_id, latest_ckpt_id)?;
     let post_pos = current_player_pos(ctx);
     let still_immediately_failed = if !teleported
         && fail_node_id > 0
@@ -7233,7 +8767,7 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
     };
     if still_immediately_failed {
         ctx.scene.suppressed_auto_enter_lps.insert(lp_id);
-        on_level_play_enabled(ctx, lp_id, false)?;
+        disable_level_play_with_reason(ctx, lp_id, true)?;
         return Ok(());
     }
 
@@ -7288,47 +8822,67 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
         false,
         &preserved_awake_ids,
     );
-    if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty_pc && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
 
-    let tree_inc_id = crate::helpers::quest_types::bt_tree_inc_id(BtType::BtTypeLevelPlay, lp_id);
-    ctx.sink.push(
-        BtRollbackStartNotify::MSG_ID,
-        &BtRollbackStartNotify {
-            TreeOwnerId: lp_id,
-            TreeIncId: tree_inc_id,
-            IsRollbackSubLevel: false,
-            IsRollbackPos: select == 1 || teleported,
-        },
-    );
-    ctx.sink.push(
-        BtRollbackNotify::MSG_ID,
-        &BtRollbackNotify {
-            BtRollbackInfo: Some(BtRollbackInfo {
-                FailRollbackData: Some(FailRollbackData {
-                    FailNodeId: fail_node_id,
-                    FailReason: Some(reason),
+    if ensure_lp_bt_tree_synced(ctx, lp_id, &nodes) {
+        let is_rollback_pos = select == 1 || teleported;
+        let is_silent_auto_loop = !is_rollback_pos
+            && reason == FailReason::DefaultFail
+            && fail_node_id > 0
+            && find_lp_node_by_id(&nodes, fail_node_id).is_some_and(|n| {
+                json_bool(n.data.get("AutoFailed")).unwrap_or(false)
+                    && n.data.get("FailedCondition").is_none_or(Value::is_null)
+            });
+        let tree_inc_id =
+            crate::helpers::quest_types::bt_tree_inc_id(BtType::BtTypeLevelPlay, lp_id);
+        if !is_silent_auto_loop {
+            ctx.sink.push(
+                BtRollbackStartNotify::MSG_ID,
+                &BtRollbackStartNotify {
+                    TreeOwnerId: lp_id,
+                    TreeIncId: tree_inc_id,
+                    IsRollbackSubLevel: false,
+                    IsRollbackPos: is_rollback_pos,
+                },
+            );
+        }
+        ctx.sink.push(
+            BtRollbackNotify::MSG_ID,
+            &BtRollbackNotify {
+                BtRollbackInfo: Some(BtRollbackInfo {
+                    FailRollbackData: Some(FailRollbackData {
+                        FailNodeId: fail_node_id,
+                        FailReason: Some(reason),
+                    }),
+                    ForceClosedRollbackData: (force_closed_node_id > 0).then_some(
+                        sonoro_proto::pb::ForceClosedRollbackData {
+                            ForceClosedNodeId: force_closed_node_id,
+                        },
+                    ),
                 }),
-                ForceClosedRollbackData: None,
-            }),
-            FailReason: Some(reason),
-            TreeIncId: tree_inc_id,
-            TreeOwnerId: lp_id,
-            FailNodeId: fail_node_id,
-        },
-    );
-    let rollback_tree_info = build_level_play_tree_info(ctx, lp_id, &nodes);
-    ctx.sink.push(
-        BtRollbackInfoNotify::MSG_ID,
-        &BtRollbackInfoNotify {
-            TreeInfo: Some(rollback_tree_info),
-            TreeOwnerId: lp_id,
-            TreeIncId: tree_inc_id,
-        },
-    );
+                FailReason: Some(reason),
+                TreeIncId: tree_inc_id,
+                TreeOwnerId: lp_id,
+                FailNodeId: fail_node_id,
+            },
+        );
+        let rollback_tree_info = build_level_play_tree_info(ctx, lp_id, &nodes);
+        ctx.sink.push(
+            BtRollbackInfoNotify::MSG_ID,
+            &BtRollbackInfoNotify {
+                TreeInfo: Some(rollback_tree_info),
+                TreeOwnerId: lp_id,
+                TreeIncId: tree_inc_id,
+            },
+        );
+    }
 
     ctx.scene.last_lp_rollback = (lp_id, fail_node_id, now_ms);
+    ctx.scene
+        .lp_rollback_history
+        .insert(lp_id, (fail_node_id, now_ms, next_win_start, next_count));
     if !nodes.is_empty() {
         step_level_play_tree(ctx, lp_id, &nodes, true, current_player_pos(ctx))?;
     }
@@ -7340,7 +8894,7 @@ fn apply_rollback_teleport_if_any<S: PushSink + ?Sized>(
     nodes: &[NodeEntry],
     fail_node_id: i32,
     ckpt_id: i32,
-) -> io::Result<bool> {
+) -> io::Result<(bool, i32)> {
     let failed_tp = (fail_node_id > 0)
         .then(|| find_lp_node_by_id(nodes, fail_node_id))
         .flatten()
@@ -7351,6 +8905,7 @@ fn apply_rollback_teleport_if_any<S: PushSink + ?Sized>(
     let mut target_rot: Option<[f32; 3]> = None;
     let mut flip_grav = false;
     let mut target_grav: Option<[f32; 3]> = None;
+    let mut force_closed_node_id = 0i32;
 
     if let Some(ft) = failed_tp {
         flip_grav = ft.get("GravityFlip").and_then(Value::as_bool).unwrap_or(false);
@@ -7402,13 +8957,30 @@ fn apply_rollback_teleport_if_any<S: PushSink + ?Sized>(
         );
     }
 
+    if target_pos.is_none() {
+        let lookup_nid = if fail_node_id > 0 { fail_node_id } else { ckpt_id };
+        if let Some((fc_nid, pos, rot_opt)) =
+            crate::helpers::save_block::resolve_force_closed_return_pose(
+                nodes,
+                lookup_nid,
+                ctx.assets,
+                ctx.scene.instance_id,
+                current_player_pos(ctx),
+            )
+        {
+            force_closed_node_id = fc_nid;
+            target_pos = Some(pos);
+            target_rot = rot_opt;
+        }
+    }
+
     let Some(pos) = target_pos else {
-        return Ok(false);
+        return Ok((false, force_closed_node_id));
     };
     let mut qctx = ctx.as_quest_ctx();
     let grav = target_grav.or(if flip_grav { Some([0.0, 0.0, -1.0]) } else { None });
     quest_actions::apply_quest_rollback_teleport(&mut qctx, pos, target_rot, grav)?;
-    Ok(true)
+    Ok((true, force_closed_node_id))
 }
 
 pub fn on_flow_end<S: PushSink + ?Sized>(
@@ -7516,8 +9088,8 @@ pub fn on_flow_end_with_meta<S: PushSink + ?Sized>(
     } else {
         return Ok(());
     }
-    if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty_pc && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
     step_level_play_tree(ctx, lp_id, &nodes, true, None)?;
     Ok(())
@@ -7770,8 +9342,8 @@ fn finish_level_play_node_and_maybe_complete<S: PushSink + ?Sized>(
     {
         let mut dirty_pc = false;
         complete_lp_child_quest(ctx, lp_id, &mnode, true, &mut dirty_pc, None)?;
-        if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-            pc.save(ctx.fs)?;
+        if dirty_pc && ctx.progress_comp.is_some() {
+            ctx.save_progress_dirty()?;
         }
         let player_pos = current_player_pos(ctx);
         step_level_play_tree(ctx, lp_id, &nodes, true, player_pos)?;
@@ -7780,8 +9352,8 @@ fn finish_level_play_node_and_maybe_complete<S: PushSink + ?Sized>(
 
     let mut dirty_pc = false;
     mark_lp_node_finished(ctx, lp_id, mnode.id, &mut dirty_pc);
-    if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty_pc && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
 
     if let Some(fa) = mnode.data.get("FinishActions") {
@@ -8079,7 +9651,7 @@ fn submit_level_play_node_inner<S: PushSink + ?Sized>(
     {
         let psp_key = format!("quest_psp:{lp_id}:{node_id}");
         if pc.info.mark_claim(&psp_key) {
-            pc.save(ctx.fs)?;
+            ctx.save_progress_dirty()?;
         }
     }
 
@@ -8183,7 +9755,7 @@ pub fn on_condition_event<S: PushSink + ?Sized>(
                 pc.info
                     .set_key_int(&format!("LpSelf:{id}:{target_id}"), i64::from(value));
             }
-            pc.save(ctx.fs)?;
+            ctx.save_progress_dirty()?;
         }
         let mut finish_targets = Vec::new();
         for lp_id in &entered {
@@ -8234,7 +9806,7 @@ pub fn on_condition_event<S: PushSink + ?Sized>(
     } && let Some(pc) = ctx.progress_comp.as_deref_mut()
     {
         let _ = pc.info.add_key_int(stat_key, 1);
-        let _ = pc.save(ctx.fs);
+        let _ = ctx.save_progress_dirty();
     }
 
     let mut candidate_ids = Vec::new();
@@ -8338,7 +9910,7 @@ pub fn on_condition_event<S: PushSink + ?Sized>(
                     }
                 }
                 if dirty_vars {
-                    ctx.quest_comp.save(ctx.fs)?;
+                    ctx.save_quest_dirty()?;
                 }
             }
             let _ =
@@ -8550,8 +10122,8 @@ pub fn on_entity_hit<S: PushSink + ?Sized>(
         complete_lp_child_quest(ctx, lp_id, &node, true, &mut dirty_pc, None)?;
         let _ = append_unique_int(&mut step_lps, lp_id);
     }
-    if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty_pc && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
     for lp_id in step_lps {
         if !ctx.quest_comp.info.completed_level_plays.contains(&lp_id)
@@ -8659,5 +10231,340 @@ mod tests {
         assert!(allows_level_play_client_submit("ScheduleTime"));
         assert!(allows_level_play_client_submit("CheckClientConditionGroup"));
         assert!(allows_level_play_client_submit("FinishArcadeGameplay"));
+    }
+
+    #[test]
+    fn level_play_quest_failed_inside_sequence_ignores_passive_failed_conditions() {
+        use crate::component::player::{
+            PlayerBasicComponent, PlayerEchoComponent, PlayerInventoryComponent,
+            PlayerMapComponent, PlayerProgressComponent, PlayerQuestComponent,
+            PlayerWeaponComponent,
+        };
+        use crate::sink::VecPushSink;
+        use sonoro_gamesv_data::Assets;
+        use sonoro_gamesv_data::lazy_node_store::NodeEntry;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wuwa_lp_fail_seq_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = sonoro_common::fs::FileSystem::open(dir.to_str().unwrap()).unwrap();
+        let assets = Assets::default();
+
+        let passive_fcs = [
+            serde_json::json!({ "CanGiveUp": true }),
+            serde_json::json!({
+                "CompareVar": [{
+                    "Var": { "Source": "Global", "Keyword": "unused_fail_var" },
+                    "Value": { "Source": "Constant", "Value": 1 },
+                    "Compare": "Eq"
+                }]
+            }),
+            serde_json::json!({ "EntityDeathCondition": { "EntityIds": [999_001] } }),
+            serde_json::json!({ "IsLeaveDungeonFailure": true }),
+        ];
+
+        for (idx, fc) in passive_fcs.into_iter().enumerate() {
+            let lp_id = 990_000_000 + idx as i32;
+            let mut sink = VecPushSink::default();
+            let mut events = EventQueue::default();
+            let mut basic = PlayerBasicComponent {
+                player_id: 1,
+                ..Default::default()
+            };
+            let mut inv = PlayerInventoryComponent {
+                player_id: 1,
+                ..Default::default()
+            };
+            let mut wep = PlayerWeaponComponent {
+                player_id: 1,
+                ..Default::default()
+            };
+            let mut echo = PlayerEchoComponent {
+                player_id: 1,
+                ..Default::default()
+            };
+            let mut map = PlayerMapComponent {
+                player_id: 1,
+                ..Default::default()
+            };
+            let mut quest = PlayerQuestComponent {
+                player_id: 1,
+                ..Default::default()
+            };
+            quest.info.progress.entered_level_plays.push(lp_id);
+            let mut prog = PlayerProgressComponent {
+                player_id: 1,
+                ..Default::default()
+            };
+            let mut scene = crate::scene::Scene::from_parts(
+                1,
+                8,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            );
+            scene.join_scene_pushed = true;
+            scene.scene_loading_finished = true;
+
+            let nodes = vec![
+                NodeEntry {
+                    id: 1,
+                    parent_id: 0,
+                    node_type: "Sequence".to_string(),
+                    count: 0,
+                    reward_id: 0,
+                    data: serde_json::json!({"Type": "Sequence", "Id": 1, "ParentNodeId": 0}),
+                },
+                NodeEntry {
+                    id: 2,
+                    parent_id: 1,
+                    node_type: "ChildQuest".to_string(),
+                    count: 0,
+                    reward_id: 0,
+                    data: serde_json::json!({
+                        "Type": "ChildQuest",
+                        "Id": 2,
+                        "ParentNodeId": 1,
+                        "Condition": {
+                            "Type": "ReachArea",
+                            "Pos": { "X": 500_000.0, "Y": 500_000.0, "Z": 0.0 },
+                            "Range": 100
+                        }
+                    }),
+                },
+                NodeEntry {
+                    id: 3,
+                    parent_id: 1,
+                    node_type: "QuestFailed".to_string(),
+                    count: 0,
+                    reward_id: 0,
+                    data: serde_json::json!({
+                        "Type": "QuestFailed",
+                        "Id": 3,
+                        "ParentNodeId": 1,
+                        "FailedCondition": fc
+                    }),
+                },
+            ];
+
+            let mut qctx = QuestContext {
+                assets: &assets,
+                fs: &fs,
+                sink: &mut sink,
+                scene: Some(&mut scene),
+                scene_comp: None,
+                events: &mut events,
+                basic_comp: &mut basic,
+                inventory_comp: &mut inv,
+                weapon_comp: &mut wep,
+                echo_comp: &mut echo,
+                map_comp: &mut map,
+                quest_comp: &mut quest,
+                role_comp: None,
+                guide_comp: None,
+                mail_comp: None,
+                progress_comp: Some(&mut prog),
+                dirty_saves: None,
+                activity_notify: None,
+            };
+            let mut lctx = LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            let mut newly_activated = Vec::new();
+            let mut newly_actions = Vec::new();
+            let mut dirty_pc = false;
+            let mut steps = 0usize;
+            let res = step_level_play_node(
+                &mut lctx,
+                lp_id,
+                &nodes,
+                &nodes[0],
+                false,
+                true,
+                None,
+                &mut newly_activated,
+                &mut newly_actions,
+                &mut None,
+                &mut dirty_pc,
+                &mut steps,
+            )
+            .unwrap();
+            assert_eq!(res, LpStepResult::Running, "passive FailedCondition idx={idx}");
+            assert!(!lctx.quest_comp.info.completed_level_plays.contains(&lp_id));
+            assert_ne!(lctx.scene.last_lp_rollback.0, lp_id);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn level_play_fix_processor_runs_once_and_respects_node_reset() {
+        use crate::component::player::{
+            PlayerBasicComponent, PlayerEchoComponent, PlayerInventoryComponent,
+            PlayerMapComponent, PlayerProgressComponent, PlayerQuestComponent,
+            PlayerWeaponComponent,
+        };
+        use crate::sink::VecPushSink;
+        use sonoro_gamesv_data::Assets;
+        use sonoro_gamesv_data::lazy_node_store::NodeEntry;
+        use sonoro_proto::enums::BtType;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wuwa_lp_fix_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = sonoro_common::fs::FileSystem::open(dir.to_str().unwrap()).unwrap();
+        let assets = Assets::default();
+        let mut sink = VecPushSink::default();
+        let mut events = EventQueue::default();
+        let mut basic = PlayerBasicComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut inv = PlayerInventoryComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut wep = PlayerWeaponComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut echo = PlayerEchoComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut map = PlayerMapComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut quest = PlayerQuestComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut prog = PlayerProgressComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut scene = crate::scene::Scene::from_parts(
+            1,
+            8,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        scene.join_scene_pushed = true;
+        scene.scene_loading_finished = true;
+
+        let lp_id = 143_850_005;
+        let cq_node = NodeEntry {
+            id: 36,
+            parent_id: 2,
+            node_type: "ChildQuest".to_string(),
+            count: 0,
+            reward_id: 0,
+            data: serde_json::json!({
+                "Type": "ChildQuest",
+                "Id": 36,
+                "ParentNodeId": 2,
+                "Condition": {
+                    "Type": "CheckConditionGroup",
+                    "Condition": {
+                        "Type": 0,
+                        "Conditions": [{
+                            "Type": "CheckEntitesExist",
+                            "EntityIds": [888_001],
+                            "IsExist": true
+                        }]
+                    }
+                },
+                "FixProcessor": {
+                    "FixActions": [{
+                        "Timing": "OnProgress",
+                        "Condition": {
+                            "Type": 0,
+                            "Conditions": [{
+                                "Type": "CheckEntitesExist",
+                                "EntityIds": [888_001],
+                                "IsExist": false
+                            }]
+                        },
+                        "ThenActions": [
+                            {
+                                "Name": "SetVar",
+                                "Params": {
+                                    "VarLeft": {
+                                        "Type": "Int",
+                                        "Source": "Global",
+                                        "Keyword": "lp_fix_test_var"
+                                    },
+                                    "VarRight": {
+                                        "Source": "Constant",
+                                        "Value": 1
+                                    }
+                                }
+                            },
+                            {
+                                "Name": "FinishCondition",
+                                "Params": {}
+                            }
+                        ]
+                    }]
+                }
+            }),
+        };
+
+        let mut qctx = QuestContext {
+            assets: &assets,
+            fs: &fs,
+            sink: &mut sink,
+            scene: Some(&mut scene),
+            scene_comp: None,
+            events: &mut events,
+            basic_comp: &mut basic,
+            inventory_comp: &mut inv,
+            weapon_comp: &mut wep,
+            echo_comp: &mut echo,
+            map_comp: &mut map,
+            quest_comp: &mut quest,
+            role_comp: None,
+            guide_comp: None,
+            mail_comp: None,
+            progress_comp: Some(&mut prog),
+            dirty_saves: None,
+            activity_notify: None,
+        };
+        let mut lctx = LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+
+        let first = run_lp_fix_processor(&mut lctx, lp_id, &cq_node, &["OnProgress", "Default"], true)
+            .unwrap();
+        assert!(first.ran_any && first.finish_condition);
+        assert_eq!(lctx.quest_comp.info.get_var_int("lp_fix_test_var"), 1);
+
+        let second =
+            run_lp_fix_processor(&mut lctx, lp_id, &cq_node, &["OnProgress", "Default"], true)
+                .unwrap();
+        assert!(!second.ran_any && !second.finish_condition);
+
+        lctx.scene
+            .clear_fix_actions_for_node(BtType::BtTypeLevelPlay, lp_id, cq_node.id);
+        let after_reset =
+            run_lp_fix_processor(&mut lctx, lp_id, &cq_node, &["OnProgress", "Default"], true)
+                .unwrap();
+        assert!(after_reset.ran_any && after_reset.finish_condition);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

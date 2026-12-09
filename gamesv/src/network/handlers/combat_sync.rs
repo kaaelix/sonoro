@@ -523,7 +523,7 @@ pub fn handle_use_skill_request(
             }
         }
         if dirty {
-            let _ = state.player_components.progress.save(&state.fs);
+            state.dirty_saves.mark_progress_dirty();
         }
         if state.scene.is_some() {
             let mut qctx = state.quest_context(events);
@@ -1132,6 +1132,7 @@ pub fn handle_buff_item_request(
         }];
         let paid = consume::consume_costs(
             &mut state.conn,
+            Some(&mut state.dirty_saves),
             &state.fs,
             &mut state.player_components.basic,
             &mut state.player_components.inventory,
@@ -1153,11 +1154,7 @@ pub fn handle_buff_item_request(
         .progress
         .info
         .set_key_int(&key, cd_until);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     if let Some(bi) = buff_cfg
         && !bi.Buffs.is_empty()
@@ -1290,11 +1287,7 @@ pub fn handle_buff_item_request(
                 player_id: state.player_id,
                 role_id: target_role,
             });
-            let _ = role_helper::save_role_info(
-                &state.fs,
-                &state.player_components.role,
-                target_role,
-            );
+            state.dirty_saves.mark_role_dirty(target_role);
         }
         if !pack_data.is_empty() {
             let _ = state.conn.push_msg(
@@ -1351,11 +1344,7 @@ pub fn handle_atomic_process_add_buff_request(
         let key = format!("bt_buff:{}:{}:{buff_id}", req.TreeIncId, req.EntityId);
         state.player_components.progress.info.set_key_int(&key, 1);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut qctx = state.quest_context(events);
     let _ = quest_engine::events::on_gameplay_state_changed(&mut qctx, "AtomicProcess");
     Ok(AtomicProcessAddBuffResponse {
@@ -1372,11 +1361,7 @@ pub fn handle_atomic_process_remove_buff_request(
         let key = format!("bt_buff:{}:{}:{buff_id}", req.TreeIncId, req.EntityId);
         state.player_components.progress.info.set_key_int(&key, 0);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut qctx = state.quest_context(events);
     let _ = quest_engine::events::on_gameplay_state_changed(&mut qctx, "AtomicProcess");
     Ok(AtomicProcessRemoveBuffResponse {
@@ -1394,11 +1379,7 @@ pub fn handle_atomic_process_teleport_request(
         .progress
         .info
         .add_key_int("combat:atomic_tp", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut qctx = state.quest_context(events);
     let _ = quest_engine::events::on_gameplay_state_changed(&mut qctx, "AtomicProcess");
     Ok(AtomicProcessTeleportResponse {
@@ -1414,11 +1395,7 @@ pub fn handle_avoid_block_client_init_done_request(
         &format!("avoid_block:init:{}", req.NodeId),
         req.TreeIncId,
     );
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(AvoidBlockClientInitDoneResponse {
         ErrorId: Some(ErrorCode::Success),
     })
@@ -1443,11 +1420,7 @@ pub fn handle_avoid_block_submit_over_node_request(
             .info
             .mark_claim(&format!("avoid_block:win:{}", req.NodeId));
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(AvoidBlockSubmitOverNodeResponse {
         ErrorId: Some(ErrorCode::Success),
     })
@@ -1515,11 +1488,7 @@ pub fn handle_beam_cast_hit_player_request(
         .progress
         .info
         .add_key_int("combat:beam_hit", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(BeamCastHitPlayerResponse {
         Code: Some(ErrorCode::Success),
     })
@@ -1533,11 +1502,7 @@ pub fn handle_deadeye_shoot_hit_request(
         "deadeye:hits",
         i64::try_from(req.EntityIds.len()).unwrap_or(i64::MAX),
     );
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let mut events = EventQueue::new();
     let inst_id = if req.InstId > 0 {
@@ -2094,11 +2059,7 @@ fn apply_target_gear_hit_inner(
         .progress
         .info
         .add_key_int(&format!("gear_hit:{cfg_id}"), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let multi_map = cfg_id > 0 && quest_actions::is_multi_map_entity(&state.assets, cfg_id);
     let resolution = if cfg_id > 0 {
         resolve_target_gear_hit(state, map_id, cfg_id, multi_map, &req)
@@ -2131,7 +2092,7 @@ fn apply_target_gear_hit_inner(
                     &next_state,
                     multi_map,
                 );
-                let _ = state.player_components.quest.save(&state.fs);
+                state.dirty_saves.mark_quest_dirty();
                 if let Ok(cid32) = i32::try_from(cfg_id) {
                     let mut qctx = state.quest_context(events);
                     let mut cbs = quest_engine::action_callbacks();
@@ -2485,7 +2446,7 @@ fn apply_throw_damage_inner(
                 if let Some(due_ms) = refresh_cd_due {
                     if let Some(scene) = state.scene.as_mut() {
                         scene.instance.set_respawn_cooldown(cid32, now_ms, due_ms);
-                        let _ = scene.save_instance(&state.fs);
+                        state.dirty_saves.mark_scene_instance_dirty();
                     }
                 } else {
                     state.player_components.quest.info.set_entity_hidden_in_map(
@@ -2519,16 +2480,8 @@ fn apply_throw_damage_inner(
         }
     }
 
-    state
-        .player_components
-        .quest
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_quest_dirty();
+    state.dirty_saves.mark_progress_dirty();
     let mut qctx = state.quest_context(events);
     if let Err(err) = sonoro_gamesv_logic::helpers::world_controllers::tick_world_controllers(&mut qctx) {
         tracing::warn!(target: "combat_sync", "tick_world_controllers after throw damage failed: {err}");
@@ -2710,11 +2663,7 @@ pub fn handle_entity_buff_producer_request(
         .progress
         .info
         .add_key_int(&format!("buff_prod:req:{}", req.BuffConsumerId), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let (cfg_id, map_id, has_live_consumer) = if let Some(scene) = state.scene.as_ref() {
         let cfg = scene
             .find_config_id_by_net_id(req.BuffConsumerId)
@@ -2770,11 +2719,7 @@ pub fn handle_entity_buff_producer_operate_request(
         .progress
         .info
         .set_key_int(&format!("buff_prod:op:{}", req.OpEntityId), op_val);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     if let Some(scene) = state.scene.as_ref() {
         let resolved_cfg = scene
@@ -2932,11 +2877,7 @@ pub fn handle_quick_hack_skill_request(
         .progress
         .info
         .set_key_int(&format!("quickhack:{cfg_id}"), i64::from(req.SkillId));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let mut matched_actions = None;
     let mut cur_state = state
@@ -3044,7 +2985,7 @@ pub fn handle_quick_hack_skill_request(
                     cfg_id,
                 ),
             );
-            let _ = state.player_components.quest.save(&state.fs);
+            state.dirty_saves.mark_quest_dirty();
             if let Ok(cid32) = i32::try_from(cfg_id) {
                 let mut qctx = state.quest_context(events);
                 let _ = quest_engine::on_entity_state_changed(
@@ -3151,11 +3092,7 @@ pub fn handle_simple_combat_entity_die_request(
             }
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(SimpleCombatEntityDieResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -3232,11 +3169,7 @@ pub fn handle_set_client_global_var_request(
                 _ => state.player_components.progress.info.set_key_int(&key, 1),
             }
         }
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(SetClientGlobalVarResponse {
         ErrorId: Some(ErrorCode::Success),
@@ -3273,11 +3206,7 @@ pub fn handle_client_basic_info_request(
             .progress
             .info
             .set_key_int("client:lang", i64::from(info.Language));
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(ClientBasicInfoResponse {})
 }
@@ -3291,11 +3220,7 @@ pub fn handle_simple_track_report_request(
         .progress
         .info
         .add_key_int("track:report_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let last_inst = state.player_components.scene.last_scene_info.instance_id;
     let mut msgs = Vec::new();

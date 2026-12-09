@@ -53,7 +53,7 @@ pub fn apply_client_unlock_achievement<S: PushSink + ?Sized>(
         ach_id,
         now_u32,
     ) {
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
     Ok(())
 }
@@ -85,7 +85,7 @@ pub fn apply_rogue_goto_next_floor<S: PushSink + ?Sized>(
     if let Some(pc) = ctx.progress_comp.as_deref_mut() {
         pc.info.set_key_int("rogue:room", i64::from(room_id));
         pc.info.set_key_int("rogue:floor", i64::from(floor));
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
 
     ctx.sink.push(
@@ -160,7 +160,7 @@ pub fn apply_rogue_select_room<S: PushSink + ?Sized>(
             .collect::<Vec<_>>()
             .join(",");
         pc.info.set_key_str("rogue:role_room_candidates", &csv);
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
 
     ctx.sink.push(
@@ -180,7 +180,7 @@ pub fn apply_rogue_receive_reward<S: PushSink + ?Sized>(
     let (season_id, currency_val) = if let Some(pc) = ctx.progress_comp.as_deref_mut() {
         let sid = pc.info.get_key_int("rogue:season").max(1) as i32;
         let bal = pc.info.add_key_int("rogue:currency", 50).max(50) as i32;
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
         (sid, bal)
     } else {
         (1, 50)
@@ -258,7 +258,7 @@ pub fn apply_dango_abyss_goto_next_floor<S: PushSink + ?Sized>(
         let gb = pc.info.get_key_int("abyss:gain_box").max(0) as i32;
         let mb = pc.info.get_key_int("abyss:reward_box").max(0) as i32;
         let sc = pc.info.get_key_int("abyss:score").max(0) as i32;
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
         (gb, mb, sc)
     } else {
         (0, 0, 0)
@@ -544,7 +544,7 @@ pub fn switch_team_to_second_roles<S: PushSink + ?Sized>(
         return Ok(());
     };
     let desired_cur = second_roles[0];
-    if let Err(err) = trial_roles::sync_formation_entities(
+    if let Err(err) = trial_roles::sync_formation_entities_with_dirty(
         scene,
         ctx.fs,
         ctx.assets,
@@ -555,6 +555,7 @@ pub fn switch_team_to_second_roles<S: PushSink + ?Sized>(
         ctx.echo_comp,
         &second_roles,
         desired_cur,
+        ctx.dirty_saves.as_deref_mut(),
     ) {
         tracing::warn!("ChangeFightTeam sync_formation_entities failed: {err}");
     }
@@ -583,7 +584,7 @@ pub fn apply_honami_story_interact_pickup<S: PushSink + ?Sized>(
     if let Some(pc) = ctx.progress_comp.as_deref_mut() {
         pc.info.add_key_int(&format!("honami:item:{item_id}"), 1);
         pc.info.mark_claim(&format!("honami_col:{item_id}"));
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
 
     ctx.sink.push(
@@ -723,7 +724,7 @@ pub fn apply_rover_rogue_activate<S: PushSink + ?Sized>(
                 .map_or(1_000_000_001, |l| l.Id);
             if let Some(pc) = ctx.progress_comp.as_deref_mut() {
                 pc.info.mark_claim(&format!("rover_rogue:loot:{loot_id}"));
-                pc.save(ctx.fs)?;
+                ctx.save_progress_dirty()?;
             }
             ctx.sink.push(
                 RoverRogueLootChangeNotify::MSG_ID,

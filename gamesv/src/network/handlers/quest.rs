@@ -39,10 +39,8 @@ pub fn handle_quest_review_info_request(
         .info
         .set_key_int("quest:finished_cnt", finished_cnt);
     state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+        .dirty_saves
+        .mark_progress(sonoro_gamesv_logic::scene::now_millis());
     Ok(QuestReviewInfoResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -65,12 +63,7 @@ pub fn handle_set_quest_focus_mode_request(
     req: SetQuestFocusModeRequest,
 ) -> Result<SetQuestFocusModeResponse, String> {
     state.player_components.quest.info.focus_quest_id = req.QuestId;
-    comp_util::save_struct(
-        &state.fs,
-        &state.player_components.quest.info,
-        &format!("player/{}/quest_info", state.player_id),
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_quest_dirty();
     let _ = state.conn.push_msg(
         FocusQuestSetNotify::MSG_ID,
         &FocusQuestSetNotify {
@@ -88,12 +81,7 @@ pub fn handle_cancel_quest_focus_mode_request(
     _req: CancelQuestFocusModeRequest,
 ) -> Result<CancelQuestFocusModeResponse, String> {
     state.player_components.quest.info.focus_quest_id = 0;
-    comp_util::save_struct(
-        &state.fs,
-        &state.player_components.quest.info,
-        &format!("player/{}/quest_info", state.player_id),
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_quest_dirty();
     Ok(CancelQuestFocusModeResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -200,7 +188,7 @@ pub fn handle_submit_photo_node_request(
         .progress
         .info
         .mark_claim("photo:submitted");
-    let _ = state.player_components.progress.save(&state.fs);
+    state.dirty_saves.mark_progress_dirty();
     let mut qctx = state.quest_context(events);
     quest_engine::events::on_photo_submitted(&mut qctx, req.TreeOwnerId, req.TreeIncId, req.NodeId)
         .map_err(|e| e.to_string())?;
@@ -368,11 +356,7 @@ pub fn handle_quest_red_dot_request(
         .progress
         .info
         .set_key_int(&k, i64::from(req.Operate));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(QuestRedDotResponse {
         ErrorId: Some(ErrorCode::Success),
     })
@@ -385,11 +369,7 @@ pub fn handle_action_finish_request(
 ) -> Result<ActionFinishResponse, String> {
     let k = format!("quest:act_fin:{}:{}", req.IncId, req.StartIndex);
     state.player_components.progress.info.mark_claim(&k);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut qctx = state.quest_context(events);
     quest_engine::events::on_condition_state_changed(&mut qctx).map_err(|e| e.to_string())?;
 
@@ -531,11 +511,7 @@ pub fn handle_quest_action_request(
     if req.QuestId > 0 {
         let k = format!("quest:act:{}:{}:{}", req.QuestId, req.NodeId, req.ActionId);
         if state.player_components.progress.info.mark_claim(&k) {
-            state
-                .player_components
-                .progress
-                .save(&state.fs)
-                .map_err(|e| e.to_string())?;
+            state.dirty_saves.mark_progress_dirty();
         }
     }
     let mut qctx = state.quest_context(events);
@@ -626,11 +602,7 @@ pub fn handle_role_quest_accept_request(
         let next_pts = (cur_pts - i64::from(consume_pts)).max(0);
         info.mark_claim("role_quest:point_init");
         info.set_key_int("role_quest:point", next_pts);
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(RoleQuestAcceptResponse {
         ErrorId: Some(ErrorCode::Success),
@@ -645,11 +617,7 @@ pub fn handle_role_favor_accept_quest_request(
     let qt_id = req.QuestType.map_or(0, |qt| qt as i32);
     let k = format!("role_favor_quest:{}:{qt_id}", req.RoleId);
     state.player_components.progress.info.mark_claim(&k);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut qctx = state.quest_context(events);
     if let Err(err) = quest_engine::events::on_condition_state_changed(&mut qctx) {
         tracing::warn!(target: "quest", "on_role_favor_accept_quest failed: {err}");
@@ -709,10 +677,8 @@ pub fn handle_submit_awake_and_load_entity_node_request(
     }
     if dirty {
         state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+            .dirty_saves
+            .mark_progress(sonoro_gamesv_logic::scene::now_millis());
     }
 
     let mut qctx = state.quest_context(events);

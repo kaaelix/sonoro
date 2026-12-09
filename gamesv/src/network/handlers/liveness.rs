@@ -118,11 +118,7 @@ pub fn handle_liveness_take_request(
     }
 
     if changed {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
 
     Ok(LivenessTakeResponse {
@@ -192,11 +188,7 @@ pub fn handle_liveness_task_take_request(
     }
 
     if changed {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
         let count = state.player_components.progress.info.liveness.liveness_count;
         let _ = state.conn.push_msg(
             LivenessCountUpdateNotify::MSG_ID,

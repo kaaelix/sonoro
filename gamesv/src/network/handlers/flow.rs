@@ -35,6 +35,20 @@ pub fn handle_flow_end_request(
             }
         });
     let prev_instance_id = state.player_components.scene.last_scene_info.instance_id;
+    let prev_fade_out_seq = state
+        .scene
+        .as_ref()
+        .map_or(0, |s| s.fade_out_pushed_seq);
+    let prev_disable_auto_fade_out = had_active_flow
+        && state
+            .assets
+            .flow_states
+            .get_flow_state(&prev_flow_list, prev_flow_id, prev_state_id)
+            .ok()
+            .flatten()
+            .is_some_and(|v| {
+                sonoro_gamesv_data::lazy_flow_store::flow_has_disable_auto_fade_out(&v)
+            });
 
     {
         let mut qctx = state.quest_context(events);
@@ -83,23 +97,47 @@ pub fn handle_flow_end_request(
                 s.active_flow_state_id,
             )
     });
+    let fade_out_just_pushed = state
+        .scene
+        .as_ref()
+        .is_some_and(|s| s.fade_out_pushed_seq != prev_fade_out_seq);
+    let need_auto_fade_clear = prev_disable_auto_fade_out && !fade_out_just_pushed;
     let chained_skip =
         req.IsSkip && had_active_flow && active_flow_inc_id != 0 && !active_flow_manages_fade;
-    if (!has_blocking_flow && !has_pending_transition && client_black_screen_open) || chained_skip
+    let now_ms = sonoro_gamesv_logic::scene::now_millis();
+    let keep_after_tree_end = state
+        .scene
+        .as_ref()
+        .is_some_and(|s| s.client_black_screen_keep_after_tree_end);
+    let min_hold_elapsed = state
+        .scene
+        .as_ref()
+        .is_none_or(|s| now_ms >= s.client_black_screen_min_hold_until_ms);
+    let has_paused_action = state
+        .scene
+        .as_ref()
+        .is_some_and(|s| s.has_any_paused_action_node());
+    if (!has_blocking_flow
+        && !has_pending_transition
+        && !keep_after_tree_end
+        && min_hold_elapsed
+        && !has_paused_action
+        && (client_black_screen_open || need_auto_fade_clear))
+        || chained_skip
     {
         if same_instance {
             push_skip_black_screen_clear(state, prev_flow_list, prev_flow_id, prev_state_id);
         } else if let Some(scene) = state.scene.as_mut() {
             // Defer clearing until SceneLoadingFinishRequest so CameraFade stays active during load.
-            scene.client_black_screen_open = true;
+            scene.mark_client_black_screen_open(now_ms, true);
         }
-    } else if req.IsSkip
+    } else if (req.IsSkip || need_auto_fade_clear)
         && had_active_flow
         && !has_blocking_flow
         && (!same_instance || has_pending_transition)
         && let Some(scene) = state.scene.as_mut()
     {
-        scene.client_black_screen_open = true;
+        scene.mark_client_black_screen_open(now_ms, true);
     }
 
     Ok(FlowEndResponse {
@@ -114,7 +152,8 @@ pub(crate) fn push_skip_black_screen_clear(
     state_id: i32,
 ) {
     if let Some(scene) = state.scene.as_mut() {
-        scene.client_black_screen_open = false;
+        scene.clear_client_black_screen_flags();
+        scene.record_fade_out_pushed();
     }
     let _ = state.conn.push_msg(
         FlowServerSkipNotify::MSG_ID,
@@ -128,11 +167,15 @@ pub(crate) fn push_skip_black_screen_clear(
 }
 
 pub(crate) fn clear_client_black_screen_if_idle(state: &mut State) {
+    let now_ms = sonoro_gamesv_logic::scene::now_millis();
     let should_clear = state.scene.as_ref().is_some_and(|scene| {
         scene.client_black_screen_open
+            && !scene.client_black_screen_keep_after_tree_end
+            && now_ms >= scene.client_black_screen_min_hold_until_ms
             && !scene.has_any_active_blocking_flow()
             && !scene.has_pending_black_screen_transition()
             && !scene.is_scene_loading_or_transitioning()
+            && !scene.has_any_paused_action_node()
     });
     if should_clear {
         push_skip_black_screen_clear(state, String::new(), 0, 0);

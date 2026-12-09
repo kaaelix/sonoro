@@ -97,9 +97,12 @@ pub fn save_basic_info(fs: &FileSystem, basic_comp: &PlayerBasicComponent) -> io
     comp_util::save_struct(fs, &basic_comp.info, &path)
 }
 
-pub fn sync_and_save(fs: &FileSystem, basic_comp: &mut PlayerBasicComponent) -> io::Result<()> {
+pub fn sync_and_save(
+    dirty_saves: &mut crate::schedulers::DirtySaveQueue,
+    basic_comp: &mut PlayerBasicComponent,
+) -> io::Result<()> {
     if sync_energy(basic_comp, now_seconds()) {
-        save_basic_info(fs, basic_comp)?;
+        dirty_saves.mark_basic_dirty();
     }
     Ok(())
 }
@@ -116,7 +119,7 @@ pub fn can_add_waveplate(basic_comp: &mut PlayerBasicComponent, amount: i32) -> 
 
 pub fn add_waveplate<S: PushSink + ?Sized>(
     sink: &mut S,
-    fs: &FileSystem,
+    dirty_saves: &mut crate::schedulers::DirtySaveQueue,
     basic_comp: &mut PlayerBasicComponent,
     amount: i32,
 ) -> io::Result<bool> {
@@ -137,14 +140,14 @@ pub fn add_waveplate<S: PushSink + ?Sized>(
         basic_comp.info.last_renew_energy_time = now_sec;
         basic_comp.info.last_store_energy_time = now_sec;
     }
-    save_basic_info(fs, basic_comp)?;
+    dirty_saves.mark_basic_dirty();
     push_energy_notify(sink, basic_comp);
     Ok(true)
 }
 
 pub fn consume_waveplate<S: PushSink + ?Sized>(
     sink: &mut S,
-    fs: &FileSystem,
+    dirty_saves: &mut crate::schedulers::DirtySaveQueue,
     basic_comp: &mut PlayerBasicComponent,
     amount: i32,
 ) -> io::Result<bool> {
@@ -162,7 +165,7 @@ pub fn consume_waveplate<S: PushSink + ?Sized>(
         basic_comp.info.last_renew_energy_time = now_sec;
         basic_comp.info.last_store_energy_time = now_sec;
     }
-    save_basic_info(fs, basic_comp)?;
+    dirty_saves.mark_basic_dirty();
     push_energy_notify(sink, basic_comp);
     Ok(true)
 }

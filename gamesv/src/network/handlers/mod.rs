@@ -5239,7 +5239,7 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::ApplyJoinWorldResponse,
             coop::handle_apply_join_world_request
         ),
-        pb::AgreeJoinResultRequest::MSG_ID => req_noev!(
+        pb::AgreeJoinResultRequest::MSG_ID => req_ev!(
             state,
             rpc_id,
             msg_id,
@@ -5248,7 +5248,7 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::AgreeJoinResultResponse,
             coop::handle_agree_join_result_request
         ),
-        pb::LeaveWorldTeamRequest::MSG_ID => req_noev!(
+        pb::LeaveWorldTeamRequest::MSG_ID => req_ev!(
             state,
             rpc_id,
             msg_id,
@@ -5257,7 +5257,7 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::LeaveWorldTeamResponse,
             coop::handle_leave_world_team_request
         ),
-        pb::KickWorldTeamRequest::MSG_ID => req_noev!(
+        pb::KickWorldTeamRequest::MSG_ID => req_ev!(
             state,
             rpc_id,
             msg_id,

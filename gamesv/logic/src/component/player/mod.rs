@@ -257,7 +257,38 @@ impl PlayerProgressComponent {
 #[derive(Debug, Default)]
 pub struct LoginRestore {
     pub reenter_quests: Vec<i32>,
+    pub reenter_level_play_blocks: Vec<(i32, Vec<i32>, Vec<i32>)>,
     pub pos_rollback: Option<crate::helpers::save_block::PosRollback>,
+    pub pos_rollback_candidates: Vec<crate::helpers::save_block::PosRollback>,
+    pub pos_rollback_fallback: Option<(i32, [f32; 3], Option<[f32; 3]>)>,
+}
+
+impl LoginRestore {
+    pub fn push_pos_rollback_candidate(&mut self, rb: crate::helpers::save_block::PosRollback) {
+        if self.pos_rollback.is_none() {
+            self.pos_rollback = Some(rb);
+        }
+        if !self.pos_rollback_candidates.contains(&rb) {
+            self.pos_rollback_candidates.push(rb);
+        }
+    }
+
+    pub fn push_pos_rollback_fallback(
+        &mut self,
+        inst_id: i32,
+        pos: [f32; 3],
+        rot: Option<[f32; 3]>,
+    ) {
+        if self.pos_rollback_fallback.is_none() {
+            self.pos_rollback_fallback = Some((inst_id, pos, rot));
+        }
+    }
+
+    pub fn clear_pos_rollback(&mut self) {
+        self.pos_rollback = None;
+        self.pos_rollback_candidates.clear();
+        self.pos_rollback_fallback = None;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -326,6 +357,26 @@ impl PlayerSettingsComponent {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct PlayerSaveRefs<'a> {
+    pub basic: &'a PlayerBasicComponent,
+    pub role: &'a PlayerRoleComponent,
+    pub weapon: &'a PlayerWeaponComponent,
+    pub echo: &'a PlayerEchoComponent,
+    pub cosmetic: &'a PlayerCosmeticComponent,
+    pub inventory: &'a PlayerInventoryComponent,
+    pub gacha: &'a PlayerGachaComponent,
+    pub guide: &'a PlayerGuideComponent,
+    pub map: &'a PlayerMapComponent,
+    pub music: &'a PlayerMusicComponent,
+    pub quest: &'a PlayerQuestComponent,
+    pub mail: &'a PlayerMailComponent,
+    pub scene: &'a PlayerSceneComponent,
+    pub motor: &'a PlayerMotorComponent,
+    pub settings: &'a PlayerSettingsComponent,
+    pub progress: &'a PlayerProgressComponent,
+}
+
 #[derive(Debug)]
 pub struct PlayerComponentStorage {
     pub player_id: i32,
@@ -377,5 +428,26 @@ impl PlayerComponentStorage {
             settings: PlayerSettingsComponent::init(fs, player_id)?,
             progress: PlayerProgressComponent::init(fs, player_id)?,
         })
+    }
+
+    pub fn save_refs(&self) -> PlayerSaveRefs<'_> {
+        PlayerSaveRefs {
+            basic: &self.basic,
+            role: &self.role,
+            weapon: &self.weapon,
+            echo: &self.echo,
+            cosmetic: &self.cosmetic,
+            inventory: &self.inventory,
+            gacha: &self.gacha,
+            guide: &self.guide,
+            map: &self.map,
+            music: &self.music,
+            quest: &self.quest,
+            mail: &self.mail,
+            scene: &self.scene,
+            motor: &self.motor,
+            settings: &self.settings,
+            progress: &self.progress,
+        }
     }
 }

@@ -10,9 +10,9 @@ use sonoro_gamesv_fs::special_item_incr;
 use sonoro_proto::pb::PhantomItemAddNotify;
 
 use crate::commands::respond;
-use crate::component::comp_util;
 use crate::component::player::PlayerEchoComponent;
 use crate::event_queue::EventQueue;
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
 
 #[allow(dead_code)]
@@ -204,7 +204,7 @@ pub mod echo {
     use super::*;
 
     pub const ALIAS: &str = "ec";
-    pub const DESCRIPTION: &str = "creates a custom Echo.\nusage: echo [echo_id] [sonata_id] [main] [sub] [tier] ...\n\nMain stat a-m:\na CR, b CD, c ATK%, d HP%, e DEF%, f Heal\ng Glacio, h Fusion, i Electro, j Aero\nk Spectro, l Havoc, m Energy\n\nSub stats a-m:\na HP, b ATK, c DEF, d HP%, e ATK%, f DEF%\ng Skill, h Basic, i Heavy, j Liberation\nk CR, l CD, m Energy\n\ntier: stat roll value. 1 is the lowest, higher is better.";
+    pub const DESCRIPTION: &str = "creates a custom Echo.\nusage: echo [echo_id] [sonata_id] [main] [sub1] [tier1?] ...\n\nMain stat:\n  a / cr      Crit Rate        b / cd       Crit DMG\n  c / atk%    ATK%             d / hp%      HP%\n  e / def%    DEF%             f / heal     Healing Bonus\n  g / glacio  Glacio DMG       h / fusion   Fusion DMG\n  i / electro Electro DMG      j / aero     Aero DMG\n  k / spectro Spectro DMG      l / havoc    Havoc DMG\n  m / er      Energy Regen\n\nSubstats (tier optional, defaults to max):\n  a / hp      Flat HP          b / atk      Flat ATK\n  c / def     Flat DEF         d / hp%      HP%\n  e / atk%    ATK%             f / def%     DEF%\n  g / skill   Skill DMG        h / basic    Basic ATK DMG\n  i / heavy   Heavy ATK DMG    j / lib      Liberation DMG\n  k / cr      Crit Rate        l / cd       Crit DMG\n  m / er      Energy Regen";
 
     #[allow(clippy::too_many_arguments)]
     pub fn call<S: PushSink + ?Sized>(
@@ -212,20 +212,12 @@ pub mod echo {
         assets: &Assets,
         fs: &FileSystem,
         sink: &mut S,
+        dirty_saves: &mut DirtySaveQueue,
         echo_comp: &mut PlayerEchoComponent,
         echo_item_id: i32,
         sonata_id: i32,
-        main_letter: &str,
-        sub1: Option<&str>,
-        tier1: Option<i32>,
-        sub2: Option<&str>,
-        tier2: Option<i32>,
-        sub3: Option<&str>,
-        tier3: Option<i32>,
-        sub4: Option<&str>,
-        tier4: Option<i32>,
-        sub5: Option<&str>,
-        tier5: Option<i32>,
+        main_token: &str,
+        extra_args: &[&str],
     ) -> io::Result<()> {
         let player_id = echo_comp.player_id;
         let Some(item) = assets.tables.phantom_item.get_data_by_id(&echo_item_id) else {
@@ -249,33 +241,12 @@ pub mod echo {
             player_id,
             assets,
             item.MainProp.RandGroupId,
-            main_letter,
+            main_token,
         ) else {
             return Ok(());
         };
 
-        let sub_inputs = [
-            SubStatInput {
-                letter: sub1,
-                tier: tier1,
-            },
-            SubStatInput {
-                letter: sub2,
-                tier: tier2,
-            },
-            SubStatInput {
-                letter: sub3,
-                tier: tier3,
-            },
-            SubStatInput {
-                letter: sub4,
-                tier: tier4,
-            },
-            SubStatInput {
-                letter: sub5,
-                tier: tier5,
-            },
-        ];
+        let sub_inputs = parse_substat_args(extra_args);
 
         let Some(sub_props) =
             build_sub_props(events, player_id, assets, item.QualityId, &sub_inputs)
@@ -300,10 +271,7 @@ pub mod echo {
         };
 
         echo_comp.echo_map.insert(incr_id, new_echo);
-        if let Err(err) = save_echo_info(fs, player_id, incr_id, echo_comp.echo_map.get(&incr_id).expect("just inserted")) {
-            echo_comp.echo_map.remove(&incr_id);
-            return Err(err);
-        }
+        dirty_saves.mark_echo_dirty(incr_id);
 
         let pb_item = echo_comp
             .echo_map
@@ -364,16 +332,8 @@ fn build_sub_props(
 
     let mut props = Vec::new();
     for input in inputs {
-        if input.letter.is_none() && input.tier.is_none() {
+        let Some(token) = input.letter else {
             continue;
-        }
-        let (Some(letter), Some(tier)) = (input.letter, input.tier) else {
-            respond(
-                events,
-                player_id,
-                "substat arguments must be letter/tier pairs",
-            );
-            return None;
         };
         if props.len() >= max_count {
             respond(
@@ -384,8 +344,8 @@ fn build_sub_props(
             return None;
         }
 
-        let Some(def) = resolve_sub_stat_def(letter) else {
-            respond(events, player_id, format!("invalid substat letter: {letter}"));
+        let Some(def) = resolve_sub_stat_def(token) else {
+            respond(events, player_id, format!("invalid substat: {token}"));
             return None;
         };
         let Some(prop) = find_sub_property(assets, def) else {
@@ -401,14 +361,15 @@ fn build_sub_props(
             return None;
         }
 
+        let max_tier = echo_info::max_sub_prop_tier(quality, prop);
+        let tier = input.tier.unwrap_or(max_tier as i32);
         let Some(value) = echo_info::sub_prop_value_for_tier(quality, prop, tier) else {
             respond(
                 events,
                 player_id,
                 format!(
-                    "{} tier must be 1-{} for quality {quality}",
-                    def.name,
-                    echo_info::max_sub_prop_tier(quality, prop)
+                    "{} tier must be 1-{max_tier} for quality {quality}",
+                    def.name
                 ),
             );
             return None;
@@ -439,12 +400,8 @@ fn resolve_main_property<'a>(
     rand_group_id: i32,
     token: &str,
 ) -> Option<&'a PhantomMainProperty> {
-    let Some(letter) = parse_letter(token) else {
-        respond(events, player_id, "main stat must be a single letter");
-        return None;
-    };
-    let Some(def) = resolve_main_stat_def(letter) else {
-        respond(events, player_id, format!("invalid main stat letter: {token}"));
+    let Some(def) = resolve_main_stat_def(token) else {
+        respond(events, player_id, format!("invalid main stat: {token}"));
         return None;
     };
 
@@ -495,12 +452,45 @@ fn build_valid_main_letters(assets: &Assets, rand_group_id: i32) -> String {
     valid
 }
 
-fn resolve_main_stat_def(letter: u8) -> Option<MainStatDef> {
+fn resolve_main_stat_def(token: &str) -> Option<MainStatDef> {
+    let lower = token.trim().to_ascii_lowercase();
+    let letter = match lower.as_str() {
+        "cr" | "crit" | "critrate" | "crit_rate" => b'a',
+        "cd" | "critdmg" | "crit_dmg" | "cdmg" => b'b',
+        "atk%" | "atk" => b'c',
+        "hp%" | "hp" => b'd',
+        "def%" | "def" => b'e',
+        "heal" | "healing" | "hb" => b'f',
+        "glacio" | "ice" => b'g',
+        "fusion" | "fire" => b'h',
+        "electro" | "lightning" => b'i',
+        "aero" | "wind" => b'j',
+        "spectro" | "light" => b'k',
+        "havoc" | "dark" => b'l',
+        "er" | "energy" | "energy_regen" => b'm',
+        _ => parse_letter(&lower)?,
+    };
     MAIN_STATS.iter().copied().find(|def| def.letter == letter)
 }
 
 fn resolve_sub_stat_def(token: &str) -> Option<SubStatDef> {
-    let letter = parse_letter(token)?;
+    let lower = token.trim().to_ascii_lowercase();
+    let letter = match lower.as_str() {
+        "hp" | "flat_hp" => b'a',
+        "atk" | "flat_atk" => b'b',
+        "def" | "flat_def" => b'c',
+        "hp%" => b'd',
+        "atk%" => b'e',
+        "def%" => b'f',
+        "skill" | "res_skill" => b'g',
+        "basic" | "basic_atk" => b'h',
+        "heavy" | "heavy_atk" => b'i',
+        "lib" | "liberation" | "ult" | "ultra" => b'j',
+        "cr" | "crit" | "critrate" | "crit_rate" => b'k',
+        "cd" | "critdmg" | "crit_dmg" | "cdmg" => b'l',
+        "er" | "energy" | "energy_regen" => b'm',
+        _ => parse_letter(&lower)?,
+    };
     SUB_STATS.iter().copied().find(|def| def.letter == letter)
 }
 
@@ -522,7 +512,85 @@ fn parse_letter(token: &str) -> Option<u8> {
     letter.is_ascii_lowercase().then_some(letter)
 }
 
-fn save_echo_info(fs: &FileSystem, player_id: i32, incr_id: i32, item: &EchoInfo) -> io::Result<()> {
-    let path = format!("player/{player_id}/{}/{incr_id}", EchoInfo::DATA_DIR);
-    comp_util::save_struct(fs, item, &path)
+fn parse_substat_args<'a>(extra_args: &[&'a str]) -> Vec<SubStatInput<'a>> {
+    let mut sub_inputs = Vec::new();
+    let mut idx = 0usize;
+    while idx < extra_args.len() {
+        let tok = extra_args[idx];
+        if let Some(next_tok) = extra_args.get(idx + 1)
+            && let Ok(parsed_tier) = next_tok.parse::<i32>()
+        {
+            sub_inputs.push(SubStatInput {
+                letter: Some(tok),
+                tier: Some(parsed_tier),
+            });
+            idx += 2;
+            continue;
+        }
+        let digit_start = tok
+            .bytes()
+            .rposition(|b| !b.is_ascii_digit())
+            .map_or(tok.len(), |i| i + 1);
+        if digit_start > 0 && digit_start < tok.len() {
+            let prefix = &tok[..digit_start];
+            let suffix = &tok[digit_start..];
+            if resolve_sub_stat_def(prefix).is_some()
+                && let Ok(parsed_tier) = suffix.parse::<i32>()
+            {
+                sub_inputs.push(SubStatInput {
+                    letter: Some(prefix),
+                    tier: Some(parsed_tier),
+                });
+                idx += 1;
+                continue;
+            }
+        }
+        sub_inputs.push(SubStatInput {
+            letter: Some(tok),
+            tier: None,
+        });
+        idx += 1;
+    }
+    sub_inputs
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn friendly_aliases_and_legacy_letters_resolve_consistently() {
+        assert_eq!(resolve_main_stat_def("cr").unwrap().letter, b'a');
+        assert_eq!(resolve_main_stat_def("a").unwrap().letter, b'a');
+        assert_eq!(resolve_main_stat_def("cd").unwrap().letter, b'b');
+        assert_eq!(resolve_main_stat_def("atk%").unwrap().letter, b'c');
+        assert_eq!(resolve_main_stat_def("glacio").unwrap().letter, b'g');
+        assert_eq!(resolve_main_stat_def("er").unwrap().letter, b'm');
+
+        assert_eq!(resolve_sub_stat_def("hp").unwrap().letter, b'a');
+        assert_eq!(resolve_sub_stat_def("atk").unwrap().letter, b'b');
+        assert_eq!(resolve_sub_stat_def("def").unwrap().letter, b'c');
+        assert_eq!(resolve_sub_stat_def("hp%").unwrap().letter, b'd');
+        assert_eq!(resolve_sub_stat_def("atk%").unwrap().letter, b'e');
+        assert_eq!(resolve_sub_stat_def("def%").unwrap().letter, b'f');
+        assert_eq!(resolve_sub_stat_def("skill").unwrap().letter, b'g');
+        assert_eq!(resolve_sub_stat_def("basic").unwrap().letter, b'h');
+        assert_eq!(resolve_sub_stat_def("heavy").unwrap().letter, b'i');
+        assert_eq!(resolve_sub_stat_def("lib").unwrap().letter, b'j');
+        assert_eq!(resolve_sub_stat_def("cr").unwrap().letter, b'k');
+        assert_eq!(resolve_sub_stat_def("cd").unwrap().letter, b'l');
+        assert_eq!(resolve_sub_stat_def("er").unwrap().letter, b'm');
+
+        let parsed = parse_substat_args(&["cr", "cd", "7", "atk%8", "er"]);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].letter, Some("cr"));
+        assert_eq!(parsed[0].tier, None);
+        assert_eq!(parsed[1].letter, Some("cd"));
+        assert_eq!(parsed[1].tier, Some(7));
+        assert_eq!(parsed[2].letter, Some("atk%"));
+        assert_eq!(parsed[2].tier, Some(8));
+        assert_eq!(parsed[3].letter, Some("er"));
+        assert_eq!(parsed[3].tier, None);
+    }
 }

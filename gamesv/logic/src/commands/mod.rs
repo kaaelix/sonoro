@@ -276,6 +276,96 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         alias: Some(cheat::achievement_cmd::ALIAS),
         description: cheat::achievement_cmd::DESCRIPTION,
     },
+    CommandSpec {
+        name: "god_mode",
+        alias: Some(cheat::god_mode::ALIAS),
+        description: cheat::god_mode::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "one_hit_kill",
+        alias: Some(cheat::one_hit_kill::ALIAS),
+        description: cheat::one_hit_kill::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "damage_mult",
+        alias: Some(cheat::damage_mult::ALIAS),
+        description: cheat::damage_mult::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "no_cd",
+        alias: Some(cheat::no_cd::ALIAS),
+        description: cheat::no_cd::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "inf_stamina",
+        alias: Some(cheat::inf_stamina::ALIAS),
+        description: cheat::inf_stamina::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "full_energy",
+        alias: Some(cheat::full_energy::ALIAS),
+        description: cheat::full_energy::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "speed_mult",
+        alias: Some(cheat::speed_mult::ALIAS),
+        description: cheat::speed_mult::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "atk_speed",
+        alias: Some(cheat::atk_speed::ALIAS),
+        description: cheat::atk_speed::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "stat_boost",
+        alias: Some(cheat::stat_boost::ALIAS),
+        description: cheat::stat_boost::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "kill_all",
+        alias: Some(cheat::kill_all::ALIAS),
+        description: cheat::kill_all::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "refill_energy",
+        alias: Some(cheat::refill_energy::ALIAS),
+        description: cheat::refill_energy::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "calabash_max",
+        alias: Some(cheat::calabash_max::ALIAS),
+        description: cheat::calabash_max::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "unlock_skins",
+        alias: Some(cheat::unlock_skins::ALIAS),
+        description: cheat::unlock_skins::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "unlock_recipes",
+        alias: Some(cheat::unlock_recipes::ALIAS),
+        description: cheat::unlock_recipes::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "give_all_weapons",
+        alias: Some(cheat::give_all_weapons::ALIAS),
+        description: cheat::give_all_weapons::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "echo_max_all",
+        alias: Some(cheat::echo_max_all::ALIAS),
+        description: cheat::echo_max_all::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "gacha_5star",
+        alias: Some(cheat::gacha_5star::ALIAS),
+        description: cheat::gacha_5star::DESCRIPTION,
+    },
+    CommandSpec {
+        name: "unlock_all_achievements",
+        alias: Some(cheat::unlock_all_achievements::ALIAS),
+        description: cheat::unlock_all_achievements::DESCRIPTION,
+    },
 ];
 
 pub const fn command_specs() -> &'static [CommandSpec] {
@@ -299,9 +389,9 @@ fn check_arity(args: &[&str], min: usize, max: usize) -> Result<(), CommandError
 }
 
 fn parse_bool(s: &str) -> Result<bool, CommandError> {
-    match s {
-        "true" | "1" => Ok(true),
-        "false" | "0" => Ok(false),
+    match s.to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Ok(true),
+        "false" | "0" | "off" | "no" => Ok(false),
         _ => Err(CommandError::InvalidBool),
     }
 }
@@ -420,26 +510,18 @@ fn dispatch_single<S: PushSink + ?Sized>(
             check_arity(args, 3, 13)?;
             let echo_item_id = parse_int(args[0])?;
             let sonata_id = parse_int(args[1])?;
-            let main_letter = args[2];
+            let main_token = args[2];
             echo::echo::call(
                 rt.events,
                 rt.assets,
                 rt.fs,
                 rt.sink,
+                rt.dirty_saves,
                 rt.echo_comp,
                 echo_item_id,
                 sonata_id,
-                main_letter,
-                opt_str(args, 3),
-                opt_int(args, 4)?,
-                opt_str(args, 5),
-                opt_int(args, 6)?,
-                opt_str(args, 7),
-                opt_int(args, 8)?,
-                opt_str(args, 9),
-                opt_int(args, 10)?,
-                opt_str(args, 11),
-                opt_int(args, 12)?,
+                main_token,
+                &args[3..],
             )?;
         }
         "help" => {
@@ -461,31 +543,70 @@ fn dispatch_single<S: PushSink + ?Sized>(
         "heal" => {
             check_arity(args, 0, 0)?;
             let sc = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
-            attribute::heal::call(rt.events, sc, rt.fs, rt.role_comp, rt.sink);
+            attribute::heal::call(
+                rt.events,
+                sc,
+                rt.fs,
+                rt.role_comp,
+                rt.sink,
+                rt.dirty_saves,
+            );
         }
         "revive" => {
             check_arity(args, 0, 0)?;
             let sc = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
-            attribute::revive::call(rt.events, sc, rt.fs, rt.role_comp, rt.sink);
+            attribute::revive::call(
+                rt.events,
+                sc,
+                rt.fs,
+                rt.role_comp,
+                rt.sink,
+                rt.dirty_saves,
+            );
         }
         "max_attribute" => {
             check_arity(args, 2, 2)?;
             let attr = parse_int(args[1])?;
             let sc = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
-            attribute::max_attribute::call(rt.events, sc, rt.fs, rt.sink, args[0], attr)?;
+            attribute::max_attribute::call(
+                rt.events,
+                sc,
+                rt.fs,
+                rt.sink,
+                rt.dirty_saves,
+                args[0],
+                attr,
+            )?;
         }
         "empty_attribute" => {
             check_arity(args, 2, 2)?;
             let attr = parse_int(args[1])?;
             let sc = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
-            attribute::empty_attribute::call(rt.events, sc, rt.fs, rt.sink, args[0], attr)?;
+            attribute::empty_attribute::call(
+                rt.events,
+                sc,
+                rt.fs,
+                rt.sink,
+                rt.dirty_saves,
+                args[0],
+                attr,
+            )?;
         }
         "set_attribute" => {
             check_arity(args, 3, 3)?;
             let attr = parse_int(args[1])?;
             let value = parse_int(args[2])?;
             let sc = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
-            attribute::set_attribute::call(rt.events, sc, rt.fs, rt.sink, args[0], attr, value)?;
+            attribute::set_attribute::call(
+                rt.events,
+                sc,
+                rt.fs,
+                rt.sink,
+                rt.dirty_saves,
+                args[0],
+                attr,
+                value,
+            )?;
         }
         "map" => {
             check_arity(args, 1, 1)?;
@@ -495,6 +616,7 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.events,
                 rt.assets,
                 rt.fs,
+                rt.dirty_saves,
                 sc,
                 rt.sink,
                 rt.scene_comp,
@@ -510,6 +632,7 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.events,
                 rt.assets,
                 rt.fs,
+                rt.dirty_saves,
                 sc,
                 rt.sink,
                 rt.scene_comp,
@@ -555,6 +678,7 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.fs,
                 rt.assets,
                 rt.sink,
+                rt.dirty_saves,
                 rt.basic_comp,
                 rt.inventory_comp,
                 rt.weapon_comp,
@@ -572,6 +696,7 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.fs,
                 rt.assets,
                 rt.sink,
+                rt.dirty_saves,
                 rt.basic_comp,
                 rt.role_comp,
                 rt.weapon_comp,
@@ -587,6 +712,7 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.assets,
                 rt.fs,
                 rt.sink,
+                rt.dirty_saves,
                 rt.scene.as_ref(),
                 rt.inventory_comp,
                 rt.role_comp,
@@ -603,6 +729,7 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.assets,
                 rt.fs,
                 rt.sink,
+                rt.dirty_saves,
                 rt.weapon_comp,
                 rt.role_comp,
                 rt.scene.as_ref(),
@@ -618,7 +745,14 @@ fn dispatch_single<S: PushSink + ?Sized>(
         "world_level" => {
             check_arity(args, 1, 1)?;
             let target_wl = parse_int(args[0])?;
-            cheat::world_level::call(rt.events, rt.fs, rt.sink, rt.basic_comp, target_wl)?;
+            cheat::world_level::call(
+                rt.events,
+                rt.fs,
+                rt.sink,
+                rt.dirty_saves,
+                rt.basic_comp,
+                target_wl,
+            )?;
         }
         "unlock_roles" => {
             check_arity(args, 0, 1)?;
@@ -627,6 +761,7 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.fs,
                 rt.assets,
                 rt.sink,
+                rt.dirty_saves,
                 rt.basic_comp,
                 rt.role_comp,
                 rt.weapon_comp,
@@ -642,6 +777,7 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.fs,
                 rt.assets,
                 rt.sink,
+                rt.dirty_saves,
                 rt.scene.as_mut(),
                 rt.role_comp,
                 rt.weapon_comp,
@@ -658,6 +794,7 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.fs,
                 rt.assets,
                 rt.sink,
+                rt.dirty_saves,
                 rt.scene.as_mut(),
                 rt.role_comp,
                 rt.weapon_comp,
@@ -675,6 +812,7 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.fs,
                 rt.assets,
                 rt.sink,
+                rt.dirty_saves,
                 rt.scene.as_mut(),
                 rt.role_comp,
                 rt.weapon_comp,
@@ -705,7 +843,14 @@ fn dispatch_single<S: PushSink + ?Sized>(
         }
         "unlock_tp" => {
             check_arity(args, 0, 0)?;
-            cheat::unlock_tp::call(rt.events, rt.fs, rt.assets, rt.sink, rt.map_comp)?;
+            cheat::unlock_tp::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                rt.map_comp,
+            )?;
         }
         "unlock_func" => {
             check_arity(args, 0, 0)?;
@@ -739,11 +884,12 @@ fn dispatch_single<S: PushSink + ?Sized>(
         }
         "switch_rover" => {
             check_arity(args, 1, 1)?;
-            cheat::switch_rover::call(
+            cheat::switch_rover::call_with_dirty(
                 rt.events,
                 rt.fs,
                 rt.assets,
                 rt.sink,
+                Some(rt.dirty_saves),
                 rt.scene.as_mut(),
                 rt.basic_comp,
                 rt.role_comp,
@@ -761,12 +907,255 @@ fn dispatch_single<S: PushSink + ?Sized>(
                 rt.fs,
                 rt.assets,
                 rt.sink,
+                rt.dirty_saves,
                 rt.basic_comp.player_id,
                 rt.role_comp,
                 rt.echo_comp,
                 rt.progress_comp,
                 action,
                 id_opt,
+            )?;
+        }
+        "god_mode" => {
+            check_arity(args, 0, 1)?;
+            let on_opt = opt_bool(args, 0)?;
+            let scene = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
+            cheat::god_mode::call(rt.events, scene, on_opt)?;
+        }
+        "one_hit_kill" => {
+            check_arity(args, 0, 1)?;
+            let on_opt = opt_bool(args, 0)?;
+            let scene = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
+            cheat::one_hit_kill::call(rt.events, scene, on_opt)?;
+        }
+        "damage_mult" => {
+            check_arity(args, 0, 1)?;
+            let mult_opt = opt_int(args, 0)?;
+            let scene = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
+            cheat::damage_mult::call(rt.events, scene, mult_opt)?;
+        }
+        "no_cd" => {
+            check_arity(args, 0, 1)?;
+            let on_opt = opt_bool(args, 0)?;
+            let scene = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
+            cheat::no_cd::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                scene,
+                rt.role_comp,
+                rt.weapon_comp,
+                rt.echo_comp,
+                on_opt,
+            )?;
+        }
+        "inf_stamina" => {
+            check_arity(args, 0, 1)?;
+            let on_opt = opt_bool(args, 0)?;
+            let scene = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
+            cheat::inf_stamina::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                scene,
+                rt.role_comp,
+                rt.weapon_comp,
+                rt.echo_comp,
+                on_opt,
+            )?;
+        }
+        "full_energy" => {
+            check_arity(args, 0, 0)?;
+            let scene = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
+            cheat::full_energy::call(rt.events, rt.fs, rt.sink, rt.dirty_saves, scene)?;
+        }
+        "speed_mult" => {
+            check_arity(args, 0, 1)?;
+            let pct_opt = opt_int(args, 0)?;
+            let scene = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
+            cheat::speed_mult::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                scene,
+                rt.role_comp,
+                rt.weapon_comp,
+                rt.echo_comp,
+                pct_opt,
+            )?;
+        }
+        "atk_speed" => {
+            check_arity(args, 0, 1)?;
+            let pct_opt = opt_int(args, 0)?;
+            let scene = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
+            cheat::atk_speed::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                scene,
+                rt.role_comp,
+                rt.weapon_comp,
+                rt.echo_comp,
+                pct_opt,
+            )?;
+        }
+        "stat_boost" => {
+            check_arity(args, 0, 1)?;
+            let tier_opt = match opt_str(args, 0) {
+                Some(s) if s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => Some(1),
+                Some(s) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => Some(0),
+                Some(_) => opt_int(args, 0)?,
+                None => None,
+            };
+            let scene = rt.scene.as_mut().ok_or(CommandError::MissingScene)?;
+            cheat::stat_boost::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                scene,
+                rt.role_comp,
+                rt.weapon_comp,
+                rt.echo_comp,
+                tier_opt,
+            )?;
+        }
+        "kill_all" => {
+            check_arity(args, 0, 0)?;
+            let mut qctx = crate::helpers::quest_types::QuestContext {
+                assets: rt.assets,
+                fs: rt.fs,
+                sink: rt.sink,
+                scene: rt.scene.as_mut(),
+                scene_comp: Some(rt.scene_comp),
+                events: rt.events,
+                basic_comp: rt.basic_comp,
+                inventory_comp: rt.inventory_comp,
+                weapon_comp: rt.weapon_comp,
+                echo_comp: rt.echo_comp,
+                map_comp: rt.map_comp,
+                quest_comp: rt.quest_comp,
+                role_comp: Some(rt.role_comp),
+                guide_comp: Some(rt.guide_comp),
+                mail_comp: Some(rt.mail_comp),
+                progress_comp: Some(rt.progress_comp),
+                dirty_saves: Some(rt.dirty_saves),
+                activity_notify: rt.activity_notify,
+            };
+            cheat::kill_all::call(&mut qctx, rt.buff_timers)?;
+        }
+        "refill_energy" => {
+            check_arity(args, 0, 1)?;
+            let amount_opt = opt_int(args, 0)?;
+            cheat::refill_energy::call(
+                rt.events,
+                rt.fs,
+                rt.sink,
+                rt.dirty_saves,
+                rt.basic_comp,
+                amount_opt,
+            )?;
+        }
+        "calabash_max" => {
+            check_arity(args, 0, 0)?;
+            cheat::calabash_max::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                rt.basic_comp,
+                rt.echo_comp,
+            )?;
+        }
+        "unlock_skins" => {
+            check_arity(args, 0, 0)?;
+            cheat::unlock_skins::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                rt.basic_comp.player_id,
+                rt.cosmetic_comp,
+            )?;
+        }
+        "unlock_recipes" => {
+            check_arity(args, 0, 0)?;
+            cheat::unlock_recipes::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                rt.basic_comp.player_id,
+                rt.progress_comp,
+            )?;
+        }
+        "give_all_weapons" => {
+            check_arity(args, 0, 3)?;
+            let min_star = opt_int(args, 0)?;
+            let lv = opt_int(args, 1)?;
+            let rank = opt_int(args, 2)?;
+            cheat::give_all_weapons::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                rt.basic_comp.player_id,
+                rt.weapon_comp,
+                min_star,
+                lv,
+                rank,
+            )?;
+        }
+        "echo_max_all" => {
+            check_arity(args, 0, 0)?;
+            cheat::echo_max_all::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                rt.scene.as_mut(),
+                rt.role_comp,
+                rt.weapon_comp,
+                rt.echo_comp,
+            )?;
+        }
+        "gacha_5star" => {
+            check_arity(args, 0, 1)?;
+            let on_opt = opt_bool(args, 0)?;
+            cheat::gacha_5star::call(
+                rt.events,
+                rt.fs,
+                rt.dirty_saves,
+                rt.progress_comp,
+                on_opt,
+            )?;
+        }
+        "unlock_all_achievements" => {
+            check_arity(args, 0, 0)?;
+            cheat::unlock_all_achievements::call(
+                rt.events,
+                rt.fs,
+                rt.assets,
+                rt.sink,
+                rt.dirty_saves,
+                rt.basic_comp.player_id,
+                rt.role_comp,
+                rt.echo_comp,
+                rt.progress_comp,
             )?;
         }
         _ => return Err(CommandError::UnknownFunction),

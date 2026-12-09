@@ -9,6 +9,7 @@ use crate::component::player::PlayerSceneComponent;
 use crate::event_queue::EventQueue;
 use crate::events::{Event, PendingFlow};
 use crate::scene::Scene;
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
 
 pub const ALIAS: &str = "flow";
@@ -18,8 +19,9 @@ pub const DESCRIPTION: &str = "starts a flow, also sends you to the map containi
 pub fn call<S: PushSink + ?Sized>(
     events: &mut EventQueue,
     assets: &Assets,
-    fs: &FileSystem,
-    scene: &Scene,
+    _fs: &FileSystem,
+    dirty_saves: &mut DirtySaveQueue,
+    _scene: &Scene,
     sink: &mut S,
     scene_comp: &mut PlayerSceneComponent,
     flow_namespace: &str,
@@ -42,7 +44,7 @@ pub fn call<S: PushSink + ?Sized>(
         },
     );
     scene_comp.last_scene_info.instance_id = flow_inst.DungeonId;
-    scene.save_last_scene(scene_comp, fs)?;
+    dirty_saves.mark_last_scene_dirty();
 
     events.enqueue(Event::InitialSceneJoin {
         player_id,
@@ -59,6 +61,7 @@ pub fn call<S: PushSink + ?Sized>(
             source_quest_child_id: 0,
             pos_sender: 0,
         }),
+        transition_option: None,
     });
 
     respond(events, player_id, "probably, sent you to flow successfully!");

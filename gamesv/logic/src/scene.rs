@@ -17,16 +17,19 @@ use sonoro_proto::pb::{
     AiHateEntity, CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof,
     CombatReceiveData, CombatReceiveDataMessageOneof, CombatReceivePackNotify,
     EntityIsVisibleNotify, EntityRemoveInfo, FightBuffInformation, PlayerBattleStateChangeNotify,
-    RemoveCombineRelationNotify, Rotator, TimerInfoPb, Vector, ActorVisibleNotify,
+    RemoveCombineRelationNotify, Rotator, TimerInfoPb, TransitionOptionPb, Vector,
+    ActorVisibleNotify,
 };
 
 use crate::component::comp_util;
+use crate::component::entity::attribute::AttributeComponent;
 use crate::component::entity::fsm::FsmComponent;
 use crate::component::entity::small::{EntityType, StateTagComponent};
 use crate::component::entity::{EntityComponentStorage, TagComponent};
 use crate::component::player::PlayerSceneComponent;
 use crate::events::{BuffAdditionEntry, EntityHandle};
 use crate::fsm::types::wake_reason;
+use crate::helpers::attributes::{self, AttributeChangeType, AttributeValueType};
 use crate::helpers::gameplay_tags;
 use crate::scene_time::TimeInfo;
 use crate::schedulers::fsm_wake_scheduler::{FsmWakeScheduler, WakeEntry, WakeKind};
@@ -53,6 +56,17 @@ pub struct DeferredJoinFlow {
     pub state: i32,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingConfirmDungeonTeleport {
+    pub inc_id: i32,
+    pub dungeon_id: i32,
+    pub opt_pos: Option<[f32; 3]>,
+    pub opt_rot: Option<[f32; 3]>,
+    pub transition_option: Option<TransitionOptionPb>,
+    pub gravity_dir: Option<[f32; 3]>,
+    pub continue_save: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KilledRemovalEntry {
     pub entity_id: i64,
@@ -72,6 +86,7 @@ pub struct AsyncFlowEntry {
     pub flow_list_name: String,
     pub is_blocking_plot: bool,
     pub executed_action_ids: Vec<i32>,
+    pub qte_defer_timed_out: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -153,6 +168,7 @@ pub struct PendingBtLevelEventMeta {
     pub ctx_type: sonoro_proto::enums::GameCtxType,
     pub full_actions: Vec<serde_json::Value>,
     pub start_offset: usize,
+    pub condition_index: Option<i32>,
 }
 
 impl PendingBtLevelEventMeta {
@@ -161,6 +177,7 @@ impl PendingBtLevelEventMeta {
             ctx_type: self.ctx_type,
             full_actions: self.full_actions.clone(),
             start_offset: self.start_offset.saturating_add(advance),
+            condition_index: self.condition_index,
         }
     }
 }
@@ -176,6 +193,7 @@ pub struct PendingDeferredAction {
     pub actions: Vec<serde_json::Value>,
     pub level_event_meta: Option<PendingBtLevelEventMeta>,
     pub wait_for_client_ready: bool,
+    pub wait_for_teleport_finish: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -300,15 +318,26 @@ pub struct Scene {
     pub active_flow_id: i32,
     pub active_flow_state_id: i32,
     pub active_flow_owner_entity_id: i64,
+    pub active_flow_is_blocking_plot: bool,
     pub flow_next_state_id: i32,
     pub executed_flow_action_ids: Vec<i32>,
     pub pending_transition_instance_id: Option<i32>,
     pub operation_restriction_active: bool,
+    /// Quest that issued the currently active SetPlayerOperationRestriction (0 = unknown/non-quest).
+    pub operation_restriction_owner_quest: i32,
     pub next_action_inc_id: i32,
     pub client_black_screen_open: bool,
+    pub client_black_screen_opened_ms: i64,
+    pub client_black_screen_auto_clearable: bool,
+    pub client_black_screen_keep_after_tree_end: bool,
+    pub client_black_screen_keep_after_tree_rollback: bool,
+    pub client_black_screen_min_hold_until_ms: i64,
+    pub fade_out_pushed_seq: u64,
+    pub recently_consumed_interact_entities: Vec<(i64, i64)>,
     pub join_scene_pushed: bool,
     pub scene_loading_finished: bool,
     pub deferred_join_sync_pending: bool,
+    pub lp_post_load_sync_pending: bool,
     pub login_world_synced: bool,
     pub initial_login_map_synced: bool,
     pub synced_world_instance_id: Option<i32>,
@@ -316,8 +345,10 @@ pub struct Scene {
     pub deferred_post_load_sync_at_ms: Option<i64>,
     pub deferred_post_load_run_world_sync: bool,
     pub deferred_post_load_skip_initial_map_push: bool,
+    pub pending_join_transition_option: Option<sonoro_proto::pb::TransitionOptionPb>,
     pub deferred_join_flow: Option<DeferredJoinFlow>,
     pub deferred_teleport_notify: Option<sonoro_proto::pb::TeleportNotify>,
+    pub client_teleport_in_flight_until_ms: Option<i64>,
     pub next_entity_id: i64,
     pub plot_added_rover_slot: Option<usize>,
     pub plot_saved_cur_role: i32,
@@ -334,6 +365,8 @@ pub struct Scene {
     pub fail_timers: QuestTimerQueue,
     pub lp_fail_timers: QuestTimerQueue,
     pub sent_lp_bt_trees: HashSet<i32>,
+    pub lp_open_actions_fired: HashSet<i32>,
+    pub lp_added_player_buffs: HashMap<i32, Vec<i64>>,
     pub suppressed_auto_enter_lps: HashSet<i32>,
     pub lp_repeater_cooldowns: HashMap<i64, i64>,
     pub repeater_counts: HashMap<i64, i32>,
@@ -354,12 +387,21 @@ pub struct Scene {
     pub auto_interact_states: HashMap<i64, bool>,
     pub async_flows: Vec<AsyncFlowEntry>,
     pub active_async_blocking_flow_inc_id: i64,
+    pub pending_role_exit_grace: HashMap<(i32, i32), (i32, i64, bool)>,
+    pub lp_role_exit_grace_wakes: Vec<(i32, i64)>,
+    pub recent_phantom_exited_ms: HashMap<i32, i64>,
     pub action_node_next_idx: HashMap<u64, usize>,
     pub lp_action_node_next_idx: HashMap<u64, usize>,
     pub lp_killed_entities: HashSet<u64>,
+    pub fired_fix_actions: HashMap<(u8, i32, i32, usize), i64>,
     pub last_server_rollback_quest_id: i32,
+    pub last_server_rollback_lp_id: i32,
+    pub last_server_rollback_dedupe_quest_id: i32,
+    pub rollback_enter_quest_ckpt_id: i32,
+    pub rollback_enter_lp_ckpt_id: i32,
     pub last_server_rollback_ms: i64,
     pub last_lp_rollback: (i32, i32, i64),
+    pub lp_rollback_history: HashMap<i32, (i32, i64, i64, u32)>,
     pub pre_flow_player_pos: Option<([f32; 3], [f32; 3])>,
     pub pre_flow_player_gravity: Option<[f32; 3]>,
     pub flow_teleported_player: bool,
@@ -376,9 +418,23 @@ pub struct Scene {
     pub active_air_passage_cfg_ids: Vec<i32>,
     pub stashed_role_entities: HashMap<i32, i64>,
     pub login_rollback_gravity: Option<[f32; 3]>,
+    pub pending_transition_gravity: Option<[f32; 3]>,
     pub login_pos_rolled_back: bool,
+    pub login_prepositioned_pos: Option<[f32; 3]>,
     pub login_dismounted_vehicle: bool,
     pub last_waterfall_spline_end: Option<([f32; 3], i64)>,
+    pub ban_map_sound_on_join: bool,
+    pub ban_input_lift_deadlines: Vec<(BtType, i32, i64)>,
+    pub pending_confirm_dungeon_teleport: Option<PendingConfirmDungeonTeleport>,
+    pub stuck_check_states: HashMap<(u8, i32, i32, usize), (i64, i32)>,
+    pub cheat_god_mode: bool,
+    pub cheat_one_hit_kill: bool,
+    pub cheat_damage_mult: i32,
+    pub cheat_no_cd: bool,
+    pub cheat_inf_stamina: bool,
+    pub cheat_speed_mult: i32,
+    pub cheat_atk_speed: i32,
+    pub cheat_stat_boost: u8,
 }
 
 impl Scene {
@@ -441,15 +497,25 @@ impl Scene {
             active_flow_id: 0,
             active_flow_state_id: 0,
             active_flow_owner_entity_id: 0,
+            active_flow_is_blocking_plot: false,
             flow_next_state_id: 0,
             executed_flow_action_ids: Vec::new(),
             pending_transition_instance_id: None,
             operation_restriction_active: false,
+            operation_restriction_owner_quest: 0,
             next_action_inc_id: 1,
             client_black_screen_open: false,
+            client_black_screen_opened_ms: 0,
+            client_black_screen_auto_clearable: false,
+            client_black_screen_keep_after_tree_end: false,
+            client_black_screen_keep_after_tree_rollback: false,
+            client_black_screen_min_hold_until_ms: 0,
+            fade_out_pushed_seq: 0,
+            recently_consumed_interact_entities: Vec::new(),
             join_scene_pushed: false,
             scene_loading_finished: false,
             deferred_join_sync_pending: false,
+            lp_post_load_sync_pending: false,
             login_world_synced: false,
             initial_login_map_synced: false,
             synced_world_instance_id: None,
@@ -457,8 +523,10 @@ impl Scene {
             deferred_post_load_sync_at_ms: None,
             deferred_post_load_run_world_sync: false,
             deferred_post_load_skip_initial_map_push: false,
+            pending_join_transition_option: None,
             deferred_join_flow: None,
             deferred_teleport_notify: None,
+            client_teleport_in_flight_until_ms: None,
             next_entity_id: 1,
             plot_added_rover_slot: None,
             plot_saved_cur_role: 0,
@@ -473,6 +541,8 @@ impl Scene {
             fail_timers: QuestTimerQueue::new(),
             lp_fail_timers: QuestTimerQueue::new(),
             sent_lp_bt_trees: HashSet::new(),
+            lp_open_actions_fired: HashSet::new(),
+            lp_added_player_buffs: HashMap::new(),
             suppressed_auto_enter_lps: HashSet::new(),
             lp_repeater_cooldowns: HashMap::new(),
             repeater_counts: HashMap::new(),
@@ -493,12 +563,21 @@ impl Scene {
             auto_interact_states: HashMap::new(),
             async_flows: Vec::new(),
             active_async_blocking_flow_inc_id: 0,
+            pending_role_exit_grace: HashMap::new(),
+            lp_role_exit_grace_wakes: Vec::new(),
+            recent_phantom_exited_ms: HashMap::new(),
             action_node_next_idx: HashMap::new(),
             lp_action_node_next_idx: HashMap::new(),
             lp_killed_entities: HashSet::new(),
+            fired_fix_actions: HashMap::new(),
             last_server_rollback_quest_id: 0,
+            last_server_rollback_lp_id: 0,
+            last_server_rollback_dedupe_quest_id: 0,
+            rollback_enter_quest_ckpt_id: 0,
+            rollback_enter_lp_ckpt_id: 0,
             last_server_rollback_ms: 0,
             last_lp_rollback: (0, 0, 0),
+            lp_rollback_history: HashMap::new(),
             pre_flow_player_pos: None,
             pre_flow_player_gravity: None,
             flow_teleported_player: false,
@@ -515,9 +594,92 @@ impl Scene {
             active_air_passage_cfg_ids: Vec::new(),
             stashed_role_entities: HashMap::new(),
             login_rollback_gravity: None,
+            pending_transition_gravity: None,
             login_pos_rolled_back: false,
+            login_prepositioned_pos: None,
             login_dismounted_vehicle: false,
             last_waterfall_spline_end: None,
+            ban_map_sound_on_join: false,
+            ban_input_lift_deadlines: Vec::new(),
+            pending_confirm_dungeon_teleport: None,
+            stuck_check_states: HashMap::new(),
+            cheat_god_mode: false,
+            cheat_one_hit_kill: false,
+            cheat_damage_mult: 1,
+            cheat_no_cd: false,
+            cheat_inf_stamina: false,
+            cheat_speed_mult: 100,
+            cheat_atk_speed: 100,
+            cheat_stat_boost: 0,
+        }
+    }
+
+    pub fn apply_active_cheat_attrs(&self, attr_comp: &mut AttributeComponent) {
+        use sonoro_proto::enums::EAttributeType;
+        let set_attr = |ac: &mut AttributeComponent, ty: EAttributeType, val: i32| {
+            let _ = attributes::change_attr(
+                ac,
+                ty,
+                AttributeChangeType::Override,
+                AttributeValueType::Base,
+                val,
+            );
+            let _ = attributes::change_attr(
+                ac,
+                ty,
+                AttributeChangeType::Override,
+                AttributeValueType::Current,
+                val,
+            );
+        };
+        if self.cheat_no_cd {
+            set_attr(attr_comp, EAttributeType::CdReduse, 0);
+        }
+        if self.cheat_inf_stamina {
+            set_attr(attr_comp, EAttributeType::StrengthMax, 100_000);
+            set_attr(attr_comp, EAttributeType::Strength, 100_000);
+            set_attr(attr_comp, EAttributeType::StrengthRecover, 100_000);
+        }
+        if self.cheat_speed_mult != 100 {
+            set_attr(
+                attr_comp,
+                EAttributeType::SpeedRatio,
+                self.cheat_speed_mult.clamp(50, 500) * 100,
+            );
+        }
+        if self.cheat_atk_speed != 100 {
+            let scaled = self.cheat_atk_speed.clamp(50, 200) * 100;
+            set_attr(attr_comp, EAttributeType::AutoAttackSpeed, scaled);
+            set_attr(attr_comp, EAttributeType::CastAttackSpeed, scaled);
+        }
+        if self.cheat_stat_boost > 0 {
+            let (bonus_atk, target_cd) = if self.cheat_stat_boost >= 2 {
+                (50_000, 50_000)
+            } else {
+                (10_000, 35_000)
+            };
+            let cur_atk = attributes::get_attr_value(attr_comp, EAttributeType::Atk);
+            set_attr(attr_comp, EAttributeType::Atk, cur_atk.saturating_add(bonus_atk));
+            set_attr(attr_comp, EAttributeType::Crit, 10_000);
+            let cur_cd = attributes::get_attr_value(attr_comp, EAttributeType::CritDamage);
+            set_attr(attr_comp, EAttributeType::CritDamage, cur_cd.max(target_cd));
+            let cur_er = attributes::get_attr_value(attr_comp, EAttributeType::EnergyEfficiency);
+            set_attr(
+                attr_comp,
+                EAttributeType::EnergyEfficiency,
+                cur_er.max(30_000),
+            );
+        }
+    }
+
+    pub fn apply_active_cheat_attrs_at(&mut self, entity_idx: usize) {
+        if let Some(mut attr_comp) = self
+            .entities
+            .get_mut(entity_idx)
+            .and_then(|e| e.attribute.take())
+        {
+            self.apply_active_cheat_attrs(&mut attr_comp);
+            self.entities[entity_idx].attribute = Some(attr_comp);
         }
     }
 
@@ -645,6 +807,7 @@ impl Scene {
         self.active_flow_list_name = name;
         self.active_flow_id = flow_id;
         self.active_flow_state_id = state_id;
+        self.active_flow_is_blocking_plot = true;
         for entry in &mut self.pending_deferred_actions {
             if entry.wait_due_ms.is_none()
                 && entry.flow_inc_id.is_none()
@@ -673,6 +836,7 @@ impl Scene {
         self.active_flow_id = 0;
         self.active_flow_state_id = 0;
         self.active_flow_owner_entity_id = 0;
+        self.active_flow_is_blocking_plot = false;
         self.flow_next_state_id = 0;
         self.pre_flow_player_pos = None;
         self.pre_flow_player_gravity = None;
@@ -727,6 +891,7 @@ impl Scene {
             flow_list_name: flow_list_name.to_string(),
             is_blocking_plot,
             executed_action_ids: Vec::new(),
+            qte_defer_timed_out: false,
         });
     }
 
@@ -759,7 +924,108 @@ impl Scene {
     }
 
     pub fn has_any_active_blocking_flow(&self) -> bool {
-        self.active_flow_inc_id != 0 || self.active_async_blocking_flow_inc_id != 0
+        (self.active_flow_inc_id != 0 && self.active_flow_is_blocking_plot)
+            || self.active_async_blocking_flow_inc_id != 0
+    }
+
+    pub fn has_active_blocking_flow_for_bt(&self, bt_type: BtType, owner_id: i32) -> bool {
+        (self.active_flow_inc_id != 0
+            && self.active_flow_is_blocking_plot
+            && self.active_flow_bt_type == bt_type
+            && self.active_flow_quest_id == owner_id)
+            || self.async_flows.iter().any(|af| {
+                af.is_blocking_plot && af.bt_type == bt_type && af.quest_id == owner_id
+            })
+    }
+
+    pub fn set_phantom_cur_role(
+        &mut self,
+        next_role: i32,
+        assets: Option<&sonoro_gamesv_data::Assets>,
+        now_ms: i64,
+    ) {
+        let prev = self.phantom_cur_role;
+        if prev > 0 && prev != next_role {
+            let prev_base = crate::helpers::condition::resolve_role_base_id(assets, prev);
+            self.recent_phantom_exited_ms.insert(prev, now_ms);
+            self.recent_phantom_exited_ms.insert(prev_base, now_ms);
+            self.mark_role_exit_grace_entered(|rid| rid == prev || rid == prev_base);
+        }
+        if next_role > 0 {
+            let next_base = crate::helpers::condition::resolve_role_base_id(assets, next_role);
+            self.recent_phantom_exited_ms.remove(&next_role);
+            self.recent_phantom_exited_ms.remove(&next_base);
+            self.mark_role_exit_grace_entered(|rid| rid == next_role || rid == next_base);
+        }
+        self.phantom_cur_role = next_role;
+    }
+
+    /// Prevents `CheckCurrentRole Ne <phantom>` listeners from completing in 0ms before the client
+    /// finishes activating the phantom entity and reporting the role switch.
+    pub fn arm_or_check_role_exit_grace(
+        &mut self,
+        owner_id: i32,
+        node_id: i32,
+        role_id: i32,
+        now_ms: i64,
+    ) -> bool {
+        const RECENT_PHANTOM_EXIT_WINDOW_MS: i64 = 5_000;
+        if self
+            .recent_phantom_exited_ms
+            .get(&role_id)
+            .is_some_and(|&exited_ms| now_ms.saturating_sub(exited_ms) <= RECENT_PHANTOM_EXIT_WINDOW_MS)
+        {
+            return true;
+        }
+        let key = (owner_id, node_id);
+        match self.pending_role_exit_grace.get_mut(&key) {
+            None => {
+                self.pending_role_exit_grace
+                    .insert(key, (role_id, now_ms, false));
+                false
+            }
+            Some(entry) if entry.0 != role_id => {
+                *entry = (role_id, now_ms, false);
+                false
+            }
+            // Wait until the phantom transformation was actually entered and exited;
+            // never auto-expire after a fixed timer while camera/QTE is still playing.
+            Some(entry) => entry.2,
+        }
+    }
+
+    pub fn mark_role_exit_grace_entered(&mut self, mut matches_role: impl FnMut(i32) -> bool) {
+        for (_, (role_id, _, entered)) in &mut self.pending_role_exit_grace {
+            if !*entered && matches_role(*role_id) {
+                *entered = true;
+            }
+        }
+    }
+
+    pub fn clear_role_exit_grace_for_node(&mut self, owner_id: i32, node_id: i32) {
+        self.pending_role_exit_grace.remove(&(owner_id, node_id));
+    }
+
+    pub fn clear_role_exit_grace_for_owner(&mut self, owner_id: i32) {
+        self.pending_role_exit_grace
+            .retain(|&(oid, _), _| oid != owner_id);
+        self.lp_role_exit_grace_wakes
+            .retain(|&(oid, _)| oid != owner_id);
+    }
+
+    pub fn pop_due_lp_role_exit_grace_owners(&mut self, now_ms: i64) -> Vec<i32> {
+        let mut owners = Vec::new();
+        let mut i = self.lp_role_exit_grace_wakes.len();
+        while i > 0 {
+            i -= 1;
+            if self.lp_role_exit_grace_wakes[i].1 <= now_ms {
+                let (oid, _) = self.lp_role_exit_grace_wakes.swap_remove(i);
+                if !owners.contains(&oid) {
+                    owners.push(oid);
+                }
+            }
+        }
+        owners
     }
 
     pub fn has_pending_black_screen_transition(&self) -> bool {
@@ -768,6 +1034,67 @@ impl Scene {
 
     pub fn clear_active_async_blocking_flow(&mut self) {
         self.active_async_blocking_flow_inc_id = 0;
+    }
+
+    pub fn mark_client_black_screen_open(&mut self, now_ms: i64, auto_clearable: bool) {
+        self.mark_client_black_screen_with_policy(now_ms, now_ms, auto_clearable, false, false);
+    }
+
+    pub fn mark_client_black_screen_with_policy(
+        &mut self,
+        now_ms: i64,
+        min_hold_until_ms: i64,
+        auto_clearable: bool,
+        keep_after_tree_end: bool,
+        keep_after_tree_rollback: bool,
+    ) {
+        let was_open = self.client_black_screen_open;
+        self.client_black_screen_open = true;
+        if !was_open || self.client_black_screen_opened_ms == 0 {
+            self.client_black_screen_opened_ms = now_ms;
+        }
+        self.client_black_screen_min_hold_until_ms = self
+            .client_black_screen_min_hold_until_ms
+            .max(min_hold_until_ms);
+        if keep_after_tree_end {
+            self.client_black_screen_keep_after_tree_end = true;
+            self.client_black_screen_auto_clearable = false;
+        } else {
+            self.client_black_screen_auto_clearable |= auto_clearable;
+        }
+        if keep_after_tree_rollback {
+            self.client_black_screen_keep_after_tree_rollback = true;
+        }
+    }
+
+    pub fn clear_client_black_screen_flags(&mut self) {
+        self.client_black_screen_open = false;
+        self.client_black_screen_opened_ms = 0;
+        self.client_black_screen_auto_clearable = false;
+        self.client_black_screen_keep_after_tree_end = false;
+        self.client_black_screen_keep_after_tree_rollback = false;
+        self.client_black_screen_min_hold_until_ms = 0;
+    }
+
+    pub fn record_fade_out_pushed(&mut self) {
+        self.fade_out_pushed_seq = self.fade_out_pushed_seq.wrapping_add(1);
+    }
+
+    pub fn record_consumed_interact_entity(&mut self, net_id: i64, now_ms: i64) {
+        self.recently_consumed_interact_entities
+            .retain(|(id, ts)| *id != net_id && now_ms.saturating_sub(*ts) <= 3_000);
+        if self.recently_consumed_interact_entities.len() >= 32 {
+            let drain = self.recently_consumed_interact_entities.len() - 31;
+            self.recently_consumed_interact_entities.drain(0..drain);
+        }
+        self.recently_consumed_interact_entities
+            .push((net_id, now_ms));
+    }
+
+    pub fn was_recently_consumed_interact_entity(&self, net_id: i64, now_ms: i64) -> bool {
+        self.recently_consumed_interact_entities
+            .iter()
+            .any(|(id, ts)| *id == net_id && now_ms.saturating_sub(*ts) <= 3_000)
     }
 
     fn action_node_progress_map(&self, bt_type: BtType) -> &HashMap<u64, usize> {
@@ -818,6 +1145,10 @@ impl Scene {
             .any(|&k| (k & mask) == prefix)
     }
 
+    pub fn has_any_paused_action_node(&self) -> bool {
+        !self.action_node_next_idx.is_empty() || !self.lp_action_node_next_idx.is_empty()
+    }
+
     pub fn clear_action_node_progress_for_bt(&mut self, bt_type: BtType, owner_id: i32) {
         let prefix = ((owner_id as u32) as u64) << 32;
         let mask = 0xFFFF_FFFF_0000_0000u64;
@@ -827,6 +1158,102 @@ impl Scene {
 
     pub fn clear_action_node_progress_for_owner(&mut self, owner_id: i32) {
         self.clear_action_node_progress_for_bt(BtType::BtTypeQuest, owner_id);
+    }
+
+    pub fn clear_stuck_checks_for_node(&mut self, bt_type: BtType, owner_id: i32, node_id: i32) {
+        let bt = bt_type as u8;
+        self.stuck_check_states
+            .retain(|&(k_bt, k_oid, k_nid, _), _| !(k_bt == bt && k_oid == owner_id && k_nid == node_id));
+    }
+
+    pub fn clear_stuck_checks_for_bt(&mut self, bt_type: BtType, owner_id: i32) {
+        let bt = bt_type as u8;
+        self.stuck_check_states
+            .retain(|&(k_bt, k_oid, _, _), _| !(k_bt == bt && k_oid == owner_id));
+    }
+
+    pub fn set_pending_confirm_dungeon_teleport(
+        &mut self,
+        pending: PendingConfirmDungeonTeleport,
+    ) {
+        self.pending_confirm_dungeon_teleport = Some(pending);
+    }
+
+    pub fn take_pending_confirm_dungeon_teleport(
+        &mut self,
+        inc_id: i32,
+    ) -> Option<PendingConfirmDungeonTeleport> {
+        let matches = self
+            .pending_confirm_dungeon_teleport
+            .as_ref()
+            .is_some_and(|p| inc_id == 0 || p.inc_id == inc_id);
+        if matches {
+            self.pending_confirm_dungeon_teleport.take()
+        } else {
+            None
+        }
+    }
+
+    pub fn clear_server_rollback_enter_state(&mut self, bt_type: BtType, owner_id: i32) {
+        match bt_type {
+            BtType::BtTypeLevelPlay => {
+                if owner_id == 0 || self.last_server_rollback_lp_id == owner_id {
+                    self.last_server_rollback_lp_id = 0;
+                    self.rollback_enter_lp_ckpt_id = 0;
+                }
+            }
+            _ => {
+                if owner_id == 0 || self.last_server_rollback_quest_id == owner_id {
+                    self.last_server_rollback_quest_id = 0;
+                    self.rollback_enter_quest_ckpt_id = 0;
+                }
+            }
+        }
+    }
+
+    pub fn arm_ban_input_lift(&mut self, bt_type: BtType, owner_id: i32, due_ms: i64) {
+        self.ban_input_lift_deadlines.push((bt_type, owner_id, due_ms));
+    }
+
+    pub fn arm_stuck_checks_for_node(
+        &mut self,
+        bt_type: BtType,
+        owner_id: i32,
+        node_id: i32,
+        node_data: &serde_json::Value,
+        now_ms: i64,
+    ) {
+        let Some(checks) = node_data.get("StuckCheck").and_then(serde_json::Value::as_array)
+        else {
+            return;
+        };
+        let bt_key = bt_type as u8;
+        for (idx, entry) in checks.iter().enumerate() {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let interval_ms = obj
+                .get("TriggerInterval")
+                .and_then(|v| v.as_f64())
+                .map(|s| (s * 1000.0).round().max(1_000.0) as i64)
+                .unwrap_or(10_000);
+            self.stuck_check_states
+                .entry((bt_key, owner_id, node_id, idx))
+                .or_insert((now_ms + interval_ms, 0));
+        }
+    }
+
+    pub fn pop_due_ban_input_lifts(&mut self, now_ms: i64) -> Vec<(BtType, i32)> {
+        let mut popped = Vec::new();
+        let mut i = self.ban_input_lift_deadlines.len();
+        while i > 0 {
+            i -= 1;
+            if self.ban_input_lift_deadlines[i].2 <= now_ms {
+                let (bt_type, owner_id, _) = self.ban_input_lift_deadlines.swap_remove(i);
+                popped.push((bt_type, owner_id));
+            }
+        }
+        popped
     }
 
     pub fn has_pending_flow_for_bt_node(&self, bt_type: BtType, quest_id: i32, node_id: i32) -> bool {
@@ -970,6 +1397,36 @@ impl Scene {
             actions,
             level_event_meta,
             wait_for_client_ready: false,
+            wait_for_teleport_finish: false,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_post_flow_or_timeout_actions_with_meta(
+        &mut self,
+        flow_inc_id: i64,
+        due_ms: i64,
+        bt_type: BtType,
+        quest_id: i32,
+        node_id: i32,
+        self_entity_config_id: i32,
+        actions: Vec<serde_json::Value>,
+        level_event_meta: Option<PendingBtLevelEventMeta>,
+    ) {
+        if actions.is_empty() {
+            return;
+        }
+        self.pending_deferred_actions.push(PendingDeferredAction {
+            flow_inc_id: Some(flow_inc_id),
+            wait_due_ms: Some(due_ms),
+            bt_type,
+            quest_id,
+            node_id,
+            self_entity_config_id,
+            actions,
+            level_event_meta,
+            wait_for_client_ready: false,
+            wait_for_teleport_finish: false,
         });
     }
 
@@ -1017,6 +1474,7 @@ impl Scene {
             actions,
             level_event_meta,
             wait_for_client_ready: false,
+            wait_for_teleport_finish: false,
         });
     }
 
@@ -1037,6 +1495,7 @@ impl Scene {
             actions: Vec::new(),
             level_event_meta: None,
             wait_for_client_ready: false,
+            wait_for_teleport_finish: false,
         });
     }
 
@@ -1057,7 +1516,81 @@ impl Scene {
             actions: Vec::new(),
             level_event_meta: None,
             wait_for_client_ready: true,
+            wait_for_teleport_finish: false,
         });
+    }
+
+    pub fn mark_client_teleport_in_flight(&mut self, now_ms: i64) {
+        self.client_teleport_in_flight_until_ms = Some(now_ms.saturating_add(15_000));
+    }
+
+    pub fn clear_client_teleport_in_flight(&mut self) {
+        self.client_teleport_in_flight_until_ms = None;
+    }
+
+    pub fn is_client_teleport_in_flight(&self, now_ms: i64) -> bool {
+        self.client_teleport_in_flight_until_ms
+            .is_some_and(|until| now_ms < until)
+    }
+
+    pub fn enqueue_post_teleport_actions(
+        &mut self,
+        due_ms: i64,
+        bt_type: BtType,
+        quest_id: i32,
+        node_id: i32,
+        self_entity_config_id: i32,
+        actions: Vec<serde_json::Value>,
+    ) {
+        self.enqueue_post_teleport_actions_with_meta(
+            due_ms,
+            bt_type,
+            quest_id,
+            node_id,
+            self_entity_config_id,
+            actions,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_post_teleport_actions_with_meta(
+        &mut self,
+        due_ms: i64,
+        bt_type: BtType,
+        quest_id: i32,
+        node_id: i32,
+        self_entity_config_id: i32,
+        actions: Vec<serde_json::Value>,
+        level_event_meta: Option<PendingBtLevelEventMeta>,
+    ) {
+        if actions.is_empty() {
+            return;
+        }
+        self.pending_deferred_actions.push(PendingDeferredAction {
+            flow_inc_id: None,
+            wait_due_ms: Some(due_ms),
+            bt_type,
+            quest_id,
+            node_id,
+            self_entity_config_id,
+            actions,
+            level_event_meta,
+            wait_for_client_ready: false,
+            wait_for_teleport_finish: true,
+        });
+    }
+
+    pub fn mark_due_teleport_actions(&mut self) -> bool {
+        self.clear_client_teleport_in_flight();
+        let mut any = false;
+        for entry in &mut self.pending_deferred_actions {
+            if entry.wait_for_teleport_finish {
+                entry.wait_due_ms = Some(0);
+                any = true;
+            }
+        }
+        any
     }
 
     pub fn has_pending_bt_wait_for_node(
@@ -1105,7 +1638,7 @@ impl Scene {
         let mut i = 0;
         while i < self.pending_deferred_actions.len() {
             let entry = &self.pending_deferred_actions[i];
-            if entry.wait_due_ms.is_none() && entry.flow_inc_id == Some(flow_inc_id) {
+            if entry.flow_inc_id == Some(flow_inc_id) {
                 taken.push(self.pending_deferred_actions.remove(i));
             } else {
                 i += 1;
@@ -1115,16 +1648,36 @@ impl Scene {
     }
 
     pub fn pop_due_wait_actions(&mut self, now_ms: i64) -> Vec<PendingDeferredAction> {
+        self.pop_due_wait_actions_with_filter(now_ms, true)
+    }
+
+    pub fn pop_due_wait_actions_with_filter(
+        &mut self,
+        now_ms: i64,
+        include_empty: bool,
+    ) -> Vec<PendingDeferredAction> {
         let mut due = Vec::new();
+        let mut timed_out_flow_ids = Vec::new();
         let mut i = 0;
         while i < self.pending_deferred_actions.len() {
-            if self.pending_deferred_actions[i]
-                .wait_due_ms
-                .is_some_and(|t| t <= now_ms)
+            let entry = &self.pending_deferred_actions[i];
+            if entry.wait_due_ms.is_some_and(|t| t <= now_ms)
+                && (include_empty || !entry.actions.is_empty())
             {
-                due.push(self.pending_deferred_actions.remove(i));
+                let removed = self.pending_deferred_actions.remove(i);
+                if let Some(fid) = removed.flow_inc_id
+                    && fid != 0
+                {
+                    timed_out_flow_ids.push(fid);
+                }
+                due.push(removed);
             } else {
                 i += 1;
+            }
+        }
+        for fid in timed_out_flow_ids {
+            if let Some(af) = self.find_async_flow(fid) {
+                af.qte_defer_timed_out = true;
             }
         }
         due
@@ -1140,6 +1693,8 @@ impl Scene {
     pub fn clear_deferred_actions_for_bt(&mut self, bt_type: BtType, owner_id: i32) {
         self.pending_deferred_actions
             .retain(|e| !(e.bt_type == bt_type && e.quest_id == owner_id));
+        self.ban_input_lift_deadlines
+            .retain(|&(bt, oid, _)| !(bt == bt_type && oid == owner_id));
     }
 
     pub fn clear_deferred_actions_for_owner(&mut self, owner_id: i32) {
@@ -1835,6 +2390,20 @@ impl Scene {
         id
     }
 
+    pub fn take_matching_login_prepositioned_pos(&mut self, target: [f32; 3]) -> bool {
+        let Some(p) = self.login_prepositioned_pos else {
+            return false;
+        };
+        let dx = p[0] - target[0];
+        let dy = p[1] - target[1];
+        let dz = p[2] - target[2];
+        if dx * dx + dy * dy + dz * dz <= 50.0 * 50.0 {
+            self.login_prepositioned_pos = None;
+            return true;
+        }
+        false
+    }
+
     pub fn arm_teleport_fall_immunity(&mut self, now_ms: i64, duration_ms: i64) {
         let until = now_ms.saturating_add(duration_ms.max(0));
         if until > self.teleport_fall_immune_until_ms {
@@ -1876,7 +2445,10 @@ impl Scene {
                 },
             )),
         });
-        if self.entities[idx].config.entity_type != EntityType::PlayerEntity {
+        if !matches!(
+            self.entities[idx].config.entity_type,
+            EntityType::PlayerEntity | EntityType::Custom | EntityType::ClientOnly
+        ) {
             combat_pack.push(CombatReceiveData {
                 Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
                     CombatNotifyData {
@@ -2122,6 +2694,18 @@ impl Scene {
             .retain(|&k, _| ((k >> 32) as i32) != tree_key_hi);
     }
 
+    pub fn clear_fix_actions_for_bt(&mut self, bt_type: BtType, owner_id: i32) {
+        let tag = u8::from(bt_type == BtType::BtTypeLevelPlay);
+        self.fired_fix_actions
+            .retain(|&(t, oid, _, _), _| !(t == tag && oid == owner_id));
+    }
+
+    pub fn clear_fix_actions_for_node(&mut self, bt_type: BtType, owner_id: i32, node_id: i32) {
+        let tag = u8::from(bt_type == BtType::BtTypeLevelPlay);
+        self.fired_fix_actions
+            .retain(|&(t, oid, nid, _), _| !(t == tag && oid == owner_id && nid == node_id));
+    }
+
     pub fn find_bt_timer_node_id(&self, owner_id: i32, inc_id: i64, timer_type: &str) -> Option<i32> {
         self.bt_timers
             .iter()
@@ -2161,8 +2745,20 @@ impl Scene {
                 .values()
                 .map(|&ready_ms| (ready_ms - now_ms).max(0))
                 .min(),
+            self.lp_role_exit_grace_wakes
+                .iter()
+                .map(|&(_, due_ms)| (due_ms - now_ms).max(0))
+                .min(),
             self.world_controller_next_due_ms
                 .map(|due| (due - now_ms).max(0)),
+            self.ban_input_lift_deadlines
+                .iter()
+                .map(|&(_, _, due_ms)| (due_ms - now_ms).max(0))
+                .min(),
+            self.stuck_check_states
+                .values()
+                .map(|&(due_ms, _)| (due_ms - now_ms).max(0))
+                .min(),
         ]
         .into_iter()
         .flatten()

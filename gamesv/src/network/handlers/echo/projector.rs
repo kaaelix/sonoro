@@ -30,12 +30,7 @@ pub fn handle_phantom_interaction_equip_request(
         &mut state.player_components.echo.calabash_info,
         &req.EquipedMonsterIds,
     );
-    PlayerEchoComponent::save_calabash(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.calabash_info,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_calabash_dirty();
 
     Ok(PhantomInteractionEquipResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -72,12 +67,7 @@ pub fn handle_phantom_interaction_skin_change_request(
         );
     }
 
-    PlayerEchoComponent::save_calabash(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.calabash_info,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_calabash_dirty();
 
     Ok(PhantomInteractionSkinChangeResponse {
         ErrorCode: Some(ErrorCode::Success),

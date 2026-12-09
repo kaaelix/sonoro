@@ -25,6 +25,7 @@ use crate::helpers::quest_types::QuestContext;
 use crate::helpers::reward::{self, RewardContext, RewardItem};
 use crate::helpers::{quest_engine, role as role_helper, role_attribute_sync, role_stats};
 use crate::scene::Scene;
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
 
 pub mod give {
@@ -40,6 +41,7 @@ pub mod give {
         fs: &FileSystem,
         assets: &Assets,
         sink: &mut S,
+        dirty_saves: &mut DirtySaveQueue,
         basic_comp: &mut PlayerBasicComponent,
         inventory_comp: &mut PlayerInventoryComponent,
         weapon_comp: &mut PlayerWeaponComponent,
@@ -62,6 +64,7 @@ pub mod give {
             weapon_comp,
             echo_comp,
             progress_comp: None,
+            dirty_saves: Some(dirty_saves),
         };
         let res = reward::grant_items(&mut rctx, 0, true, &[RewardItem { item_id, count }], 1)?;
         if res.granted_count == 0 {
@@ -87,6 +90,7 @@ pub mod level {
         fs: &FileSystem,
         assets: &Assets,
         sink: &mut S,
+        dirty_saves: &mut DirtySaveQueue,
         basic_comp: &mut PlayerBasicComponent,
         role_comp: &mut PlayerRoleComponent,
         weapon_comp: &PlayerWeaponComponent,
@@ -99,7 +103,7 @@ pub mod level {
             let lv = target_level.clamp(1, 80);
             basic_comp.info.attributes.level = lv;
             basic_comp.info.attributes.exp = 0;
-            role_helper::save_basic_info(fs, basic_comp)?;
+            dirty_saves.mark_basic_dirty();
 
             sink.push(
                 PlayerAttrNotify::MSG_ID,
@@ -183,11 +187,10 @@ pub mod level {
             role.breakthrough = role.breakthrough.max(breach);
             role.exp = 0;
             let _ = role.refresh_scaled_properties(assets, role_id);
-            let r_path = format!("player/{player_id}/{}/{role_id}", RoleInfo::DATA_DIR);
-            comp_util::save_struct(fs, role, &r_path)?;
+            dirty_saves.mark_role_dirty(role_id);
             events.enqueue(Event::RoleInfoModified { player_id, role_id });
             if let Some(sc) = scene.as_deref_mut() {
-                role_attribute_sync::refresh_role(
+                role_attribute_sync::refresh_role_with_dirty(
                     sink,
                     fs,
                     sc,
@@ -196,6 +199,7 @@ pub mod level {
                     weapon_comp,
                     echo_comp,
                     role_id,
+                    Some(dirty_saves),
                 )?;
             } else {
                 role_attribute_sync::push_role_info_notify(
@@ -238,8 +242,9 @@ pub mod resonance_item {
     pub fn call<S: PushSink + ?Sized>(
         events: &mut EventQueue,
         assets: &Assets,
-        fs: &FileSystem,
+        _fs: &FileSystem,
         sink: &mut S,
+        dirty_saves: &mut DirtySaveQueue,
         scene: Option<&Scene>,
         inventory_comp: &mut PlayerInventoryComponent,
         role_comp: &mut PlayerRoleComponent,
@@ -262,8 +267,8 @@ pub mod resonance_item {
             return clear_wavebands(
                 events,
                 assets,
-                fs,
                 sink,
+                dirty_saves,
                 scene,
                 inventory_comp,
                 role_comp,
@@ -282,7 +287,7 @@ pub mod resonance_item {
         };
         let old_count = inventory_comp.info.normal_item_count(resolved.item_id);
         inventory_comp.info.add_normal_item(resolved.item_id, item_count);
-        save_inventory_info(fs, inventory_comp)?;
+        dirty_saves.mark_inventory_dirty();
 
         let new_total = inventory_comp.info.normal_item_count(resolved.item_id);
         let updated_items = vec![PbNormalItem {
@@ -333,6 +338,7 @@ pub mod weapon_item {
         assets: &Assets,
         fs: &FileSystem,
         sink: &mut S,
+        dirty_saves: &mut DirtySaveQueue,
         weapon_comp: &mut PlayerWeaponComponent,
         role_comp: &PlayerRoleComponent,
         scene: Option<&Scene>,
@@ -359,6 +365,7 @@ pub mod weapon_item {
                 assets,
                 fs,
                 sink,
+                dirty_saves,
                 scene,
                 weapon_comp,
                 weapon_id,
@@ -371,7 +378,7 @@ pub mod weapon_item {
         };
 
         let mut added = Vec::new();
-        add_weapon_copies(fs, assets, weapon_comp, weapon_id, count, &mut added)?;
+        add_weapon_copies(fs, assets, dirty_saves, weapon_comp, weapon_id, count, &mut added)?;
         push_weapon_adds(sink, added);
         respond(
             events,
@@ -408,31 +415,10 @@ fn parse_count(action: Option<&str>, default: i32) -> Result<i32, std::num::Pars
     }
 }
 
-fn save_inventory_info(
-    fs: &FileSystem,
-    inventory_comp: &PlayerInventoryComponent,
-) -> io::Result<()> {
-    let path = format!(
-        "player/{}/{}",
-        inventory_comp.player_id,
-        InventoryInfo::DATA_PATH
-    );
-    comp_util::save_struct(fs, &inventory_comp.info, &path)
-}
-
-fn save_weapon_info(
-    fs: &FileSystem,
-    player_id: i32,
-    incr_id: i32,
-    weapon: &WeaponItem,
-) -> io::Result<()> {
-    let path = format!("player/{player_id}/{}/{incr_id}", WeaponItem::DATA_DIR);
-    comp_util::save_struct(fs, weapon, &path)
-}
-
 fn add_weapon_copies(
     fs: &FileSystem,
     assets: &Assets,
+    dirty_saves: &mut DirtySaveQueue,
     weapon_comp: &mut PlayerWeaponComponent,
     weapon_id: i32,
     count: i32,
@@ -446,9 +432,9 @@ fn add_weapon_copies(
             func_value: WeaponItem::default_func_value(assets, weapon_id),
             ..Default::default()
         };
-        save_weapon_info(fs, player_id, incr_id, &weapon)?;
         added.push(weapon.to_proto(incr_id));
         weapon_comp.weapon_map.insert(incr_id, weapon);
+        dirty_saves.mark_weapon_dirty(incr_id);
     }
     Ok(())
 }
@@ -526,6 +512,7 @@ fn clear_weapon_copies<S: PushSink + ?Sized>(
     assets: &Assets,
     fs: &FileSystem,
     sink: &mut S,
+    dirty_saves: &mut DirtySaveQueue,
     scene: Option<&Scene>,
     weapon_comp: &mut PlayerWeaponComponent,
     weapon_id: i32,
@@ -596,7 +583,7 @@ fn clear_weapon_copies<S: PushSink + ?Sized>(
                 }
             }
             w.reson_level = 1;
-            save_weapon_info(fs, player_id, incr_id, w)?;
+            dirty_saves.mark_weapon_dirty(incr_id);
             events.enqueue(Event::WeaponInfoModified { player_id, incr_id });
             updated_items.push(w.to_proto(incr_id));
         }
@@ -627,8 +614,8 @@ fn clear_weapon_copies<S: PushSink + ?Sized>(
 fn clear_wavebands<S: PushSink + ?Sized>(
     events: &mut EventQueue,
     assets: &Assets,
-    fs: &FileSystem,
     sink: &mut S,
+    dirty_saves: &mut DirtySaveQueue,
     scene: Option<&Scene>,
     inventory_comp: &mut PlayerInventoryComponent,
     role_comp: &mut PlayerRoleComponent,
@@ -712,7 +699,7 @@ fn clear_wavebands<S: PushSink + ?Sized>(
         }
     }
 
-    save_inventory_info(fs, inventory_comp)?;
+    dirty_saves.mark_inventory_dirty();
     sink.push(
         NormalItemUpdateNotify::MSG_ID,
         &NormalItemUpdateNotify {

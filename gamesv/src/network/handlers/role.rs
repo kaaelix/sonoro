@@ -52,15 +52,6 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-fn save_role_immediate(
-    fs: &sonoro_common::fs::FileSystem,
-    player_id: i32,
-    role_id: i32,
-    role: &RoleInfo,
-) -> Result<(), String> {
-    let path = format!("player/{player_id}/{}/{role_id}", RoleInfo::DATA_DIR);
-    comp_util::save_struct(fs, role, &path).map_err(|e| e.to_string())
-}
 
 fn find_skill_level_config(
     assets: &Assets,
@@ -307,9 +298,10 @@ pub fn handle_role_sex_change_request(
             assets,
             player_components,
             scene,
+            dirty_saves,
             ..
         } = state;
-        role_helper::transfer_main_role_state(
+        role_helper::transfer_main_role_state_with_dirty(
             fs,
             assets,
             scene.as_mut(),
@@ -319,6 +311,7 @@ pub fn handle_role_sex_change_request(
             &mut player_components.echo,
             source_role_id,
             target_role_id,
+            Some(dirty_saves),
         )?
     };
     events.enqueue(Event::RoleInfoModified {
@@ -327,14 +320,14 @@ pub fn handle_role_sex_change_request(
     });
 
     state.player_components.basic.info.attributes.sex = target_gender;
-    role_helper::save_basic_info(&state.fs, &state.player_components.basic)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_basic_dirty();
     Account::sync_login_sex_for_player(&state.fs, state.player_components.basic.player_id, target_gender)
         .map_err(|e| e.to_string())?;
 
     if transfer.formation_changed {
         let State {
             conn,
+            dirty_saves,
             fs,
             assets,
             player_components,
@@ -358,7 +351,7 @@ pub fn handle_role_sex_change_request(
             .map_err(|e| e.to_string())?;
             buff_timers.ensure_all_registered(scene, assets, now_ms_val);
             buff_timers.sync_all_left_durations(scene, now_ms_val);
-            scene.save(fs).map_err(|e| e.to_string())?;
+            dirty_saves.mark_scene_all_dirty();
         }
         events.enqueue(Event::UpdateFormations {
             player_id: state.player_id,
@@ -456,13 +449,14 @@ pub fn handle_role_element_change_request(
 
     let transfer = {
         let State {
+            dirty_saves,
             fs,
             assets,
             player_components,
             scene,
             ..
         } = state;
-        role_helper::transfer_main_role_state(
+        role_helper::transfer_main_role_state_with_dirty(
             fs,
             assets,
             scene.as_mut(),
@@ -472,11 +466,11 @@ pub fn handle_role_element_change_request(
             &mut player_components.echo,
             source_role_id,
             target_role_id,
+            Some(dirty_saves),
         )?
     };
     if transfer.basic_changed {
-        role_helper::save_basic_info(&state.fs, &state.player_components.basic)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_basic_dirty();
     }
     events.enqueue(Event::RoleInfoModified {
         player_id: state.player_id,
@@ -486,6 +480,7 @@ pub fn handle_role_element_change_request(
     if transfer.formation_changed {
         let State {
             conn,
+            dirty_saves,
             fs,
             assets,
             player_components,
@@ -509,7 +504,7 @@ pub fn handle_role_element_change_request(
             .map_err(|e| e.to_string())?;
             buff_timers.ensure_all_registered(scene, assets, now_ms_val);
             buff_timers.sync_all_left_durations(scene, now_ms_val);
-            scene.save(fs).map_err(|e| e.to_string())?;
+            dirty_saves.mark_scene_all_dirty();
         }
         events.enqueue(Event::UpdateFormations {
             player_id: state.player_id,
@@ -569,7 +564,11 @@ fn role_in_current_formation(scene: &Scene, role_id: i32) -> bool {
 /// Switch to a role of the Echo (Phantom) group. After SwitchSceneGroupNotify {Group 2} the
 /// client's TeamGoBattle sends SwitchRoleRequest for the group's current role; the Echo is
 /// not in the battle formation, whose cur_role is kept for RestorePhantomFormation.
-fn apply_phantom_role_switch(scene: &mut Scene, role_id: i32) -> bool {
+fn apply_phantom_role_switch(
+    scene: &mut Scene,
+    assets: Option<&sonoro_gamesv_data::Assets>,
+    role_id: i32,
+) -> bool {
     let Some(up_eid) = scene.phantom_role_entity_id(role_id) else {
         return false;
     };
@@ -577,7 +576,7 @@ fn apply_phantom_role_switch(scene: &mut Scene, role_id: i32) -> bool {
     if down_eid == up_eid {
         return false;
     }
-    scene.phantom_cur_role = role_id;
+    scene.set_phantom_cur_role(role_id, assets, now_ms());
     if let Some(storage) = scene.entity_mut(down_eid) {
         storage.visible = false;
     }
@@ -589,7 +588,7 @@ fn apply_phantom_role_switch(scene: &mut Scene, role_id: i32) -> bool {
 
 fn apply_active_role_switch(scene: &mut Scene, role_id: i32) -> bool {
     if scene.phantom_role_entity_id(role_id).is_some() {
-        return apply_phantom_role_switch(scene, role_id);
+        return apply_phantom_role_switch(scene, None, role_id);
     }
     if !role_in_current_formation(scene, role_id) {
         return false;
@@ -611,46 +610,85 @@ fn apply_active_role_switch(scene: &mut Scene, role_id: i32) -> bool {
     true
 }
 
+pub(super) fn flush_role_condition_changed(state: &mut State) {
+    if let Some(scene) = state.scene.as_mut()
+        && scene.phantom_cur_role > 0
+    {
+        let cur = scene.phantom_cur_role;
+        let base = sonoro_gamesv_logic::helpers::condition::resolve_role_base_id(
+            Some(&state.assets),
+            cur,
+        );
+        scene.mark_role_exit_grace_entered(|rid| rid == cur || rid == base);
+    }
+    let mut events = EventQueue::new();
+    {
+        let mut qctx = state.quest_context(&mut events);
+        let _ = quest_engine::events::on_condition_state_changed(&mut qctx);
+    }
+    crate::network::connection::drain_event_queue_best_effort(&mut events, state);
+}
+
+pub(super) fn apply_reported_role_entity(scene: &mut Scene, target_entity_id: i64) -> Option<i32> {
+    if target_entity_id == 0 {
+        return None;
+    }
+    let idx = *scene.net_id_map.get(&target_entity_id)?;
+    let role_id = scene.entities[idx].config.config_id;
+    if role_id <= 0 {
+        return None;
+    }
+    if apply_active_role_switch(scene, role_id) {
+        Some(role_id)
+    } else {
+        None
+    }
+}
+
 pub fn handle_switch_role_request(
     state: &mut State,
     req: SwitchRoleRequest,
 ) -> SwitchRoleResponse {
     let now_ms_val = now_ms();
-    let State {
-        fs,
-        assets,
-        scene: scene_opt,
-        buff_timers,
-        ..
-    } = state;
-    let Some(scene) = scene_opt.as_mut() else {
-        return SwitchRoleResponse {
-            ErrorCode: Some(ErrorCode::SwitchRoleNotInCurrentFormation),
-            RoleId: req.RoleId,
+    let switched = {
+        let State {
+            dirty_saves,
+            assets,
+            scene: scene_opt,
+            buff_timers,
+            ..
+        } = state;
+        let Some(scene) = scene_opt.as_mut() else {
+            return SwitchRoleResponse {
+                ErrorCode: Some(ErrorCode::SwitchRoleNotInCurrentFormation),
+                RoleId: req.RoleId,
+            };
         };
+        if scene.phantom_role_entity_id(req.RoleId).is_none()
+            && !role_in_current_formation(scene, req.RoleId)
+        {
+            return SwitchRoleResponse {
+                ErrorCode: Some(ErrorCode::SwitchRoleNotInCurrentFormation),
+                RoleId: req.RoleId,
+            };
+        }
+        if !role_helper::is_role_entity_alive(scene, req.RoleId) {
+            return SwitchRoleResponse {
+                ErrorCode: Some(ErrorCode::ErrSwitchRoleIsDead),
+                RoleId: req.RoleId,
+            };
+        }
+        let switched = apply_active_role_switch(scene, req.RoleId);
+        buff_timers.ensure_all_registered(scene, assets, now_ms_val);
+        buff_timers.sync_all_left_durations(scene, now_ms_val);
+        dirty_saves.mark_scene_persistent_dirty();
+        if let Some(coop) = state.coop_service.as_ref() {
+            coop.update_active_role(state.player_id, req.RoleId);
+        }
+        switched
     };
-    if scene.phantom_role_entity_id(req.RoleId).is_none()
-        && !role_in_current_formation(scene, req.RoleId)
-    {
-        return SwitchRoleResponse {
-            ErrorCode: Some(ErrorCode::SwitchRoleNotInCurrentFormation),
-            RoleId: req.RoleId,
-        };
-    }
-    if !role_helper::is_role_entity_alive(scene, req.RoleId) {
-        return SwitchRoleResponse {
-            ErrorCode: Some(ErrorCode::ErrSwitchRoleIsDead),
-            RoleId: req.RoleId,
-        };
-    }
-    let _ = apply_active_role_switch(scene, req.RoleId);
-    buff_timers.ensure_all_registered(scene, assets, now_ms_val);
-    buff_timers.sync_all_left_durations(scene, now_ms_val);
-    if let Err(err) = scene.save_persistent(fs) {
-        tracing::error!("switch_role save_persistent failed: {err}");
-    }
-    if let Some(coop) = state.coop_service.as_ref() {
-        coop.update_active_role(state.player_id, req.RoleId);
+    if switched {
+        flush_role_condition_changed(state);
     }
     SwitchRoleResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -665,14 +703,21 @@ pub fn handle_client_current_role_report_push(
     if push.CurrentRoleId <= 0 {
         return;
     }
-    if let Some(scene) = state.scene.as_mut()
+    let switched = if let Some(scene) = state.scene.as_mut()
         && apply_active_role_switch(scene, push.CurrentRoleId)
-        && let Err(err) = scene.save_persistent(&state.fs)
     {
-        tracing::error!("client_current_role_report_push save_persistent failed: {err}");
-    }
+        state
+            .dirty_saves
+            .mark_scene_persistent(sonoro_gamesv_logic::scene::now_millis());
+        true
+    } else {
+        false
+    };
     if let Some(coop) = state.coop_service.as_ref() {
         coop.update_active_role(state.player_id, push.CurrentRoleId);
+    }
+    if switched {
+        flush_role_condition_changed(state);
     }
 }
 
@@ -805,6 +850,7 @@ pub fn handle_role_prop_request(
 fn refresh_role_in_state(state: &mut State, role_id: i32) -> Result<(), String> {
     let State {
         conn,
+        dirty_saves,
         fs,
         assets,
         player_components,
@@ -812,7 +858,7 @@ fn refresh_role_in_state(state: &mut State, role_id: i32) -> Result<(), String> 
         ..
     } = state;
     if let Some(scene) = scene_opt.as_mut() {
-        role_attribute_sync::refresh_role(
+        role_attribute_sync::refresh_role_with_dirty(
             conn,
             fs,
             scene,
@@ -821,6 +867,7 @@ fn refresh_role_in_state(state: &mut State, role_id: i32) -> Result<(), String> 
             &player_components.weapon,
             &player_components.echo,
             role_id,
+            Some(dirty_saves),
         )
         .map_err(|e| e.to_string())?;
     }
@@ -902,13 +949,15 @@ pub fn handle_pb_up_level_skill_request(
         let ok = {
             let State {
                 conn,
+                dirty_saves,
                 fs,
                 player_components,
                 ..
             } = state;
             consume::consume_costs(
-                conn,
-                fs,
+                    conn,
+                    Some(dirty_saves),
+                    fs,
                 &mut player_components.basic,
                 &mut player_components.inventory,
                 &costs,
@@ -931,14 +980,8 @@ pub fn handle_pb_up_level_skill_request(
             .get_mut(&req.RoleId)
             .expect("checked above");
         set_skill_level(role, req.SkillId, next_level);
-        let r_clone = role.clone();
-        save_role_immediate(
-            &state.fs,
-            state.player_components.role.player_id,
-            req.RoleId,
-            &r_clone,
-        )?;
     }
+    state.dirty_saves.mark_role_dirty(req.RoleId);
 
     events.enqueue(Event::RoleInfoModified {
         player_id: state.player_id,
@@ -1039,13 +1082,15 @@ pub fn handle_role_activate_skill_request(
     let ok = {
         let State {
             conn,
+            dirty_saves,
             fs,
             player_components,
             ..
         } = state;
         consume::consume_costs(
-            conn,
-            fs,
+                conn,
+                Some(dirty_saves),
+                fs,
             &mut player_components.basic,
             &mut player_components.inventory,
             &costs,
@@ -1070,13 +1115,6 @@ pub fn handle_role_activate_skill_request(
         if node.SkillId > 0 && get_skill_level(role, node.SkillId) == 0 {
             set_skill_level(role, node.SkillId, 1);
         }
-        let r_clone = role.clone();
-        save_role_immediate(
-            &state.fs,
-            state.player_components.role.player_id,
-            req.RoleId,
-            &r_clone,
-        )?;
         role.skill_node_state
             .iter()
             .map(|entry| ArraySkillNode {
@@ -1086,6 +1124,7 @@ pub fn handle_role_activate_skill_request(
             })
             .collect()
     };
+    state.dirty_saves.mark_role_dirty(req.RoleId);
 
     events.enqueue(Event::RoleInfoModified {
         player_id: state.player_id,
@@ -1312,13 +1351,15 @@ pub fn handle_role_skill_quick_level_up_request(
     let ok = {
         let State {
             conn,
+            dirty_saves,
             fs,
             player_components,
             ..
         } = state;
         consume::consume_costs(
-            conn,
-            fs,
+                conn,
+                Some(dirty_saves),
+                fs,
             &mut player_components.basic,
             &mut player_components.inventory,
             &costs,
@@ -1340,15 +1381,9 @@ pub fn handle_role_skill_quick_level_up_request(
             .get_mut(&req.RoleId)
             .expect("checked above");
         set_skill_level(role, req.SkillId, next_level);
-        let r = role.clone();
-        save_role_immediate(
-            &state.fs,
-            state.player_components.role.player_id,
-            req.RoleId,
-            &r,
-        )?;
-        r
+        role.clone()
     };
+    state.dirty_saves.mark_role_dirty(req.RoleId);
 
     events.enqueue(Event::RoleInfoModified {
         player_id: state.player_id,
@@ -1510,14 +1545,8 @@ pub fn handle_resonant_chain_unlock_request(
             .get_mut(&req.RoleId)
             .expect("checked above");
         role.resonant_chain_group_index = new_chain_idx;
-        let r_clone = role.clone();
-        save_role_immediate(
-            &state.fs,
-            state.player_components.role.player_id,
-            req.RoleId,
-            &r_clone,
-        )?;
     }
+    state.dirty_saves.mark_role_dirty(req.RoleId);
 
     events.enqueue(Event::RoleInfoModified {
         player_id: state.player_id,
@@ -1554,16 +1583,7 @@ pub fn handle_resonant_chain_unlock_request(
         });
     }
 
-    comp_util::save_struct(
-        &state.fs,
-        &state.player_components.inventory.info,
-        &format!(
-            "player/{}/{}",
-            state.player_components.inventory.player_id,
-            InventoryInfo::DATA_PATH
-        ),
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_inventory_dirty();
     state.conn.push(
         NormalItemUpdateNotify::MSG_ID,
         &NormalItemUpdateNotify {
@@ -1673,14 +1693,8 @@ pub fn handle_role_skill_branch_modify_request(
             .get_mut(&req.RoleId)
             .expect("checked above");
         role.skill_branch = req.SkillBranch;
-        let r_clone = role.clone();
-        save_role_immediate(
-            &state.fs,
-            state.player_components.role.player_id,
-            req.RoleId,
-            &r_clone,
-        )?;
     }
+    state.dirty_saves.mark_role_dirty(req.RoleId);
     events.enqueue(Event::RoleInfoModified {
         player_id: state.player_id,
         role_id: req.RoleId,
@@ -2063,18 +2077,8 @@ pub fn handle_pb_up_level_role_request(
         ExpireTime: 0,
     });
 
-    comp_util::save_struct(
-        &state.fs,
-        &state.player_components.inventory.info,
-        &format!(
-            "player/{}/{}",
-            state.player_components.inventory.player_id,
-            InventoryInfo::DATA_PATH
-        ),
-    )
-    .map_err(|e| e.to_string())?;
-    role_helper::save_basic_info(&state.fs, &state.player_components.basic)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_inventory_dirty();
+    state.dirty_saves.mark_basic_dirty();
 
     if !updated_items.is_empty() {
         state.conn.push(
@@ -2107,14 +2111,8 @@ pub fn handle_pb_up_level_role_request(
         role.level = new_level;
         role.exp = new_exp;
         let _ = role.refresh_scaled_properties(&assets_ref, req.RoleId);
-        let r_clone = role.clone();
-        save_role_immediate(
-            &state.fs,
-            state.player_components.role.player_id,
-            req.RoleId,
-            &r_clone,
-        )?;
     }
+    state.dirty_saves.mark_role_dirty(req.RoleId);
 
     events.enqueue(Event::RoleInfoModified {
         player_id: state.player_id,
@@ -2287,13 +2285,15 @@ pub fn handle_pb_over_role_request(
     let ok = {
         let State {
             conn,
+            dirty_saves,
             fs,
             player_components,
             ..
         } = state;
         consume::consume_costs(
-            conn,
-            fs,
+                conn,
+                Some(dirty_saves),
+                fs,
             &mut player_components.basic,
             &mut player_components.inventory,
             &costs,
@@ -2324,14 +2324,8 @@ pub fn handle_pb_over_role_request(
             .expect("checked above");
         role.breakthrough = target_breach;
         let _ = role.refresh_scaled_properties(&assets_ref, req.RoleId);
-        let r_clone = role.clone();
-        save_role_immediate(
-            &state.fs,
-            state.player_components.role.player_id,
-            req.RoleId,
-            &r_clone,
-        )?;
     }
+    state.dirty_saves.mark_role_dirty(req.RoleId);
 
     events.enqueue(Event::RoleInfoModified {
         player_id: state.player_id,
@@ -2400,15 +2394,11 @@ pub fn handle_character_death_request(
         .progress
         .info
         .add_key_int("combat:char_death_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
 
     let mut events = EventQueue::new();
     let State {
-        fs,
+        dirty_saves,
         conn,
         assets,
         player_components,
@@ -2481,7 +2471,7 @@ pub fn handle_character_death_request(
                 && let Some(role_info) = player_components.role.role_map.get_mut(&cfg_id)
             {
                 role_info.current_hp = Some(0);
-                let _ = role_helper::save_role_info(fs, &player_components.role, cfg_id);
+                dirty_saves.mark_role_dirty(cfg_id);
             }
             let cur_form = usize::try_from(scene.formation_info.cur_formation).unwrap_or(0);
             if role_helper::ensure_alive_cur_role(scene, cur_form)
@@ -2492,7 +2482,7 @@ pub fn handle_character_death_request(
             }
             role_helper::maybe_push_party_wipe_notify(conn, scene);
             scene.mark_fsm_dirty(target_nid, wake_reason::ATTRIBUTE);
-            let _ = scene.save_persistent(fs);
+            dirty_saves.mark_scene_persistent_dirty();
         }
     }
 

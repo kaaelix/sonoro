@@ -28,6 +28,7 @@ use crate::component::player::{PlayerEchoComponent, PlayerRoleComponent, PlayerW
 use crate::events::{BuffAdditionEntry, EntityHandle};
 use crate::helpers::{attributes, cosmetics, role_stats};
 use crate::scene::{Scene, now_millis};
+use crate::schedulers::DirtySaveQueue;
 
 fn append_passive_skill(skills: &mut Vec<SkillComponentPb>, skill_id: i32) {
     if skill_id == 0 || skills.iter().any(|s| s.SkillId == skill_id) {
@@ -413,6 +414,33 @@ pub fn create_role_entity(
     instance_dungeon: &InstanceDungeon,
     role: i32,
 ) -> Result<EntityHandle, &'static str> {
+    create_role_entity_with_dirty(
+        fs,
+        scene,
+        player_id,
+        assets,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        instance_dungeon,
+        role,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_role_entity_with_dirty(
+    fs: &FileSystem,
+    scene: &mut Scene,
+    player_id: i32,
+    assets: &Assets,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &PlayerWeaponComponent,
+    echo_comp: &PlayerEchoComponent,
+    instance_dungeon: &InstanceDungeon,
+    role: i32,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
+) -> Result<EntityHandle, &'static str> {
     let role_info = role_comp.role_map.get(&role).ok_or("RoleNotFound")?.clone();
     let resolved_role_id = assets.tables.resolve_role_id(role);
     let role_config = assets.tables.resolve_base_role_info(role);
@@ -686,15 +714,32 @@ pub fn create_role_entity(
 
     let mut passive_skills = Vec::new();
     let role_str = resolved_role_id.to_string();
+    let phantom_actor_path = role_config
+        .as_ref()
+        .filter(|rc| rc.RoleType == 2 && rc.MeshId > 0)
+        .and_then(|rc| assets.tables.model_config_preload.get_data_by_id(&rc.MeshId))
+        .map(|m| m.ActorClassPath.clone())
+        .filter(|p| !p.is_empty());
     if let Some(db) = assets.tables.assets_db() {
         if let Ok(skill_ids) = db.query_skill_ids_by_role_prefix(resolved_role_id) {
             for sid in skill_ids {
                 append_passive_skill(&mut passive_skills, sid);
             }
         }
+        if let Some(actor_path) = phantom_actor_path.as_deref()
+            && let Ok(skill_ids) = db.query_skill_ids_by_actor_blueprint(actor_path)
+        {
+            for sid in skill_ids {
+                append_passive_skill(&mut passive_skills, sid);
+            }
+        }
     } else {
         for entry in &assets.tables.entity_skill_preload.items {
-            if entry.SkillId.to_string().starts_with(&role_str) {
+            if entry.SkillId.to_string().starts_with(&role_str)
+                || phantom_actor_path
+                    .as_deref()
+                    .is_some_and(|p| !entry.ActorBlueprint.is_empty() && entry.ActorBlueprint == p)
+            {
                 append_passive_skill(&mut passive_skills, entry.SkillId);
             }
         }
@@ -757,6 +802,10 @@ pub fn create_role_entity(
         passive.skill_component_pb = passive_skills;
     }
     storage.visible = is_cur_role;
-    let _ = storage.save(fs, player_id, scene.instance_id);
+    if let Some(ds) = dirty_saves.as_deref_mut() {
+        ds.mark_entity_dirty(entity.net_id);
+    } else {
+        let _ = storage.save(fs, player_id, scene.instance_id);
+    }
     Ok(entity)
 }

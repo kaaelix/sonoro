@@ -54,6 +54,7 @@ pub fn handle_fsm_wake<S: PushSink + ?Sized>(
         guide_comp: qctx.guide_comp.as_deref_mut(),
         mail_comp: qctx.mail_comp.as_deref_mut(),
         progress_comp: qctx.progress_comp.as_deref_mut(),
+        dirty_saves: qctx.dirty_saves.as_deref_mut(),
         activity_notify: qctx.activity_notify,
     };
     handle_fsm_wake_qctx(now_ms, &mut sub_qctx, buff_timers);
@@ -157,9 +158,16 @@ pub fn handle_fsm_wake_qctx<S: PushSink + ?Sized>(
                         && let Some(role_comp) = qctx.role_comp.as_deref_mut()
                         && let Some(ri) = role_comp.role_map.get_mut(&cfg.config_id)
                     {
+                        let role_cfg_id = cfg.config_id;
                         ri.current_hp = Some(0);
-                        if let Err(err) = role_helper::save_role_info(fs, role_comp, cfg.config_id) {
-                            tracing::warn!(target: "fsm", "save_role_info({}) failed: {err}", cfg.config_id);
+                        if let Some(ds) = qctx.dirty_saves.as_deref_mut() {
+                            ds.mark_role_dirty(role_cfg_id);
+                        } else if let Err(err) = crate::helpers::role::save_role_info(
+                            qctx.fs,
+                            role_comp,
+                            role_cfg_id,
+                        ) {
+                            tracing::warn!(target: "fsm", "save_role_info({role_cfg_id}) failed: {err}");
                         }
                     }
                     let _ = scene.append_battle_state_notify(&mut death_data);

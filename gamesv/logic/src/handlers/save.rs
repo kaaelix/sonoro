@@ -3,7 +3,7 @@ use std::io;
 use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_data::Assets;
 
-use crate::component::player::{PlayerRoleComponent, PlayerWeaponComponent};
+use crate::component::player::PlayerSaveRefs;
 use crate::events::EntityHandle;
 use crate::scene::{Scene, now_millis};
 use crate::schedulers::{BuffTimerScheduler, DirtySaveQueue};
@@ -29,19 +29,10 @@ pub fn on_dirty_saves_due(
     now_ms: i64,
     fs: &FileSystem,
     dirty_saves: &mut DirtySaveQueue,
-    role_comp: &PlayerRoleComponent,
-    weapon_comp: &PlayerWeaponComponent,
+    comps: PlayerSaveRefs<'_>,
     scene: Option<&mut Scene>,
     buff_timers: &mut BuffTimerScheduler,
     assets: &Assets,
 ) -> io::Result<()> {
-    dirty_saves.flush(
-        fs,
-        role_comp,
-        weapon_comp,
-        scene,
-        buff_timers,
-        assets,
-        now_ms,
-    )
+    dirty_saves.flush_all(fs, comps, scene, buff_timers, assets, now_ms)
 }

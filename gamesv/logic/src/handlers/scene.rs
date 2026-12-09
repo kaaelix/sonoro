@@ -344,6 +344,7 @@ fn apply_stored_world_entity_overrides(
     assets: &Assets,
     fs: &FileSystem,
     progress_comp: &PlayerProgressComponent,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
     config_id: i32,
     net_id: i64,
 ) -> io::Result<()> {
@@ -744,6 +745,12 @@ fn apply_stored_world_entity_overrides(
         spline_active = spline_entity_id > 0;
     }
 
+    if spline_active
+        && assets.is_cross_map_level_entity(scene.instance_id, i64::from(spline_entity_id))
+    {
+        spline_active = false;
+    }
+
     let target_fields = [
         "x",
         "y",
@@ -846,7 +853,11 @@ fn apply_stored_world_entity_overrides(
     }
 
     if changed {
-        scene.save_entity_by_net_id(fs, net_id)?;
+        if let Some(ds) = dirty_saves.as_deref_mut() {
+            ds.mark_entity_dirty(net_id);
+        } else {
+            scene.save_entity_by_net_id(fs, net_id)?;
+        }
     }
     Ok(())
 }
@@ -983,55 +994,58 @@ fn apply_save_block_pos_rollback(
     scene: &mut Scene,
     assets: &Assets,
     rollback: crate::helpers::save_block::PosRollback,
-) {
-    scene.login_pos_rolled_back = false;
+) -> bool {
     if scene.instance.players.is_empty() {
-        return;
+        return false;
     }
     let player_loc = scene.instance.players[0].location;
-    let Some(range_cfg) =
-        assets.find_level_entity(scene.instance_id, i64::from(rollback.range_entity_id))
-    else {
-        return;
-    };
-    let Some(center) = entity_world_pos(&range_cfg) else {
-        return;
-    };
-    let Some(shape) = assets.merged_entity_range_shape(&range_cfg) else {
-        return;
-    };
-    let shape = &shape;
-    let inside = if shape.Type.as_deref().is_some_and(|t| !t.is_empty())
-        || shape.Size.is_some()
-        || shape.CombinationShapes.is_some()
-    {
-        crate::helpers::condition::is_pos_inside_range_shape(
-            player_loc,
-            center,
-            entity_world_rot(&range_cfg),
-            shape,
-            0.0,
-            0.0,
-        )
-    } else if let Some(radius) = shape.Radius {
-        let dx = player_loc[0] - center[0];
-        let dy = player_loc[1] - center[1];
-        let dz = player_loc[2] - center[2];
-        dx * dx + dy * dy + dz * dz <= radius * radius
+    let inside = if rollback.range_entity_id <= 0 {
+        true
     } else {
-        false
+        let Some(range_cfg) =
+            assets.find_level_entity(scene.instance_id, i64::from(rollback.range_entity_id))
+        else {
+            return false;
+        };
+        let Some(center) = entity_world_pos(&range_cfg) else {
+            return false;
+        };
+        let Some(shape) = assets.merged_entity_range_shape(&range_cfg) else {
+            return false;
+        };
+        let shape = &shape;
+        if shape.Type.as_deref().is_some_and(|t| !t.is_empty())
+            || shape.Size.is_some()
+            || shape.CombinationShapes.is_some()
+        {
+            crate::helpers::condition::is_pos_inside_range_shape(
+                player_loc,
+                center,
+                entity_world_rot(&range_cfg),
+                shape,
+                0.0,
+                0.0,
+            )
+        } else if let Some(radius) = shape.Radius {
+            let dx = player_loc[0] - center[0];
+            let dy = player_loc[1] - center[1];
+            let dz = player_loc[2] - center[2];
+            dx * dx + dy * dy + dz * dz <= radius * radius
+        } else {
+            false
+        }
     };
     if !inside {
-        return;
+        return false;
     }
 
     let Some(position_cfg) =
         assets.find_level_entity(scene.instance_id, i64::from(rollback.position_entity_id))
     else {
-        return;
+        return false;
     };
     let Some(target) = entity_world_pos(&position_cfg) else {
-        return;
+        return false;
     };
     let target_rot = entity_world_rot(&position_cfg);
     let resolved_grav = crate::helpers::gravity::resolve_rollback_gravity_with_assets(
@@ -1073,6 +1087,7 @@ fn apply_save_block_pos_rollback(
     } else {
         scene.login_rollback_gravity = None;
     }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1081,6 +1096,49 @@ pub fn on_initial_scene_join(
     location: Option<[f32; 3]>,
     rotation: Option<[f32; 3]>,
     pending_flow: Option<PendingFlow>,
+    events: &mut EventQueue,
+    fs: &FileSystem,
+    player_id: i32,
+    assets: &Assets,
+    scene_comp: &mut PlayerSceneComponent,
+    basic_comp: &PlayerBasicComponent,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
+    echo_comp: &mut PlayerEchoComponent,
+    quest_comp: &PlayerQuestComponent,
+    cur_scene: &mut Option<Scene>,
+    buff_timers: &mut BuffTimerScheduler,
+    dirty_saves: &mut DirtySaveQueue,
+) -> io::Result<()> {
+    on_initial_scene_join_with_transition(
+        target_instance_id,
+        location,
+        rotation,
+        pending_flow,
+        None,
+        events,
+        fs,
+        player_id,
+        assets,
+        scene_comp,
+        basic_comp,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        quest_comp,
+        cur_scene,
+        buff_timers,
+        dirty_saves,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn on_initial_scene_join_with_transition(
+    target_instance_id: Option<i32>,
+    location: Option<[f32; 3]>,
+    rotation: Option<[f32; 3]>,
+    pending_flow: Option<PendingFlow>,
+    transition_option: Option<TransitionOptionPb>,
     events: &mut EventQueue,
     fs: &FileSystem,
     player_id: i32,
@@ -1114,9 +1172,30 @@ pub fn on_initial_scene_join(
     let preserve_client_black_screen = cur_scene
         .as_ref()
         .is_some_and(|scene| scene.client_black_screen_open);
+    let preserve_black_screen_opened_ms = cur_scene
+        .as_ref()
+        .map_or(0, |scene| scene.client_black_screen_opened_ms);
+    let preserve_black_screen_auto_clearable = cur_scene
+        .as_ref()
+        .is_some_and(|scene| scene.client_black_screen_auto_clearable);
+    let preserve_black_screen_keep_end = cur_scene
+        .as_ref()
+        .is_some_and(|scene| scene.client_black_screen_keep_after_tree_end);
+    let preserve_black_screen_keep_rollback = cur_scene
+        .as_ref()
+        .is_some_and(|scene| scene.client_black_screen_keep_after_tree_rollback);
+    let preserve_black_screen_min_hold_ms = cur_scene
+        .as_ref()
+        .map_or(0, |scene| scene.client_black_screen_min_hold_until_ms);
     let preserve_client_tracks_entity_active = cur_scene
         .as_ref()
         .is_some_and(|scene| scene.client_tracks_entity_active);
+    let preserve_transition_gravity = cur_scene
+        .as_ref()
+        .and_then(|scene| scene.pending_transition_gravity);
+    let preserve_ban_map_sound = cur_scene
+        .as_ref()
+        .is_some_and(|scene| scene.ban_map_sound_on_join);
     let is_fresh_login = cur_scene.is_none();
     if let Some(scene) = cur_scene.take() {
         scene.save_persistent(fs)?;
@@ -1148,10 +1227,19 @@ pub fn on_initial_scene_join(
 
     let mut scene = Scene::init(fs, player_id, instance_dungeon.Id)?;
     scene.client_black_screen_open = preserve_client_black_screen;
+    scene.client_black_screen_opened_ms = preserve_black_screen_opened_ms;
+    scene.client_black_screen_auto_clearable = preserve_black_screen_auto_clearable;
+    scene.client_black_screen_keep_after_tree_end = preserve_black_screen_keep_end;
+    scene.client_black_screen_keep_after_tree_rollback = preserve_black_screen_keep_rollback;
+    scene.client_black_screen_min_hold_until_ms = preserve_black_screen_min_hold_ms;
     scene.client_tracks_entity_active = preserve_client_tracks_entity_active;
+    scene.ban_map_sound_on_join = preserve_ban_map_sound;
+    if let Some(grav) = preserve_transition_gravity {
+        scene.login_rollback_gravity = Some(grav);
+    }
     scene.initial_login_map_synced = is_fresh_login && instance_dungeon.Id == 8;
     if sync_last_scene {
-        scene.save_last_scene(scene_comp, fs)?;
+        dirty_saves.mark_last_scene_dirty();
     }
 
     if scene.instance.players.is_empty() {
@@ -1193,10 +1281,37 @@ pub fn on_initial_scene_join(
         };
     }
 
-    if location.is_none()
-        && let Some(rollback) = quest_comp.login_restore.pos_rollback
-    {
-        apply_save_block_pos_rollback(&mut scene, assets, rollback);
+    scene.login_pos_rolled_back = false;
+    scene.login_prepositioned_pos = None;
+    if is_fresh_login || location.is_none() {
+        let candidates = &quest_comp.login_restore.pos_rollback_candidates;
+        let mut rolled_back = if !candidates.is_empty() {
+            candidates
+                .iter()
+                .any(|&rb| apply_save_block_pos_rollback(&mut scene, assets, rb))
+        } else if let Some(rollback) = quest_comp.login_restore.pos_rollback {
+            apply_save_block_pos_rollback(&mut scene, assets, rollback)
+        } else {
+            false
+        };
+        if !rolled_back
+            && let Some((exp_inst, pos, rot_opt)) = quest_comp.login_restore.pos_rollback_fallback
+            && (exp_inst == scene.instance_id
+                || assets.resolve_map_config_id(exp_inst)
+                    == assets.resolve_map_config_id(scene.instance_id))
+            && let Some(p0) = scene.instance.players.first_mut()
+        {
+            p0.location = pos;
+            if let Some(rot) = rot_opt {
+                p0.rotation = rot;
+            }
+            scene.login_pos_rolled_back = true;
+            scene.login_prepositioned_pos = Some(pos);
+            rolled_back = true;
+        }
+        if rolled_back {
+            dirty_saves.mark_scene_instance_dirty();
+        }
     }
 
     if no_scene_data {
@@ -1261,8 +1376,9 @@ pub fn on_initial_scene_join(
     let new_now_ms = now_millis();
     buff_timers.ensure_all_registered(&scene, assets, new_now_ms);
     buff_timers.sync_all_left_durations(&mut scene, new_now_ms);
-    scene.save_persistent(fs)?;
+    dirty_saves.mark_scene_persistent_dirty();
 
+    scene.pending_join_transition_option = transition_option;
     let p0 = &scene.instance.players[0];
     events.enqueue(Event::SceneSwitch {
         player_id,
@@ -1278,6 +1394,7 @@ pub fn on_initial_scene_join(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 pub fn notify_join_scene<S: PushSink + ?Sized>(
     pending_flow: Option<PendingFlow>,
@@ -1298,6 +1415,51 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
     progress_comp: &PlayerProgressComponent,
     scene: &mut Scene,
     buff_timers: &mut BuffTimerScheduler,
+) -> io::Result<()> {
+    notify_join_scene_with_dirty(
+        pending_flow,
+        events,
+        fs,
+        assets,
+        sink,
+        player_id,
+        scene_comp,
+        basic_comp,
+        role_comp,
+        weapon_comp,
+        motor_comp,
+        echo_comp,
+        inventory_comp,
+        map_comp,
+        quest_comp,
+        progress_comp,
+        scene,
+        buff_timers,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn notify_join_scene_with_dirty<S: PushSink + ?Sized>(
+    pending_flow: Option<PendingFlow>,
+    events: &mut EventQueue,
+    fs: &FileSystem,
+    assets: &Assets,
+    sink: &mut S,
+    player_id: i32,
+    scene_comp: &mut PlayerSceneComponent,
+    basic_comp: &PlayerBasicComponent,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
+    motor_comp: &PlayerMotorComponent,
+    echo_comp: &mut PlayerEchoComponent,
+    inventory_comp: &PlayerInventoryComponent,
+    map_comp: &PlayerMapComponent,
+    quest_comp: &PlayerQuestComponent,
+    progress_comp: &PlayerProgressComponent,
+    scene: &mut Scene,
+    buff_timers: &mut BuffTimerScheduler,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
 ) -> io::Result<()> {
     explore_skill_notify(scene, sink);
     let mut auth_items: Vec<i32> = assets
@@ -1612,7 +1774,11 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
     buff_timers.ensure_all_registered(scene, assets, now_ms);
     buff_timers.sync_all_left_durations(scene, now_ms);
     let _ = scene.init_fsm_runtimes(now_ms);
-    scene.save(fs)?;
+    if let Some(ds) = dirty_saves.as_deref_mut() {
+        ds.mark_scene_all_dirty();
+    } else {
+        scene.save(fs)?;
+    }
 
     let mut active_quest_targets = HashSet::new();
     collect_active_target_entity_ids(
@@ -1637,6 +1803,7 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
                 assets,
                 fs,
                 progress_comp,
+                dirty_saves.as_deref_mut(),
                 config_id,
                 net_id,
             )?;
@@ -1769,7 +1936,11 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
                         assets.find_level_entity(scene.instance_id, i64::from(config_id))
                     && (lcfg.InSleep || lcfg.IsHidden)
                 {
-                    force_hidden_ids.insert(net_id);
+                    if quest_actions::is_trigger_or_qte_entity(assets, &lcfg) {
+                        should_remove = true;
+                    } else {
+                        force_hidden_ids.insert(net_id);
+                    }
                 }
             }
             if should_remove {
@@ -1822,6 +1993,7 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
         quest_comp,
         progress_comp,
         role_comp,
+        dirty_saves.as_deref_mut(),
         player_entry.location,
         20000.0,
         48,
@@ -1853,12 +2025,13 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
         ..Default::default()
     });
 
+    let join_transition_option = scene.pending_join_transition_option.take();
     sink.push(
         JoinSceneNotify::MSG_ID,
         &JoinSceneNotify {
             MaxEntityId: 0,
             SceneInfo: Some(scene_info),
-            TransitionOption: Some(TransitionOptionPb::default()),
+            TransitionOption: Some(join_transition_option.unwrap_or_default()),
         },
     );
     scene.last_spatial_check_loc = player_entry.location;
@@ -1869,7 +2042,12 @@ pub fn notify_join_scene<S: PushSink + ?Sized>(
     scene.clear_deferred_join_flow();
 
     for storage in &scene.entities {
-        if let Some(move_spline) = &storage.world_item.move_spline {
+        if let Some(move_spline) = &storage.world_item.move_spline
+            && !assets.is_cross_map_level_entity(
+                scene.instance_id,
+                i64::from(move_spline.spline_entity_id),
+            )
+        {
             sink.push(
                 MoveSplineStatusNotify::MSG_ID,
                 &MoveSplineStatusNotify {
@@ -2275,6 +2453,7 @@ pub fn handle_spatial_spawns_check<S: PushSink + ?Sized>(
     mut mail_comp: Option<&mut PlayerMailComponent>,
     progress_comp: &mut PlayerProgressComponent,
     role_comp: &mut PlayerRoleComponent,
+    dirty_saves: &mut DirtySaveQueue,
     activity_notify: Option<ActivityNotifyFn<S>>,
 ) -> io::Result<()> {
     {
@@ -2295,6 +2474,7 @@ pub fn handle_spatial_spawns_check<S: PushSink + ?Sized>(
             guide_comp: guide_comp.as_deref_mut(),
             mail_comp: mail_comp.as_deref_mut(),
             progress_comp: Some(progress_comp),
+            dirty_saves: Some(&mut *dirty_saves),
             activity_notify,
         };
         level_play::on_player_move(&mut lp_ctx, loc[0], loc[1], loc[2])?;
@@ -2314,6 +2494,7 @@ pub fn handle_spatial_spawns_check<S: PushSink + ?Sized>(
         quest_comp,
         progress_comp,
         role_comp,
+        Some(dirty_saves),
         loc,
         20000.0,
         64,
@@ -2337,9 +2518,14 @@ pub fn handle_spatial_spawns_check<S: PushSink + ?Sized>(
             guide_comp,
             mail_comp,
             progress_comp: Some(progress_comp),
+            dirty_saves: Some(dirty_saves),
             activity_notify,
         };
         for member_cfg_id in spawned_members {
+            quest_actions::ensure_slash_hook_phantom_preloaded_for_entity(
+                &mut qctx,
+                i64::from(member_cfg_id),
+            );
             let _ = quest_engine::events::evaluate_entity_group_triggers_for_member(
                 &mut qctx,
                 member_cfg_id,
@@ -2552,14 +2738,17 @@ fn is_kept_world_entity(
                     multi_map,
                 )
                 .is_some()
-            || assets
-                .indexes
-                .level_play_indices_for_ref_entity(s.config.config_id)
-                .iter()
-                .any(|&lp_idx| {
-                    let lpid = assets.tables.level_play_data.items[lp_idx as usize].LevelPlayId;
-                    quest_info.progress.entered_level_plays.contains(&lpid)
-                }))
+            || (!assets
+                .find_level_entity(scene.instance_id, i64::from(s.config.config_id))
+                .is_some_and(|cfg| cfg.InSleep)
+                && assets
+                    .indexes
+                    .level_play_indices_for_ref_entity(s.config.config_id)
+                    .iter()
+                    .any(|&lp_idx| {
+                        let lpid = assets.tables.level_play_data.items[lp_idx as usize].LevelPlayId;
+                        quest_info.progress.entered_level_plays.contains(&lpid)
+                    })))
 }
 
 fn remove_evicted_entities<S: PushSink + ?Sized>(
@@ -3275,12 +3464,13 @@ fn consider_spawn_candidates(
         let multi_map = cfg_id32 > 0 && quest_actions::is_multi_map_entity(assets, cfg.EntityId);
         let explicitly_shown = cfg_id32 > 0
             && (quest_info.is_entity_shown_in_map(scene.instance_id, cfg_id32, multi_map)
-                || has_active_saved_barrier_state(
-                    quest_info,
-                    scene.instance_id,
-                    cfg_id32,
-                    multi_map,
-                ));
+                || (!quest_actions::is_trigger_or_qte_entity(assets, &cfg)
+                    && has_active_saved_barrier_state(
+                        quest_info,
+                        scene.instance_id,
+                        cfg_id32,
+                        multi_map,
+                    )));
         let is_npc = is_npc_world_entity(assets, &cfg);
         let is_priority = is_quest_target || is_npc || is_priority_world_entity(assets, &cfg);
         if !is_priority
@@ -3656,6 +3846,7 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
     quest_comp: &PlayerQuestComponent,
     progress_comp: &PlayerProgressComponent,
     role_comp: &PlayerRoleComponent,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
     player_loc: [f32; 3],
     radius: f32,
     max_count: usize,
@@ -3997,12 +4188,18 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                 continue;
             }
             let is_qt = cfg_id32_hint > 0 && active_quest_targets.contains(&cfg_id32_hint);
+            let multi_map = quest_actions::is_multi_map_entity(assets, cfg.EntityId);
             let exp_shown = cfg_id32_hint > 0
-                && quest_comp.info.is_entity_shown_in_map(
-                    map_id,
-                    cfg_id32_hint,
-                    quest_actions::is_multi_map_entity(assets, cfg.EntityId),
-                );
+                && (quest_comp
+                    .info
+                    .is_entity_shown_in_map(map_id, cfg_id32_hint, multi_map)
+                    || (!quest_actions::is_trigger_or_qte_entity(assets, &cfg)
+                        && has_active_saved_barrier_state(
+                            &quest_comp.info,
+                            map_id,
+                            cfg_id32_hint,
+                            multi_map,
+                        )));
             let mut merged_comps = cfg.ComponentsData.clone();
             if let Some(tpl) = assets.find_template_config(&cfg.BlueprintType) {
                 tpl.ComponentsData.merge_into(&mut merged_comps);
@@ -4084,6 +4281,7 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     assets,
                     fs,
                     progress_comp,
+                    dirty_saves.as_deref_mut(),
                     cfg_id,
                     net_id,
                 )?;
@@ -4272,7 +4470,12 @@ fn spawn_nearby_world_entities<S: PushSink + ?Sized>(
                     push_stored_elevator_state(sink, assets, map_id, &progress_comp.info, storage);
                 }
                 if let Some(storage) = scene.entity(net_id) {
-                    if let Some(move_spline) = &storage.world_item.move_spline {
+                    if let Some(move_spline) = &storage.world_item.move_spline
+                        && !assets.is_cross_map_level_entity(
+                            scene.instance_id,
+                            i64::from(move_spline.spline_entity_id),
+                        )
+                    {
                         sink.push(
                             MoveSplineStatusNotify::MSG_ID,
                             &MoveSplineStatusNotify {

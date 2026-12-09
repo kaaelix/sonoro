@@ -9,6 +9,7 @@ use crate::component::player::PlayerSceneComponent;
 use crate::event_queue::EventQueue;
 use crate::events::Event;
 use crate::scene::Scene;
+use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
 
 pub const ALIAS: &str = "m";
@@ -17,8 +18,9 @@ pub const DESCRIPTION: &str = "sends you to the map id in the first parameter.\n
 pub fn call<S: PushSink + ?Sized>(
     events: &mut EventQueue,
     assets: &Assets,
-    fs: &FileSystem,
-    scene: &Scene,
+    _fs: &FileSystem,
+    dirty_saves: &mut DirtySaveQueue,
+    _scene: &Scene,
     sink: &mut S,
     scene_comp: &mut PlayerSceneComponent,
     map_id: i32,
@@ -35,7 +37,7 @@ pub fn call<S: PushSink + ?Sized>(
         },
     );
     scene_comp.last_scene_info.instance_id = map_id;
-    scene.save_last_scene(scene_comp, fs)?;
+    dirty_saves.mark_last_scene_dirty();
     events.enqueue(Event::InitialSceneJoin {
         player_id,
         map_config_id: assets.resolve_map_config_id(map_id),
@@ -43,6 +45,7 @@ pub fn call<S: PushSink + ?Sized>(
         location: None,
         rotation: None,
         pending_flow: None,
+        transition_option: None,
     });
 
     respond(events, player_id, "probably, sent you to map successfully!");

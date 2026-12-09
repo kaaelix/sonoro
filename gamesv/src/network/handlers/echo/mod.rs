@@ -131,12 +131,7 @@ pub fn handle_phantom_skin_change_request(
         }
     }
 
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_all_dirty();
 
     if !changed_roles.is_empty() && state.scene.is_some() {
         shared::refresh_role_entities(state, &changed_roles)?;
@@ -293,12 +288,7 @@ pub fn handle_phantom_put_on_request(
         item.equipped_pos = target_pos;
     }
 
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_all_dirty();
     shared::push_role_prop_update(state, &changed_roles)?;
     shared::refresh_role_entities(state, &changed_roles)?;
 
@@ -408,12 +398,7 @@ pub fn handle_phantom_auto_put_request(
         }
     }
 
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_all_dirty();
     shared::push_role_prop_update(state, &changed_roles)?;
     shared::refresh_role_entities(state, &changed_roles)?;
 

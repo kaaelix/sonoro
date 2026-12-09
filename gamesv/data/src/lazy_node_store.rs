@@ -510,6 +510,7 @@ struct LookupCache<'a> {
     level_entity_positions: HashMap<i64, Vec<(i32, [f32; 3])>>,
     preferred_map: Option<i32>,
     entity_state_actions: HashMap<(i64, String), Vec<Value>>,
+    entity_qte_hook_targets: HashMap<i64, Vec<i32>>,
 }
 
 impl<'a> LookupCache<'a> {
@@ -603,6 +604,22 @@ impl<'a> LookupCache<'a> {
             })
             .unwrap_or_default();
         self.entity_state_actions.insert(key, loaded.clone());
+        loaded
+    }
+
+    fn level_entity_qte_hook_targets(&mut self, entity_id: i64) -> Vec<i32> {
+        if entity_id <= 0 {
+            return Vec::new();
+        }
+        if let Some(cached) = self.entity_qte_hook_targets.get(&entity_id) {
+            return cached.clone();
+        }
+        let loaded = self
+            .db
+            .and_then(|db| db.query_level_entity_qte_hook_targets(entity_id).ok())
+            .unwrap_or_default();
+        self.entity_qte_hook_targets
+            .insert(entity_id, loaded.clone());
         loaded
     }
 }
@@ -747,12 +764,19 @@ struct SlotSemantics {
     destroy_entities: Vec<i32>,
     destroy_finish_entities: Vec<i32>,
     live_entities: Vec<i32>,
+    driven_hook_awake: Vec<i32>,
+    driven_hook_destroy: Vec<i32>,
+    check_entities_exist: Vec<i32>,
+    check_entities_not_exist: Vec<i32>,
+    opens_qte: bool,
     hide_groups: Vec<String>,
     show_hided_groups: Vec<String>,
     hide_target_ranges: Vec<i32>,
     show_target_ranges: Vec<i32>,
     set_entity_states: Vec<(i32, String)>,
     check_entity_states: Vec<(i32, String)>,
+    has_terminal: bool,
+    term_reset_normal_entities: Vec<i32>,
     set_lift_targets: Vec<(i32, i32)>,
     check_lift_targets: Vec<(i32, i32)>,
     add_trials: Vec<i32>,
@@ -775,6 +799,10 @@ struct SlotSemantics {
     unlock_time: bool,
     adjust_camera: bool,
     restore_camera: bool,
+    fade_in_no_auto_out: bool,
+    fade_out_first: bool,
+    check_role_eq: Vec<i32>,
+    check_role_ne: Vec<i32>,
     load_dls: Vec<i32>,
     unload_dls: Vec<i32>,
     load_sls: Vec<String>,
@@ -889,12 +917,25 @@ impl SlotSemantics {
         merge_unique_i32(&mut self.destroy_entities, &other.destroy_entities);
         merge_unique_i32(&mut self.destroy_finish_entities, &other.destroy_finish_entities);
         merge_unique_i32(&mut self.live_entities, &other.live_entities);
+        merge_unique_i32(&mut self.driven_hook_awake, &other.driven_hook_awake);
+        merge_unique_i32(&mut self.driven_hook_destroy, &other.driven_hook_destroy);
+        merge_unique_i32(&mut self.check_entities_exist, &other.check_entities_exist);
+        merge_unique_i32(
+            &mut self.check_entities_not_exist,
+            &other.check_entities_not_exist,
+        );
+        self.opens_qte |= other.opens_qte;
         merge_unique_vec(&mut self.hide_groups, &other.hide_groups);
         merge_unique_vec(&mut self.show_hided_groups, &other.show_hided_groups);
         merge_unique_i32(&mut self.hide_target_ranges, &other.hide_target_ranges);
         merge_unique_i32(&mut self.show_target_ranges, &other.show_target_ranges);
         merge_unique_vec(&mut self.set_entity_states, &other.set_entity_states);
         merge_unique_vec(&mut self.check_entity_states, &other.check_entity_states);
+        self.has_terminal |= other.has_terminal;
+        merge_unique_i32(
+            &mut self.term_reset_normal_entities,
+            &other.term_reset_normal_entities,
+        );
         merge_unique_vec(&mut self.set_lift_targets, &other.set_lift_targets);
         merge_unique_vec(&mut self.check_lift_targets, &other.check_lift_targets);
         merge_unique_i32(&mut self.add_trials, &other.add_trials);
@@ -917,6 +958,10 @@ impl SlotSemantics {
         self.unlock_time |= other.unlock_time;
         self.adjust_camera |= other.adjust_camera;
         self.restore_camera |= other.restore_camera;
+        self.fade_in_no_auto_out |= other.fade_in_no_auto_out;
+        self.fade_out_first |= other.fade_out_first;
+        merge_unique_i32(&mut self.check_role_eq, &other.check_role_eq);
+        merge_unique_i32(&mut self.check_role_ne, &other.check_role_ne);
         merge_unique_i32(&mut self.load_dls, &other.load_dls);
         merge_unique_i32(&mut self.unload_dls, &other.unload_dls);
         merge_unique_vec(&mut self.load_sls, &other.load_sls);
@@ -976,6 +1021,9 @@ impl SlotSemantics {
         let Some(arr) = acts_opt.and_then(Value::as_array) else {
             return;
         };
+        let mut saw_disable_auto_fade_out = false;
+        let mut saw_fade_in = false;
+        let mut saw_fade_out = false;
         for act in arr {
             let Some(aobj) = act.as_object() else {
                 continue;
@@ -1010,12 +1058,20 @@ impl SlotSemantics {
                     self.exits_vehicle = true;
                 }
                 "AwakeEntity" if !ctx.is_fail => {
+                    let mut eids = Vec::new();
+                    collect_param_entity_ids(p, &mut eids);
                     let target = if ctx.is_finish {
                         &mut self.awake_finish_entities
                     } else {
                         &mut self.awake_entities
                     };
-                    collect_param_entity_ids(p, target);
+                    merge_unique_i32(target, &eids);
+                    if !ctx.indirect_producer_only {
+                        for eid in eids {
+                            let hooks = cache.level_entity_qte_hook_targets(i64::from(eid));
+                            merge_unique_i32(&mut self.driven_hook_awake, &hooks);
+                        }
+                    }
                 }
                 "SetEntityVisible" if !ctx.is_fail => {
                     let vis = p.get("Visible").and_then(Value::as_bool).unwrap_or(true);
@@ -1054,12 +1110,18 @@ impl SlotSemantics {
                     collect_param_entity_ids(p, target);
                 }
                 "DestroyEntity" if !ctx.is_fail && !ctx.indirect_producer_only => {
+                    let mut eids = Vec::new();
+                    collect_param_entity_ids(p, &mut eids);
                     let target = if ctx.is_finish {
                         &mut self.destroy_finish_entities
                     } else {
                         &mut self.destroy_entities
                     };
-                    collect_param_entity_ids(p, target);
+                    merge_unique_i32(target, &eids);
+                    for eid in eids {
+                        let hooks = cache.level_entity_qte_hook_targets(i64::from(eid));
+                        merge_unique_i32(&mut self.driven_hook_destroy, &hooks);
+                    }
                 }
                 "BeginFlowTemplate" if !ctx.indirect_producer_only => {
                     if let Some(actors) = p.get("Actors").and_then(Value::as_array) {
@@ -1439,6 +1501,20 @@ impl SlotSemantics {
                 "RestorePlayerCameraAdjustment" if !ctx.indirect_producer_only => {
                     self.restore_camera = true;
                 }
+                "SetPlotMode" if !ctx.is_fail => {
+                    if p.get("DisableAutoFadeOut").and_then(Value::as_bool) == Some(true) {
+                        saw_disable_auto_fade_out = true;
+                    }
+                }
+                "FadeInScreen" if !ctx.is_fail => {
+                    saw_fade_in = true;
+                }
+                "FadeOutScreen" if !ctx.is_fail => {
+                    if !saw_fade_in {
+                        self.fade_out_first = true;
+                    }
+                    saw_fade_out = true;
+                }
                 "SwitchDataLayers" if !ctx.indirect_producer_only => {
                     if let Some(dls) = p.get("LoadDataLayers").and_then(Value::as_array) {
                         for dv in dls {
@@ -1605,6 +1681,20 @@ impl SlotSemantics {
                         }
                     }
                 }
+                "OpenQte" if !ctx.is_fail && !ctx.indirect_producer_only => {
+                    self.opens_qte = true;
+                    if let Some(eid) = p
+                        .get("Config")
+                        .and_then(Value::as_object)
+                        .and_then(|c| c.get("LevelQteEntity"))
+                        .and_then(Value::as_object)
+                        .and_then(|e| e.get("EntityId"))
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                    {
+                        push_unique_i32(&mut self.live_entities, eid);
+                    }
+                }
                 _ => {}
             }
 
@@ -1645,6 +1735,9 @@ impl SlotSemantics {
                     }
                 }
             }
+        }
+        if saw_disable_auto_fade_out && saw_fade_in && !saw_fade_out {
+            self.fade_in_no_auto_out = true;
         }
     }
 
@@ -2084,6 +2177,19 @@ impl SlotSemantics {
                 collect_param_entity_ids(obj, &mut self.awake_entities);
                 collect_param_entity_ids(obj, &mut self.live_entities);
             }
+            Some("CheckEntitesExist") => {
+                let want_exist = obj.get("IsExist").and_then(Value::as_bool).unwrap_or(true);
+                let mut eids = Vec::new();
+                collect_param_entity_ids(obj, &mut eids);
+                for eid in eids {
+                    if want_exist {
+                        push_unique_i32(&mut self.check_entities_exist, eid);
+                        push_unique_i32(&mut self.live_entities, eid);
+                    } else {
+                        push_unique_i32(&mut self.check_entities_not_exist, eid);
+                    }
+                }
+            }
             Some("MonsterCreator") => {
                 let mut pos_cand: Option<i32> = None;
                 if let Some(eids) = obj.get("MonsterCreatorEntityIds").and_then(Value::as_array) {
@@ -2168,6 +2274,21 @@ impl SlotSemantics {
                                 }
                             }
                         }
+                        _ => {}
+                    }
+                }
+            }
+            Some("CheckCurrentRole") => {
+                if let Some(rid) = obj
+                    .get("RoleId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    && rid > 0
+                {
+                    let cmp = obj.get("Compare").and_then(Value::as_str).unwrap_or("Eq");
+                    match cmp {
+                        "Eq" | "==" => push_unique_i32(&mut self.check_role_eq, rid),
+                        "Ne" | "NotEq" | "!=" => push_unique_i32(&mut self.check_role_ne, rid),
                         _ => {}
                     }
                 }
@@ -2737,7 +2858,12 @@ fn get_or_build_subtree_sem(
     };
     let n = &nodes[idx];
     if n.node_type == "QuestFailed" {
-        return SlotSemantics::default();
+        let mut sem = SlotSemantics {
+            has_terminal: true,
+            ..Default::default()
+        };
+        collect_terminal_reset_actions_from_node(n, &mut sem.term_reset_normal_entities);
+        return sem;
     }
     if n.node_type == "AlwaysFalse" {
         let mut sem = SlotSemantics::default();
@@ -2751,6 +2877,16 @@ fn get_or_build_subtree_sem(
             &mut sem.live_entities,
             &mut af_vis,
         );
+        let mut term_vis = HashSet::new();
+        collect_subtree_terminal_resets(
+            nid,
+            nodes_by_id,
+            nodes,
+            children_by_pid,
+            &mut sem.has_terminal,
+            &mut sem.term_reset_normal_entities,
+            &mut term_vis,
+        );
         return sem;
     }
     if !visiting.insert(nid) {
@@ -2761,6 +2897,10 @@ fn get_or_build_subtree_sem(
         .entry(n.id)
         .or_insert_with(|| collect_local_semantics(n, cache, owner_id, pref_map))
         .clone();
+    if n.node_type == "QuestSucceed" {
+        sem.has_terminal = true;
+        collect_terminal_reset_actions_from_node(n, &mut sem.term_reset_normal_entities);
+    }
     let child_ids: Vec<i32> = ordered_children
         .get(&nid)
         .or_else(|| children_by_pid.get(&nid))
@@ -2877,7 +3017,9 @@ fn slot_exit_pos(s: &SlotSemantics) -> Option<[f32; 3]> {
 #[allow(clippy::too_many_arguments)]
 fn build_sequence_causal_edges(
     sems: &[SlotSemantics],
+    slot_ids: &[i32],
     slot_node_types: &[&str],
+    phb_ranks: &HashMap<i32, u32>,
     sibling_fail_ranges: &[([f32; 3], f32)],
     sibling_has_transfer_fail: bool,
     in_nonhub_dungeon: bool,
@@ -3115,9 +3257,28 @@ fn build_sequence_causal_edges(
                         && !su.destroy_entities.contains(e)
                         && !su.destroy_finish_entities.contains(e)
                         && (su.live_entities.contains(e)
+                            || (slot_node_types.get(u).copied() == Some("Action")
+                                && su.awake_entities.contains(e))
                             || su.awake_finish_entities.contains(e))
                 });
             if destroys_u_entity {
+                candidates.push((6, raw_tie, u, v));
+            }
+            let drives_v_hook = su.driven_hook_awake.iter().any(|h| {
+                !su.driven_hook_destroy.contains(h)
+                    && !sv.driven_hook_awake.contains(h)
+                    && (sv.live_entities.contains(h)
+                        || sv.check_entity_states.iter().any(|(ce, _)| ce == h))
+            });
+            let destroys_u_hook_driver = sv.driven_hook_destroy.iter().any(|h| {
+                !sv.driven_hook_awake.contains(h)
+                    && !su.driven_hook_destroy.contains(h)
+                    && (su.live_entities.contains(h)
+                        || su.check_entity_states.iter().any(|(ce, _)| ce == h))
+                    && !sv.live_entities.contains(h)
+                    && !sv.check_entity_states.iter().any(|(ce, _)| ce == h)
+            });
+            if drives_v_hook || destroys_u_hook_driver {
                 candidates.push((6, raw_tie, u, v));
             }
 
@@ -3131,6 +3292,13 @@ fn build_sequence_causal_edges(
             if su.starts_supported_walk && !sv.starts_supported_walk && sv.checks_supported_walk {
                 candidates.push((5, raw_tie, u, v));
             }
+            if su.check_entities_exist.iter().any(|e| {
+                !su.check_entities_not_exist.contains(e)
+                    && sv.check_entities_not_exist.contains(e)
+                    && !sv.check_entities_exist.contains(e)
+            }) {
+                candidates.push((5, raw_tie, u, v));
+            }
 
             // P6: ChangeEntityState / ChangeLiftTarget / Gravity transitions -> Check/Compare/Event
             if su.set_entity_states.iter().any(|pair| {
@@ -3139,6 +3307,71 @@ fn build_sequence_causal_edges(
                 sv.check_lift_targets.contains(pair) && !sv.set_lift_targets.contains(pair)
             }) {
                 candidates.push((7, raw_tie, u, v));
+            }
+
+            // P6a: ChangeEntityState(E, 激活) -> ChangeEntityState(E, 常态) when E has a unique
+            // pure activator or unique pure resetter across sibling slots.
+            let state_activate_to_normal = su.set_entity_states.iter().any(|(e, st)| {
+                st.contains("激活")
+                    && !su
+                        .set_entity_states
+                        .iter()
+                        .any(|(se, sst)| se == e && sst.contains("常态"))
+                    && sv
+                        .set_entity_states
+                        .iter()
+                        .any(|(ve, vst)| ve == e && vst.contains("常态"))
+                    && !sv
+                        .set_entity_states
+                        .iter()
+                        .any(|(ve, vst)| ve == e && vst.contains("激活"))
+                    && {
+                        let pure_activators = sems
+                            .iter()
+                            .filter(|s| {
+                                s.set_entity_states
+                                    .iter()
+                                    .any(|(se, sst)| se == e && sst.contains("激活"))
+                                    && !s
+                                        .set_entity_states
+                                        .iter()
+                                        .any(|(se, sst)| se == e && sst.contains("常态"))
+                            })
+                            .count();
+                        let pure_resetters = sems
+                            .iter()
+                            .filter(|s| {
+                                s.set_entity_states
+                                    .iter()
+                                    .any(|(se, sst)| se == e && sst.contains("常态"))
+                                    && !s
+                                        .set_entity_states
+                                        .iter()
+                                        .any(|(se, sst)| se == e && sst.contains("激活"))
+                            })
+                            .count();
+                        pure_activators == 1 || pure_resetters == 1
+                    }
+            });
+            if state_activate_to_normal {
+                candidates.push((7, raw_tie, u, v));
+            }
+
+            // P6b: Start-wait (E == 激活 / DoInteract(E)) before terminal Reset-to-Normal (E -> 常态)
+            let is_active_waiter = |s: &SlotSemantics, e: i32| -> bool {
+                s.interact_entities.contains(&e)
+                    || s.check_entity_states
+                        .iter()
+                        .any(|(ce, st)| *ce == e && st.contains("激活"))
+            };
+            if !su.has_terminal
+                && sv.has_terminal
+                && sv
+                    .term_reset_normal_entities
+                    .iter()
+                    .any(|&e| is_active_waiter(su, e) && !is_active_waiter(sv, e))
+            {
+                candidates.push((6, raw_tie, u, v));
             }
 
             let is_non_neg_z = |ax: &str| ax != "NegativeZ";
@@ -3227,11 +3460,43 @@ fn build_sequence_causal_edges(
                     !su.enable_systems.contains(k)
                         && sv.enable_systems.contains(k)
                         && !sv.disable_systems.contains(k)
+                        && {
+                            let pure_disablers = sems
+                                .iter()
+                                .filter(|s| {
+                                    s.disable_systems.contains(k) && !s.enable_systems.contains(k)
+                                })
+                                .count();
+                            let pure_enablers = sems
+                                .iter()
+                                .filter(|s| {
+                                    s.enable_systems.contains(k) && !s.disable_systems.contains(k)
+                                })
+                                .count();
+                            pure_disablers == 1 && pure_enablers == 1
+                        }
                 })
                 || su.disable_functions.iter().any(|f| {
                     !su.enable_functions.contains(f)
                         && sv.enable_functions.contains(f)
                         && !sv.disable_functions.contains(f)
+                        && {
+                            let pure_disablers = sems
+                                .iter()
+                                .filter(|s| {
+                                    s.disable_functions.contains(f)
+                                        && !s.enable_functions.contains(f)
+                                })
+                                .count();
+                            let pure_enablers = sems
+                                .iter()
+                                .filter(|s| {
+                                    s.enable_functions.contains(f)
+                                        && !s.disable_functions.contains(f)
+                                })
+                                .count();
+                            pure_disablers == 1 && pure_enablers == 1
+                        }
                 })
                 || (su.starts_supported_walk
                     && !su.stops_supported_walk
@@ -3252,12 +3517,39 @@ fn build_sequence_causal_edges(
                     !su.rem_scene_tags.contains(p)
                         && sv.rem_scene_tags.contains(p)
                         && !sv.add_scene_tags.contains(p)
-                });
-            if paired_scope {
-                candidates.push((8, raw_tie, u, v));
+                })
+                || su.check_role_eq.iter().any(|&rid| {
+                    !su.check_role_ne.contains(&rid)
+                        && sv.check_role_ne.contains(&rid)
+                        && !sv.check_role_eq.contains(&rid)
+                })
+                || (su.fade_in_no_auto_out
+                    && !su.fade_out_first
+                    && sv.fade_out_first
+                    && !sv.fade_in_no_auto_out
+                    && sems
+                        .iter()
+                        .filter(|s| s.fade_in_no_auto_out && !s.fade_out_first)
+                        .count()
+                        == 1
+                    && sems
+                        .iter()
+                        .filter(|s| s.fade_out_first && !s.fade_in_no_auto_out)
+                        .count()
+                        == 1);
+
+            // P_PHB (prio 8): Official PlotHandBookConfig chronology takes precedence over
+            // soft paired scopes, Flow.States, and camera heuristics when acyclic under P1..P6.
+            if let (Some(&ru), Some(&rv)) = (
+                slot_ids.get(u).and_then(|id| phb_ranks.get(id)),
+                slot_ids.get(v).and_then(|id| phb_ranks.get(id)),
+            ) && ru < rv
+            {
+                let phb_tie = ((ru as usize) << 16) | (rv as usize).min(0xFFFF);
+                candidates.push((8, phb_tie, u, v));
             }
 
-            // P8: Same-(FlowListName, FlowId) chronological Flow.States index
+            // P8 (prio 9): Same-(FlowListName, FlowId) chronological Flow.States index
             let same_flow_earlier = su.flow_states.iter().any(|(fk_u, _, _)| {
                 sv.flow_states.iter().any(|(fk_v, _, _)| fk_u == fk_v) && {
                     let max_u = su
@@ -3279,13 +3571,86 @@ fn build_sequence_causal_edges(
                 candidates.push((9, raw_tie, u, v));
             }
 
-            // P8c (softer than Flow.States): AdjustPlayerCamera -> RestorePlayerCameraAdjustment,
-            // and ChapterEnd UI banner (ChapterState == 1) after narrative steps.
-            if su.adjust_camera && !su.restore_camera && sv.restore_camera && !sv.adjust_camera {
+            if paired_scope {
                 candidates.push((10, raw_tie, u, v));
             }
+
+            // P8c (prio 11, softer than Flow.States and paired scopes):
+            // AdjustPlayerCamera -> RestorePlayerCameraAdjustment (skipping defensive init resets
+            // inside gameplay setup Actions), ChapterEnd UI banner, and raw setup Action -> ParallelSelect.
+            let v_is_setup_action = slot_node_types.get(v).copied() == Some("Action")
+                && sv.destroy_entities.is_empty()
+                && sv.destroy_finish_entities.is_empty()
+                && (sv.opens_qte
+                    || !sv.add_buffs.is_empty()
+                    || !sv.awake_entities.is_empty()
+                    || !sv.set_vars.is_empty());
+            if su.adjust_camera
+                && !su.restore_camera
+                && sv.restore_camera
+                && !sv.adjust_camera
+                && !v_is_setup_action
+            {
+                candidates.push((11, raw_tie, u, v));
+            }
+            let u_is_setup_cam_reset = u < v
+                && slot_node_types.get(u).copied() == Some("Action")
+                && su.destroy_entities.is_empty()
+                && su.destroy_finish_entities.is_empty()
+                && su.restore_camera
+                && !su.adjust_camera
+                && (su.opens_qte
+                    || !su.add_buffs.is_empty()
+                    || !su.awake_entities.is_empty()
+                    || !su.set_vars.is_empty())
+                && sv.adjust_camera
+                && !sv.restore_camera;
+            if u_is_setup_cam_reset {
+                candidates.push((11, 0, u, v));
+            }
             if sv.chapter_end_ui && !su.chapter_end_ui && !su.exit_dungeon && !su.finish_dungeon {
-                candidates.push((10, raw_tie, u, v));
+                candidates.push((11, raw_tie, u, v));
+            }
+            let u_is_setup_action = u < v
+                && slot_node_types.get(u).copied() == Some("Action")
+                && slot_node_types.get(v).copied() == Some("ParallelSelect")
+                && sv.has_terminal
+                && (su.opens_qte
+                    || (!su.add_buffs.is_empty() && su.rem_buffs.is_empty())
+                    || (su.adjust_camera && !su.restore_camera))
+                && su.destroy_entities.is_empty()
+                && su.destroy_finish_entities.is_empty()
+                && !has_cross_map_transition(su)
+                && !su.chapter_end_ui;
+            if u_is_setup_action {
+                candidates.push((11, 0, u, v));
+            }
+        }
+    }
+
+    // Paired CheckCurrentRole(Eq, R) -> CheckCurrentRole(Ne, R) brackets: keep any intermediate
+    // camera/fade presentation Action sitting between Eq and Ne in raw order inside the bracket.
+    for u in 0..n_cnt {
+        let su = &sems[u];
+        for &rid in &su.check_role_eq {
+            if su.check_role_ne.contains(&rid) {
+                continue;
+            }
+            for w in (u + 2)..n_cnt {
+                let sw = &sems[w];
+                if !sw.check_role_ne.contains(&rid) || sw.check_role_eq.contains(&rid) {
+                    continue;
+                }
+                for (mid, sm) in sems.iter().enumerate().take(w).skip(u + 1) {
+                    if slot_node_types.get(mid).copied() == Some("Action")
+                        && (sm.adjust_camera || sm.fade_out_first)
+                        && !sm.restore_camera
+                        && !sm.fade_in_no_auto_out
+                    {
+                        candidates.push((10, 0, u, mid));
+                        candidates.push((10, 0, mid, w));
+                    }
+                }
             }
         }
     }
@@ -3330,7 +3695,7 @@ fn build_sequence_causal_edges(
         if truthy_only.len() == 1 && falsy_only.len() == 1 {
             let u = truthy_only[0];
             let v = falsy_only[0];
-            candidates.push((8, usize::from(u > v), u, v));
+            candidates.push((10, usize::from(u > v), u, v));
         }
     }
 
@@ -3384,11 +3749,57 @@ fn build_sequence_causal_edges(
             if !unreferenced {
                 continue;
             }
-            candidates.push((8, usize::from(u > v), u, v));
+            candidates.push((10, usize::from(u > v), u, v));
             for m in 0..n_cnt {
                 if m != u && m != v && slot_node_types.get(m).copied() != Some("Action") {
-                    candidates.push((10, usize::from(u > m), u, m));
-                    candidates.push((10, usize::from(m > v), m, v));
+                    candidates.push((11, usize::from(u > m), u, m));
+                    candidates.push((11, usize::from(m > v), m, v));
+                }
+            }
+        }
+    }
+
+    // P7d: Unique (AddBuffToPlayer Action, RemoveBuffFromPlayer Action) scope brackets: keep
+    // non-Action gameplay siblings inside the buff scope so setup runs before wait/check nodes.
+    for u in 0..n_cnt {
+        if slot_node_types.get(u).copied() != Some("Action") {
+            continue;
+        }
+        let su = &sems[u];
+        if su.add_buffs.is_empty()
+            || !su.destroy_entities.is_empty()
+            || !su.destroy_finish_entities.is_empty()
+            || has_cross_map_transition(su)
+            || su.chapter_end_ui
+        {
+            continue;
+        }
+        for v in 0..n_cnt {
+            if u == v || slot_node_types.get(v).copied() != Some("Action") {
+                continue;
+            }
+            let sv = &sems[v];
+            if sv.rem_buffs.is_empty()
+                || !sv.awake_entities.is_empty()
+                || !sv.awake_finish_entities.is_empty()
+                || has_cross_map_transition(sv)
+            {
+                continue;
+            }
+            let unique_buff_bracket = su.add_buffs.iter().any(|&bid| {
+                !su.rem_buffs.contains(&bid)
+                    && sv.rem_buffs.contains(&bid)
+                    && !sv.add_buffs.contains(&bid)
+                    && sems.iter().filter(|s| s.add_buffs.contains(&bid)).count() == 1
+                    && sems.iter().filter(|s| s.rem_buffs.contains(&bid)).count() == 1
+            });
+            if !unique_buff_bracket {
+                continue;
+            }
+            for m in 0..n_cnt {
+                if m != u && m != v && slot_node_types.get(m).copied() != Some("Action") {
+                    candidates.push((11, usize::from(u > m), u, m));
+                    candidates.push((11, usize::from(m > v), m, v));
                 }
             }
         }
@@ -3809,7 +4220,353 @@ fn is_genuine_pure_dfs_tree(
         }
     }
 
+    if has_sequence_terminal_causal_inversion(nodes, nodes_by_id, children_by_pid) {
+        return false;
+    }
+
     true
+}
+
+fn extract_obj_eids(obj: &serde_json::Map<String, Value>, extra_keys: &[&str], out: &mut HashSet<i32>) {
+    for k in ["EntityId", "TargetEntityId", "InteractEntityId"] {
+        if let Some(eid) = obj
+            .get(k)
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            && eid > 0
+        {
+            out.insert(eid);
+        }
+    }
+    for k in ["EntityIds", "TargetEntityIds", "Entities"]
+        .iter()
+        .chain(extra_keys.iter())
+    {
+        if let Some(arr) = obj.get(*k).and_then(Value::as_array) {
+            for v in arr {
+                if let Some(eid) = v.as_i64().and_then(|x| i32::try_from(x).ok()) {
+                    if eid > 0 {
+                        out.insert(eid);
+                    }
+                } else if let Some(sub) = v.as_object()
+                    && let Some(eid) = sub
+                        .get("EntityId")
+                        .or_else(|| sub.get("Id"))
+                        .and_then(Value::as_i64)
+                        .and_then(|x| i32::try_from(x).ok())
+                    && eid > 0
+                {
+                    out.insert(eid);
+                }
+            }
+        }
+    }
+}
+
+fn collect_terminal_reset_actions_from_node(node: &NodeEntry, out: &mut Vec<i32>) {
+    let mut eids = HashSet::new();
+    for key in ["FinishActions", "FailActions"] {
+        let Some(arr) = node.data.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for act in arr {
+            let Some(aobj) = act.as_object() else {
+                continue;
+            };
+            if aobj.get("Name").and_then(Value::as_str) != Some("ChangeEntityState") {
+                continue;
+            }
+            let Some(params) = aobj.get("Params").and_then(Value::as_object) else {
+                continue;
+            };
+            let st = params
+                .get("State")
+                .or_else(|| params.get("TargetState"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if st.contains("常态") {
+                extract_obj_eids(params, &[], &mut eids);
+            }
+        }
+    }
+    for eid in eids {
+        push_unique_i32(out, eid);
+    }
+}
+
+fn collect_subtree_terminal_resets(
+    nid: i32,
+    nodes_by_id: &HashMap<i32, usize>,
+    nodes: &[NodeEntry],
+    children_by_pid: &HashMap<i32, Vec<i32>>,
+    has_terminal: &mut bool,
+    term_resets: &mut Vec<i32>,
+    visiting: &mut HashSet<i32>,
+) {
+    if !visiting.insert(nid) {
+        return;
+    }
+    if let Some(&idx) = nodes_by_id.get(&nid) {
+        let n = &nodes[idx];
+        if is_terminal_quest_node(&n.node_type) {
+            *has_terminal = true;
+            collect_terminal_reset_actions_from_node(n, term_resets);
+        }
+    }
+    if let Some(cids) = children_by_pid.get(&nid) {
+        for &cid in cids {
+            collect_subtree_terminal_resets(
+                cid,
+                nodes_by_id,
+                nodes,
+                children_by_pid,
+                has_terminal,
+                term_resets,
+                visiting,
+            );
+        }
+    }
+    visiting.remove(&nid);
+}
+
+#[derive(Clone, Default)]
+struct SubtreeTermCausalInfo {
+    has_terminal: bool,
+    term_reset_normal_eids: HashSet<i32>,
+    wait_active_eids: HashSet<i32>,
+    kill_eids: HashSet<i32>,
+    awake_eids: HashSet<i32>,
+}
+
+fn scan_term_causal_cond(val: &Value, info: &mut SubtreeTermCausalInfo) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    match obj.get("Type").and_then(Value::as_str) {
+        Some("CheckEntityState" | "CompareEntityState") => {
+            let st = obj
+                .get("State")
+                .or_else(|| obj.get("TargetState"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if st.contains("激活") {
+                extract_obj_eids(obj, &[], &mut info.wait_active_eids);
+            }
+            if let Some(subs) = obj.get("Conditions").and_then(Value::as_array) {
+                for sub in subs {
+                    if let Some(sobj) = sub.as_object() {
+                        let sst = sobj
+                            .get("State")
+                            .or_else(|| sobj.get("TargetState"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if sst.contains("激活") {
+                            extract_obj_eids(sobj, &[], &mut info.wait_active_eids);
+                        }
+                    }
+                }
+            }
+        }
+        Some("DoInteract") => {
+            extract_obj_eids(obj, &[], &mut info.wait_active_eids);
+            if let Some(opts) = obj.get("AddOptions").and_then(Value::as_array) {
+                for opt in opts {
+                    if let Some(oobj) = opt.as_object() {
+                        extract_obj_eids(oobj, &[], &mut info.wait_active_eids);
+                    }
+                }
+            }
+            if let Some(oobj) = obj.get("AddOption").and_then(Value::as_object) {
+                extract_obj_eids(oobj, &[], &mut info.wait_active_eids);
+            }
+        }
+        Some("Kill") => {
+            extract_obj_eids(
+                obj,
+                &["ExistTargets", "TargetsToAwake", "Targets"],
+                &mut info.kill_eids,
+            );
+        }
+        _ => {}
+    }
+    for k in ["Condition", "ChildQuest"] {
+        if let Some(sub) = obj.get(k) {
+            scan_term_causal_cond(sub, info);
+        }
+    }
+    if let Some(subs) = obj.get("Conditions").and_then(Value::as_array) {
+        for sub in subs {
+            scan_term_causal_cond(sub, info);
+        }
+    }
+}
+
+fn scan_term_causal_acts(val: Option<&Value>, is_terminal: bool, info: &mut SubtreeTermCausalInfo) {
+    let Some(arr) = val.and_then(Value::as_array) else {
+        return;
+    };
+    for act in arr {
+        let Some(aobj) = act.as_object() else {
+            continue;
+        };
+        let Some(name) = aobj.get("Name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(params) = aobj.get("Params").and_then(Value::as_object) else {
+            continue;
+        };
+        if name == "ChangeEntityState" && is_terminal {
+            let st = params
+                .get("State")
+                .or_else(|| params.get("TargetState"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if st.contains("常态") {
+                extract_obj_eids(params, &[], &mut info.term_reset_normal_eids);
+            }
+        } else if name == "AwakeEntity" {
+            extract_obj_eids(params, &[], &mut info.awake_eids);
+        }
+    }
+}
+
+fn collect_subtree_term_causal_info(
+    nid: i32,
+    nodes_by_id: &HashMap<i32, usize>,
+    nodes: &[NodeEntry],
+    children_by_pid: &HashMap<i32, Vec<i32>>,
+    memo: &mut HashMap<i32, SubtreeTermCausalInfo>,
+    visiting: &mut HashSet<i32>,
+) -> SubtreeTermCausalInfo {
+    if let Some(cached) = memo.get(&nid) {
+        return cached.clone();
+    }
+    if !visiting.insert(nid) {
+        return SubtreeTermCausalInfo::default();
+    }
+    let mut info = SubtreeTermCausalInfo::default();
+    if let Some(&idx) = nodes_by_id.get(&nid) {
+        let n = &nodes[idx];
+        let is_term = is_terminal_quest_node(&n.node_type);
+        if is_term {
+            info.has_terminal = true;
+            scan_term_causal_acts(n.data.get("FinishActions"), true, &mut info);
+            scan_term_causal_acts(n.data.get("FailActions"), true, &mut info);
+        } else {
+            scan_term_causal_acts(n.data.get("Actions"), false, &mut info);
+            if let Some(single) = n.data.get("Action") {
+                let arr = Value::Array(vec![single.clone()]);
+                scan_term_causal_acts(Some(&arr), false, &mut info);
+            }
+            if n.node_type == "ChildQuest" {
+                if let Some(cond) = n.data.get("Condition") {
+                    scan_term_causal_cond(cond, &mut info);
+                }
+                scan_term_causal_acts(n.data.get("EnterActions"), false, &mut info);
+                scan_term_causal_acts(n.data.get("FinishActions"), false, &mut info);
+            }
+        }
+    }
+    if let Some(cids) = children_by_pid.get(&nid) {
+        for &cid in cids {
+            let child = collect_subtree_term_causal_info(
+                cid,
+                nodes_by_id,
+                nodes,
+                children_by_pid,
+                memo,
+                visiting,
+            );
+            info.has_terminal |= child.has_terminal;
+            info.term_reset_normal_eids
+                .extend(child.term_reset_normal_eids);
+            info.wait_active_eids.extend(child.wait_active_eids);
+            info.kill_eids.extend(child.kill_eids);
+            info.awake_eids.extend(child.awake_eids);
+        }
+    }
+    visiting.remove(&nid);
+    memo.insert(nid, info.clone());
+    info
+}
+
+fn has_sequence_terminal_causal_inversion(
+    nodes: &[NodeEntry],
+    nodes_by_id: &HashMap<i32, usize>,
+    children_by_pid: &HashMap<i32, Vec<i32>>,
+) -> bool {
+    let mut memo = HashMap::with_capacity(nodes.len());
+    let mut visiting = HashSet::new();
+    for n in nodes {
+        if n.node_type != "Sequence" {
+            continue;
+        }
+        let Some(cids) = children_by_pid.get(&n.id) else {
+            continue;
+        };
+        if cids.len() < 2 {
+            continue;
+        }
+        let infos: Vec<SubtreeTermCausalInfo> = cids
+            .iter()
+            .map(|&cid| {
+                collect_subtree_term_causal_info(
+                    cid,
+                    nodes_by_id,
+                    nodes,
+                    children_by_pid,
+                    &mut memo,
+                    &mut visiting,
+                )
+            })
+            .collect();
+        for i in 0..infos.len() {
+            if !infos[i].has_terminal {
+                continue;
+            }
+            for j in (i + 1)..infos.len() {
+                if infos[j].has_terminal {
+                    continue;
+                }
+                let reset_before_wait = infos[i].term_reset_normal_eids.iter().any(|e| {
+                    infos[j].wait_active_eids.contains(e)
+                        && !infos[i].wait_active_eids.contains(e)
+                });
+                let kill_before_awake = infos[i]
+                    .kill_eids
+                    .iter()
+                    .any(|e| infos[j].awake_eids.contains(e) && !infos[i].awake_eids.contains(e));
+                if reset_before_wait || kill_before_awake {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn tree_has_terminal_causal_inversion(db: &AssetsDb, kind: i32, owner_id: i32) -> bool {
+    let Ok(raw_slices) = db.query_node_tree_data_slices(kind, owner_id) else {
+        return false;
+    };
+    let mut cand_nodes = Vec::with_capacity(raw_slices.len());
+    for raw in raw_slices {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && let Some(entry) = parse_single_node_entry(val, None)
+        {
+            cand_nodes.push(entry);
+        }
+    }
+    if cand_nodes.len() <= 1 {
+        return false;
+    }
+    let mut cand_by_id = HashMap::with_capacity(cand_nodes.len());
+    let mut cand_children: HashMap<i32, Vec<i32>> = HashMap::new();
+    for (i, n) in cand_nodes.iter().enumerate() {
+        cand_by_id.entry(n.id).or_insert(i);
+        cand_children.entry(n.parent_id).or_default().push(n.id);
+    }
+    has_sequence_terminal_causal_inversion(&cand_nodes, &cand_by_id, &cand_children)
 }
 
 fn compute_node_depth(
@@ -3964,37 +4721,6 @@ fn build_plot_handbook_ranks(
         }
     }
     ranks
-}
-
-fn apply_plot_handbook_edges(
-    slot_ids: impl Iterator<Item = i32>,
-    phb_ranks: &HashMap<i32, u32>,
-    edges: &mut [Vec<usize>],
-) {
-    let ranks: Vec<Option<u32>> = slot_ids.map(|id| phb_ranks.get(&id).copied()).collect();
-    let n = ranks.len();
-    let mut pairs: Vec<(u32, u32, usize, usize)> = Vec::new();
-    for u in 0..n {
-        let Some(ru) = ranks[u] else {
-            continue;
-        };
-        for (v, &rv_opt) in ranks.iter().enumerate() {
-            if u == v {
-                continue;
-            }
-            if let Some(rv) = rv_opt
-                && ru < rv
-            {
-                pairs.push((ru, rv, u, v));
-            }
-        }
-    }
-    pairs.sort_unstable();
-    for (_, _, u, v) in pairs {
-        if !edges[u].contains(&v) && !edge_creates_cycle(edges, u, v) {
-            edges[u].push(v);
-        }
-    }
 }
 
 fn apply_twin_edges(
@@ -4269,7 +4995,9 @@ fn build_subset_twin_ranks(
                 continue;
             }
             let score = (inter, std::cmp::Reverse(cid));
-            if best_score.is_none_or(|b| score > b) {
+            if best_score.is_none_or(|b| score > b)
+                && !tree_has_terminal_causal_inversion(db, kind, cid)
+            {
                 best_score = Some(score);
                 best_order = Some(skel.into_iter().map(|(id, pid, _)| (id, pid)).collect());
             }
@@ -4288,7 +5016,10 @@ fn build_subset_twin_ranks(
         let twin_pairs: HashSet<(i32, i32)> = twin_order.iter().copied().collect();
         let inter = node_pairs.intersection(&twin_pairs).count();
         let union = node_pairs.len() + twin_pairs.len() - inter;
-        if inter >= 3 && inter * 100 >= union * 75 {
+        if inter >= 3
+            && inter * 100 >= union * 75
+            && !tree_has_terminal_causal_inversion(db, kind, twin_id)
+        {
             order_opt = Some(twin_order);
         }
     }
@@ -4381,7 +5112,9 @@ fn build_subset_twin_ranks(
                                 continue;
                             }
                             let score = (inter * 1000 / union, shared_flows, shared_ints, inter);
-                            if best_score.is_none_or(|b| score > b) {
+                            if best_score.is_none_or(|b| score > b)
+                                && !tree_has_terminal_causal_inversion(db, kind, cid)
+                            {
                                 best_score = Some(score);
                                 chosen = Some(cid);
                             }
@@ -4429,7 +5162,9 @@ fn build_subset_twin_ranks(
                     let union = b_sig.len() + pset.len() - inter;
                     if inter >= 4 && inter * 100 >= union * 70 {
                         let score = (inter * 1000 / union, inter, std::cmp::Reverse(cid));
-                        if best_score.is_none_or(|b| score > b) {
+                        if best_score.is_none_or(|b| score > b)
+                            && !tree_has_terminal_causal_inversion(db, kind, cid)
+                        {
                             best_score = Some(score);
                             chosen = Some(cid);
                         }
@@ -4440,6 +5175,7 @@ fn build_subset_twin_ranks(
             chosen
         };
         if let Some(pid) = best_id
+            && !tree_has_terminal_causal_inversion(db, kind, pid)
             && let Ok(twin_order) = db.query_node_tree_twin_order(kind, pid)
         {
             order_opt = Some(twin_order);
@@ -4485,10 +5221,20 @@ fn try_apply_pure_twin_order(
             used[idx] = true;
             perm.push(idx);
         }
-        let mut slots: Vec<Option<NodeEntry>> = nodes.iter().cloned().map(Some).collect();
-        for (dst, orig) in perm.into_iter().enumerate() {
-            nodes[dst] = slots[orig].take().expect("twin permutation is bijective");
+        let mut perm_nodes: Vec<NodeEntry> = Vec::with_capacity(nodes.len());
+        for orig in perm {
+            perm_nodes.push(nodes[orig].clone());
         }
+        let mut perm_by_id = HashMap::with_capacity(perm_nodes.len());
+        let mut perm_children: HashMap<i32, Vec<i32>> = HashMap::new();
+        for (i, n) in perm_nodes.iter().enumerate() {
+            perm_by_id.entry(n.id).or_insert(i);
+            perm_children.entry(n.parent_id).or_default().push(n.id);
+        }
+        if has_sequence_terminal_causal_inversion(&perm_nodes, &perm_by_id, &perm_children) {
+            return false;
+        }
+        nodes.clone_from_slice(&perm_nodes);
         true
     };
 
@@ -4866,6 +5612,7 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                 .is_some_and(|gp| transfer_fail_parents.contains(gp));
 
             let in_nonhub_dungeon = parent_in_nonhub_dungeon(parent_id, nodes, &nodes_by_id);
+            let slot_ids: Vec<i32> = non_term.iter().map(|s| s.entry.id).collect();
             let slot_node_types: Vec<&str> =
                 non_term.iter().map(|s| s.entry.node_type.as_str()).collect();
             let mut seed_edges = vec![Vec::new(); n_cnt];
@@ -4879,20 +5626,15 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
             }
             let mut edges = build_sequence_causal_edges(
                 &sems,
+                &slot_ids,
                 &slot_node_types,
+                &phb_ranks,
                 sibling_fail_ranges,
                 sibling_has_transfer_fail,
                 in_nonhub_dungeon,
                 is_id_sorted,
                 Some(seed_edges),
             );
-            if !phb_ranks.is_empty() {
-                apply_plot_handbook_edges(
-                    non_term.iter().map(|s| s.entry.id),
-                    &phb_ranks,
-                    &mut edges,
-                );
-            }
 
             // P9: Soft spatial handoff and directional multi-waypoint trajectory continuation
             let mut spatial_cands: Vec<(u64, usize, usize)> = Vec::new();
@@ -5109,6 +5851,7 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                     .get(&parent_id)
                     .is_some_and(|gp| transfer_fail_parents.contains(gp));
                 let in_nonhub_dungeon = parent_in_nonhub_dungeon(parent_id, nodes, &nodes_by_id);
+                let slot_ids: Vec<i32> = non_term.iter().map(|c| c.id).collect();
                 let slot_node_types: Vec<&str> =
                     non_term.iter().map(|c| c.node_type.as_str()).collect();
                 let mut seed_edges = vec![Vec::new(); non_term.len()];
@@ -5120,22 +5863,17 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                         &mut seed_edges,
                     );
                 }
-                let mut causal_edges = build_sequence_causal_edges(
+                let causal_edges = build_sequence_causal_edges(
                     &sems,
+                    &slot_ids,
                     &slot_node_types,
+                    &phb_ranks,
                     sibling_fail_ranges,
                     sibling_has_transfer_fail,
                     in_nonhub_dungeon,
                     is_id_sorted,
                     Some(seed_edges),
                 );
-                if !phb_ranks.is_empty() {
-                    apply_plot_handbook_edges(
-                        non_term.iter().map(|c| c.id),
-                        &phb_ranks,
-                        &mut causal_edges,
-                    );
-                }
 
                 let has_phase_boundary = non_term.iter().any(|c| {
                     c.data
@@ -6609,5 +7347,374 @@ mod tests {
         assert!(lp_idx.pure_skels.contains_key(&16_000_004));
         let lp275 = lp_store.get_owner_nodes(2_750_000).unwrap();
         assert_eq!(children_ids(&lp275, 1), vec![4, 2, 3]);
+    }
+
+    #[test]
+    fn inverted_terminal_reset_and_kill_level_plays_order_prerequisites_first() {
+        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        if !db_path.exists() {
+            return;
+        }
+        let db = AssetsDb::open(db_path).unwrap();
+        let lp_store = LazyNodeStore::with_db(Arc::clone(&db), 1, "");
+
+        let pos_of = |nodes: &[NodeEntry], pid: i32, cid: i32| -> usize {
+            children_ids(nodes, pid)
+                .into_iter()
+                .position(|id| id == cid)
+                .unwrap_or_else(|| panic!("missing child {cid} under parent {pid}"))
+        };
+
+        // Non-regression: pure-DFS challenge template 148750000 keeps [2, 34, 52].
+        let lp148 = lp_store.get_owner_nodes(148_750_000).unwrap();
+        assert_eq!(children_ids(&lp148, 1), vec![2, 34, 52]);
+
+        // Poisoned pure-DFS challenge 166850018 & twin 166850021 must place console trigger 126 BEFORE main loop 34.
+        for lpid in [166_850_018i32, 166_850_021i32] {
+            let nodes = lp_store.get_owner_nodes(lpid).unwrap();
+            assert!(
+                pos_of(&nodes, 1, 126) < pos_of(&nodes, 1, 34),
+                "LP {lpid} must order console trigger 126 before gameplay loop 34: {:?}",
+                children_ids(&nodes, 1)
+            );
+        }
+
+        // Inverted terminal-reset challenge family 938000004..938000007, 938850000: 75 before 3.
+        for lpid in [938_000_004, 938_000_005, 938_000_006, 938_000_007, 938_850_000] {
+            let nodes = lp_store.get_owner_nodes(lpid).unwrap();
+            assert!(
+                pos_of(&nodes, 1, 75) < pos_of(&nodes, 1, 3),
+                "LP {lpid} must order start gate 75 before main loop 3: {:?}",
+                children_ids(&nodes, 1)
+            );
+        }
+
+        // Inverted Kill before AwakeEntity: LP 135000026 Sequence 2 places AwakeEntity 10 before Kill 4.
+        let lp135 = lp_store.get_owner_nodes(135_000_026).unwrap();
+        assert!(
+            pos_of(&lp135, 2, 10) < pos_of(&lp135, 2, 4),
+            "LP 135000026 must order AwakeEntity 10 before Kill 4: {:?}",
+            children_ids(&lp135, 2)
+        );
+
+        // Inverted QuestFailed reset before CheckEntityState: LP 111000074 Sequence 17 places 16 before 10.
+        let lp111 = lp_store.get_owner_nodes(111_000_074).unwrap();
+        assert!(
+            pos_of(&lp111, 17, 16) < pos_of(&lp111, 17, 10),
+            "LP 111000074 must order trigger wait 16 before reset loop 10: {:?}",
+            children_ids(&lp111, 17)
+        );
+    }
+
+    #[test]
+    fn normalize_sequence_child_order_125000125_and_lp_143850005_and_plot_handbook_audit() {
+        // 1) Synthetic tests:
+        //    (a) PlotHandBook beats EnableSystem/AdjustCamera->RestoreCamera while hard AwakeEntity wins;
+        //    (b) AwakeAndLoadEntity -> OpenQte and CheckEntitesExist(true) -> CheckEntitesExist(false).
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let db_path = std::env::temp_dir().join(format!(
+            "sonoro_node_order_phb_qte_{}_{unique}.db",
+            std::process::id()
+        ));
+        {
+            let _ = std::fs::remove_file(&db_path);
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE node_trees (kind INTEGER NOT NULL, owner_id INTEGER NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (kind, owner_id, seq));
+                CREATE TABLE plot_handbook_steps (quest_id INTEGER NOT NULL, step_idx INTEGER NOT NULL, tid_tip TEXT NOT NULL, flow_list TEXT NOT NULL, flow_id INTEGER NOT NULL, state_id INTEGER NOT NULL, PRIMARY KEY (quest_id, step_idx));
+                ",
+            )
+            .unwrap();
+            for (seq, j) in [
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":2,"ParentNodeId":1,"TidTip":"Quest_401_ChildQuestTip_1_1","EnterActions":[{"Name":"EnableSystem","Params":{"SystemType":10015,"IsEnable":true}}],"FinishActions":[{"Name":"RestorePlayerCameraAdjustment","Params":{}}]}"#,
+                r#"{"Type":"ChildQuest","Id":108,"ParentNodeId":1,"TidTip":"Quest_401_ChildQuestTip_1_2","FinishActions":[{"Name":"EnableSystem","Params":{"SystemType":10015,"IsEnable":false}},{"Name":"AdjustPlayerCamera","Params":{}}]}"#,
+                r#"{"Type":"ChildQuest","Id":126,"ParentNodeId":1,"TidTip":"Quest_401_ChildQuestTip_1_3","EnterActions":[{"Name":"EnableSystem","Params":{"SystemType":10015,"IsEnable":false}}],"Condition":{"Type":"DoInteract","AddOptions":[{"EntityId":999}]}}"#,
+                r#"{"Type":"ChildQuest","Id":130,"ParentNodeId":1,"TidTip":"Quest_401_ChildQuestTip_1_4","FinishActions":[{"Name":"AwakeEntity","Params":{"EntityIds":[999]}}]}"#,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO node_trees VALUES (0, 401, ?1, ?2)",
+                    rusqlite::params![seq as i32, j],
+                )
+                .unwrap();
+            }
+            for (idx, tt) in [
+                (0, "Quest_401_ChildQuestTip_1_1"),
+                (1, "Quest_401_ChildQuestTip_1_2"),
+                (2, "Quest_401_ChildQuestTip_1_3"),
+                (3, "Quest_401_ChildQuestTip_1_4"),
+            ] {
+                conn.execute(
+                    "INSERT INTO plot_handbook_steps VALUES (401, ?1, ?2, '', 0, 0)",
+                    rusqlite::params![idx, tt],
+                )
+                .unwrap();
+            }
+        }
+        let synth_db = AssetsDb::open(&db_path).unwrap();
+        let synth_store = LazyNodeStore::with_db(synth_db, 0, "");
+        let ord401 = children_ids(&synth_store.get_owner_nodes(401).unwrap(), 1);
+        let pos401 = |id: i32| ord401.iter().position(|&x| x == id).unwrap();
+        assert!(pos401(2) < pos401(108), "PlotHandBook must beat EnableSystem/Camera: {ord401:?}");
+        assert!(pos401(130) < pos401(126), "Hard AwakeEntity(999) must still precede DoInteract(999): {ord401:?}");
+        let _ = std::fs::remove_file(&db_path);
+
+        let qte_nodes = build_and_normalize(
+            999_001_050,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"Sequence","Id":2,"ParentNodeId":1}"#,
+                r#"{"Type":"Action","Id":5,"ParentNodeId":2,"Actions":[{"Name":"RestorePlayerCameraAdjustment","Params":{}},{"Name":"AddBuffToPlayer","Params":{"BuffIds":[10]}},{"Name":"OpenQte","Params":{"Config":{"Type":"LevelQte","LevelQteEntity":{"EntityId":555}}}}]}"#,
+                r#"{"Type":"Action","Id":10,"ParentNodeId":2,"Actions":[{"Name":"AdjustPlayerCamera","Params":{}}]}"#,
+                r#"{"Type":"ParallelSelect","Id":7,"ParentNodeId":2}"#,
+                r#"{"Type":"Sequence","Id":34,"ParentNodeId":7}"#,
+                r#"{"Type":"ChildQuest","Id":8,"ParentNodeId":34,"TidTip":"LevelPlay_999001050_ChildQuestTip_1_6","Condition":{"Type":"CheckEntitesExist","EntityIds":[444],"IsExist":false}}"#,
+                r#"{"Type":"QuestFailed","Id":33,"ParentNodeId":7}"#,
+                r#"{"Type":"ChildQuest","Id":36,"ParentNodeId":2,"TidTip":"LevelPlay_999001050_ChildQuestTip_2_3","Condition":{"Type":"CheckEntitesExist","EntityIds":[444],"IsExist":true}}"#,
+                r#"{"Type":"ChildQuest","Id":35,"ParentNodeId":2,"TidTip":"LevelPlay_999001050_ChildQuestTip_2_1","Condition":{"Type":"AwakeAndLoadEntity","EntityIds":[555]}}"#,
+            ],
+        );
+        assert_eq!(children_ids(&qte_nodes, 2), vec![35, 36, 5, 10, 7]);
+
+        // 2) Real assets.db verification for Quest 125000125, LP 143850005, Quest 886000002, Quest 915000003,
+        //    and PlotHandBook steps ordering across all 100 PlotHandBook quests.
+        let real_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        if !real_path.exists() {
+            return;
+        }
+        let db = AssetsDb::open(real_path).unwrap();
+        let quests = LazyNodeStore::with_db(Arc::clone(&db), 0, "");
+        let lps = LazyNodeStore::with_db(Arc::clone(&db), 1, "");
+
+        let q125 = quests.get_owner_nodes(125_000_125).unwrap();
+        assert_eq!(
+            children_ids(&q125, 47),
+            vec![2, 4, 68, 107, 108, 126, 196],
+            "Quest 125000125 Sequence 47 must preserve Arrival in Septimont chronology"
+        );
+
+        let lp143 = lps.get_owner_nodes(143_850_005).unwrap();
+        assert_eq!(
+            children_ids(&lp143, 2),
+            vec![36, 35, 5, 10, 7],
+            "LP 143850005 Sequence 2 must check orb/awake entities, setup QTE & camera before ParallelSelect 7"
+        );
+
+        let lp146 = lps.get_owner_nodes(146_850_003).unwrap();
+        assert_eq!(
+            children_ids(&lp146, 9),
+            vec![6, 2, 5, 81, 52, 51, 73, 4],
+            "LP 146850003 Sequence 9 must order laps 1->2->3 and final slash sequentially"
+        );
+        let ord146_4 = children_ids(&lp146, 4);
+        let p146_4 = |id: i32| ord146_4.iter().position(|&x| x == id).unwrap();
+        assert!(
+            p146_4(85) < p146_4(42)
+                && p146_4(41) < p146_4(42)
+                && p146_4(42) < p146_4(43)
+                && p146_4(43) < p146_4(44)
+                && p146_4(44) < p146_4(50),
+            "LP 146850003 Sequence 4 must preserve slash setup/enter/camera/exit/restore order: {ord146_4:?}"
+        );
+        let ord146_2 = children_ids(&lp146, 2);
+        let p146_2 = |id: i32| ord146_2.iter().position(|&x| x == id).unwrap();
+        assert!(p146_2(11) < p146_2(13) && p146_2(13) < p146_2(38), "LP 146850003 Seq 2 order: {ord146_2:?}");
+        let ord146_52 = children_ids(&lp146, 52);
+        let p146_52 = |id: i32| ord146_52.iter().position(|&x| x == id).unwrap();
+        assert!(p146_52(53) < p146_52(55) && p146_52(55) < p146_52(65), "LP 146850003 Seq 52 order: {ord146_52:?}");
+
+        let q886 = quests.get_owner_nodes(886_000_002).unwrap();
+        let ord886 = children_ids(&q886, 13);
+        let p886 = |id: i32| ord886.iter().position(|&x| x == id).unwrap();
+        assert!(
+            p886(134) < p886(141),
+            "Quest 886000002 Sequence 13 must place 134 before 141 per PlotHandBook: {ord886:?}"
+        );
+
+        let q915 = quests.get_owner_nodes(915_000_003).unwrap();
+        assert_eq!(children_ids(&q915, 200), vec![307, 202, 203, 211]);
+
+        let phb_quests = db
+            .query_node_tree_owners(0)
+            .unwrap()
+            .into_iter()
+            .filter(|&qid| !db.query_plot_handbook_steps(qid).unwrap_or_default().is_empty())
+            .collect::<Vec<_>>();
+        assert!(phb_quests.len() >= 99);
+        let mut audited_125000125 = false;
+        for qid in phb_quests {
+            let skel = db.query_node_tree_skeleton(0, qid).unwrap_or_default();
+            let skel_ref: Vec<(i32, i32, &str)> = skel
+                .iter()
+                .map(|(id, pid, nt)| (*id, *pid, nt.as_str()))
+                .collect();
+            let has_exact_recall_twin = db
+                .query_recall_twin_candidates(0, qid)
+                .into_iter()
+                .any(|cid| {
+                    cid != qid
+                        && db.query_node_tree_skeleton(0, cid).ok().is_some_and(|cs| {
+                            cs.len() == skel.len() && {
+                                let cs_ref: Vec<(i32, i32, &str)> = cs
+                                    .iter()
+                                    .map(|(id, pid, nt)| (*id, *pid, nt.as_str()))
+                                    .collect();
+                                is_strict_dfs_skeleton(&cs_ref)
+                            }
+                        })
+                });
+            if is_strict_dfs_skeleton(&skel_ref)
+                || db.query_node_tree_pure_twin(0, qid).ok().flatten().is_some()
+                || has_exact_recall_twin
+            {
+                continue;
+            }
+            if qid == 125_000_125 {
+                audited_125000125 = true;
+            }
+            let nodes = quests.get_owner_nodes(qid).unwrap();
+            let phb_ranks = build_plot_handbook_ranks(&nodes, qid, &db);
+            let twin_ranks = build_subset_twin_ranks(0, qid, &nodes, &db);
+            let by_pid = {
+                let mut m: HashMap<i32, Vec<i32>> = HashMap::new();
+                for n in nodes.iter().filter(|n| !is_terminal_quest_node(&n.node_type)) {
+                    m.entry(n.parent_id).or_default().push(n.id);
+                }
+                m
+            };
+            let seq_pids: Vec<i32> = nodes
+                .iter()
+                .filter(|n| n.node_type == "Sequence")
+                .map(|n| n.id)
+                .collect();
+            for pid in seq_pids {
+                let Some(ch_ids) = by_pid.get(&pid) else {
+                    continue;
+                };
+                for w in ch_ids.windows(2) {
+                    if let (Some(&ra), Some(&rb)) = (phb_ranks.get(&w[0]), phb_ranks.get(&w[1]))
+                        && ra > rb
+                    {
+                        // Allowed ONLY if a hard P1..P6 structural dependency or subset twin forced w[0] before w[1].
+                        let ranked_nodes: Vec<_> = ch_ids
+                            .iter()
+                            .filter_map(|id| nodes.iter().find(|n| n.id == *id).cloned())
+                            .collect();
+                        let empty_phb = HashMap::new();
+                        let mut cache = LookupCache::new(Some(&db));
+                        let pref: HashMap<i32, i32> = HashMap::new();
+                        let mut local_sems = HashMap::new();
+                        let mut sub_sems = HashMap::new();
+                        let mut vis = HashSet::new();
+                        let mut by_id = HashMap::new();
+                        for (i, n) in nodes.iter().enumerate() {
+                            by_id.insert(n.id, i);
+                        }
+                        let children_by_pid = {
+                            let mut c: HashMap<i32, Vec<i32>> = HashMap::new();
+                            for n in nodes.iter() {
+                                c.entry(n.parent_id).or_default().push(n.id);
+                            }
+                            c
+                        };
+                        let sems: Vec<SlotSemantics> = ranked_nodes
+                            .iter()
+                            .map(|n| {
+                                vis.clear();
+                                get_or_build_subtree_sem(
+                                    n.id,
+                                    &by_id,
+                                    &nodes,
+                                    &children_by_pid,
+                                    &children_by_pid,
+                                    &pref,
+                                    &mut cache,
+                                    qid,
+                                    &mut local_sems,
+                                    &mut sub_sems,
+                                    &mut vis,
+                                )
+                            })
+                            .collect();
+                        let s_ids: Vec<i32> = ranked_nodes.iter().map(|n| n.id).collect();
+                        let s_types: Vec<&str> =
+                            ranked_nodes.iter().map(|n| n.node_type.as_str()).collect();
+                        let mut seed_edges = vec![Vec::new(); s_ids.len()];
+                        if !twin_ranks.is_empty() {
+                            apply_twin_edges(pid, s_ids.iter().copied(), &twin_ranks, &mut seed_edges);
+                        }
+                        let in_nonhub_dungeon = parent_in_nonhub_dungeon(pid, &nodes, &by_id);
+                        let no_edges = build_sequence_causal_edges(
+                            &sems,
+                            &s_ids,
+                            &s_types,
+                            &empty_phb,
+                            &[],
+                            false,
+                            in_nonhub_dungeon,
+                            false,
+                            Some(seed_edges),
+                        );
+                        let idx0 = s_ids.iter().position(|&id| id == w[0]).unwrap();
+                        let idx1 = s_ids.iter().position(|&id| id == w[1]).unwrap();
+                        assert!(
+                            edge_creates_cycle(&no_edges, idx1, idx0),
+                            "Quest {qid} Sequence {pid}: node {} (phb {ra}) placed before {} (phb {rb}) without hard conflict! order={ch_ids:?}",
+                            w[0],
+                            w[1]
+                        );
+                    }
+                }
+            }
+        }
+        assert!(audited_125000125, "Quest 125000125 must be audited in full");
+    }
+
+    #[test]
+    fn normalize_sequence_orders_state_activate_to_normal_fade_handoff_and_role_brackets() {
+        let state_nodes = build_and_normalize(
+            999_001_060,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"Action","Id":10,"ParentNodeId":1,"Actions":[{"Name":"ChangeEntityState","Params":{"Type":"BatchDirectly","EntityId":0,"EntityIds":[701,702],"State":"关卡.Common.状态.常态"}}]}"#,
+                r#"{"Type":"Action","Id":20,"ParentNodeId":1,"Actions":[{"Name":"ChangeEntityState","Params":{"Type":"Directly","EntityId":701,"State":"关卡.Common.状态.激活"}}]}"#,
+            ],
+        );
+        assert_eq!(children_ids(&state_nodes, 1), vec![20, 10]);
+
+        let role_nodes = build_and_normalize(
+            999_001_061,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":42,"ParentNodeId":1,"Condition":{"Type":"CheckCurrentRole","RoleId":5021,"Compare":"Eq"}}"#,
+                r#"{"Type":"Action","Id":43,"ParentNodeId":1,"Actions":[{"Name":"AdjustPlayerCamera","Params":{}},{"Name":"FadeOutScreen","Params":{}}]}"#,
+                r#"{"Type":"ParallelSelect","Id":44,"ParentNodeId":1}"#,
+                r#"{"Type":"ChildQuest","Id":47,"ParentNodeId":44,"Condition":{"Type":"CheckCurrentRole","RoleId":5021,"Compare":"Ne"}}"#,
+                r#"{"Type":"QuestFailed","Id":84,"ParentNodeId":44}"#,
+                r#"{"Type":"Action","Id":50,"ParentNodeId":1,"Actions":[{"Name":"FadeInScreen","Params":{}},{"Name":"RestorePlayerCameraAdjustment","Params":{}}]}"#,
+                r#"{"Type":"ChildQuest","Id":85,"ParentNodeId":1,"Condition":{"Type":"AwakeAndLoadEntity","EntityIds":[9001]}}"#,
+            ],
+        );
+        // AwakeAndLoadEntity(85) runs before CheckCurrentRole(42) -> Action(43) -> ParallelSelect(44) -> Restore(50).
+        // Make sure 42 links to 9001 so 85 -> 42 is structural, too:
+        let ord_role = children_ids(&role_nodes, 1);
+        let pr = |id: i32| ord_role.iter().position(|&x| x == id).unwrap();
+        assert!(pr(42) < pr(43) && pr(43) < pr(44) && pr(44) < pr(50), "role bracket order: {ord_role:?}");
+
+        let fade_nodes = build_and_normalize(
+            999_001_062,
+            &[
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"Action","Id":10,"ParentNodeId":1,"Actions":[{"Name":"FadeOutScreen","Params":{}}]}"#,
+                r#"{"Type":"Action","Id":20,"ParentNodeId":1,"Actions":[{"Name":"SetPlotMode","Params":{"Mode":"LevelA","DisableAutoFadeOut":true}},{"Name":"FadeInScreen","Params":{"ScreenType":"Black"}}]}"#,
+            ],
+        );
+        assert_eq!(children_ids(&fade_nodes, 1), vec![20, 10]);
     }
 }

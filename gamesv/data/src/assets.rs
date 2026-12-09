@@ -790,6 +790,12 @@ impl Assets {
         self.get_level_entity_by_idx(idx)
     }
 
+    pub fn is_cross_map_level_entity(&self, map_id: i32, entity_id: i64) -> bool {
+        entity_id > 0
+            && self.find_level_entity(map_id, entity_id).is_none()
+            && self.find_level_entity_any_map(entity_id).is_some()
+    }
+
     pub fn is_exit_reset_to_default_target(&self, map_id: i32, entity_id: i64) -> bool {
         if entity_id <= 0 {
             return false;

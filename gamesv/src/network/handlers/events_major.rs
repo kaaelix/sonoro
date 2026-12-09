@@ -186,11 +186,8 @@ fn claim_id_list(
             .map_err(|e| e.to_string())?;
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())
+    state.dirty_saves.mark_progress_dirty();
+    Ok(())
 }
 
 fn claim_one(state: &mut State, prefix: &str, table: &str, id: i32) -> Result<(), String> {
@@ -205,8 +202,7 @@ pub fn handle_dango_brawl_bag_operate_request(
     state: &mut State,
     req: DangoBrawlBagOperateRequest,
 ) -> Result<DangoBrawlBagOperateResponse, String> {
-    pb_kv::save_msg(
-        &state.fs,
+    pb_kv::save_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "db:bag_ops",
         &req,
@@ -227,11 +223,7 @@ pub fn handle_dango_brawl_event_refresh_request(
         .progress
         .info
         .add_key_int(&key, 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(DangoBrawlEventRefreshResponse {
         Slot: Some(DangoBrawlEventSlotInfo {
             EventConfigId: 1,
@@ -246,8 +238,7 @@ pub fn handle_dango_brawl_event_select_request(
     state: &mut State,
     req: DangoBrawlEventSelectRequest,
 ) -> Result<DangoBrawlEventSelectResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "db_evt_slot",
         i64::from(req.SlotIndex),
@@ -268,11 +259,7 @@ pub fn handle_dango_brawl_start_fight_request(
         .progress
         .info
         .add_key_int("db_fight_cnt", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(DangoBrawlStartFightResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -287,11 +274,7 @@ pub fn handle_dango_brawl_fight_over_request(
         .progress
         .info
         .add_key_int("db_round", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(DangoBrawlFightOverResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -301,8 +284,7 @@ pub fn handle_dango_brawl_settle_request(
     state: &mut State,
     _req: DangoBrawlSettleRequest,
 ) -> Result<DangoBrawlSettleResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "db_round",
         0,
@@ -345,19 +327,14 @@ pub fn handle_dango_brawl_shop_buy_request(
         .info
         .set_key_int("db:buy_bench", i64::from(req.ToBench));
     if let Some(slot) = &req.Slot {
-        pb_kv::save_msg(
-            &state.fs,
+        pb_kv::save_msg(&mut state.dirty_saves,
             &mut state.player_components.progress,
             &format!("db:slot:{}", req.SlotUid),
             slot,
         )
         .map_err(|e| e.to_string())?;
     } else {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(DangoBrawlShopBuyResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -374,11 +351,7 @@ pub fn handle_dango_brawl_shop_compose_request(
         .progress
         .info
         .add_key_int("db_uid", 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(DangoBrawlShopComposeResponse {
         ErrorCode: Some(ErrorCode::Success),
         NewItemUid: uid,
@@ -389,8 +362,7 @@ pub fn handle_dango_brawl_shop_lock_request(
     state: &mut State,
     req: DangoBrawlShopLockRequest,
 ) -> Result<DangoBrawlShopLockResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("db:lock:{}", req.SlotUid),
         i64::from(req.Locked),
@@ -410,11 +382,7 @@ pub fn handle_dango_brawl_shop_refresh_request(
         .progress
         .info
         .add_key_int("db_shop_ref", 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(DangoBrawlShopRefreshResponse {
         Shop: Some(DangoBrawlShopInfo {
             NextRefreshCost: 1,
@@ -429,8 +397,7 @@ pub fn handle_dango_brawl_shop_sell_request(
     state: &mut State,
     req: DangoBrawlShopSellRequest,
 ) -> Result<DangoBrawlShopSellResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("db:sold:{}", req.ItemUid),
     )
@@ -457,11 +424,7 @@ pub fn handle_dango_monopoly_dice_request(
         .progress
         .info
         .set_key_int("dm:grid", new_grid);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(DangoMonopolyDiceResponse {
         DiceNum: roll,
         MoveGridNum: roll,
@@ -503,11 +466,7 @@ pub fn handle_dango_monopoly_next_board_request(
     info.set_key_int("dm:board", i64::from(next_board));
     info.set_key_int(&format!("dmono_grid:{}", req.ActivityId), 1);
     info.set_key_int("dm:grid", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(DangoMonopolyNextBoardResponse {
         ErrorCode: Some(ErrorCode::Success),
         BoardId: next_board,
@@ -665,11 +624,7 @@ fn process_doll_grab(
         *ac = acc;
     }
 
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     super::world_puzzle::flush_quest_condition_changed(state);
     Ok(grab_items)
 }
@@ -678,8 +633,7 @@ pub fn handle_doll_delivery_request(
     state: &mut State,
     req: DollDeliveryRequest,
 ) -> Result<DollDeliveryResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("doll:delivery:{}", req.EntityCfgId),
     )
@@ -837,11 +791,7 @@ pub fn handle_doll_delivery_request(
         ent.world_item.doll_showcase_items = Some(all_delivered.clone());
     }
 
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     if !newly_delivered.is_empty() || !drop_ids.is_empty() {
         let _ = state.conn.push_msg(
             sonoro_proto::pb::DollDeliveryNotify::MSG_ID,
@@ -870,11 +820,7 @@ pub fn handle_doll_garb_insert_coin_request(
     let info = &mut state.player_components.progress.info;
     info.add_key_int(&format!("doll:coins:{}", req.EntityIncId), 1);
     info.set_key_int(&format!("doll:cur:{cfg_id}"), 0);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(DollGarbInsertCoinResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -893,11 +839,7 @@ pub fn handle_doll_garb_start_request(
     info.set_key_int("doll_grab:cur", 0);
     info.set_key_int(&format!("doll:cur:{cfg_id}"), 0);
     info.set_key_int(&format!("doll:in:{cfg_id}"), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(DollGarbStartResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -907,8 +849,7 @@ pub fn handle_doll_grab_pause_start_request(
     state: &mut State,
     req: DollGrabPauseStartRequest,
 ) -> Result<DollGrabPauseStartResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("doll:paused:{}", req.EntityIncId),
         1,
@@ -923,8 +864,7 @@ pub fn handle_doll_grab_pause_end_request(
     state: &mut State,
     req: DollGrabPauseEndRequest,
 ) -> Result<DollGrabPauseEndResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("doll:paused:{}", req.EntityIncId),
         0,
@@ -979,11 +919,7 @@ pub fn handle_doll_grab_stop_request(
     info.set_key_int(&format!("doll:fin:{cfg_id}"), 1);
     info.set_key_int(&format!("doll:in:{cfg_id}"), 0);
     info.mark_claim(&format!("doll:fin:{cfg_id}"));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     super::world_puzzle::flush_quest_condition_changed(state);
     Ok(DollGrabStopResponse {
         HighScore: high,
@@ -1001,8 +937,7 @@ pub fn handle_floro_ranch_first_enter_request(
     state: &mut State,
     _req: FloroRanchFirstEnterRequest,
 ) -> Result<FloroRanchFirstEnterResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "fr_first_enter",
         1,
@@ -1017,8 +952,7 @@ pub fn handle_floro_ranch_animation_request(
     state: &mut State,
     req: FloroRanchAnimationRequest,
 ) -> Result<FloroRanchAnimationResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("fr:anim:{}", req.ActivityId),
     )
@@ -1037,11 +971,7 @@ pub fn handle_floro_ranch_start_play_request(
     info.set_key_int("fr:stage", 1);
     info.set_key_int("fr:coin", 100);
     info.set_key_int("fr:diamond", 10);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FloroRanchStartPlayResponse {
         ErrorCode: Some(ErrorCode::Success),
         PlayInfo: Some(FloroRanchPlayInfo {
@@ -1078,11 +1008,7 @@ pub fn handle_floro_ranch_play_next_day_request(
     info.add_key_int("fr:coin", 50);
     let cur_stage = info.get_key_int("fr:stage").max(1) as i32;
     let is_unlim = info.get_key_int("fr:unlimited") > 0;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FloroRanchPlayNextDayResponse {
         ErrorCode: Some(ErrorCode::Success),
         Task: vec![FloroRanchPlayTask {
@@ -1108,11 +1034,7 @@ pub fn handle_floro_ranch_play_tribute_request(
     let stage = info.add_key_int("fr:stage", 1) as i32;
     let coin = info.get_key_int("fr:coin");
     let diamond = info.get_key_int("fr:diamond");
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FloroRanchPlayTributeResponse {
         Settle: false,
         Task: vec![FloroRanchPlayTask {
@@ -1140,11 +1062,7 @@ pub fn handle_floro_ranch_play_unlimited_mode_request(
     info.set_key_int("fr:unlimited", 1);
     let cur_day = info.get_key_int("fr:day").max(1) as i32;
     let cur_stage = info.get_key_int("fr:stage").max(1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FloroRanchPlayUnlimitedModeResponse {
         Task: vec![FloroRanchPlayTask {
             TaskType: Some(FloroRanchPlayTaskType::DayStart),
@@ -1172,11 +1090,7 @@ pub fn handle_floro_ranch_play_gacha_request(
         .progress
         .info
         .add_key_int("fr:unit_inc", 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let unit = FloroRanchPlayUnit {
         PlayIncId: unit_inc,
         Id: req.CardId,
@@ -1250,8 +1164,7 @@ pub fn handle_floro_ranch_play_select_card_group_request(
     state: &mut State,
     req: FloroRanchPlaySelectCardGroupRequest,
 ) -> Result<FloroRanchPlaySelectCardGroupResponse, String> {
-    pb_kv::save_msg(
-        &state.fs,
+    pb_kv::save_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "fr:card_group",
         &req,
@@ -1287,8 +1200,7 @@ pub fn handle_floro_ranch_play_remove_unit_request(
         .progress
         .info
         .get_key_int("fr:diamond");
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("fr:rm_unit:{}:{}", req.SubInsId, req.UnitIncId),
     )
@@ -1305,8 +1217,7 @@ pub fn handle_floro_ranch_close_task_request(
     state: &mut State,
     req: FloroRanchCloseTaskRequest,
 ) -> Result<FloroRanchCloseTaskResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("fr:close_task:{}:{}", req.SubInsId, req.TaskIncId),
     )
@@ -1321,8 +1232,7 @@ pub fn handle_floro_ranch_event_choice_request(
     state: &mut State,
     req: FloroRanchEventChoiceRequest,
 ) -> Result<FloroRanchEventChoiceResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("fr:evt_choice:{}:{}", req.SubInsId, req.IncId),
         i64::from(req.Choice),
@@ -1343,11 +1253,7 @@ pub fn handle_floro_ranch_execute_skill_play_request(
         .progress
         .info
         .add_key_int(&format!("fr:skill:{}:{}", req.SubInsId, req.IncId), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(FloroRanchExecuteSkillPlayResponse {
         ErrorCode: Some(ErrorCode::Success),
         Task: floro_settle_tasks(),
@@ -1358,8 +1264,7 @@ pub fn handle_floro_ranch_out_request(
     state: &mut State,
     _req: FloroRanchOutRequest,
 ) -> Result<FloroRanchOutResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "fr:cur_sub_ins",
         0,
@@ -1374,8 +1279,7 @@ pub fn handle_floro_ranch_unlock_tech_point_request(
     state: &mut State,
     req: FloroRanchUnlockTechPointRequest,
 ) -> Result<FloroRanchUnlockTechPointResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("fr:tech:{}", req.TechPoint),
     )
@@ -1519,8 +1423,7 @@ pub fn handle_honami_story_activate_talent_request(
     state: &mut State,
     req: HonamiStoryActivateTalentRequest,
 ) -> Result<HonamiStoryActivateTalentResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("honami:talent:{}", req.TalentId),
     )
@@ -1553,8 +1456,7 @@ pub fn handle_honami_story_bag_operate_request(
     state: &mut State,
     req: HonamiStoryBagOperateRequest,
 ) -> Result<HonamiStoryBagOperateResponse, String> {
-    pb_kv::save_msg(
-        &state.fs,
+    pb_kv::save_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "honami:bag_op",
         &req,
@@ -1569,8 +1471,7 @@ pub fn handle_honami_story_discard_item_request(
     state: &mut State,
     req: HonamiStoryDiscardItemRequest,
 ) -> Result<HonamiStoryDiscardItemResponse, String> {
-    pb_kv::persist_opt_msg(
-        &state.fs,
+    pb_kv::persist_opt_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "honami:discard",
         req.HonamiStoryBagUpdateContext.as_ref(),
@@ -1585,8 +1486,7 @@ pub fn handle_honami_story_pick_up_item_request(
     state: &mut State,
     req: HonamiStoryPickUpItemRequest,
 ) -> Result<HonamiStoryPickUpItemResponse, String> {
-    pb_kv::persist_opt_msg(
-        &state.fs,
+    pb_kv::persist_opt_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "honami:pickup",
         req.HonamiStoryBagUpdateInfo.as_ref(),
@@ -1601,8 +1501,7 @@ pub fn handle_honami_story_lock_item_request(
     state: &mut State,
     req: HonamiStoryLockItemRequest,
 ) -> Result<HonamiStoryLockItemResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("honami:lock:{}:{}", req.BackPackId, req.ItemUid),
         i64::from(req.IsLock),
@@ -1620,8 +1519,7 @@ pub fn handle_honami_story_sell_item_request(
     state: &mut State,
     req: HonamiStorySellItemRequest,
 ) -> Result<HonamiStorySellItemResponse, String> {
-    pb_kv::save_msg(
-        &state.fs,
+    pb_kv::save_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("honami:sell:{}", req.ActivityId),
         &req,
@@ -1638,8 +1536,7 @@ pub fn handle_honami_story_equip_role_request(
     state: &mut State,
     req: HonamiStoryEquipRoleRequest,
 ) -> Result<HonamiStoryEquipRoleResponse, String> {
-    pb_kv::save_msg(
-        &state.fs,
+    pb_kv::save_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("honami:equip:{}", req.ActivityId),
         &req,
@@ -1656,8 +1553,7 @@ pub fn handle_honami_story_inst_leave_request(
     state: &mut State,
     _req: HonamiStoryInstLeaveRequest,
 ) -> Result<HonamiStoryInstLeaveResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "honami:in_inst",
         0,
@@ -1694,11 +1590,7 @@ pub fn handle_honami_story_life_support_up_request(
     let lv = (cur + 1) as i32;
     info.set_key_int("honami:life", i64::from(lv));
     info.set_key_int("honami:ls_lv", i64::from(lv));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(HonamiStoryLifeSupportUpResponse {
         ActivityId: req.ActivityId,
         LifeSupportLevel: lv,
@@ -1770,8 +1662,7 @@ pub fn handle_honami_story_unlock_slot_request(
     state: &mut State,
     req: HonamiStoryUnlockSlotRequest,
 ) -> Result<HonamiStoryUnlockSlotResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("honami:slot:{}:{}", req.RackIndex, req.SlotId),
     )
@@ -1787,8 +1678,7 @@ pub fn handle_honami_story_weapon_dress_request(
     state: &mut State,
     req: HonamiStoryWeaponDressRequest,
 ) -> Result<HonamiStoryWeaponDressResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("honami:weapon_dress:{}:{}", req.ActivityId, req.RackIndex),
         i64::from(req.WeaponItemId),
@@ -1809,8 +1699,7 @@ pub fn handle_joker_guess_start_new_request(
     state: &mut State,
     req: JokerGuessStartNewRequest,
 ) -> Result<JokerGuessStartNewResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "joker:cur_level",
         i64::from(req.LevelId),
@@ -1838,8 +1727,7 @@ pub fn handle_joker_guess_draw_card_request(
     state: &mut State,
     req: JokerGuessDrawCardRequest,
 ) -> Result<JokerGuessDrawCardResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "joker:drawn_card",
         i64::from(req.TargetCardId),
@@ -1871,8 +1759,7 @@ pub fn handle_joker_guess_play_card_request(
     state: &mut State,
     req: JokerGuessPlayCardRequest,
 ) -> Result<JokerGuessPlayCardResponse, String> {
-    pb_kv::persist_opt_msg(
-        &state.fs,
+    pb_kv::persist_opt_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "joker:last_play",
         req.PlayCard.as_ref(),
@@ -1902,8 +1789,7 @@ pub fn handle_joker_guess_use_skill_request(
     state: &mut State,
     req: JokerGuessUseSkillRequest,
 ) -> Result<JokerGuessUseSkillResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "joker:last_skill",
         i64::from(req.SkillId),
@@ -1936,8 +1822,7 @@ pub fn handle_joker_guess_reward_request(
     req: JokerGuessRewardRequest,
 ) -> Result<JokerGuessRewardResponse, String> {
     claim_one(state, "joker_rw", "JokerGuessLevel", req.LevelId)?;
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("guess_joker:done:{}", req.LevelId),
     )
@@ -1959,11 +1844,7 @@ pub fn handle_kurotato_sync_entity_deal_damage_push(
         dirty = true;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(())
 }
@@ -1972,8 +1853,7 @@ pub fn handle_kurotato_chest_reward_select_request(
     state: &mut State,
     req: KurotatoChestRewardSelectRequest,
 ) -> Result<KurotatoChestRewardSelectResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "kurotato:chest_sold",
         i64::from(req.WillSold),
@@ -1988,8 +1868,7 @@ pub fn handle_kurotato_end_shop_step_request(
     state: &mut State,
     req: KurotatoEndShopStepRequest,
 ) -> Result<KurotatoEndShopStepResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "kurotato:endless",
         i64::from(req.IsEndLess),
@@ -2004,8 +1883,7 @@ pub fn handle_kurotato_end_special_wave_combat_request(
     state: &mut State,
     _req: KurotatoEndSpecialWaveCombatRequest,
 ) -> Result<KurotatoEndSpecialWaveCombatResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "kurotato:spec_wave",
     )
@@ -2024,11 +1902,7 @@ pub fn handle_kurotato_gold_add_request(
         .progress
         .info
         .add_key_int("kurotato:gold", i64::from(req.GoldCount));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(KurotatoGoldAddResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2038,8 +1912,7 @@ pub fn handle_kurotato_level_record_delete_request(
     state: &mut State,
     req: KurotatoLevelRecordDeleteRequest,
 ) -> Result<KurotatoLevelRecordDeleteResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("kurotato:lvl:{}", req.LevelId),
         0,
@@ -2084,8 +1957,7 @@ pub fn handle_kurotato_re_challenge_request(
     state: &mut State,
     req: KurotatoReChallengeRequest,
 ) -> Result<KurotatoReChallengeResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "kurotato:rechallenge_cur",
         i64::from(req.IsFromCurWave),
@@ -2105,11 +1977,7 @@ pub fn handle_kurotato_refine_weapon_request(
         .progress
         .info
         .add_key_int(&format!("kurotato:refine_wp:{}", req.WeaponIncId), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(KurotatoRefineWeaponResponse {
         ErrorCode: Some(ErrorCode::Success),
         PanelPbData: Some(Default::default()),
@@ -2123,11 +1991,7 @@ pub fn handle_kurotato_sell_weapon_request(
     let info = &mut state.player_components.progress.info;
     info.mark_claim(&format!("kurotato:sell_wp:{}", req.WeaponIncId));
     info.add_key_int("kurotato:gold", 10);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(KurotatoSellWeaponResponse {
         ErrorCode: Some(ErrorCode::Success),
         PanelPbData: Some(Default::default()),
@@ -2138,8 +2002,7 @@ pub fn handle_kurotato_role_record_request(
     state: &mut State,
     _req: KurotatoRoleRecordRequest,
 ) -> Result<KurotatoRoleRecordResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "kurotato:role_rec",
     )
@@ -2174,8 +2037,7 @@ pub fn handle_kurotato_shop_reward_lock_request(
 ) -> Result<KurotatoShopRewardLockResponse, String> {
     let key = format!("kurotato:shop_lock:{}", req.SelectionId);
     let prev = state.player_components.progress.info.get_key_int(&key);
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &key,
         if prev == 0 { 1 } else { 0 },
@@ -2196,11 +2058,7 @@ pub fn handle_kurotato_shop_reward_refresh_request(
         .progress
         .info
         .add_key_int("kurotato:shop_ref", 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(KurotatoShopRewardRefreshResponse {
         ErrorCode: Some(ErrorCode::Success),
         PanelPbData: Some(KurotatoShopPanelPbData {
@@ -2214,8 +2072,7 @@ pub fn handle_kurotato_shop_reward_select_request(
     state: &mut State,
     req: KurotatoShopRewardSelectRequest,
 ) -> Result<KurotatoShopRewardSelectResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("kurotato:shop_sel:{}", req.SelectionId),
     )
@@ -2235,11 +2092,7 @@ pub fn handle_kurotato_step_advance_request(
         .progress
         .info
         .add_key_int("kurotato:step", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut events = EventQueue::new();
     {
         let mut qctx = state.quest_context(&mut events);
@@ -2267,11 +2120,7 @@ pub fn handle_kurotato_upgrade_reward_refresh_request(
         .progress
         .info
         .add_key_int("kurotato:upg_ref", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(KurotatoUpgradeRewardRefreshResponse {
         ErrorCode: Some(ErrorCode::Success),
         PanelPbData: Some(Default::default()),
@@ -2282,8 +2131,7 @@ pub fn handle_kurotato_upgrade_reward_select_request(
     state: &mut State,
     req: KurotatoUpgradeRewardSelectRequest,
 ) -> Result<KurotatoUpgradeRewardSelectResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("kurotato:upg_sel:{}", req.SelectionId),
     )
@@ -2297,8 +2145,7 @@ pub fn handle_pinball_bonus_full_win_request(
     state: &mut State,
     _req: PinballBonusFullWinRequest,
 ) -> Result<PinballBonusFullWinResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "pinball:full_win",
     )
@@ -2358,11 +2205,7 @@ pub fn handle_pinball_in_game_kick_ball_request(
         .progress
         .info
         .add_key_int("pinball:kicks", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PinballInGameKickBallResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2372,8 +2215,7 @@ pub fn handle_pinball_in_game_sync_payload_request(
     state: &mut State,
     req: PinballInGameSyncPayloadRequest,
 ) -> Result<PinballInGameSyncPayloadResponse, String> {
-    pb_kv::persist_opt_msg(
-        &state.fs,
+    pb_kv::persist_opt_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "pinball:payload",
         req.Payload.as_ref(),
@@ -2388,15 +2230,13 @@ pub fn handle_pinball_quit_request(
     state: &mut State,
     req: PinballQuitRequest,
 ) -> Result<PinballQuitResponse, String> {
-    pb_kv::persist_opt_msg(
-        &state.fs,
+    pb_kv::persist_opt_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "pinball:last_quit",
         req.Payload.as_ref(),
     )
     .map_err(|e| e.to_string())?;
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "pinball:in_game",
         0,
@@ -2416,11 +2256,7 @@ pub fn handle_pinball_role_level_up_request(
         .progress
         .info
         .add_key_int(&format!("pinball:role_lv:{}", req.RoleId), i64::from(req.AddLv));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PinballRoleLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2430,8 +2266,7 @@ pub fn handle_pinball_set_payload_request(
     state: &mut State,
     req: PinballSetPayloadRequest,
 ) -> Result<PinballSetPayloadResponse, String> {
-    pb_kv::persist_opt_msg(
-        &state.fs,
+    pb_kv::persist_opt_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "pinball:payload",
         req.Payload.as_ref(),
@@ -2461,11 +2296,7 @@ pub fn handle_pinball_team_die_request(
         .progress
         .info
         .add_key_int("pinball:deaths", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PinballTeamDieResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2480,11 +2311,7 @@ pub fn handle_pinball_team_revive_request(
         .progress
         .info
         .add_key_int("pinball:revives", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(PinballTeamReviveResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2504,11 +2331,7 @@ pub fn handle_pinball_weapon_degrade_request(
         dirty = true;
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(PinballWeaponDegradeResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -2519,8 +2342,7 @@ pub fn handle_pinball_weapon_wear_request(
     state: &mut State,
     req: PinballWeaponWearRequest,
 ) -> Result<PinballWeaponWearResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("pinball:role_wp:{}", req.RoleId),
         i64::from(req.WeaponInc),
@@ -2576,11 +2398,7 @@ pub fn handle_racing_bet_match_action_request(
     if info.get_key_int(&round_key) <= 0 {
         info.set_key_int(&round_key, 1);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RacingBetMatchActionResponse {
         ActivityId: req.ActivityId,
         LegMatchId: req.LegMatchId,
@@ -2613,11 +2431,7 @@ pub fn handle_racing_bet_match_round_action_request(
             info.add_key_int("rb:hits", 1);
         }
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RacingBetMatchRoundActionResponse {
         ErrorCode: Some(ErrorCode::Success),
         Rounds: Some(RacingBetsMatchRoundInfo {
@@ -2638,11 +2452,7 @@ pub fn handle_racing_bets_bullet_screen_request(
         &format!("rb:bullet:{}:{}", req.LegMatchId, req.BulletScreenId),
         1,
     );
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RacingBetsBulletScreenResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2652,8 +2462,7 @@ pub fn handle_racing_bets_close_settle_menu_request(
     state: &mut State,
     req: RacingBetsCloseSettleMenuRequest,
 ) -> Result<RacingBetsCloseSettleMenuResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rb:close_settle:{}:{}", req.ActivityId, req.LegMatchId),
     )
@@ -2687,11 +2496,7 @@ pub fn handle_racing_bets_gear_request(
     info.set_key_int("rb:cash", i64::from(cash));
     let bet_key = format!("rb:bet:{}:{}", req.LegMatchId, req.DangoId);
     info.add_key_int(&bet_key, i64::from(req.Cash));
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RacingBetsGearResponse {
         ErrorCode: Some(ErrorCode::Success),
         PlayerInfo: Some(RacingBetPlayerInfo {
@@ -2715,11 +2520,7 @@ pub fn handle_racing_bets_gear_refund_request(
         info.set_key_int("rb:cash", i64::from(cash));
         info.set_key_int(&bet_key, 0);
     }
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RacingBetsGearRefundResponse {
         ErrorCode: Some(ErrorCode::Success),
         PlayerInfo: Some(RacingBetPlayerInfo {
@@ -2872,11 +2673,7 @@ pub fn handle_regress_buy_bonus_lv_request(
         .progress
         .info
         .add_key_int("regress:bonus_lv", i64::from(req.BuyLv)) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RegressBuyBonusLvResponse {
         ErrorCode: Some(ErrorCode::Success),
         BonusNum: lv,
@@ -2897,8 +2694,7 @@ pub fn handle_regress_question_open_request(
     state: &mut State,
     req: RegressQuestionOpenRequest,
 ) -> Result<RegressQuestionOpenResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("reg_q:{}", req.QuestionId),
     )
@@ -2937,8 +2733,7 @@ pub fn handle_regress_set_cur_use_trial_role_request(
         .progress
         .info
         .get_key_int("reg:trial_role") as i32;
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "reg:trial_role",
         i64::from(req.TrialRoleId),
@@ -2962,11 +2757,7 @@ pub fn handle_regress_trial_role_lv_up_request(
         .progress
         .info
         .add_key_int(&format!("reg_role_lv:{}", req.TrialRoleId), 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(RegressTrialRoleLvUpResponse {
         RoleId: req.TrialRoleId,
         CurUseRoleInfo: Some(roleInfo {
@@ -2982,8 +2773,7 @@ pub fn handle_rhythm_change_partner_role_request(
     state: &mut State,
     req: RhythmChangePartnerRoleRequest,
 ) -> Result<RhythmChangePartnerRoleResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "rhythm:role",
         i64::from(req.RhythmRoleId),
@@ -3071,8 +2861,7 @@ pub fn handle_rhythm_set_red_dot_request(
     state: &mut State,
     req: RhythmSetRedDotRequest,
 ) -> Result<RhythmSetRedDotResponse, String> {
-    pb_kv::persist_opt_msg(
-        &state.fs,
+    pb_kv::persist_opt_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rhythm:reddot:{}", req.ActivityId),
         req.RedDot.as_ref(),
@@ -3125,11 +2914,7 @@ pub fn handle_rhythm_settle_request(
         }
     }
     if dirty {
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(RhythmSettleResponse {
         BestScore: best,
@@ -3153,8 +2938,7 @@ pub fn handle_roll_block_exit_game_play_request(
     state: &mut State,
     req: RollBlockExitGamePlayRequest,
 ) -> Result<RollBlockExitGamePlayResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rb_blk:active:{}", req.IncId),
         0,
@@ -3174,8 +2958,7 @@ pub fn handle_roll_block_game_play_ready_request(
     state: &mut State,
     req: RollBlockGamePlayReadyRequest,
 ) -> Result<RollBlockGamePlayReadyResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rb_blk:active:{}", req.IncId),
         1,
@@ -3199,11 +2982,7 @@ pub fn handle_roll_block_input_request(
         .progress
         .info
         .add_key_int(&format!("rb_blk:moves:{}", req.IncId), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut events = EventQueue::new();
     let code = {
         let mut qctx = state.quest_context(&mut events);
@@ -3217,8 +2996,7 @@ pub fn handle_roll_block_movement_finish_request(
     state: &mut State,
     req: RollBlockMovementFinishRequest,
 ) -> Result<RollBlockMovementFinishResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rb_blk:entity:{}", req.IncId),
         req.EntityId,
@@ -3242,8 +3020,7 @@ pub fn handle_roll_block_reset_game_play_request(
     state: &mut State,
     req: RollBlockResetGamePlayRequest,
 ) -> Result<RollBlockResetGamePlayResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rb_blk:moves:{}", req.IncId),
         0,
@@ -3282,8 +3059,7 @@ pub fn handle_roll_block_toggle_hint_request(
     state: &mut State,
     req: RollBlockToggleHintRequest,
 ) -> Result<RollBlockToggleHintResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("rb_blk:hint:{}", req.IncId),
         i64::from(req.IsOpen),
@@ -3312,11 +3088,7 @@ pub fn handle_spring_festival_atmosphere_reward_request(
             .progress
             .info
             .add_key_int("spring:atmosphere", req.LevelIds.len() as i64);
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(SpringFestivalAtmosphereRewardResponse {
         ErrCode: Some(ErrorCode::Success),
@@ -3362,11 +3134,7 @@ pub fn handle_spring_sign_draw_role_request(
         .progress
         .info
         .add_key_int("ssign:draw_idx", 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(SpringSignDrawRoleResponse {
         DrawId: draw_id,
         ErrorCode: Some(ErrorCode::Success),
@@ -3412,8 +3180,7 @@ pub fn handle_survivors_lock_request(
     state: &mut State,
     req: SurvivorsLockRequest,
 ) -> Result<SurvivorsLockResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("surv:lock:{}", req.ClientSelectId),
         i64::from(req.IsLock),
@@ -3449,7 +3216,7 @@ pub fn handle_survivors_op_done_request(
     req: SurvivorsOpDoneRequest,
 ) -> Result<SurvivorsOpDoneResponse, String> {
     let key = format!("surv:op:{}", req.IncId);
-    pb_kv::save_msg(&state.fs, &mut state.player_components.progress, &key, &req)
+    pb_kv::save_msg(&mut state.dirty_saves, &mut state.player_components.progress, &key, &req)
         .map_err(|e| e.to_string())?;
     Ok(SurvivorsOpDoneResponse {
         ErrCode: Some(ErrorCode::Success),
@@ -3464,11 +3231,7 @@ pub fn handle_survivors_step_advance_request(
     let wave = info.add_key_int("surv:wave", 1);
     let max_w = wave.max(info.get_key_int("surv:max_wave"));
     info.set_key_int("surv:max_wave", max_w);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     let mut events = EventQueue::new();
     {
         let mut qctx = state.quest_context(&mut events);
@@ -3513,11 +3276,7 @@ pub fn handle_survivors_talent_level_up_request(
         .progress
         .info
         .add_key_int(&format!("surv:talent:{}", req.SkillId), 1) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(SurvivorsTalentLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
         Level: lv,
@@ -3545,8 +3304,7 @@ pub fn handle_tower_defence_challenge_quit_request(
     state: &mut State,
     _req: TowerDefenceChallengeQuitRequest,
 ) -> Result<TowerDefenceChallengeQuitResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "td:in_challenge",
         0,
@@ -3604,8 +3362,7 @@ pub fn handle_tower_defence_rank_show_name_request(
     state: &mut State,
     req: TowerDefenceRankShowNameRequest,
 ) -> Result<TowerDefenceRankShowNameResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "td:show_name",
         i64::from(req.ShowName),
@@ -3645,8 +3402,7 @@ pub fn handle_trap_defense_auxiliary_branch_request(
     state: &mut State,
     req: TrapDefenseAuxiliaryBranchRequest,
 ) -> Result<TrapDefenseAuxiliaryBranchResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("trap:aux_br:{}", req.Id),
         i64::from(req.Branch),
@@ -3666,11 +3422,7 @@ pub fn handle_trap_defense_auxiliary_level_up_request(
         .progress
         .info
         .add_key_int(&format!("trap:aux_lv:{}", req.Id), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(TrapDefenseAuxiliaryLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -3680,8 +3432,7 @@ pub fn handle_trap_defense_auxiliary_reset_request(
     state: &mut State,
     req: TrapDefenseAuxiliaryResetRequest,
 ) -> Result<TrapDefenseAuxiliaryResetResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("trap:aux_lv:{}", req.Id),
         0,
@@ -3696,8 +3447,7 @@ pub fn handle_trap_defense_building_branch_request(
     state: &mut State,
     req: TrapDefenseBuildingBranchRequest,
 ) -> Result<TrapDefenseBuildingBranchResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("trap:bld_br:{}", req.Id),
         i64::from(req.Branch),
@@ -3717,11 +3467,7 @@ pub fn handle_trap_defense_building_level_up_request(
         .progress
         .info
         .add_key_int(&format!("trap:bld_lv:{}", req.Id), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(TrapDefenseBuildingLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -3731,8 +3477,7 @@ pub fn handle_trap_defense_building_reset_request(
     state: &mut State,
     req: TrapDefenseBuildingResetRequest,
 ) -> Result<TrapDefenseBuildingResetResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("trap:bld_lv:{}", req.Id),
         0,
@@ -3753,11 +3498,7 @@ pub fn handle_trap_defense_buy_shop_product_request(
         i64::from(req.BuyCount.max(1)),
     );
     let rem = (5 - info.get_key_int("trap:shop_ref")).max(0) as i32;
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(TrapDefenseBuyShopProductResponse {
         ErrorCode: Some(ErrorCode::Success),
         ShopInfo: Some(TrapDefenseShopPanelInfo {
@@ -3772,8 +3513,7 @@ pub fn handle_trap_defense_challenge_quit_request(
     state: &mut State,
     req: TrapDefenseChallengeQuitRequest,
 ) -> Result<TrapDefenseChallengeQuitResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "trap:in_challenge",
         if req.Settle { 0 } else { 2 },
@@ -3812,11 +3552,7 @@ pub fn handle_trap_defense_develop_reset_request(
         .progress
         .info
         .add_key_int(&format!("trap:reset_cnt:{}", req.ActivityId), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(TrapDefenseDevelopResetResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -3846,8 +3582,7 @@ pub fn handle_trap_defense_preview_finish_request(
     state: &mut State,
     _req: TrapDefensePreviewFinishRequest,
 ) -> Result<TrapDefensePreviewFinishResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "trap:preview_done",
     )
@@ -3879,11 +3614,7 @@ pub fn handle_trap_defense_refresh_gaining_group_request(
         .progress
         .info
         .add_key_int("trap:gain_ref", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(TrapDefenseRefreshGainingGroupResponse {
         NewRewardInfo: Some(RewardGainingPanelInfo {
             TotalRefreshTimes: 3,
@@ -3903,11 +3634,7 @@ pub fn handle_trap_defense_refresh_shop_request(
         .progress
         .info
         .add_key_int("trap:shop_ref", 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(TrapDefenseRefreshShopResponse {
         NewShopInfo: Some(TrapDefenseShopPanelInfo {
             TotalRefreshTimes: 5,
@@ -3922,8 +3649,7 @@ pub fn handle_trap_defense_select_gaining_group_request(
     state: &mut State,
     req: TrapDefenseSelectGainingGroupRequest,
 ) -> Result<TrapDefenseSelectGainingGroupResponse, String> {
-    pb_kv::persist_int(
-        &state.fs,
+    pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "trap:gain_grp",
         i64::from(req.GainingGroupId),
@@ -3938,8 +3664,7 @@ pub fn handle_trap_defense_slot_update_request(
     state: &mut State,
     req: TrapDefenseSlotUpdateRequest,
 ) -> Result<TrapDefenseSlotUpdateResponse, String> {
-    pb_kv::save_msg(
-        &state.fs,
+    pb_kv::save_msg(&mut state.dirty_saves,
         &mut state.player_components.progress,
         "trap:slots",
         &req,
@@ -3954,8 +3679,7 @@ pub fn handle_trap_defense_tech_unlock_request(
     state: &mut State,
     req: TrapDefenseTechUnlockRequest,
 ) -> Result<TrapDefenseTechUnlockResponse, String> {
-    pb_kv::persist_claim(
-        &state.fs,
+    pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("trap:tech:{}", req.Id),
     )
@@ -3974,11 +3698,7 @@ pub fn handle_trap_defense_use_item_request(
         .progress
         .info
         .add_key_int(&format!("trap:use_item:{}", req.ItemConfigId), 1);
-    state
-        .player_components
-        .progress
-        .save(&state.fs)
-        .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_progress_dirty();
     Ok(TrapDefenseUseItemResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

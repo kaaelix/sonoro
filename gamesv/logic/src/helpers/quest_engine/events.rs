@@ -340,10 +340,17 @@ fn execute_normal_interact_actions<S: PushSink + ?Sized>(
             if let Some(p) = &act.Params
                 && let Some(did) = p.DungeonId.filter(|&d| d > 0)
             {
-                quest_actions::resolve_teleport_dungeon_action(
+                let transition_option = quest_actions::parse_transition_option_pb(
+                    act.Raw
+                        .as_ref()
+                        .and_then(|r| r.get("Params"))
+                        .and_then(|pr| pr.get("TransitionOption")),
+                );
+                quest_actions::resolve_teleport_dungeon_action_with_transition(
                     ctx,
                     did,
                     p.LocationEntityId.filter(|&id| id > 0),
+                    transition_option,
                 )?;
             }
         } else if act.Name == "ExitDungeon" {
@@ -359,7 +366,7 @@ fn execute_normal_interact_actions<S: PushSink + ?Sized>(
     }
 
     if state_changed {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
         let cond_progressed = super::tree::recheck_pending_conditions(ctx)?;
         let ctrl_progressed = super::tree::step_pending_control_nodes(ctx)?;
         if cond_progressed || ctrl_progressed {
@@ -745,6 +752,21 @@ pub fn on_player_move<S: PushSink + ?Sized>(
         return Ok(());
     }
     let pos = [x, y, z];
+    let now_ms = now_millis();
+    if let Some(scene) = ctx.scene.as_deref()
+        && now_ms < scene.teleport_fall_immune_until_ms
+        && let Some(auth_pos) = scene
+            .entity(scene.current_role_entity_id())
+            .and_then(|e| e.position.map(|p| p.location))
+            .or_else(|| scene.instance.players.first().map(|p| p.location))
+    {
+        let dx = pos[0] - auth_pos[0];
+        let dy = pos[1] - auth_pos[1];
+        let dz = pos[2] - auth_pos[2];
+        if dx * dx + dy * dy + dz * dz > 500.0 * 500.0 {
+            return Ok(());
+        }
+    }
     if check_avinoleum_void_respawn(ctx, pos)? {
         return Ok(());
     }
@@ -1472,7 +1494,7 @@ pub fn on_entity_killed<S: PushSink + ?Sized>(
         if let Some(prog) = ctx.progress_comp.as_deref_mut() {
             prog.info
                 .set_key_int(&format!("entity_dead:{resolved_cfg_id}"), 1);
-            prog.save(ctx.fs)?;
+            ctx.save_progress_dirty()?;
         }
         let map_id = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
         let active_snapshot = snapshot_active_quest_ids(ctx);
@@ -1833,7 +1855,7 @@ pub fn evaluate_entity_group_triggers_for_member<S: PushSink + ?Sized>(
                         if let Some(pc) = ctx.progress_comp.as_deref_mut() {
                             pc.info.set_key_int(&active_key, 1);
                             let _ = pc.info.mark_claim(&legacy_claim_key);
-                            pc.save(ctx.fs)?;
+                            ctx.save_progress_dirty()?;
                         }
                         if let Some(Value::Array(acts)) = tobj.get("SuccessActions") {
                             quest_actions::execute_action_list(ctx, &mut cbs, 0, idx as i32, acts)?;
@@ -1844,7 +1866,7 @@ pub fn evaluate_entity_group_triggers_for_member<S: PushSink + ?Sized>(
                     if let Some(pc) = ctx.progress_comp.as_deref_mut() {
                         pc.info.set_key_int(&active_key, 0);
                         let _ = pc.info.remove_claim(&legacy_claim_key);
-                        pc.save(ctx.fs)?;
+                        ctx.save_progress_dirty()?;
                     }
                     if let Some(Value::Array(fail_acts)) = tobj.get("FailActions")
                         && !fail_acts.is_empty()
@@ -1877,7 +1899,7 @@ pub fn evaluate_entity_group_triggers_for_member<S: PushSink + ?Sized>(
                 "关卡.Common.状态.完成",
                 quest_actions::is_multi_map_entity(ctx.assets, gid),
             );
-            ctx.quest_comp.save(ctx.fs)?;
+            ctx.save_quest_dirty()?;
             if let Ok(gid32) = i32::try_from(gid) {
                 on_entity_state_changed(ctx, gid32, "关卡.Common.状态.完成")?;
             }
@@ -1946,7 +1968,7 @@ pub fn evaluate_entity_group_triggers_for_member<S: PushSink + ?Sized>(
                             quest_actions::is_multi_map_entity(ctx.assets, eid),
                         );
                     }
-                    ctx.quest_comp.save(ctx.fs)?;
+                    ctx.save_quest_dirty()?;
                     changed = true;
                 }
             }
@@ -2158,6 +2180,7 @@ pub fn on_item_gained<S: PushSink + ?Sized>(
         let _ = morale::sync_from_inventory(
             Some(ctx.sink),
             ctx.fs,
+            ctx.dirty_saves.as_deref_mut(),
             ctx.assets,
             ctx.basic_comp,
             ctx.inventory_comp,
@@ -2206,7 +2229,7 @@ pub fn on_use_item<S: PushSink + ?Sized>(
             let new_cnt = if let Some(pc) = c.progress_comp.as_deref_mut() {
                 let key = format!("use_item:{qid}:{}:{iid}", node.id);
                 let v = pc.info.add_key_int(&key, i64::from(cnt_delta));
-                pc.save(c.fs)?;
+                c.save_progress_dirty()?;
                 v
             } else {
                 i64::from(req)
@@ -2281,7 +2304,8 @@ pub fn on_dungeon_event<S: PushSink + ?Sized>(
         if !already {
             if let Some(pc) = ctx.progress_comp.as_deref_mut() {
                 let _ = pc.info.mark_claim(&lp_first_key);
-                pc.save(ctx.fs)?;
+                let _ = pc;
+                ctx.save_progress_dirty()?;
             }
             let _ = reward::grant_drop_package_popup(
                 &mut ctx.make_reward_context(),
@@ -2292,7 +2316,7 @@ pub fn on_dungeon_event<S: PushSink + ?Sized>(
     }
 
     if dirty {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
 
     let mut progressed = if finished {
@@ -2499,8 +2523,8 @@ fn record_challenge_dungeon_finish<S: PushSink + ?Sized>(
         on_condition_event(ctx, QuestEventKind::FinishRoleTower, tc.Id, 1)?;
     }
 
-    if changed && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if changed && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
     Ok(())
 }
@@ -2555,7 +2579,7 @@ pub fn on_vision_system_event<S: PushSink + ?Sized>(
             false
         };
         if changed {
-            pc.save(ctx.fs)?;
+            ctx.save_progress_dirty()?;
         }
     }
     let progressed = advance_matching_child_nodes(
@@ -2607,7 +2631,7 @@ pub fn on_tower_floor_event<S: PushSink + ?Sized>(
             clamped_stars,
             (1 << clamped_stars) - 1,
         );
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
 
     let formation_roles: Vec<TowerRolePb> = ctx
@@ -2666,7 +2690,7 @@ pub fn on_condition_event<S: PushSink + ?Sized>(
                 pc.info
                     .set_key_int(&format!("actor_var:{}:{target_id}", aq.quest_id), i64::from(value));
             }
-            pc.save(ctx.fs)?;
+            ctx.save_progress_dirty()?;
         }
     } else {
         let progressed = advance_matching_child_nodes(
@@ -2692,7 +2716,7 @@ pub fn on_condition_event<S: PushSink + ?Sized>(
                 let new_cnt = if let Some(pc) = c.progress_comp.as_deref_mut() {
                     let k = format!("qevt:{ct}:{qid}:{}", node.id);
                     let nc = pc.info.add_key_int(&k, i64::from(delta));
-                    pc.save(c.fs)?;
+                    c.save_progress_dirty()?;
                     nc
                 } else {
                     i64::from(req)
@@ -2752,8 +2776,8 @@ pub fn on_gameplay_state_changed<S: PushSink + ?Sized>(
     {
         dirty_pc = true;
     }
-    if dirty_pc && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if dirty_pc && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
 
     let progressed = advance_matching_child_nodes(ctx, &key, |c, &k, qid, _aq, nodes, node, cond, ctype| {
@@ -2773,7 +2797,7 @@ pub fn on_gameplay_state_changed<S: PushSink + ?Sized>(
             {
                 if let Some(pc) = c.progress_comp.as_deref_mut() {
                     pc.info.mark_claim(&format!("quest_sub:{qid}:{}", node.id));
-                    pc.save(c.fs)?;
+                    c.save_progress_dirty()?;
                 }
                 complete_child_quest(c, qid, nodes, node)?;
                 return Ok(true);
@@ -2795,7 +2819,7 @@ pub fn on_gameplay_state_changed<S: PushSink + ?Sized>(
             {
                 if let Some(pc) = c.progress_comp.as_deref_mut() {
                     pc.info.mark_claim(&format!("quest_sub:{qid}:{}", node.id));
-                    pc.save(c.fs)?;
+                    c.save_progress_dirty()?;
                 }
                 complete_child_quest(c, qid, nodes, node)?;
                 return Ok(true);
@@ -2819,7 +2843,7 @@ pub fn on_ui_gameplay_completed<S: PushSink + ?Sized>(
     if let Some(pc) = ctx.progress_comp.as_deref_mut()
         && pc.info.mark_claim(&format!("ui_gp:{gameplay_key}"))
     {
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
     let progressed = advance_matching_child_nodes(
         ctx,
@@ -2944,7 +2968,7 @@ pub fn on_level_play_completed<S: PushSink + ?Sized>(
     if progressed {
         finalize_progression(ctx)?;
     } else if level_play_id > 0 {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -2959,7 +2983,7 @@ pub fn on_skill_unlock<S: PushSink + ?Sized>(
     if let Some(pc) = ctx.progress_comp.as_deref_mut()
         && pc.info.mark_claim(&format!("skill_unlocked:{skill_id}"))
     {
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
     let mut progressed = complete_matching_child_quests(ctx, "GetSkill", "SkillId", skill_id)?;
     if recheck_pending_conditions(ctx)? {
@@ -2981,7 +3005,7 @@ pub fn on_information_view_read<S: PushSink + ?Sized>(
     if let Some(pc) = ctx.progress_comp.as_deref_mut()
         && pc.info.mark_claim(&format!("display_read:{display_id}"))
     {
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
     let mut progressed =
         complete_matching_child_quests(ctx, "InformationViewCheck", "InformationViewId", display_id)?;
@@ -3004,7 +3028,7 @@ pub fn on_program_special_process_finish<S: PushSink + ?Sized>(
         if let Some(pc) = c.progress_comp.as_deref_mut()
             && pc.info.mark_claim(&format!("quest_psp:{qid}:{}", node.id))
         {
-            pc.save(c.fs)?;
+            c.save_progress_dirty()?;
         }
         complete_child_quest(c, qid, nodes, node)?;
         Ok(true)
@@ -3048,7 +3072,7 @@ pub fn on_photo_submitted<S: PushSink + ?Sized>(
     if progressed {
         finalize_progression(ctx)?;
     } else if owner_id > 0 && node_id > 0 {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -4216,12 +4240,13 @@ fn finish_ended_flow_and_advance_inner<S: PushSink + ?Sized>(
         if let Some(meta) = meta_opt
             && !entry.actions.is_empty()
         {
-            super::triggers::push_bt_level_events_for_slice(
+            super::triggers::push_bt_level_events_for_slice_with_cond(
                 ctx,
                 entry.bt_type,
                 entry.quest_id,
                 entry.node_id,
                 meta.ctx_type,
+                meta.condition_index,
                 &meta.full_actions,
                 meta.start_offset,
                 meta.start_offset + slice_end_rel,
@@ -4805,13 +4830,18 @@ pub fn on_client_bt_rollback<S: PushSink + ?Sized>(
         let _ = scene.remove_bt_timer(target_qid, eff_inc, "");
     }
     if !is_lp_inc && target_qid > 0 && ctx.quest_comp.info.has_active_quest(target_qid) {
-        if select != 1
+        // The client automatically echoes `BtRollbackRequest` right after receiving a
+        // server-initiated rollback (including foreground quests with Select=1). Dedupe
+        // everything except explicit player give-up (`Select=2`) within 1500ms.
+        if select != 2
             && let Some(scene) = ctx.scene.as_deref_mut()
-            && scene.last_server_rollback_quest_id == target_qid
+            && (scene.last_server_rollback_quest_id == target_qid
+                || scene.last_server_rollback_dedupe_quest_id == target_qid)
             && scene.last_server_rollback_ms > 0
             && (now_millis() - scene.last_server_rollback_ms) < 1500
         {
             scene.last_server_rollback_ms = 0;
+            scene.last_server_rollback_dedupe_quest_id = 0;
             return Ok(());
         }
         if select == 1 {
@@ -4898,7 +4928,7 @@ pub fn on_mail_read<S: PushSink + ?Sized>(
     if complete_matching_child_quests(ctx, "ReadMail", "MailId", mail_id)? {
         finalize_progression(ctx)?;
     } else {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -4986,7 +5016,7 @@ pub fn on_phone_message_event<S: PushSink + ?Sized>(
     if progressed {
         finalize_progression(ctx)?;
     } else {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
         level_play::on_condition_state_changed(&mut lp_ctx)?;
@@ -5051,7 +5081,7 @@ pub fn on_time_changed<S: PushSink + ?Sized>(
     if progressed {
         finalize_progression(ctx)?;
     } else {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
         level_play::on_condition_state_changed(&mut lp_ctx)?;
@@ -5093,7 +5123,7 @@ pub fn on_bvb_finish<S: PushSink + ?Sized>(
     if complete_matching_child_quests(ctx, "FinishBvbChallenge", "BvbChallengeId", bvb_id)? {
         finalize_progression(ctx)?;
     } else {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -5293,6 +5323,90 @@ pub fn on_condition_state_changed<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn json_cond_mentions_buff_or_tag(val: &Value) -> bool {
+    match val {
+        Value::Object(obj) => {
+            if matches!(
+                json_str(obj.get("Type")),
+                Some(
+                    "CheckEntityHasBuff"
+                        | "HasBuff"
+                        | "CheckEntityBuffStack"
+                        | "CheckGameplayTag"
+                        | "SelfTagCheck"
+                        | "TargetTagCheck"
+                        | "CheckCreatureTag"
+                        | "CheckTargetBattleAttribute"
+                        | "WaitBattleCondition"
+                        | "CheckEntityHasSceneItemAttributeTag"
+                        | "CheckReviveByBuff"
+                        | "KillWithBossRushBuff"
+                        | "TrapDefenseGainWaveBuff"
+                )
+            ) {
+                return true;
+            }
+            obj.values().any(json_cond_mentions_buff_or_tag)
+        }
+        Value::Array(arr) => arr.iter().any(json_cond_mentions_buff_or_tag),
+        _ => false,
+    }
+}
+
+/// Returns `true` when any currently active quest or level-play node inspects buffs or tags.
+pub fn has_active_buff_or_tag_listener(
+    assets: &sonoro_gamesv_data::Assets,
+    quest_info: &sonoro_gamesv_fs::quest_info::QuestInfo,
+    progress_info: Option<&sonoro_gamesv_fs::progress_info::ProgressInfo>,
+) -> bool {
+    for aq in &quest_info.active_quests {
+        let Ok(nodes) = assets.quest_nodes.get_owner_nodes(aq.quest_id) else {
+            continue;
+        };
+        for &nid in &aq.active_nodes {
+            if let Some(node) = find_node_by_id(&nodes, nid)
+                && (node
+                    .data
+                    .get("Condition")
+                    .is_some_and(json_cond_mentions_buff_or_tag)
+                    || node
+                        .data
+                        .get("FailedCondition")
+                        .is_some_and(json_cond_mentions_buff_or_tag))
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(pi) = progress_info {
+        for &lp_id in &quest_info.progress.entered_level_plays {
+            if quest_info.completed_level_plays.contains(&lp_id) {
+                continue;
+            }
+            let Ok(nodes) = assets.level_play_nodes.get_owner_nodes(lp_id) else {
+                continue;
+            };
+            for node in nodes.iter() {
+                if pi.get_key_int(&format!("lp_act:{lp_id}:{}", node.id)) == 0 {
+                    continue;
+                }
+                if node
+                    .data
+                    .get("Condition")
+                    .is_some_and(json_cond_mentions_buff_or_tag)
+                    || node
+                        .data
+                        .get("FailedCondition")
+                        .is_some_and(json_cond_mentions_buff_or_tag)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Completes active quest `ReachArea` child nodes whose `RangeEntities`/`RangeEntityId`
 /// includes `range_cfg_id` when the client reports `PlayerAccessRangeRequest(RangeEnter)`.
 pub fn on_player_enter_range<S: PushSink + ?Sized>(
@@ -5429,7 +5543,7 @@ pub fn on_player_transfer_or_leave_inst<S: PushSink + ?Sized>(
                 let is_transfer_fail = json_bool(fc.get("IsTransferFailure")).unwrap_or(false);
                 let is_leave_fail = json_bool(fc.get("IsLeaveDungeonFailure")).unwrap_or(false);
                 if ((is_leave_dungeon && is_leave_fail) || is_transfer_fail)
-                    && level_play::on_fail_timer_due(&mut lp_ctx, lpid, node.id)?
+                    && level_play::on_transfer_fail_disable(&mut lp_ctx, lpid, node.id)?
                 {
                     changed = true;
                     break;
@@ -5498,7 +5612,12 @@ pub fn on_difficulty_changed<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>
                 if let Some(Value::Object(fc)) = node.data.get("FailedCondition")
                     && json_bool(fc.get("SwitchGameDifficulty")).unwrap_or(false)
                 {
-                    if level_play::on_fail_timer_due(&mut lp_ctx, lpid, node.id)? {
+                    if level_play::on_fail_node_triggered(
+                        &mut lp_ctx,
+                        lpid,
+                        node.id,
+                        FailReason::DefaultFail,
+                    )? {
                         changed = true;
                     }
                     break;
@@ -5584,7 +5703,12 @@ pub fn on_sneak_failed<S: PushSink + ?Sized>(
                 if let Some(Value::Object(fc)) = node.data.get("FailedCondition")
                     && fc.get("SneakPlayCondition").is_some()
                 {
-                    if level_play::on_fail_timer_due(&mut lp_ctx, lpid, node.id)? {
+                    if level_play::on_fail_node_triggered(
+                        &mut lp_ctx,
+                        lpid,
+                        node.id,
+                        FailReason::SneakTimeoutFail,
+                    )? {
                         changed = true;
                     }
                     break;
@@ -5763,13 +5887,14 @@ fn start_entity_interact_flow<S: PushSink + ?Sized>(
             return Ok(false);
         }
     }
-    let is_blocking_plot = is_async
-        && !super::triggers::is_free_movement_plot_mode(
-            ctx.assets,
-            flow_name,
-            flow_id,
-            state_id,
-        );
+    let is_blocking_plot =
+        !super::triggers::is_free_movement_plot_mode(ctx.assets, flow_name, flow_id, state_id)
+            || super::triggers::flow_manages_own_black_screen_fade(
+                ctx.assets,
+                flow_name,
+                flow_id,
+                state_id,
+            );
     let flow_inc_id = ctx.quest_comp.info.alloc_flow_inc_id();
     if let Some(scene) = ctx.scene.as_deref_mut() {
         if is_async {
@@ -5787,6 +5912,7 @@ fn start_entity_interact_flow<S: PushSink + ?Sized>(
         } else {
             scene.set_active_flow(flow_inc_id, 0, 0, flow_name, flow_id, state_id);
             scene.active_flow_owner_entity_id = entity_id;
+            scene.active_flow_is_blocking_plot = is_blocking_plot;
         }
     }
     super::triggers::prepare_flow_state_entities(ctx, flow_name, flow_id, state_id);

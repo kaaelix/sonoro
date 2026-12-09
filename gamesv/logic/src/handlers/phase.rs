@@ -38,6 +38,7 @@ pub fn run_enter_game_phase(
         location: has_pos.then_some([x, y, z]),
         rotation: has_yaw.then_some([0.0, 0.0, yaw]),
         pending_flow,
+        transition_option: None,
     });
 }
 

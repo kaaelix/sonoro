@@ -33,9 +33,9 @@ use crate::sink::PushSink;
 
 pub use events::*;
 pub use tree::{
-    StepResult, check_node_occupation_and_save_pub, eval_quest_failed_condition_for_bt_pub,
-    eval_quest_failed_condition_pub, now_ms_pub, parse_timer_delay_ms_pub,
-    step_pending_control_nodes,
+    FixProcessorOutcome, StepResult, check_node_occupation_and_save_pub,
+    eval_quest_failed_condition_for_bt_pub, eval_quest_failed_condition_pub, now_ms_pub,
+    parse_timer_delay_ms_pub, run_node_fix_processor_for_bt, step_pending_control_nodes,
 };
 pub use triggers::{
     eval_child_condition_auto, eval_inline_condition, get_child_condition_pub,
@@ -90,6 +90,7 @@ pub fn action_callbacks<S: PushSink + ?Sized>() -> ActionCallbacks<'static, S> {
         self_entity_config_id: 0,
         force_destroy_entities: false,
         bt_level_event: None,
+        client_level_events_pushed: false,
     }
 }
 
@@ -145,9 +146,17 @@ fn discard_save_block_progress_on_login<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
 ) -> io::Result<()> {
     ctx.quest_comp.login_restore.reenter_quests.clear();
-    ctx.quest_comp.login_restore.pos_rollback = None;
+    ctx.quest_comp.login_restore.reenter_level_play_blocks.clear();
+    ctx.quest_comp.login_restore.clear_pos_rollback();
 
-    let quest_ids = triggers::snapshot_active_quest_ids(ctx);
+    let tracked_id = ctx.quest_comp.info.tracked_quest_id;
+    let mut quest_ids = triggers::snapshot_active_quest_ids(ctx);
+    if tracked_id > 0
+        && let Some(pos) = quest_ids.iter().position(|&q| q == tracked_id)
+        && pos > 0
+    {
+        quest_ids.swap(0, pos);
+    }
     for quest_id in quest_ids {
         let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(quest_id) else {
             continue;
@@ -206,15 +215,53 @@ fn discard_save_block_progress_on_login<S: PushSink + ?Sized>(
                 .forget_child_quest_finished(quest_id, node_id);
         }
         forget_save_block_node_progress(ctx, quest_id, &nodes, &discard.blocks)?;
+        let mut redo_ids = discard.reenter.clone();
+        redo_ids.extend(discard.unfinish.iter().copied());
+        reset_quest_awakened_entity_states(ctx, quest_id, &nodes, &redo_ids);
 
         ctx.quest_comp.login_restore.reenter_quests.push(quest_id);
-        let is_tracked = ctx.quest_comp.info.tracked_quest_id == quest_id;
-        if is_tracked || ctx.quest_comp.login_restore.pos_rollback.is_none() {
-            for &block_id in &discard.blocks {
-                if let Some(rollback) = save_block::pos_rollback_of(&nodes, block_id) {
-                    ctx.quest_comp.login_restore.pos_rollback = Some(rollback);
-                    break;
+        for &block_id in &discard.blocks {
+            if let Some(rollback) = save_block::pos_rollback_of(&nodes, block_id) {
+                ctx.quest_comp
+                    .login_restore
+                    .push_pos_rollback_candidate(rollback);
+            } else if let Some((pos, rot)) =
+                save_block::enter_action_set_player_pos(&nodes, block_id)
+            {
+                let mut cur = block_id;
+                let mut block_dungeon_id = None;
+                for _ in 0..32 {
+                    if cur <= 0 {
+                        break;
+                    }
+                    let Some(node) = nodes.iter().find(|n| n.id == cur) else {
+                        break;
+                    };
+                    if let Some(did) = node
+                        .data
+                        .get("DungeonId")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .filter(|&d| d > 0)
+                    {
+                        block_dungeon_id = Some(did);
+                        break;
+                    }
+                    cur = node.parent_id;
                 }
+                let expected_inst_id = block_dungeon_id
+                    .or_else(|| {
+                        ctx.assets
+                            .tables
+                            .quest_data
+                            .get_data_by_id(&quest_id)
+                            .map(|q| q.Data.DungeonId)
+                            .filter(|&d| d > 0)
+                    })
+                    .unwrap_or(8);
+                ctx.quest_comp
+                    .login_restore
+                    .push_pos_rollback_fallback(expected_inst_id, pos, rot);
             }
         }
         tracing::info!(
@@ -225,7 +272,93 @@ fn discard_save_block_progress_on_login<S: PushSink + ?Sized>(
             discard.unfinish.len()
         );
     }
+    crate::helpers::level_play::plan_lp_login_restore(ctx)?;
     Ok(())
+}
+
+/// Entities spawned by `AwakeEntity` inside nodes that will run again must come back in their
+/// configured default state. Otherwise a stale state (for example a kite hook left in
+/// `激活`) hides the hook prompt and instantly satisfies state conditions on re-entry.
+fn reset_quest_awakened_entity_states<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    quest_id: i32,
+    nodes: &[NodeEntry],
+    node_ids: &[i32],
+) {
+    let Some(map_id) = ctx
+        .scene
+        .as_deref()
+        .map(|s| s.instance_id)
+        .or_else(|| ctx.scene_comp.as_deref().map(|sc| sc.last_scene_info.instance_id))
+        .filter(|&m| m > 0)
+    else {
+        return;
+    };
+    let mut kept_awake = HashSet::new();
+    if let Some(aq) = ctx.quest_comp.info.find_active_quest(quest_id) {
+        let mut tmp = Vec::new();
+        for &nid in aq.finished_nodes.iter().chain(aq.active_nodes.iter()) {
+            if node_ids.contains(&nid) {
+                continue;
+            }
+            if let Some(node) = nodes.iter().find(|n| n.id == nid) {
+                tmp.clear();
+                sonoro_gamesv_data::lazy_flow_store::collect_awake_entity_ids(&node.data, &mut tmp);
+                kept_awake.extend(tmp.iter().copied().filter(|&id| id > 0));
+            }
+        }
+    }
+    let mut awake = Vec::new();
+    for &nid in node_ids {
+        if let Some(node) = nodes.iter().find(|n| n.id == nid) {
+            sonoro_gamesv_data::lazy_flow_store::collect_awake_entity_ids(&node.data, &mut awake);
+        }
+    }
+    let mut shown_changed = false;
+    for eid in awake {
+        if eid <= 0 || kept_awake.contains(&eid) {
+            continue;
+        }
+        let in_sleep = ctx
+            .assets
+            .find_level_entity(map_id, i64::from(eid))
+            .is_some_and(|cfg| cfg.InSleep);
+        if !in_sleep {
+            continue;
+        }
+        let multi_map = quest_actions::is_multi_map_entity(ctx.assets, i64::from(eid));
+        let unmarked_shown = ctx
+            .quest_comp
+            .info
+            .unmark_entity_shown_in_map(map_id, eid, multi_map);
+        if unmarked_shown {
+            shown_changed = true;
+        }
+        let cleared_state = ctx
+            .quest_comp
+            .info
+            .clear_entity_state_in_map(map_id, i64::from(eid), multi_map);
+        let cleared_motion = ctx.progress_comp.as_deref_mut().is_some_and(|pc| {
+            crate::helpers::entity_motion::clear_entity_motion_and_hook_progress(
+                &mut pc.info,
+                Some(ctx.assets),
+                map_id,
+                i64::from(eid),
+            )
+        });
+        if cleared_motion && ctx.progress_comp.is_some() {
+            let _ = ctx.save_progress_dirty();
+        }
+        if unmarked_shown || cleared_state || cleared_motion {
+            tracing::info!(
+                target: "quest_engine",
+                "login restore: reset stale state/motion of awakened entity {eid} on map {map_id}"
+            );
+        }
+    }
+    if shown_changed {
+        let _ = ctx.save_quest_dirty();
+    }
 }
 
 fn forget_save_block_node_progress<S: PushSink + ?Sized>(
@@ -259,8 +392,8 @@ fn forget_save_block_node_progress<S: PushSink + ?Sized>(
             }
         }
     }
-    if claims_changed && let Some(progress) = ctx.progress_comp.as_deref_mut() {
-        progress.save(ctx.fs)?;
+    if claims_changed && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
     Ok(())
 }
@@ -275,11 +408,53 @@ pub(crate) fn is_login_reentry_pending<S: PushSink + ?Sized>(
         .contains(&quest_id)
 }
 
+pub(crate) fn seed_preserved_quest_save_nodes<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) {
+    if ctx.scene.is_none() {
+        return;
+    }
+    let snap: Vec<(i32, Vec<i32>, Vec<i32>)> = ctx
+        .quest_comp
+        .info
+        .active_quests
+        .iter()
+        .filter(|aq| !ctx.quest_comp.login_restore.reenter_quests.contains(&aq.quest_id))
+        .map(|aq| (aq.quest_id, aq.active_nodes.clone(), aq.finished_nodes.clone()))
+        .collect();
+    for (quest_id, active_nodes, finished_nodes) in snap {
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(quest_id) else {
+            continue;
+        };
+        let Some(scene) = ctx.scene.as_deref_mut() else {
+            return;
+        };
+        for node in nodes.iter() {
+            if node.data.get("SaveConfig").is_some_and(Value::is_object)
+                && save_block::has_entered_descendant(
+                    &nodes,
+                    node.id,
+                    &active_nodes,
+                    &finished_nodes,
+                )
+            {
+                scene.mark_save_node_entered_for_bt(BtType::BtTypeQuest, quest_id, node.id);
+            }
+        }
+    }
+}
+
 fn reenter_save_blocks_after_login<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
 ) -> io::Result<()> {
-    ctx.quest_comp.login_restore.pos_rollback = None;
+    ctx.quest_comp.login_restore.clear_pos_rollback();
+    seed_preserved_quest_save_nodes(ctx);
     if ctx.quest_comp.login_restore.reenter_quests.is_empty() {
+        if ctx.quest_comp.login_restore.reenter_level_play_blocks.is_empty()
+            && let Some(scene) = ctx.scene.as_deref_mut()
+        {
+            scene.login_prepositioned_pos = None;
+        }
         return Ok(());
     }
     if let Some(progress) = ctx.progress_comp.as_deref_mut() {
@@ -302,7 +477,7 @@ fn reenter_save_blocks_after_login<S: PushSink + ?Sized>(
             }
         }
         if stale_cleaned {
-            progress.save(ctx.fs)?;
+            ctx.save_progress_dirty()?;
         }
     }
     let pending = std::mem::take(&mut ctx.quest_comp.login_restore.reenter_quests);
@@ -332,6 +507,11 @@ fn reenter_save_blocks_after_login<S: PushSink + ?Sized>(
         tree::advance_quest_tree(ctx, quest_id, true)?;
     }
     tree::finalize_progression(ctx)?;
+    if ctx.quest_comp.login_restore.reenter_level_play_blocks.is_empty()
+        && let Some(scene) = ctx.scene.as_deref_mut()
+    {
+        scene.login_prepositioned_pos = None;
+    }
     Ok(())
 }
 
@@ -564,12 +744,15 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io:
         let _ = tree::step_pending_control_nodes(&mut pre_ctx)?;
         let _ = reconcile_account_state(&mut pre_ctx, false)?;
         let _ = cleanup_orphaned_quest_environment(&mut pre_ctx, false)?;
-        let _ = crate::helpers::level_play::sanitize_leaked_lp_shown_entities(
+        let leaked_shown = crate::helpers::level_play::sanitize_leaked_lp_shown_entities(
             pre_ctx.assets,
             pre_ctx.quest_comp,
             pre_ctx.progress_comp.as_deref(),
             None,
         );
+        if !leaked_shown.is_empty() {
+            let _ = pre_ctx.save_quest_dirty();
+        }
 
         triggers::ensure_tracked_focus_valid(&mut pre_ctx);
         if let Some(scene) = pre_ctx.scene.as_deref_mut() {
@@ -579,10 +762,20 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io:
     }
 
     triggers::push_quest_state_notifies_with_enter(ctx, false, true)?;
+    let client_loaded = ctx
+        .scene
+        .as_deref()
+        .is_some_and(|s| s.scene_loading_finished);
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
-        crate::helpers::level_play::sync_on_login(&mut lp_ctx)?;
+        if client_loaded {
+            crate::helpers::level_play::sync_on_login(&mut lp_ctx)?;
+        } else {
+            crate::helpers::level_play::push_login_level_plays_before_load(&mut lp_ctx)?;
+        }
     }
-    tree::ensure_active_quest_timers_scheduled(ctx)?;
+    if client_loaded {
+        tree::ensure_active_quest_timers_scheduled(ctx)?;
+    }
     let _ = quest_actions::sync_world_state_on_join(ctx);
     ensure_active_quest_targets_spawned(ctx);
     sync_active_quest_battle_tag_actions(ctx)?;
@@ -591,7 +784,7 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io:
         scene.login_world_synced = true;
         scene.synced_world_instance_id = Some(scene.instance_id);
     }
-    ctx.quest_comp.save(ctx.fs)?;
+    ctx.save_quest_dirty()?;
     Ok(())
 }
 
@@ -678,6 +871,7 @@ pub fn resync_on_reconnect<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) 
 }
 
 pub fn on_scene_join_ready<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io::Result<()> {
+    seed_preserved_quest_save_nodes(ctx);
     triggers::push_ready_quest_list(ctx);
     ensure_active_quest_targets_spawned(ctx);
     let prologue_active = ctx
@@ -720,6 +914,7 @@ fn sync_morale_on_scene_load<S: PushSink + ?Sized>(
     let _ = crate::helpers::morale::sync_from_inventory(
         Some(ctx.sink),
         ctx.fs,
+        ctx.dirty_saves.as_deref_mut(),
         ctx.assets,
         ctx.basic_comp,
         ctx.inventory_comp,
@@ -740,12 +935,98 @@ pub fn on_scene_trace<S: PushSink + ?Sized>(
     {
         if ctx.quest_comp.info.has_active_quest(id32) {
             ctx.quest_comp.info.tracked_quest_id = id32;
-            ctx.quest_comp.save(ctx.fs)?;
+            ctx.save_quest_dirty()?;
         } else {
             quest_actions::ensure_quest_entity_spawned(ctx, id32);
         }
     }
     resync_on_reconnect(ctx)
+}
+
+/// Applies `SaveConfig.EnableRollbackWhileSwitchOnlineMode` when transitioning between Solo and Co-op.
+pub fn on_switch_online_mode<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io::Result<()> {
+    let quest_ids = triggers::snapshot_active_quest_ids(ctx);
+    for quest_id in quest_ids {
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(quest_id) else {
+            continue;
+        };
+        let Some((active_nodes, finished_nodes)) = ctx
+            .quest_comp
+            .info
+            .find_active_quest(quest_id)
+            .map(|aq| (aq.active_nodes.clone(), aq.finished_nodes.clone()))
+        else {
+            continue;
+        };
+        let paused_nodes = ctx
+            .scene
+            .as_deref()
+            .map(|s| s.paused_action_node_ids_for_bt(BtType::BtTypeQuest, quest_id))
+            .unwrap_or_default();
+        let discard = save_block::plan_switch_online_mode_discard(
+            &nodes,
+            &active_nodes,
+            &finished_nodes,
+            &paused_nodes,
+        );
+        if !discard.is_empty() {
+            tree::rollback_quest_to_node(
+                ctx,
+                quest_id,
+                0,
+                sonoro_proto::enums::FailReason::DefaultFail,
+                false,
+            )?;
+        }
+    }
+    let entered_lps = ctx.quest_comp.info.progress.entered_level_plays.clone();
+    for lp_id in entered_lps {
+        let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(lp_id) else {
+            continue;
+        };
+        let mut active_nodes = Vec::new();
+        let mut finished_nodes = Vec::new();
+        for node in nodes.iter() {
+            if crate::helpers::level_play::is_lp_node_active_pub(
+                ctx.progress_comp.as_deref(),
+                lp_id,
+                node.id,
+            ) {
+                active_nodes.push(node.id);
+            }
+            if crate::helpers::level_play::is_lp_node_marked_pub(
+                ctx.progress_comp.as_deref(),
+                lp_id,
+                node.id,
+            ) {
+                finished_nodes.push(node.id);
+            }
+        }
+        let paused_nodes = ctx
+            .scene
+            .as_deref()
+            .map(|s| s.paused_action_node_ids_for_bt(BtType::BtTypeLevelPlay, lp_id))
+            .unwrap_or_default();
+        let discard = save_block::plan_switch_online_mode_discard(
+            &nodes,
+            &active_nodes,
+            &finished_nodes,
+            &paused_nodes,
+        );
+        if !discard.is_empty()
+            && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx)
+        {
+            crate::helpers::level_play::on_bt_rollback_with_select(
+                &mut lp_ctx,
+                lp_id,
+                0,
+                sonoro_proto::enums::FailReason::DefaultFail,
+                2,
+            )?;
+        }
+    }
+    tree::finalize_progression(ctx)?;
+    Ok(())
 }
 
 pub fn on_scene_loading_finish<S: PushSink + ?Sized>(
@@ -755,6 +1036,14 @@ pub fn on_scene_loading_finish<S: PushSink + ?Sized>(
         return Ok(());
     }
     reenter_save_blocks_after_login(ctx)?;
+    if ctx
+        .scene
+        .as_deref_mut()
+        .is_some_and(|s| std::mem::take(&mut s.lp_post_load_sync_pending))
+        && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx)
+    {
+        crate::helpers::level_play::sync_on_login(&mut lp_ctx)?;
+    }
     let empty_active_qids: Vec<i32> = ctx
         .quest_comp
         .info
@@ -956,13 +1245,17 @@ pub fn interrupt_active_flow_for_bt<S: PushSink + ?Sized>(
         let flow_name = scene.active_flow_list_name.clone();
         let flow_id = scene.active_flow_id;
         let state_id = scene.active_flow_state_id;
-        let clear_black_screen = scene.client_black_screen_open || !flow_name.is_empty();
+        let clear_black_screen = scene.client_black_screen_open
+            && !scene.client_black_screen_keep_after_tree_rollback;
         (ended_inc, flow_name, flow_id, state_id, clear_black_screen)
     };
     quest_actions::cleanup_unawakened_flow_deferred_entities(ctx);
     if let Some(scene) = ctx.scene.as_deref_mut() {
         scene.clear_active_flow();
-        scene.client_black_screen_open = false;
+        if clear_black_screen {
+            scene.clear_client_black_screen_flags();
+            scene.record_fade_out_pushed();
+        }
         scene.prologue_flow_started = false;
     }
     triggers::restore_plot_main_role(ctx);
@@ -1542,7 +1835,7 @@ pub fn select_quest_branch<S: PushSink + ?Sized>(
             CompleteBranches: rec.complete_branches.clone(),
         }
     };
-    ctx.quest_comp.save(ctx.fs)?;
+    ctx.save_quest_dirty()?;
     let branch_info = build_quest_branch_info(ctx);
     ctx.sink.push(
         QuestBranchUpdateNotify::MSG_ID,
@@ -1560,7 +1853,7 @@ pub fn set_focus_deter_cond<S: PushSink + ?Sized>(
     deter: bool,
 ) -> io::Result<()> {
     ctx.quest_comp.info.progress.focus_deter_cond = deter;
-    ctx.quest_comp.save(ctx.fs)
+    ctx.save_quest_dirty()
 }
 
 pub fn accept_quest_by_id<S: PushSink + ?Sized>(
@@ -1647,6 +1940,7 @@ pub fn destroy_quest<S: PushSink + ?Sized>(
         scene.clear_save_nodes_for_bt(BtType::BtTypeQuest, quest_id);
         scene.clear_action_node_progress_for_bt(BtType::BtTypeQuest, quest_id);
         scene.clear_deferred_actions_for_bt(BtType::BtTypeQuest, quest_id);
+        scene.clear_fix_actions_for_bt(BtType::BtTypeQuest, quest_id);
         interrupt_active_flow_for_quest(ctx, quest_id);
     }
     crate::helpers::alert::auto_disable_for_quest(ctx, quest_id)?;
@@ -2288,7 +2582,7 @@ pub fn heal_wiped_active_quest_progress<S: PushSink + ?Sized>(
         );
     }
     if healed > 0 {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(healed)
 }
@@ -2370,7 +2664,7 @@ pub fn cleanup_orphaned_quest_environment<S: PushSink + ?Sized>(
     }
 
     if quest_dirty {
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(report)
 }
@@ -2494,7 +2788,7 @@ pub fn reconcile_account_state<S: PushSink + ?Sized>(
         .collect();
 
     if let Some(role_comp) = ctx.role_comp.as_deref_mut() {
-        report.role_summary = role::repair_account_roles_and_weapons(
+        report.role_summary = role::repair_account_roles_and_weapons_with_dirty(
             ctx.fs,
             ctx.assets,
             ctx.scene.as_deref_mut(),
@@ -2502,6 +2796,7 @@ pub fn reconcile_account_state<S: PushSink + ?Sized>(
             role_comp,
             ctx.weapon_comp,
             ctx.echo_comp,
+            ctx.dirty_saves.as_deref_mut(),
         )
         .map_err(io::Error::other)?;
     }
@@ -2711,10 +3006,10 @@ pub fn reconcile_account_state<S: PushSink + ?Sized>(
         }
     }
 
-    if progress_dirty && let Some(pc) = ctx.progress_comp.as_deref_mut() {
-        pc.save(ctx.fs)?;
+    if progress_dirty && ctx.progress_comp.is_some() {
+        ctx.save_progress_dirty()?;
     }
-    ctx.quest_comp.save(ctx.fs)?;
+    ctx.save_quest_dirty()?;
     Ok(report)
 }
 
@@ -2772,7 +3067,7 @@ pub fn gm_skip_quest<S: PushSink + ?Sized>(
 
     let _ = cleanup_orphaned_quest_environment(ctx, false)?;
     if let Some(role_comp) = ctx.role_comp.as_deref_mut() {
-        let _ = role::repair_account_roles_and_weapons(
+        let _ = role::repair_account_roles_and_weapons_with_dirty(
             ctx.fs,
             ctx.assets,
             ctx.scene.as_deref_mut(),
@@ -2780,6 +3075,7 @@ pub fn gm_skip_quest<S: PushSink + ?Sized>(
             role_comp,
             ctx.weapon_comp,
             ctx.echo_comp,
+            ctx.dirty_saves.as_deref_mut(),
         )
         .map_err(io::Error::other)?;
     }
@@ -2831,7 +3127,7 @@ pub fn claim_daily_rewards<S: PushSink + ?Sized>(
 
     if any_claimed {
         triggers::push_daily_and_branch_notifies(ctx);
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(rewards)
 }
@@ -2846,7 +3142,7 @@ pub fn change_daily_prefer<S: PushSink + ?Sized>(
     }
     ctx.quest_comp.info.daily.preferred_daily_influence = target_influence;
     triggers::push_daily_and_branch_notifies(ctx);
-    ctx.quest_comp.save(ctx.fs)
+    ctx.save_quest_dirty()
 }
 
 pub fn sync_daily_and_branch_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) {
@@ -2863,7 +3159,7 @@ pub fn set_tracked_quest<S: PushSink + ?Sized>(
             scene.current_quest_id = quest_id;
         }
         triggers::sync_scene_current_node(ctx);
-        ctx.quest_comp.save(ctx.fs)?;
+        ctx.save_quest_dirty()?;
     }
     Ok(())
 }
@@ -2876,7 +3172,7 @@ pub fn set_scene_time<S: PushSink + ?Sized>(
 ) -> io::Result<()> {
     let cbs = action_callbacks::<S>();
     quest_actions::apply_set_time(ctx, &cbs, hour, minute, show_ui)?;
-    ctx.quest_comp.save(ctx.fs)
+    ctx.save_quest_dirty()
 }
 
 pub fn change_weather<S: PushSink + ?Sized>(
@@ -2885,7 +3181,7 @@ pub fn change_weather<S: PushSink + ?Sized>(
 ) -> io::Result<()> {
     let cbs = action_callbacks::<S>();
     quest_actions::apply_weather_change(ctx, &cbs, weather_id)?;
-    ctx.quest_comp.save(ctx.fs)
+    ctx.save_quest_dirty()
 }
 
 pub fn change_data_layer<S: PushSink + ?Sized>(
@@ -2897,7 +3193,7 @@ pub fn change_data_layer<S: PushSink + ?Sized>(
     if tree::recheck_pending_conditions(ctx)? {
         tree::finalize_progression(ctx)
     } else {
-        ctx.quest_comp.save(ctx.fs)
+        ctx.save_quest_dirty()
     }
 }
 
@@ -2918,7 +3214,7 @@ pub fn change_sub_levels<S: PushSink + ?Sized>(
     if tree::recheck_pending_conditions(ctx)? {
         tree::finalize_progression(ctx)
     } else {
-        ctx.quest_comp.save(ctx.fs)
+        ctx.save_quest_dirty()
     }
 }
 
@@ -3116,7 +3412,7 @@ pub fn sync_quest_resource_availability<S: PushSink + ?Sized>(
         }
         let early = pc.info.get_key_int("quest:res_reported") == 0 && confirmed_quest_ids.is_empty();
         if early && dirty {
-            pc.save(ctx.fs)?;
+            ctx.save_progress_dirty()?;
         }
         (dirty, early)
     };
@@ -3137,7 +3433,7 @@ pub fn sync_quest_resource_availability<S: PushSink + ?Sized>(
             dirty = true;
         }
         if dirty {
-            pc.save(ctx.fs)?;
+            ctx.save_progress_dirty()?;
         }
     }
 
@@ -3338,5 +3634,625 @@ mod tests {
             serde_json::from_str(r#"{"Type":"ChildQuest","Condition":{"Type":"ReachArea"}}"#)
                 .unwrap();
         assert!(allows_client_submit_node(&reach_node));
+    }
+
+    #[test]
+    fn quest_fix_processor_on_progress_and_loading_defer_behave_cleanly() {
+        use crate::component::player::{
+            PlayerBasicComponent, PlayerEchoComponent, PlayerInventoryComponent,
+            PlayerMapComponent, PlayerProgressComponent, PlayerQuestComponent,
+            PlayerWeaponComponent,
+        };
+        use crate::sink::VecPushSink;
+        use sonoro_gamesv_data::Assets;
+        use sonoro_gamesv_data::lazy_node_store::NodeEntry;
+        use sonoro_gamesv_fs::quest_info::ActiveQuest;
+        use sonoro_proto::enums::BtType;
+        use sonoro_proto::pb::TeleportNotify;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wuwa_quest_fix_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = sonoro_common::fs::FileSystem::open(dir.to_str().unwrap()).unwrap();
+        let assets = Assets::default();
+        let mut sink = VecPushSink::default();
+        let mut events = crate::event_queue::EventQueue::default();
+        let mut basic = PlayerBasicComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut inv = PlayerInventoryComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut wep = PlayerWeaponComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut echo = PlayerEchoComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut map = PlayerMapComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut quest = PlayerQuestComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        quest.info.active_quests.push(ActiveQuest {
+            quest_id: 999_001,
+            active_nodes: vec![50],
+            finished_nodes: Vec::new(),
+            killed_entities: Vec::new(),
+        });
+        let mut prog = PlayerProgressComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut scene = crate::scene::Scene::from_parts(
+            1,
+            8,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        scene.join_scene_pushed = true;
+        scene.scene_loading_finished = false;
+
+        let tp_node = NodeEntry {
+            id: 50,
+            parent_id: 1,
+            node_type: "ChildQuest".to_string(),
+            count: 0,
+            reward_id: 0,
+            data: serde_json::json!({
+                "Type": "ChildQuest",
+                "Id": 50,
+                "ParentNodeId": 1,
+                "FixProcessor": {
+                    "FixActions": [{
+                        "Timing": "OnProgress",
+                        "ThenActions": [
+                            {
+                                "Name": "ServerSetPlayerPos",
+                                "Params": {
+                                    "TelePortConfig": {
+                                        "Type": 0,
+                                        "TargetPos": { "X": 100.0, "Y": 200.0, "Z": 300.0, "A": 0.0 }
+                                    }
+                                }
+                            },
+                            {
+                                "Name": "FinishCondition",
+                                "Params": {}
+                            }
+                        ]
+                    }]
+                }
+            }),
+        };
+
+        let mut qctx = QuestContext {
+            assets: &assets,
+            fs: &fs,
+            sink: &mut sink,
+            scene: Some(&mut scene),
+            scene_comp: None,
+            events: &mut events,
+            basic_comp: &mut basic,
+            inventory_comp: &mut inv,
+            weapon_comp: &mut wep,
+            echo_comp: &mut echo,
+            map_comp: &mut map,
+            quest_comp: &mut quest,
+            role_comp: None,
+            guide_comp: None,
+            mail_comp: None,
+            progress_comp: Some(&mut prog),
+            dirty_saves: None,
+            activity_notify: None,
+        };
+
+        let deferred = tree::run_node_fix_processor_for_bt(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            999_001,
+            &tp_node,
+            &["OnProgress", "Default"],
+            true,
+        )
+        .unwrap();
+        assert!(!deferred.ran_any && !deferred.finish_condition);
+        assert!(
+            qctx.scene
+                .as_deref()
+                .unwrap()
+                .fired_fix_actions
+                .is_empty(),
+            "loading deferral must not consume one-shot FixAction"
+        );
+
+        qctx.scene.as_deref_mut().unwrap().scene_loading_finished = true;
+        let fired = tree::run_node_fix_processor_for_bt(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            999_001,
+            &tp_node,
+            &["OnProgress", "Default"],
+            true,
+        )
+        .unwrap();
+        assert!(fired.ran_any && fired.finish_condition);
+        assert!(
+            qctx.sink
+                .packets
+                .iter()
+                .any(|p| p.msg_id == TeleportNotify::MSG_ID),
+            "FixProcessor ServerSetPlayerPos must push TeleportNotify once loading finishes"
+        );
+
+        let repeat = tree::run_node_fix_processor_for_bt(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            999_001,
+            &tp_node,
+            &["OnProgress", "Default"],
+            true,
+        )
+        .unwrap();
+        assert!(!repeat.ran_any);
+
+        let periodic_node = NodeEntry {
+            id: 51,
+            parent_id: 1,
+            node_type: "ChildQuest".to_string(),
+            count: 0,
+            reward_id: 0,
+            data: serde_json::json!({
+                "Type": "ChildQuest",
+                "Id": 51,
+                "ParentNodeId": 1,
+                "FixProcessor": {
+                    "FixActions": [{
+                        "Timing": "OnProgress",
+                        "Period": true,
+                        "CheckPeriod": 60,
+                        "ThenActions": [{ "Name": "FinishCondition", "Params": {} }]
+                    }]
+                }
+            }),
+        };
+        let p1 = tree::run_node_fix_processor_for_bt(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            999_001,
+            &periodic_node,
+            &["OnProgress", "Default"],
+            true,
+        )
+        .unwrap();
+        assert!(p1.ran_any && p1.finish_condition);
+        let p2 = tree::run_node_fix_processor_for_bt(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            999_001,
+            &periodic_node,
+            &["OnProgress", "Default"],
+            true,
+        )
+        .unwrap();
+        assert!(!p2.ran_any, "CheckPeriod cooldown must suppress immediate re-fire");
+
+        qctx.scene
+            .as_deref_mut()
+            .unwrap()
+            .clear_fix_actions_for_node(BtType::BtTypeQuest, 999_001, 51);
+        let p3 = tree::run_node_fix_processor_for_bt(
+            &mut qctx,
+            BtType::BtTypeQuest,
+            999_001,
+            &periodic_node,
+            &["OnProgress", "Default"],
+            true,
+        )
+        .unwrap();
+        assert!(p3.ran_any && p3.finish_condition);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_quest_rollback_preserves_restriction_and_dedupes_client_select_echo() {
+        use crate::component::player::{
+            PlayerBasicComponent, PlayerEchoComponent, PlayerInventoryComponent,
+            PlayerMapComponent, PlayerProgressComponent, PlayerQuestComponent,
+            PlayerWeaponComponent,
+        };
+        use crate::sink::VecPushSink;
+        use sonoro_gamesv_data::Assets;
+        use sonoro_gamesv_fs::quest_info::ActiveQuest;
+        use sonoro_proto::enums::FailReason;
+        use sonoro_proto::pb::{BtRollbackStartNotify, OperationRestrictionNotify};
+        use sonoro_proto::wire::PbMessage;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wuwa_bg_rollback_restr_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = sonoro_common::fs::FileSystem::open(dir.to_str().unwrap()).unwrap();
+        let assets = Assets::default();
+        let mut sink = VecPushSink::default();
+        let mut events = crate::event_queue::EventQueue::default();
+        let mut basic = PlayerBasicComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut inv = PlayerInventoryComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut wep = PlayerWeaponComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut echo = PlayerEchoComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut map = PlayerMapComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut quest = PlayerQuestComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        quest.info.tracked_quest_id = 125_000_125;
+        quest.info.active_quests.push(ActiveQuest {
+            quest_id: 125_000_125,
+            active_nodes: vec![43],
+            finished_nodes: Vec::new(),
+            killed_entities: Vec::new(),
+        });
+        quest.info.active_quests.push(ActiveQuest {
+            quest_id: 692_700_001,
+            active_nodes: vec![7],
+            finished_nodes: Vec::new(),
+            killed_entities: Vec::new(),
+        });
+        let mut prog = PlayerProgressComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut scene = crate::scene::Scene::from_parts(
+            1,
+            903,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        scene.scene_loading_finished = true;
+        // Client hook restriction active with owner = 0 (client HookActions).
+        scene.operation_restriction_active = false;
+        scene.operation_restriction_owner_quest = 0;
+
+        let mut qctx = QuestContext {
+            assets: &assets,
+            fs: &fs,
+            sink: &mut sink,
+            scene: Some(&mut scene),
+            scene_comp: None,
+            events: &mut events,
+            basic_comp: &mut basic,
+            inventory_comp: &mut inv,
+            weapon_comp: &mut wep,
+            echo_comp: &mut echo,
+            map_comp: &mut map,
+            quest_comp: &mut quest,
+            role_comp: None,
+            guide_comp: None,
+            mail_comp: None,
+            progress_comp: Some(&mut prog),
+            dirty_saves: None,
+            activity_notify: None,
+        };
+
+        // 1) Rolling back untracked background quest 692700001 must NOT send OperationRestrictionNotify { IsNull: true }.
+        tree::rollback_quest_to_node(&mut qctx, 692_700_001, 12, FailReason::TimeRange, false)
+            .unwrap();
+        assert!(
+            !qctx
+                .sink
+                .packets
+                .iter()
+                .any(|p| p.msg_id == OperationRestrictionNotify::MSG_ID),
+            "untracked background quest rollback must not emit OperationRestrictionNotify"
+        );
+        assert_eq!(
+            qctx.scene.as_deref().unwrap().last_server_rollback_quest_id,
+            692_700_001
+        );
+
+        // 2) Client echo BtRollbackRequest(Select=1) for that background quest within 1500ms must be deduped.
+        qctx.sink.packets.clear();
+        events::on_client_bt_rollback(&mut qctx, 692_700_001, 692_700_001, 1).unwrap();
+        assert!(
+            !qctx
+                .sink
+                .packets
+                .iter()
+                .any(|p| p.msg_id == BtRollbackStartNotify::MSG_ID),
+            "background quest Select=1 rollback echo must be deduped"
+        );
+
+        // 3) Quest-owned active restriction IS lifted when its owner/tracked quest rolls back,
+        //    and NOT lifted when another untracked quest rolls back while owner = 125000125.
+        qctx.scene.as_deref_mut().unwrap().operation_restriction_active = true;
+        qctx.scene
+            .as_deref_mut()
+            .unwrap()
+            .operation_restriction_owner_quest = 125_000_125;
+        qctx.sink.packets.clear();
+        tree::rollback_quest_to_node(&mut qctx, 692_700_001, 12, FailReason::TimeRange, false)
+            .unwrap();
+        assert!(
+            qctx.scene.as_deref().unwrap().operation_restriction_active,
+            "background rollback must preserve restriction owned by quest 125000125"
+        );
+        assert!(
+            !qctx
+                .sink
+                .packets
+                .iter()
+                .any(|p| p.msg_id == OperationRestrictionNotify::MSG_ID)
+        );
+
+        tree::rollback_quest_to_node(&mut qctx, 125_000_125, 0, FailReason::DefaultFail, false)
+            .unwrap();
+        assert!(!qctx.scene.as_deref().unwrap().operation_restriction_active);
+        assert_eq!(
+            qctx.scene
+                .as_deref()
+                .unwrap()
+                .operation_restriction_owner_quest,
+            0
+        );
+        assert!(qctx.sink.packets.iter().any(|p| {
+            p.msg_id == OperationRestrictionNotify::MSG_ID
+                && OperationRestrictionNotify::decode(p.payload.as_slice())
+                    .is_ok_and(|n| n.IsNull)
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_entity_motion_and_hook_progress_clears_scoped_and_global_keys() {
+        let mut info = sonoro_gamesv_fs::progress_info::ProgressInfo::default();
+        info.set_key_int("world_pos:m903:159000003:x", 1000);
+        info.set_key_int("quest_spline:m903:159000003", 42);
+        info.set_key_int("quest_spline_active:m903:159000003", 1);
+        info.set_key_int("scene_item_spline_active:m903:159000003", 1);
+        info.set_key_int("scene_item_spline_cfg:m903:159000003", 99);
+        info.set_key_int("scene_item_spline_status:m903:159000003", 2);
+        info.set_key_int("scene_item_spline_opt:m903:159000003", 3);
+        info.set_key_int("vehicle:spline_active:m903:159000003", 1);
+        info.set_key_int("vehicle:spline:m903:159000003", 55);
+        info.set_key_int("scene_item_move_target_active:m903:159000003", 1);
+        info.set_key_int("scene_item_move_target:m903:159000003:x", 4000);
+        info.set_key_int("patrol:dir:m903:159000003", 1);
+        info.set_key_int("hook_point:active:159000003", 1);
+        info.mark_claim("hook_point:active:159000003");
+        info.mark_claim("hook_point:disabled:159000003");
+        info.set_key_int("hook_point:active:999999", 1);
+        info.set_key_int("world_pos:m903:999999:x", 9000);
+
+        let cleared = crate::helpers::entity_motion::clear_entity_motion_and_hook_progress(
+            &mut info,
+            None,
+            903,
+            159_000_003,
+        );
+        assert!(cleared);
+        for key in [
+            "world_pos:m903:159000003:x",
+            "quest_spline:m903:159000003",
+            "quest_spline_active:m903:159000003",
+            "scene_item_spline_active:m903:159000003",
+            "scene_item_spline_cfg:m903:159000003",
+            "scene_item_spline_status:m903:159000003",
+            "scene_item_spline_opt:m903:159000003",
+            "vehicle:spline_active:m903:159000003",
+            "vehicle:spline:m903:159000003",
+            "scene_item_move_target_active:m903:159000003",
+            "scene_item_move_target:m903:159000003:x",
+            "patrol:dir:m903:159000003",
+            "hook_point:active:159000003",
+        ] {
+            assert!(
+                !info.dynamic.ints.iter().any(|e| e.key == key),
+                "stale key {key} should be removed"
+            );
+        }
+        assert!(!info.has_claim("hook_point:active:159000003"));
+        assert!(!info.has_claim("hook_point:disabled:159000003"));
+        assert_eq!(info.get_key_int("hook_point:active:999999"), 1);
+        assert_eq!(info.get_key_int("world_pos:m903:999999:x"), 9000);
+    }
+
+    #[test]
+    fn enable_level_play_defers_during_client_teleport_until_teleport_finish() {
+        use crate::component::player::{
+            PlayerBasicComponent, PlayerEchoComponent, PlayerInventoryComponent,
+            PlayerMapComponent, PlayerProgressComponent, PlayerQuestComponent,
+            PlayerWeaponComponent,
+        };
+        use crate::sink::VecPushSink;
+        use sonoro_gamesv_data::Assets;
+        use sonoro_proto::pb::{LevelPlayStateNotify, TeleportNotify};
+        use sonoro_proto::wire::PbMessage;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wuwa_lp_teleport_defer_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = sonoro_common::fs::FileSystem::open(dir.to_str().unwrap()).unwrap();
+        let assets = Assets::default();
+        let mut sink = VecPushSink::default();
+        let mut events = crate::event_queue::EventQueue::default();
+        let mut basic = PlayerBasicComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut inv = PlayerInventoryComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut wep = PlayerWeaponComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut echo = PlayerEchoComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut map = PlayerMapComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut quest = PlayerQuestComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut prog = PlayerProgressComponent {
+            player_id: 1,
+            ..Default::default()
+        };
+        let mut scene = crate::scene::Scene::from_parts(
+            1,
+            8,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        scene.scene_loading_finished = true;
+
+        let mut qctx = QuestContext {
+            assets: &assets,
+            fs: &fs,
+            sink: &mut sink,
+            scene: Some(&mut scene),
+            scene_comp: None,
+            events: &mut events,
+            basic_comp: &mut basic,
+            inventory_comp: &mut inv,
+            weapon_comp: &mut wep,
+            echo_comp: &mut echo,
+            map_comp: &mut map,
+            quest_comp: &mut quest,
+            role_comp: None,
+            guide_comp: None,
+            mail_comp: None,
+            progress_comp: Some(&mut prog),
+            dirty_saves: None,
+            activity_notify: None,
+        };
+
+        let mut cbs = super::action_callbacks::<VecPushSink>();
+        let actions = vec![
+            serde_json::json!({
+                "Name": "SetPlayerPos",
+                "Params": {
+                    "TelePortConfig": {
+                        "Type": 0,
+                        "TargetPos": { "X": 1107397.88, "Y": 1086039.75, "Z": 20014.17, "A": 0.0 }
+                    }
+                }
+            }),
+            serde_json::json!({
+                "Name": "EnableLevelPlay",
+                "Params": {
+                    "Configs": [{ "LevelPlayId": 143_850_005, "Enable": true }]
+                }
+            }),
+        ];
+        quest_actions::execute_action_list(&mut qctx, &mut cbs, 125_000_125, 4, &actions)
+            .unwrap();
+
+        assert!(
+            qctx.sink
+                .packets
+                .iter()
+                .any(|p| p.msg_id == TeleportNotify::MSG_ID),
+            "SetPlayerPos must push TeleportNotify"
+        );
+        assert!(
+            !qctx
+                .sink
+                .packets
+                .iter()
+                .any(|p| p.msg_id == LevelPlayStateNotify::MSG_ID),
+            "EnableLevelPlay must defer while client teleport is in flight"
+        );
+        assert_eq!(
+            qctx.progress_comp
+                .as_deref()
+                .unwrap()
+                .info
+                .get_key_int("lp_state:143850005"),
+            0
+        );
+
+        assert!(
+            qctx.scene
+                .as_deref_mut()
+                .unwrap()
+                .mark_due_teleport_actions(),
+            "mark_due_teleport_actions must wake deferred EnableLevelPlay"
+        );
+        tree::on_timers_due(&mut qctx, 0).unwrap();
+
+        assert!(
+            qctx.sink.packets.iter().any(|p| {
+                p.msg_id == LevelPlayStateNotify::MSG_ID
+                    && LevelPlayStateNotify::decode(p.payload.as_slice())
+                        .is_ok_and(|n| n.Id == 143_850_005 && n.State == 2)
+            }),
+            "EnableLevelPlay(143850005) must run once TeleportFinish wakes deferred actions"
+        );
+        assert_eq!(
+            qctx.progress_comp
+                .as_deref()
+                .unwrap()
+                .info
+                .get_key_int("lp_state:143850005"),
+            2
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

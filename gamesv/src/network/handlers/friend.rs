@@ -357,7 +357,7 @@ pub fn handle_report_player_request(
         .progress
         .info
         .add_key_int(&key, 1);
-    let _ = state.player_components.progress.save(&state.fs);
+    state.dirty_saves.mark_progress_dirty();
     tracing::info!(
         target: "social",
         "player {} reported {} (reason={}, source={})",

@@ -64,12 +64,7 @@ pub fn handle_add_vision_equip_group_request(
             name,
             slots: equip.slots,
         });
-    PlayerEchoComponent::save_presets(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.preset_info,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_presets_dirty();
 
     Ok(AddVisionEquipGroupResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -123,12 +118,7 @@ pub fn handle_put_vision_group_to_top_request(
             .preset_info
             .groups
             .insert(0, group);
-        PlayerEchoComponent::save_presets(
-            &state.fs,
-            state.player_id,
-            &state.player_components.echo.preset_info,
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_echo_presets_dirty();
     }
 
     Ok(PutVisionGroupToTopResponse {
@@ -152,12 +142,7 @@ pub fn handle_change_vision_group_name_request(
     let idx = req.Index as usize;
     state.player_components.echo.preset_info.groups[idx].name =
         String::from_utf8_lossy(&req.Name).into_owned();
-    PlayerEchoComponent::save_presets(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.preset_info,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_presets_dirty();
 
     Ok(ChangeVisionGroupNameResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -183,12 +168,7 @@ pub fn handle_delete_vision_equip_group_request(
         .preset_info
         .groups
         .remove(req.Index as usize);
-    PlayerEchoComponent::save_presets(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.preset_info,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_presets_dirty();
 
     Ok(DeleteVisionEquipGroupResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -286,12 +266,7 @@ fn apply_group_impl(
         }
     }
 
-    PlayerEchoComponent::save_all(
-        &state.fs,
-        state.player_id,
-        &state.player_components.echo.echo_map,
-    )
-    .map_err(|e| e.to_string())?;
+    state.dirty_saves.mark_echo_all_dirty();
     shared::push_role_prop_update(state, &changed_roles)?;
     shared::refresh_role_entities(state, &changed_roles)?;
 
@@ -324,12 +299,7 @@ pub fn handle_phantom_batch_oper_request(
         }
     }
     if changed {
-        PlayerEchoComponent::save_all(
-            &state.fs,
-            state.player_id,
-            &state.player_components.echo.echo_map,
-        )
-        .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_echo_all_dirty();
     }
     Ok(PhantomBatchOperResponse {
         ErrCode: Some(ErrorCode::Success),
@@ -395,11 +365,7 @@ pub fn handle_phantom_setting_update_request(
             .progress
             .info
             .set_key_str(&nkey, &name_str);
-        state
-            .player_components
-            .progress
-            .save(&state.fs)
-            .map_err(|e| e.to_string())?;
+        state.dirty_saves.mark_progress_dirty();
     }
     Ok(PhantomSettingUpdateResponse {
         ErrorCode: Some(ErrorCode::Success),

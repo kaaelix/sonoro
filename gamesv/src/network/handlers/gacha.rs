@@ -47,41 +47,6 @@ mod view_type {
 const ITEM_ID_AFTERGLOW_CORAL: i32 = 50003;
 const ITEM_ID_OSCILLATED_CORAL: i32 = 50004;
 
-fn save_inventory_info(
-    fs: &sonoro_common::fs::FileSystem,
-    inventory_comp: &PlayerInventoryComponent,
-) -> Result<(), String> {
-    let path = format!(
-        "player/{}/{}",
-        inventory_comp.player_id,
-        InventoryInfo::DATA_PATH
-    );
-    comp_util::save_struct(fs, &inventory_comp.info, &path).map_err(|e| e.to_string())
-}
-
-fn save_weapon_info(
-    fs: &sonoro_common::fs::FileSystem,
-    weapon_comp: &PlayerWeaponComponent,
-    incr_id: i32,
-    weapon: &WeaponItem,
-) -> Result<(), String> {
-    let path = format!(
-        "player/{}/{}/{}",
-        weapon_comp.player_id,
-        WeaponItem::DATA_DIR,
-        incr_id
-    );
-    comp_util::save_struct(fs, weapon, &path).map_err(|e| e.to_string())
-}
-
-fn save_gacha_info(
-    fs: &sonoro_common::fs::FileSystem,
-    comp: &PlayerGachaComponent,
-) -> Result<(), String> {
-    let path = format!("player/{}/{}", comp.player_id, GachaInfo::DATA_PATH);
-    comp_util::save_struct(fs, &comp.info, &path).map_err(|e| e.to_string())
-}
-
 fn role_waveband_item(assets: &Assets, role_id: i32) -> Option<i32> {
     let role = assets.tables.role_info.get_data_by_id(&role_id)?;
     if role.ResonantChainGroupId == 0 {
@@ -476,7 +441,7 @@ pub fn handle_gacha_info_request(
         }
     }
     infos.sort_by(|a, b| cmp_gacha_info(&state.assets, a, b, pre_4_0));
-    save_gacha_info(&state.fs, &state.player_components.gacha)?;
+    state.dirty_saves.mark_gacha_dirty();
     Ok(GachaInfoResponse {
         ErrorCode: Some(ErrorCode::Success),
         GachaInfos: infos,
@@ -505,7 +470,7 @@ pub fn handle_gacha_use_pool_request(
         .info
         .ensure_banner(req.GachaId, req.PoolId);
     banner.selected_pool_id = req.PoolId;
-    save_gacha_info(&state.fs, &state.player_components.gacha)?;
+    state.dirty_saves.mark_gacha_dirty();
     Ok(GachaUsePoolResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1366,9 +1331,19 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
         });
     }
 
+    let always_five_star = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("gm:gacha_always_5star")
+        != 0;
     let mut rolled = Vec::with_capacity(req.GachaTimes.max(0) as usize);
     for _ in 0..req.GachaTimes.max(0) {
-        let rarity = determine_rarity(&next_bucket, req.GachaId, view.Type)?;
+        let rarity = if always_five_star {
+            5
+        } else {
+            determine_rarity(&next_bucket, req.GachaId, view.Type)?
+        };
         let reward_id = match choose_reward(&state.assets, &view, &mut next_bucket, rarity, pre_4_0) {
             Ok(id) => id,
             Err(Some(code)) => {
@@ -1385,6 +1360,7 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
 
     let consumed = consume::consume_costs(
         &mut state.conn,
+        Some(&mut state.dirty_saves),
         &state.fs,
         &mut state.player_components.basic,
         &mut state.player_components.inventory,
@@ -1442,17 +1418,12 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
                 ..Default::default()
             };
             let proto = weapon.to_proto(incr_id);
-            save_weapon_info(
-                &state.fs,
-                &state.player_components.weapon,
-                incr_id,
-                &weapon,
-            )?;
             state
                 .player_components
                 .weapon
                 .weapon_map
                 .insert(incr_id, weapon);
+            state.dirty_saves.mark_weapon_dirty(incr_id);
             added_weapons.push(proto);
 
             let quality = item_quality(&state.assets, reward_id);
@@ -1522,23 +1493,19 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
             } else {
                 let new_role =
                     RoleInfo::create_default(&state.assets, reward_id).map_err(|e| e.to_string())?;
-                let role_path = format!(
-                    "player/{}/role/{}",
-                    state.player_components.role.player_id, reward_id
-                );
-                comp_util::save_struct(&state.fs, &new_role, &role_path)
-                    .map_err(|e| e.to_string())?;
                 state
                     .player_components
                     .role
                     .role_map
                     .insert(reward_id, new_role);
-                if role_helper::ensure_role_weapon(
+                state.dirty_saves.mark_role_dirty(reward_id);
+                if role_helper::ensure_role_weapon_with_dirty(
                     &state.fs,
                     &state.assets,
                     &mut state.player_components.role,
                     &mut state.player_components.weapon,
                     reward_id,
+                    Some(&mut state.dirty_saves),
                 )
                 .unwrap_or(false)
                     && let Some(rinfo) = state.player_components.role.role_map.get(&reward_id)
@@ -1576,7 +1543,7 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
         results.push(gacha_result);
     }
 
-    save_gacha_info(&state.fs, &state.player_components.gacha)?;
+    state.dirty_saves.mark_gacha_dirty();
 
     if !added_weapons.is_empty() {
         let _ = state.conn.push_msg(
@@ -1599,7 +1566,7 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
         );
     }
     if has_inventory_updates {
-        save_inventory_info(&state.fs, &state.player_components.inventory)?;
+        state.dirty_saves.mark_inventory_dirty();
         if !added_items.is_empty() {
             let _ = state.conn.push_msg(
                 NormalItemAddNotify::MSG_ID,

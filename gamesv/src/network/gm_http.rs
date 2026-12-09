@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::env;
 use std::fs;
@@ -15,9 +16,11 @@ use rusqlite::{Connection as SqliteConnection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_data::Assets;
+use sonoro_gamesv_fs::echo_info;
 use sonoro_gamesv_logic::commands;
-use sonoro_gamesv_logic::commands::{attribute, cheat, js_patches, progression};
+use sonoro_gamesv_logic::commands::{attribute, cheat, progression};
 use sonoro_gamesv_logic::event_queue::EventQueue;
+use sonoro_gamesv_logic::helpers::{calabash, client_compat};
 use tokio::sync::oneshot;
 
 use super::aki_logic_bridge;
@@ -551,6 +554,27 @@ fn parse_gm_action(s: &str) -> Option<GmAction> {
         "switch_rover" => Some(GmAction::SwitchRover),
         "reset_player" => Some(GmAction::ResetPlayer),
         "rotate_gm_key" => Some(GmAction::RotateGmKey),
+        "god_mode" => Some(GmAction::GodMode),
+        "one_hit_kill" => Some(GmAction::OneHitKill),
+        "damage_mult" => Some(GmAction::DamageMult),
+        "no_cd" => Some(GmAction::NoCd),
+        "inf_stamina" => Some(GmAction::InfStamina),
+        "full_energy" => Some(GmAction::FullEnergy),
+        "speed_mult" => Some(GmAction::SpeedMult),
+        "atk_speed" => Some(GmAction::AtkSpeed),
+        "stat_boost" => Some(GmAction::StatBoost),
+        "kill_all" => Some(GmAction::KillAll),
+        "refill_energy" => Some(GmAction::RefillEnergy),
+        "calabash_max" => Some(GmAction::CalabashMax),
+        "unlock_skins" => Some(GmAction::UnlockSkins),
+        "unlock_recipes" => Some(GmAction::UnlockRecipes),
+        "give_all_weapons" => Some(GmAction::GiveAllWeapons),
+        "echo_max_all" => Some(GmAction::EchoMaxAll),
+        "gacha_5star" => Some(GmAction::Gacha5Star),
+        "unlock_all_achievements" => Some(GmAction::UnlockAllAchievements),
+        "teleport_tp" => Some(GmAction::TeleportTp),
+        "teleport_pos" => Some(GmAction::TeleportPos),
+        "spawn_boss" => Some(GmAction::SpawnBoss),
         _ => None,
     }
 }
@@ -788,16 +812,22 @@ fn build_catalog_json(
                 star: i32,
                 elem: i32,
                 weapon: i32,
-                name: &'a str,
+                name: String,
                 abp: &'a str,
             }
             let mut rows = Vec::new();
             for r in &assets.tables.role_info.items {
-                if !(1000..=1999).contains(&r.Id) || r.IsTrial || r.RoleType != 1 {
+                if !(1000..=1999).contains(&r.Id)
+                    || r.IsTrial
+                    || r.RoleType != 1
+                    || client_compat::is_v4_only_role(r.Id)
+                {
                     continue;
                 }
-                if !id_matches_query(r.Id, &r.UiScenePerformanceABP, q)
-                    && !id_matches_query(r.Id, &r.Name, q)
+                let name = gm_i18n::role_name(r.Id, &r.UiScenePerformanceABP);
+                if !id_matches_query(r.Id, &name, q)
+                    && !contains_case_insensitive(&r.UiScenePerformanceABP, q)
+                    && !contains_case_insensitive(&r.Name, q)
                 {
                     continue;
                 }
@@ -806,13 +836,12 @@ fn build_catalog_json(
                     star: r.QualityId,
                     elem: r.ElementId,
                     weapon: r.WeaponType,
-                    name: &r.Name,
+                    name,
                     abp: &r.UiScenePerformanceABP,
                 });
-                if rows.len() >= MAX_ROWS {
-                    break;
-                }
             }
+            rows.sort_by(|a, b| b.star.cmp(&a.star).then_with(|| a.id.cmp(&b.id)));
+            rows.truncate(MAX_ROWS);
             serde_json::json!({ "items": rows }).to_string()
         }
         "weapons" => {
@@ -822,12 +851,31 @@ fn build_catalog_json(
                 star: i32,
                 wtype: i32,
                 kind: &'a str,
+                name: String,
             }
             let mut rows = Vec::new();
             for w in &assets.tables.weapon_conf.items {
+                if client_compat::is_v4_only_weapon(w.ItemId) {
+                    continue;
+                }
+                if let Some(tf) = type_filter {
+                    let matched = match tf {
+                        50 => w.QualityId == 5,
+                        40 => w.QualityId >= 4,
+                        1..=5 => w.WeaponType == tf,
+                        _ => true,
+                    };
+                    if !matched {
+                        continue;
+                    }
+                }
                 let wlabel = gm_i18n::weapon_type_name(w.WeaponType);
-                let full_tag = format!("{wlabel} ({}★)", w.QualityId);
-                if !id_matches_query(w.ItemId, &full_tag, q) {
+                let name = gm_i18n::weapon_name(w.ItemId, w.WeaponType, w.QualityId);
+                let star_tag = format!("{}★", w.QualityId);
+                if !id_matches_query(w.ItemId, &name, q)
+                    && !contains_case_insensitive(wlabel, q)
+                    && !contains_case_insensitive(&star_tag, q)
+                {
                     continue;
                 }
                 rows.push(WepCat {
@@ -835,11 +883,11 @@ fn build_catalog_json(
                     star: w.QualityId,
                     wtype: w.WeaponType,
                     kind: wlabel,
+                    name,
                 });
-                if rows.len() >= MAX_ROWS {
-                    break;
-                }
             }
+            rows.sort_by(|a, b| b.star.cmp(&a.star).then_with(|| a.id.cmp(&b.id)));
+            rows.truncate(MAX_ROWS);
             serde_json::json!({ "items": rows }).to_string()
         }
         "echoes" => {
@@ -848,11 +896,25 @@ fn build_catalog_json(
                 id: i32,
                 mon: i32,
                 star: i32,
+                rarity: i32,
                 cost_hint: &'a str,
+                name: String,
                 fetters: &'a [i32],
+                fetter_names: Vec<String>,
             }
             let mut rows = Vec::new();
             for p in &assets.tables.phantom_item.items {
+                if p.QualityId != 5
+                    || client_compat::is_v4_only_phantom_item(p.ItemId)
+                    || !echo_info::valid_default_owned_item(assets, p)
+                {
+                    continue;
+                }
+                if let Some(tf) = type_filter
+                    && tf != p.Rarity
+                {
+                    continue;
+                }
                 let cost_lbl = match p.Rarity {
                     0 => "Cost 1 (Common)",
                     1 => "Cost 3 (Elite)",
@@ -860,8 +922,17 @@ fn build_catalog_json(
                     3 => "Cost 4 (Calamity)",
                     _ => "Echo",
                 };
-                if !id_matches_query(p.ItemId, cost_lbl, q)
+                let name = gm_i18n::echo_name(p.MonsterId, p.ItemId, p.Rarity);
+                let fetter_names: Vec<String> = p
+                    .FetterGroup
+                    .iter()
+                    .map(|&fid| gm_i18n::fetter_name(fid))
+                    .collect();
+                if !id_matches_query(p.ItemId, &name, q)
                     && !id_matches_query(p.MonsterId, cost_lbl, q)
+                    && !fetter_names
+                        .iter()
+                        .any(|fnm| contains_case_insensitive(fnm, q))
                 {
                     continue;
                 }
@@ -869,13 +940,102 @@ fn build_catalog_json(
                     id: p.ItemId,
                     mon: p.MonsterId,
                     star: p.QualityId,
+                    rarity: p.Rarity,
                     cost_hint: cost_lbl,
+                    name,
                     fetters: &p.FetterGroup,
+                    fetter_names,
                 });
-                if rows.len() >= MAX_ROWS {
-                    break;
+            }
+            rows.sort_by(|a, b| b.rarity.cmp(&a.rarity).then_with(|| a.name.cmp(&b.name)));
+            rows.truncate(MAX_ROWS);
+            serde_json::json!({ "items": rows }).to_string()
+        }
+        "sonatas" => {
+            #[derive(Serialize)]
+            struct SonataCat {
+                id: i32,
+                name: String,
+            }
+            let mut ids = BTreeSet::new();
+            for p in &assets.tables.phantom_item.items {
+                if !client_compat::is_v4_only_phantom_item(p.ItemId) {
+                    for &fid in &p.FetterGroup {
+                        if fid > 0 {
+                            ids.insert(fid);
+                        }
+                    }
                 }
             }
+            let rows: Vec<SonataCat> = ids
+                .into_iter()
+                .filter_map(|id| {
+                    let name = gm_i18n::fetter_name(id);
+                    if !id_matches_query(id, &name, q) {
+                        return None;
+                    }
+                    Some(SonataCat { id, name })
+                })
+                .collect();
+            serde_json::json!({ "items": rows }).to_string()
+        }
+        "bosses" => {
+            #[derive(Serialize)]
+            struct BossCat {
+                entity_id: i32,
+                map_id: i32,
+                name: &'static str,
+                tier: &'static str,
+            }
+            const BOSSES: &[(&str, i32, i32, &str)] = &[
+                ("Tempest Mephis", 130_000_225, 8, "Overlord"),
+                ("Thundering Mephis", 110_000_570, 8, "Overlord"),
+                ("Crownless", 310_000_014, 8, "Overlord"),
+                ("Inferno Rider", 110_001_087, 8, "Overlord"),
+                ("Impermanence Heron", 122_005_479, 8, "Overlord"),
+                ("Lampylumen Myriad", 134_000_708, 8, "Overlord"),
+                ("Feilian Beringal", 106_002_642, 8, "Overlord"),
+                ("Mourning Aix", 118_700_916, 8, "Overlord"),
+                ("Mech Abomination", 118_003_818, 8, "Overlord"),
+                ("Bell-Borne Geochelone", 121_000_938, 8, "Calamity"),
+                ("Scar: Aberrant Nightmare", 316_800_002, 100, "Calamity"),
+                ("Dreamless", 102_800_000, 2031, "Calamity"),
+                ("Jué", 662_900_000, 2041, "Calamity"),
+                ("Fallacy of No Return", 136_750_513, 900, "Overlord"),
+                ("Lorelei", 106_900_593, 8, "Overlord"),
+                ("Sentry Construct", 122_900_002, 8, "Overlord"),
+                ("Dragon of Dirge", 133_850_396, 8, "Overlord"),
+                ("Fleurdelys", 241_000_004, 2061, "Calamity"),
+                ("Lioness of Glory", 121_850_055, 8, "Overlord"),
+                ("Fenrico", 172_700_154, 905, "Overlord"),
+                ("Nightmare: Hecate", 255_750_011, 2103, "Calamity"),
+                ("The False Sovereign", 157_750_591, 8, "Overlord"),
+                ("Threnodian: Leviathan", 316_800_004, 2071, "Calamity"),
+                ("Hyvatia", 242_700_100, 906, "Overlord"),
+                ("Reactor Husk", 146_700_139, 906, "Overlord"),
+                ("Sigillum", 200_750_017, 892, "Calamity"),
+                ("Voidworm", 131_700_046, 906, "Calamity"),
+                ("Aleph-1's Creation", 316_850_004, 2091, "Calamity"),
+                ("Myriad Snare: Rustfire Chassis", 180_750_199, 8, "Overlord"),
+                ("Thousand-Puppet Pavilion", 316_750_000, 892, "Calamity"),
+                ("Suhsin the Inevitable", 168_850_004, 1597, "Calamity"),
+            ];
+            let rows: Vec<BossCat> = BOSSES
+                .iter()
+                .filter_map(|&(name, entity_id, map_id, tier)| {
+                    if !id_matches_query(entity_id, name, q)
+                        && !contains_case_insensitive(tier, q)
+                    {
+                        return None;
+                    }
+                    Some(BossCat {
+                        entity_id,
+                        map_id,
+                        name,
+                        tier,
+                    })
+                })
+                .collect();
             serde_json::json!({ "items": rows }).to_string()
         }
         _ => {
@@ -884,22 +1044,40 @@ fn build_catalog_json(
                 id: i32,
                 star: i32,
                 kind: &'a str,
+                main_type: i32,
+                name: String,
+                #[serde(skip)]
+                has_en_name: bool,
             }
             let mut rows = Vec::new();
             for it in &assets.tables.item_info.items {
+                if let Some(tf) = type_filter
+                    && tf != it.MainTypeId
+                {
+                    continue;
+                }
                 let tag = gm_i18n::item_kind_name(it.MainTypeId, it.ItemType);
-                if !id_matches_query(it.Id, tag, q) {
+                let name = gm_i18n::item_name(it.Id, it.MainTypeId, it.ItemType);
+                let has_en_name = !name.starts_with(tag) || !name.contains(" #");
+                if !id_matches_query(it.Id, &name, q) && !contains_case_insensitive(tag, q) {
                     continue;
                 }
                 rows.push(ItemCat {
                     id: it.Id,
                     star: it.QualityId,
                     kind: tag,
+                    main_type: it.MainTypeId,
+                    name,
+                    has_en_name,
                 });
-                if rows.len() >= MAX_ROWS {
-                    break;
-                }
             }
+            rows.sort_by(|a, b| {
+                b.has_en_name
+                    .cmp(&a.has_en_name)
+                    .then_with(|| b.star.cmp(&a.star))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            rows.truncate(MAX_ROWS);
             serde_json::json!({ "items": rows }).to_string()
         }
     }
@@ -934,6 +1112,17 @@ struct PlayerSnapshot<'a> {
     tp_unlocked: usize,
     tp_total: usize,
     roles_owned: usize,
+    calabash_lv: i32,
+    cur_map_id: i32,
+    cheat_god_mode: bool,
+    cheat_one_hit_kill: bool,
+    cheat_damage_mult: i32,
+    cheat_no_cd: bool,
+    cheat_inf_stamina: bool,
+    cheat_speed_mult: i32,
+    cheat_atk_speed: i32,
+    cheat_stat_boost: u8,
+    gacha_always_5star: bool,
     quest_res_state: i64,
     quest_block_state: i64,
     missing_resource_quests: Vec<i32>,
@@ -985,6 +1174,44 @@ fn build_snapshot<'a>(
         Vec::new()
     };
 
+    let calabash_lv = calabash::current_level(
+        &state.assets,
+        &state.player_components.basic,
+        &state.player_components.echo,
+    );
+    let cur_inst = state
+        .scene
+        .as_ref()
+        .map_or(state.player_components.scene.last_scene_info.instance_id, |sc| {
+            sc.instance_id
+        });
+    let cur_map_id = state.assets.resolve_map_config_id(cur_inst);
+    let (
+        cheat_god_mode,
+        cheat_one_hit_kill,
+        cheat_damage_mult,
+        cheat_no_cd,
+        cheat_inf_stamina,
+        cheat_speed_mult,
+        cheat_atk_speed,
+        cheat_stat_boost,
+    ) = state.scene.as_ref().map_or(
+        (false, false, 1, false, false, 100, 100, 0),
+        |sc| {
+            (
+                sc.cheat_god_mode,
+                sc.cheat_one_hit_kill,
+                sc.cheat_damage_mult,
+                sc.cheat_no_cd,
+                sc.cheat_inf_stamina,
+                sc.cheat_speed_mult,
+                sc.cheat_atk_speed,
+                sc.cheat_stat_boost,
+            )
+        },
+    );
+    let gacha_always_5star = progress.get_key_int("gm:gacha_always_5star") > 0;
+
     PlayerSnapshot {
         online: true,
         online_players,
@@ -1000,6 +1227,17 @@ fn build_snapshot<'a>(
         tp_unlocked: map_info.unlocked_teleporters.len(),
         tp_total: state.assets.tables.teleporter.items.len(),
         roles_owned: state.player_components.role.role_map.len(),
+        calabash_lv,
+        cur_map_id,
+        cheat_god_mode,
+        cheat_one_hit_kill,
+        cheat_damage_mult,
+        cheat_no_cd,
+        cheat_inf_stamina,
+        cheat_speed_mult,
+        cheat_atk_speed,
+        cheat_stat_boost,
+        gacha_always_5star,
         quest_res_state: progress.get_key_int("quest:res_state"),
         quest_block_state: progress.get_key_int("quest:block_state"),
         missing_resource_quests,
@@ -1031,6 +1269,7 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     &state.fs,
                     &state.assets,
                     &mut state.conn,
+                    &mut state.dirty_saves,
                     &mut state.player_components.basic,
                     &mut state.player_components.inventory,
                     &mut state.player_components.weapon,
@@ -1047,6 +1286,7 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     &state.fs,
                     &state.assets,
                     &mut state.conn,
+                    &mut state.dirty_saves,
                     &mut state.player_components.basic,
                     &mut state.player_components.role,
                     &state.player_components.weapon,
@@ -1061,6 +1301,7 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     &mut events,
                     &state.fs,
                     &mut state.conn,
+                    &mut state.dirty_saves,
                     &mut state.player_components.basic,
                     job.int_a,
                 )
@@ -1078,6 +1319,7 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     &state.fs,
                     &state.assets,
                     &mut state.conn,
+                    &mut state.dirty_saves,
                     &mut state.player_components.basic,
                     &mut state.player_components.role,
                     &state.player_components.weapon,
@@ -1098,6 +1340,7 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     &state.fs,
                     &state.assets,
                     &mut state.conn,
+                    &mut state.dirty_saves,
                     &mut state.player_components.basic,
                     &mut state.player_components.role,
                     &mut state.player_components.weapon,
@@ -1118,6 +1361,7 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     &state.fs,
                     &state.assets,
                     &mut state.conn,
+                    &mut state.dirty_saves,
                     state.scene.as_mut(),
                     &mut state.player_components.role,
                     &state.player_components.weapon,
@@ -1138,6 +1382,7 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     &state.fs,
                     &state.assets,
                     &mut state.conn,
+                    &mut state.dirty_saves,
                     state.scene.as_mut(),
                     &mut state.player_components.role,
                     &state.player_components.weapon,
@@ -1160,6 +1405,7 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     &state.fs,
                     &state.assets,
                     &mut state.conn,
+                    &mut state.dirty_saves,
                     state.scene.as_mut(),
                     &mut state.player_components.role,
                     &mut state.player_components.weapon,
@@ -1191,6 +1437,7 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     &state.fs,
                     &state.assets,
                     &mut state.conn,
+                    &mut state.dirty_saves,
                     &mut state.player_components.map,
                 )
                 .map_err(|e| e.to_string())?;
@@ -1215,20 +1462,363 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     &state.fs,
                     &mut state.player_components.role,
                     &mut state.conn,
+                    &mut state.dirty_saves,
                 );
             }
             GmAction::ResetCd => {
-                js_patches::reset_cd::call(&mut events, &mut state.conn, state.player_id)
+                let sc = state
+                    .scene
+                    .as_mut()
+                    .ok_or_else(|| "player has no active scene".to_string())?;
+                cheat::no_cd::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    sc,
+                    &mut state.player_components.role,
+                    &state.player_components.weapon,
+                    &state.player_components.echo,
+                    Some(true),
+                )
+                .map_err(|e| e.to_string())?;
+                cheat::full_energy::call(
+                    &mut events,
+                    &state.fs,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    sc,
+                )
                     .map_err(|e| e.to_string())?;
             }
             GmAction::NoCdMode => {
-                js_patches::team_cd_controller::call(
+                let sc = state
+                    .scene
+                    .as_mut()
+                    .ok_or_else(|| "player has no active scene".to_string())?;
+                cheat::no_cd::call(
                     &mut events,
+                    &state.fs,
+                    &state.assets,
                     &mut state.conn,
-                    state.player_id,
-                    job.int_a,
+                    &mut state.dirty_saves,
+                    sc,
+                    &mut state.player_components.role,
+                    &state.player_components.weapon,
+                    &state.player_components.echo,
+                    Some(job.int_a != 0),
                 )
                 .map_err(|e| e.to_string())?;
+            }
+            GmAction::GodMode => {
+                let sc = state
+                    .scene
+                    .as_mut()
+                    .ok_or_else(|| "player has no active scene".to_string())?;
+                let on_opt = if job.target_str == "toggle" {
+                    None
+                } else {
+                    Some(job.flag)
+                };
+                cheat::god_mode::call(&mut events, sc, on_opt).map_err(|e| e.to_string())?;
+            }
+            GmAction::OneHitKill => {
+                let sc = state
+                    .scene
+                    .as_mut()
+                    .ok_or_else(|| "player has no active scene".to_string())?;
+                let on_opt = if job.target_str == "toggle" {
+                    None
+                } else {
+                    Some(job.flag)
+                };
+                cheat::one_hit_kill::call(&mut events, sc, on_opt).map_err(|e| e.to_string())?;
+            }
+            GmAction::DamageMult => {
+                let sc = state
+                    .scene
+                    .as_mut()
+                    .ok_or_else(|| "player has no active scene".to_string())?;
+                cheat::damage_mult::call(&mut events, sc, Some(job.int_a))
+                    .map_err(|e| e.to_string())?;
+            }
+            GmAction::NoCd => {
+                let sc = state
+                    .scene
+                    .as_mut()
+                    .ok_or_else(|| "player has no active scene".to_string())?;
+                let on_opt = if job.target_str == "toggle" {
+                    None
+                } else {
+                    Some(job.flag)
+                };
+                cheat::no_cd::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    sc,
+                    &mut state.player_components.role,
+                    &state.player_components.weapon,
+                    &state.player_components.echo,
+                    on_opt,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::InfStamina => {
+                let sc = state
+                    .scene
+                    .as_mut()
+                    .ok_or_else(|| "player has no active scene".to_string())?;
+                let on_opt = if job.target_str == "toggle" {
+                    None
+                } else {
+                    Some(job.flag)
+                };
+                cheat::inf_stamina::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    sc,
+                    &mut state.player_components.role,
+                    &state.player_components.weapon,
+                    &state.player_components.echo,
+                    on_opt,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::FullEnergy => {
+                let sc = state
+                    .scene
+                    .as_mut()
+                    .ok_or_else(|| "player has no active scene".to_string())?;
+                cheat::full_energy::call(
+                    &mut events,
+                    &state.fs,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    sc,
+                )
+                    .map_err(|e| e.to_string())?;
+            }
+            GmAction::SpeedMult => {
+                let sc = state
+                    .scene
+                    .as_mut()
+                    .ok_or_else(|| "player has no active scene".to_string())?;
+                cheat::speed_mult::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    sc,
+                    &mut state.player_components.role,
+                    &state.player_components.weapon,
+                    &state.player_components.echo,
+                    Some(job.int_a),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::AtkSpeed => {
+                let sc = state
+                    .scene
+                    .as_mut()
+                    .ok_or_else(|| "player has no active scene".to_string())?;
+                cheat::atk_speed::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    sc,
+                    &mut state.player_components.role,
+                    &state.player_components.weapon,
+                    &state.player_components.echo,
+                    Some(job.int_a),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::StatBoost => {
+                let sc = state
+                    .scene
+                    .as_mut()
+                    .ok_or_else(|| "player has no active scene".to_string())?;
+                cheat::stat_boost::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    sc,
+                    &mut state.player_components.role,
+                    &state.player_components.weapon,
+                    &state.player_components.echo,
+                    Some(job.int_a),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::KillAll => {
+                let mut rt = state.as_runtime(
+                    &mut events,
+                    Some(super::handlers::activity::push_activity_update_notify),
+                );
+                commands::dispatch(&mut rt, "kill_all", now_ms).map_err(|e| e.to_string())?;
+            }
+            GmAction::RefillEnergy => {
+                let amt_opt = if job.int_a > 0 {
+                    Some(job.int_a)
+                } else {
+                    None
+                };
+                cheat::refill_energy::call(
+                    &mut events,
+                    &state.fs,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    &mut state.player_components.basic,
+                    amt_opt,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::CalabashMax => {
+                cheat::calabash_max::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    &mut state.player_components.basic,
+                    &mut state.player_components.echo,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::UnlockSkins => {
+                cheat::unlock_skins::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    state.player_id,
+                    &mut state.player_components.cosmetic,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::UnlockRecipes => {
+                cheat::unlock_recipes::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    state.player_id,
+                    &mut state.player_components.progress,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::GiveAllWeapons => {
+                let min_star = if job.int_a > 0 { job.int_a } else { 5 };
+                let lv = if job.int_b > 0 { job.int_b } else { 90 };
+                let rank = if job.int_c > 0 { job.int_c } else { 5 };
+                cheat::give_all_weapons::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    state.player_id,
+                    &mut state.player_components.weapon,
+                    Some(min_star),
+                    Some(lv),
+                    Some(rank),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::EchoMaxAll => {
+                cheat::echo_max_all::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    state.scene.as_mut(),
+                    &mut state.player_components.role,
+                    &state.player_components.weapon,
+                    &mut state.player_components.echo,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::Gacha5Star => {
+                let on_opt = if job.target_str == "toggle" {
+                    None
+                } else {
+                    Some(job.flag)
+                };
+                cheat::gacha_5star::call(
+                    &mut events,
+                    &state.fs,
+                    &mut state.dirty_saves,
+                    &mut state.player_components.progress,
+                    on_opt,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::UnlockAllAchievements => {
+                cheat::unlock_all_achievements::call(
+                    &mut events,
+                    &state.fs,
+                    &state.assets,
+                    &mut state.conn,
+                    &mut state.dirty_saves,
+                    state.player_id,
+                    &state.player_components.role,
+                    &state.player_components.echo,
+                    &mut state.player_components.progress,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            GmAction::TeleportTp => {
+                let msg = super::handlers::teleport::gm_teleport_to_teleporter(
+                    state,
+                    &mut events,
+                    job.int_a,
+                )?;
+                if !state.gm_output.output.is_empty() {
+                    state.gm_output.output.push('\n');
+                }
+                state.gm_output.output.push_str(&msg);
+            }
+            GmAction::TeleportPos => {
+                let nums: Vec<f32> = job
+                    .target_str
+                    .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| s.parse::<f32>().ok())
+                    .collect();
+                let (x, y, z) = if nums.len() >= 3 {
+                    (nums[0], nums[1], nums[2])
+                } else {
+                    (job.int_a as f32, job.int_b as f32, job.int_c as f32)
+                };
+                let msg =
+                    super::handlers::teleport::gm_teleport_to_coords(state, &mut events, x, y, z)?;
+                if !state.gm_output.output.is_empty() {
+                    state.gm_output.output.push('\n');
+                }
+                state.gm_output.output.push_str(&msg);
+            }
+            GmAction::SpawnBoss => {
+                let mut rt = state.as_runtime(
+                    &mut events,
+                    Some(super::handlers::activity::push_activity_update_notify),
+                );
+                let cmd = format!("spawn_map {} {}", job.int_a, job.int_b);
+                commands::dispatch(&mut rt, &cmd, now_ms).map_err(|e| e.to_string())?;
             }
             GmAction::RepairAccount => {
                 let mut qctx = state.quest_context(&mut events);
@@ -1240,11 +1830,12 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                 } else {
                     &job.target_str
                 };
-                cheat::switch_rover::call(
+                cheat::switch_rover::call_with_dirty(
                     &mut events,
                     &state.fs,
                     &state.assets,
                     &mut state.conn,
+                    Some(&mut state.dirty_saves),
                     state.scene.as_mut(),
                     &mut state.player_components.basic,
                     &mut state.player_components.role,
@@ -1448,5 +2039,55 @@ mod tests {
         assert!(!tmp.join("player/10001").exists());
         assert!(lookup_player_sign_token(&tmp, Some(fs_root.as_ref()), 10001).is_none());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gm_en_catalog_and_action_parsers_expose_readable_names() {
+        assert_eq!(gm_i18n::weapon_name(21010074, 1, 4), "Autumntrace");
+        assert_eq!(gm_i18n::item_name(3, 0, 0), "Astrite");
+        assert_eq!(gm_i18n::item_name(10800, 4, 3), "Crystal Solvent");
+        assert_eq!(gm_i18n::fetter_name(1), "Freezing Frost");
+        assert!(gm_i18n::echo_name(340000010, 60000395, 2).contains("Crownless"));
+
+        for act in [
+            "god_mode",
+            "one_hit_kill",
+            "damage_mult",
+            "no_cd",
+            "inf_stamina",
+            "full_energy",
+            "speed_mult",
+            "atk_speed",
+            "stat_boost",
+            "kill_all",
+            "refill_energy",
+            "calabash_max",
+            "unlock_skins",
+            "unlock_recipes",
+            "give_all_weapons",
+            "echo_max_all",
+            "gacha_5star",
+            "unlock_all_achievements",
+            "teleport_tp",
+            "teleport_pos",
+            "spawn_boss",
+        ] {
+            assert!(parse_gm_action(act).is_some(), "missing parse for {act}");
+        }
+
+        let assets = crate::audit_tests::shared_assets();
+        let wep_json = build_catalog_json(&assets, "weapons", "Autumntrace", None);
+        assert!(wep_json.contains("\"name\":\"Autumntrace\""));
+        assert!(wep_json.contains("21010074"));
+
+        let item_json = build_catalog_json(&assets, "items", "Solvent", None);
+        assert!(item_json.contains("\"name\":\"Crystal Solvent\""));
+
+        let son_json = build_catalog_json(&assets, "sonatas", "Freezing Frost", None);
+        assert!(son_json.contains("\"id\":1"));
+
+        let boss_json = build_catalog_json(&assets, "bosses", "Fleurdelys", None);
+        assert!(boss_json.contains("241000004"));
+        assert!(boss_json.contains("2061"));
     }
 }

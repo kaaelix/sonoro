@@ -78,7 +78,7 @@ pub fn handle_attribute_changed_request(
                 .push_msg(CombatReceivePackNotify::MSG_ID, &CombatReceivePackNotify { Data: pack });
         }
         scene.mark_fsm_dirty(req.Id, wake_reason::ATTRIBUTE);
-        let _ = scene.save_entity_by_net_id(&state.fs, req.Id);
+        state.dirty_saves.mark_entity_dirty(req.Id);
     }
     Ok(AttributeChangedResponse {
         ErrorCode: Some(ErrorCode::Success),

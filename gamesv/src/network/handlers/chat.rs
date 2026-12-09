@@ -99,7 +99,7 @@ pub fn handle_private_chat_request(
     history.HistoryIsEnd = true;
     history.TotalNums = history.Chats.len() as i32;
     pb_kv::save_msg(
-        &state.fs,
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &private_chat_key(req.TargetUid),
         &history,

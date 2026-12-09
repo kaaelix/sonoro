@@ -246,6 +246,57 @@ pub fn is_v4_only_guide_group(id: i32) -> bool {
     )
 }
 
+pub fn is_v4_only_synthesis_formula(id: i32) -> bool {
+    matches!(id, 273..=319)
+}
+
+pub fn is_v4_only_cook_formula(id: i32) -> bool {
+    matches!(id, 10099..=10109)
+}
+
+pub fn is_v4_only_function_condition(id: i32) -> bool {
+    matches!(id, 10161 | 10171..=10173 | 10175 | 10_171_001)
+}
+
+pub fn is_v4_only_teleporter(id: i32) -> bool {
+    id == 3_830_001
+}
+
+pub fn is_v4_only_role_skin(id: i32) -> bool {
+    matches!(id, 81_001_213 | 81_001_513)
+}
+
+pub fn is_v4_only_phantom_item(id: i32) -> bool {
+    matches!(
+        id,
+        60_002_262..=60_002_265
+            | 60_002_272..=60_002_275
+            | 60_002_282..=60_002_285
+            | 60_002_292..=60_002_295
+            | 60_002_302..=60_002_305
+            | 60_002_312..=60_002_315
+            | 60_002_322..=60_002_325
+            | 60_002_332..=60_002_335
+            | 60_002_342..=60_002_345
+            | 60_002_352..=60_002_355
+            | 60_002_362..=60_002_365
+            | 60_002_372..=60_002_375
+            | 60_002_382..=60_002_385
+            | 60_002_392..=60_002_395
+            | 60_002_402..=60_002_405
+            | 60_002_412..=60_002_415
+            | 60_002_422..=60_002_425
+            | 60_002_432..=60_002_435
+            | 60_002_442..=60_002_445
+            | 60_002_452..=60_002_455
+            | 60_002_462..=60_002_465
+            | 60_002_522..=60_002_525
+            | 60_101_975
+            | 60_102_345
+            | 60_102_365
+    )
+}
+
 pub const PRE_4_0_COMMON_FSM_VERSION: i32 = 463_786_409;
 
 pub fn pre_4_0_fsm_version(v4_hash: i32) -> Option<i32> {
@@ -344,6 +395,20 @@ mod tests {
         assert!(is_v4_only_guide_group(20613));
         assert!(is_v4_only_guide_group(7000024));
         assert!(!is_v4_only_guide_group(10128));
+        assert!(is_v4_only_synthesis_formula(273));
+        assert!(is_v4_only_synthesis_formula(319));
+        assert!(!is_v4_only_synthesis_formula(272));
+        assert!(is_v4_only_cook_formula(10099));
+        assert!(is_v4_only_cook_formula(10109));
+        assert!(!is_v4_only_cook_formula(10098));
+        assert!(is_v4_only_function_condition(10161));
+        assert!(is_v4_only_function_condition(10_171_001));
+        assert!(!is_v4_only_function_condition(10001));
+        assert!(is_v4_only_teleporter(3_830_001));
+        assert!(is_v4_only_role_skin(81_001_213));
+        assert!(is_v4_only_phantom_item(60_002_262));
+        assert!(is_v4_only_phantom_item(60_102_365));
+        assert!(!is_v4_only_phantom_item(60_000_012));
 
         let mut fsm_pb = sonoro_proto::pb::EntityFsmComponentPb {
             HashCode: 328_202_689,

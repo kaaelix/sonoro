@@ -557,18 +557,35 @@ fn audit_91b_gsv18_and_gsv49_failure_retention_and_retry_safety() {
 
     let mut qctx = h.state.quest_context(&mut events);
     let mut lctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
-    let err = level_play::on_get_reward_treasure_box(&mut lctx, chest_ent.net_id);
-    assert!(err.is_err());
-    assert!(!h.state.player_components.quest.info.has_opened_chest(chest_cfg_id));
+    level_play::on_get_reward_treasure_box(&mut lctx, chest_ent.net_id).expect("queue chest grant");
+    assert!(h.state.player_components.quest.info.has_opened_chest(chest_cfg_id));
+    assert!(h.drain_count() > 0);
+    let flush_err = h.state.dirty_saves.flush_all(
+        &h.state.fs,
+        h.state.player_components.save_refs(),
+        h.state.scene.as_mut(),
+        &mut h.state.buff_timers,
+        &h.state.assets,
+        1_000,
+    );
+    assert!(flush_err.is_err());
+    assert!(h.state.dirty_saves.has_pending());
 
     fs::remove_dir_all(&inv_dir).unwrap();
     fs::remove_dir_all(&basic_dir).unwrap();
 
-    let mut qctx2 = h.state.quest_context(&mut events);
-    let mut lctx2 = level_play::LevelPlayContext::from_quest_ctx(&mut qctx2).unwrap();
-    level_play::on_get_reward_treasure_box(&mut lctx2, chest_ent.net_id).expect("retry chest");
-    assert!(h.state.player_components.quest.info.has_opened_chest(chest_cfg_id));
-    assert!(h.drain_count() > 0);
+    h.state
+        .dirty_saves
+        .flush_all(
+            &h.state.fs,
+            h.state.player_components.save_refs(),
+            h.state.scene.as_mut(),
+            &mut h.state.buff_timers,
+            &h.state.assets,
+            6_000,
+        )
+        .expect("retry dirty save flush");
+    assert!(!h.state.dirty_saves.has_pending());
 }
 
 #[test]

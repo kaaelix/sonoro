@@ -17,7 +17,7 @@ use sonoro_gamesv_logic::helpers::{
     role_attribute_sync, role_stats,
 };
 use sonoro_gamesv_logic::scene::Scene;
-use sonoro_gamesv_logic::schedulers::BuffTimerScheduler;
+use sonoro_gamesv_logic::schedulers::{BuffTimerScheduler, DirtySaveQueue};
 use sonoro_gamesv_logic::sink::PushSink;
 use sonoro_gamesv_logic::templates::role_entity_templates;
 use sonoro_proto::PbEnum;
@@ -317,6 +317,7 @@ pub fn push_role_prop_update(state: &mut State, changed_roles: &[i32]) -> Result
 pub fn refresh_role_entities(state: &mut State, changed_roles: &[i32]) -> Result<(), String> {
     let State {
         conn,
+        dirty_saves,
         fs,
         assets,
         player_components,
@@ -416,7 +417,7 @@ pub fn refresh_role_entities(state: &mut State, changed_roles: &[i32]) -> Result
         let mut events = EventQueue::new();
         let buff_changed = sync_echo_buff_effects(
             conn,
-            fs,
+            dirty_saves,
             &mut events,
             scene,
             assets,
@@ -467,9 +468,7 @@ pub fn refresh_role_entities(state: &mut State, changed_roles: &[i32]) -> Result
         scene.mark_fsm_dirty(net_id, wake_mask);
         buff_timers.ensure_entity_registered(scene, assets, net_id, now_ms);
         buff_timers.sync_entity_left_durations(scene, net_id, now_ms);
-        scene
-            .save_entity_by_net_id(fs, net_id)
-            .map_err(|e| e.to_string())?;
+        dirty_saves.mark_entity_dirty(net_id);
     }
 
     if !reset_roles.is_empty() {
@@ -486,6 +485,7 @@ pub fn refresh_role_entities(state: &mut State, changed_roles: &[i32]) -> Result
             now_ms,
         )
         .map_err(|e| e.to_string())?;
+        dirty_saves.mark_scene_all_dirty();
     }
 
     role_attribute_sync::push_role_info_notify_for_roles(
@@ -866,7 +866,7 @@ fn push_changed_attributes(
 #[allow(clippy::too_many_arguments)]
 fn sync_echo_buff_effects(
     conn: &mut Connection,
-    fs: &FileSystem,
+    dirty_saves: &mut DirtySaveQueue,
     events: &mut EventQueue,
     scene: &mut Scene,
     assets: &Assets,
@@ -930,7 +930,7 @@ fn sync_echo_buff_effects(
     }
 
     if !to_add_entries.is_empty() {
-        let _ = scene.save_entity_by_net_id(fs, entity_id);
+        dirty_saves.mark_entity_dirty(entity_id);
         buff_handlers::add_buff_to_entity(
             conn,
             events,

@@ -94,6 +94,77 @@ pub fn clear_scoped_world_pos(
     info.dynamic.ints.retain(|e| !prefixes.contains(&e.key));
 }
 
+pub fn clear_entity_motion_and_hook_progress(
+    info: &mut ProgressInfo,
+    assets: Option<&Assets>,
+    map_id: i32,
+    cfg_id: i64,
+) -> bool {
+    if cfg_id <= 0 {
+        return false;
+    }
+    let multi_map = assets.is_some_and(|a| a.indexes.level_entity_indices_by_id(cfg_id).len() > 1);
+    let allow_unscoped = map_id <= 0 || !multi_map;
+    let is_hook_entity = assets.is_some_and(|a| {
+        use sonoro_gamesv_data::tables::entity_components::extra::ExtraKind;
+        a.find_level_entity(map_id, cfg_id).is_some_and(|lcfg| {
+            lcfg.ComponentsData.has_extra(ExtraKind::HookLockPoint)
+                || a.find_template_config(&lcfg.BlueprintType)
+                    .is_some_and(|tpl| tpl.ComponentsData.has_extra(ExtraKind::HookLockPoint))
+        })
+    });
+    let id_str = cfg_id.to_string();
+    let scoped_tag = (map_id > 0).then(|| format!(":m{map_id}:{id_str}"));
+    let unscoped_tag = format!(":{id_str}");
+    let motion_prefixes = [
+        "world_pos:",
+        "quest_spline:",
+        "quest_spline_active:",
+        "scene_item_spline_active:",
+        "scene_item_spline_cfg:",
+        "scene_item_spline_status:",
+        "scene_item_spline_opt:",
+        "vehicle:spline_active:",
+        "vehicle:spline:",
+        "scene_item_move_target_active:",
+        "scene_item_move_target:",
+        "patrol:dir:",
+    ];
+    let hook_prefixes = ["hook_point:active:", "hook_point:disabled:"];
+
+    let matches_key = |key: &str| {
+        if let Some(prefix) = motion_prefixes.iter().find(|&&p| key.starts_with(p)) {
+            let rest = &key[prefix.len() - 1..];
+            if let Some(ref st) = scoped_tag
+                && let Some(after) = rest.strip_prefix(st.as_str())
+                && (after.is_empty() || after.starts_with(':'))
+            {
+                return true;
+            }
+            if allow_unscoped
+                && let Some(after) = rest.strip_prefix(unscoped_tag.as_str())
+                && (after.is_empty() || after.starts_with(':'))
+            {
+                return true;
+            }
+        }
+        if (allow_unscoped || is_hook_entity)
+            && hook_prefixes.iter().any(|&p| {
+                key.strip_prefix(p).is_some_and(|tail| tail == id_str)
+            })
+        {
+            return true;
+        }
+        false
+    };
+
+    let prev_i = info.dynamic.ints.len();
+    let prev_c = info.dynamic.claims.len();
+    info.dynamic.ints.retain(|e| !matches_key(&e.key));
+    info.dynamic.claims.retain(|c| !matches_key(c));
+    info.dynamic.ints.len() != prev_i || info.dynamic.claims.len() != prev_c
+}
+
 pub fn clear_scoped_lift_progress(
     info: &mut ProgressInfo,
     assets: Option<&Assets>,
@@ -416,7 +487,7 @@ fn persist_entity_world_transform<S: PushSink + ?Sized>(
                 );
             }
         }
-        pc.save(ctx.fs)?;
+        ctx.save_progress_dirty()?;
     }
     Ok(())
 }
@@ -606,7 +677,7 @@ fn step_due_motions_inner<S: PushSink + ?Sized>(
                         "",
                         0,
                     );
-                    pc.save(ctx.fs)?;
+                    ctx.save_progress_dirty()?;
                 }
                 ctx.sink.push(
                     MoveSplineStatusNotify::MSG_ID,

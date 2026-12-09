@@ -40,14 +40,13 @@ pub fn ensure_role_weapons(
         };
 
         let incr_id = next_special_item_id(fs, player_id)?;
-        let path = format!("player/{player_id}/weapon/{incr_id}");
-        comp_util::save_struct(fs, &weapon, &path)?;
 
         if let Some(role) = role_comp.role_map.get_mut(&role_id) {
             role.weapon = incr_id;
         }
         events.enqueue(Event::RoleInfoModified { player_id, role_id });
         weapon_comp.weapon_map.insert(incr_id, weapon);
+        events.enqueue(Event::WeaponInfoModified { player_id, incr_id });
     }
     Ok(())
 }
