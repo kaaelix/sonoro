@@ -101,6 +101,14 @@ pub fn handle_flow_end_request(
         .scene
         .as_ref()
         .is_some_and(|s| s.fade_out_pushed_seq != prev_fade_out_seq);
+    let has_upcoming_fade = state.scene.as_ref().is_some_and(|s| {
+        quest_engine::has_upcoming_tree_fade_out(
+            &state.assets,
+            &state.player_components.quest,
+            Some(&state.player_components.progress),
+            s,
+        )
+    });
     let need_auto_fade_clear = prev_disable_auto_fade_out && !fade_out_just_pushed;
     let chained_skip =
         req.IsSkip && had_active_flow && active_flow_inc_id != 0 && !active_flow_manages_fade;
@@ -122,6 +130,7 @@ pub fn handle_flow_end_request(
         && !keep_after_tree_end
         && min_hold_elapsed
         && !has_paused_action
+        && !has_upcoming_fade
         && (client_black_screen_open || need_auto_fade_clear))
         || chained_skip
     {
@@ -131,10 +140,10 @@ pub fn handle_flow_end_request(
             // Defer clearing until SceneLoadingFinishRequest so CameraFade stays active during load.
             scene.mark_client_black_screen_open(now_ms, true);
         }
-    } else if (req.IsSkip || need_auto_fade_clear)
+    } else if (req.IsSkip || need_auto_fade_clear || has_upcoming_fade)
         && had_active_flow
         && !has_blocking_flow
-        && (!same_instance || has_pending_transition)
+        && (!same_instance || has_pending_transition || has_upcoming_fade)
         && let Some(scene) = state.scene.as_mut()
     {
         scene.mark_client_black_screen_open(now_ms, true);
@@ -176,6 +185,13 @@ pub(crate) fn clear_client_black_screen_if_idle(state: &mut State) {
             && !scene.has_pending_black_screen_transition()
             && !scene.is_scene_loading_or_transitioning()
             && !scene.has_any_paused_action_node()
+            && !quest_engine::should_defer_auto_black_screen_clear(
+                &state.assets,
+                &state.player_components.quest,
+                Some(&state.player_components.progress),
+                scene,
+                now_ms,
+            )
     });
     if should_clear {
         push_skip_black_screen_clear(state, String::new(), 0, 0);

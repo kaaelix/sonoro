@@ -22220,7 +22220,10 @@ fn async_flow_set_player_pos_and_black_screen_audit() {
     }
     let starts: Vec<FlowStartNotify> = h.drain_decoded(FlowStartNotify::MSG_ID);
     assert_eq!(starts.len(), 1);
-    assert!(starts[0].aAsync, "expected aAsync=true on async PlayFlow");
+    assert!(
+        !starts[0].aAsync,
+        "blocking LevelA PlayFlow must send aAsync=false so C# SubmitFlow still reports FlowEndRequest"
+    );
     let inc_id = starts[0].FlowIncId;
     assert_ne!(inc_id, 0);
     {
@@ -42321,8 +42324,10 @@ fn audit_294_lp_wait_repeater_flow_order_and_quest_rollback_suppression() {
         "N76 must complete once its Wait(10) timer expires"
     );
 
-    // 2. LP 146850003 N7 PlayFlow("剧情_2.4_祭坛", 1, 1, Async: true) must block N9 from entering N4 until FlowEndRequest.
+    // 2. LP 146850003 N7 PlayFlow("剧情_2.4_祭坛", 1, 1, Async: true) must emit aAsync=false on wire
+    //    (so C# SubmitFlow sends FlowEndRequest) and still block N9 from entering N4 until ended.
     {
+        let _ = h.drain_push_msg_ids();
         let mut qctx = h.state.quest_context(&mut events);
         quest_engine::triggers::start_flow_params_bt(
             &mut qctx,
@@ -42337,6 +42342,12 @@ fn audit_294_lp_wait_repeater_flow_order_and_quest_rollback_suppression() {
         )
         .expect("start async Flow 剧情_2.4_祭坛");
     }
+    let altar_starts: Vec<FlowStartNotify> = h.drain_decoded(FlowStartNotify::MSG_ID);
+    assert_eq!(altar_starts.len(), 1);
+    assert!(
+        !altar_starts[0].aAsync,
+        "blocking LevelA PlayFlow 剧情_2.4_祭坛 must send aAsync=false so C# SubmitFlow reports FlowEndRequest"
+    );
     let async_flow_inc = h.state.scene.as_ref().unwrap().active_async_blocking_flow_inc_id;
     assert_ne!(async_flow_inc, 0);
     {
@@ -42416,6 +42427,138 @@ fn audit_294_lp_wait_repeater_flow_order_and_quest_rollback_suppression() {
             .has_claim("lp_node:146850003:41"),
         "ending Flow must allow N9 to enter N4 (completing N41)"
     );
+
+    // 3b. Even if a DisableAutoFadeOut blocking flow (剧情_2.4_祭坛) ends with only Plot_LastFadeEnd
+    //     after SetPlayerPos (5000004) ran, BlackScreenStatePush recovers cleanly and advances N4.
+    {
+        let mut h_alt = TestHarness::new("audit146850003_last_fade_end", Some(8));
+        let mut ev_alt = EventQueue::new();
+        h_alt.state.player_components.quest.info.progress.entered_level_plays =
+            vec![146_850_003];
+        {
+            let mut qctx = h_alt.state.quest_context(&mut ev_alt);
+            {
+                let mut lp_ctx = LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+                for fin_id in [6i32, 11, 12, 29, 38, 5, 81, 68, 53, 54, 60, 65, 52, 51, 7, 73] {
+                    lp_ctx
+                        .progress_comp
+                        .as_deref_mut()
+                        .unwrap()
+                        .info
+                        .mark_claim(&format!("lp_node:146850003:{fin_id}"));
+                }
+            }
+            quest_engine::triggers::start_flow_params_bt(
+                &mut qctx,
+                146_850_003,
+                7,
+                BtType::BtTypeLevelPlay,
+                "剧情_2.4_祭坛",
+                1,
+                1,
+                false,
+                true,
+            )
+            .expect("start DisableAutoFadeOut async flow");
+        }
+        let inc_alt = h_alt
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .active_async_blocking_flow_inc_id;
+        assert_ne!(inc_alt, 0);
+        crate::network::handlers::flow::handle_flow_action_request(
+            &mut h_alt.state,
+            &mut ev_alt,
+            sonoro_proto::pb::FlowActionRequest {
+                FlowIncId: inc_alt,
+                ActionId: 5_000_004,
+            },
+        )
+        .expect("run FlowAction SetPlayerPos 5000004");
+        let _ = h_alt.drain_push_msg_ids();
+        crate::network::handlers::minimal::handle_black_screen_state_push(
+            &mut h_alt.state,
+            sonoro_proto::pb::BlackScreenStatePush {
+                IsOpen: true,
+                BlackScreenReason: b"Plot_LastFadeEnd".to_vec(),
+                ..Default::default()
+            },
+        )
+        .expect("Plot_LastFadeEnd recovery push");
+        assert_eq!(
+            h_alt
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .active_async_blocking_flow_inc_id,
+            0,
+            "Plot_LastFadeEnd after SetPlayerPos on DisableAutoFadeOut async flow must clear blocking lock"
+        );
+        assert!(
+            h_alt
+                .state
+                .player_components
+                .progress
+                .info
+                .has_claim("lp_node:146850003:41"),
+            "Plot_LastFadeEnd recovery must advance LP 146850003 into N4 (completing N41)"
+        );
+    }
+
+    // 3c. KcpDeadLink / transient disconnect parks Handoff for silent reconnect instead of discarding state,
+    //     and post-reconnect / idle black-screen watchdog clears unblocked client black screens.
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sm = crate::network::mod_state::SessionManager::new();
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let addr: std::net::SocketAddr = "127.0.0.1:9002".parse().unwrap();
+            let ch = crate::network::kcp_transport::ConnectionHandle::open(
+                11,
+                addr,
+                Arc::clone(&notify),
+            );
+            let handle = Arc::new(ch.handle);
+            let mut h_dc = TestHarness::new("audit_disconnect_handoff", Some(8));
+            let pid = h_dc.state.player_id;
+            {
+                let sc = h_dc.state.scene.as_mut().unwrap();
+                sc.mark_client_black_screen_open(0, true);
+            }
+            sm.acquire(&handle, pid).await.unwrap();
+            assert!(sm.has_session(pid));
+
+            handle.close(crate::network::CloseReason::KcpDeadLink);
+            assert!(sm.release_disconnect_handoff(
+                &handle,
+                pid,
+                h_dc.state,
+                5234,
+                4455,
+                100,
+                crate::network::connection::DownlinkHistory::default(),
+            ));
+            assert!(!sm.has_session(pid));
+            let mut recovered = sm
+                .take_handoff(pid)
+                .expect("handoff must be preserved across KcpDeadLink");
+            assert_eq!(recovered.seq, 5234);
+            assert_eq!(recovered.last_client_seq_no, 4455);
+            assert_eq!(recovered.last_scene_transition_seq, 100);
+            crate::network::handlers::flow::clear_client_black_screen_if_idle(&mut recovered.state);
+            assert!(
+                !recovered.state.scene.as_ref().unwrap().client_black_screen_open,
+                "idle black screen must clear cleanly after silent reconnect"
+            );
+            recovered.state.cleanup();
+        });
+    }
 
     // 4. Phantom role transform exit grace: CheckCurrentRole Ne 5021 in N29/N37 must wait while 5021001 transforms.
     {
@@ -42594,6 +42737,154 @@ fn audit_146850003_complete_flow_and_wuthering_relogin_restore() {
         assert!(
             skips.iter().any(|s| s.FadeOutScreen),
             "closing LP while client_black_screen_open must push FadeOutScreen"
+        );
+    }
+
+    // 3d. Stepping LP 146850003 past N7/N41 into N85 (AwakeAndLoadEntity [146850283]):
+    //     - N85 entry awakens InSleep entity 146850283 immediately (before SubmitAwakeAndLoadEntityNode).
+    //     - Plot_LastFadeEnd after DisableAutoFadeOut 剧情_2.4_祭坛 holds black screen while N85 -> N42 -> N43 (FadeOutScreen) is pending.
+    //     - Pre-join plan_lp_login_restore clears stale lp_awake_node:146850003 + 146850283 state.
+    {
+        use sonoro_proto::pb::{BlackScreenStatePush, SubmitAwakeAndLoadEntityNodeRequest};
+
+        let mut h_n85 = TestHarness::new("audit_146850003_n85_awake_and_fade", Some(8));
+        let mut ev_n85 = EventQueue::new();
+        h_n85.state.player_components.quest.info.progress.entered_level_plays = vec![146_850_003];
+        {
+            let sc = h_n85.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = true;
+            sc.join_scene_pushed = true;
+            let pi = &mut h_n85.state.player_components.progress.info;
+            pi.set_key_int("lp_state:146850003", 2);
+            pi.mark_claim("lp_bt:146850003");
+            for fin_id in [6i32, 11, 12, 29, 38, 5, 81, 68, 53, 54, 60, 65, 52, 51, 7, 73] {
+                pi.mark_claim(&format!("lp_node:146850003:{fin_id}"));
+            }
+        }
+        let _ = h_n85.drain_count();
+        {
+            let mut qctx = h_n85.state.quest_context(&mut ev_n85);
+            quest_engine::triggers::start_flow_params_bt(
+                &mut qctx,
+                146_850_003,
+                7,
+                BtType::BtTypeLevelPlay,
+                "剧情_2.4_祭坛",
+                1,
+                1,
+                false,
+                true,
+            )
+            .expect("start DisableAutoFadeOut flow");
+        }
+        let flow_inc = h_n85
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .active_async_blocking_flow_inc_id;
+        crate::network::handlers::flow::handle_flow_action_request(
+            &mut h_n85.state,
+            &mut ev_n85,
+            sonoro_proto::pb::FlowActionRequest {
+                FlowIncId: flow_inc,
+                ActionId: 5_000_004,
+            },
+        )
+        .expect("run SetPlayerPos 5000004");
+        let _ = h_n85.drain_count();
+        crate::network::handlers::flow::handle_flow_end_request(
+            &mut h_n85.state,
+            &mut ev_n85,
+            sonoro_proto::pb::FlowEndRequest {
+                FlowIncId: flow_inc,
+                ..Default::default()
+            },
+        )
+        .expect("end DisableAutoFadeOut flow");
+        assert!(
+            h_n85
+                .state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(146_850_283)
+                .is_some(),
+            "entering LP 146850003 Node 85 (AwakeAndLoadEntity) must immediately awaken InSleep 146850283"
+        );
+        let flow_skips: Vec<FlowServerSkipNotify> = h_n85.drain_decoded(FlowServerSkipNotify::MSG_ID);
+        assert!(
+            flow_skips.is_empty(),
+            "ending DisableAutoFadeOut flow right before Node 85 -> 42 -> 43(FadeOutScreen) must NOT emit premature FlowServerSkipNotify: {flow_skips:?}"
+        );
+        crate::network::handlers::minimal::handle_black_screen_state_push(
+            &mut h_n85.state,
+            BlackScreenStatePush {
+                IsOpen: true,
+                BlackScreenReason: b"Plot_LastFadeEnd".to_vec(),
+                ..Default::default()
+            },
+        )
+        .expect("Plot_LastFadeEnd while N85 active");
+        let push_skips: Vec<FlowServerSkipNotify> = h_n85.drain_decoded(FlowServerSkipNotify::MSG_ID);
+        assert!(
+            push_skips.is_empty(),
+            "Plot_LastFadeEnd while N85 -> N43 FadeOutScreen is pending must NOT prematurely clear black screen: {push_skips:?}"
+        );
+        crate::network::handlers::flow::clear_client_black_screen_if_idle(&mut h_n85.state);
+        assert!(
+            h_n85.state.scene.as_ref().unwrap().client_black_screen_open,
+            "clear_client_black_screen_if_idle must hold black screen while N85 -> N43 FadeOutScreen is upcoming"
+        );
+
+        let sub_resp = crate::network::handlers::quest::handle_submit_awake_and_load_entity_node_request(
+            &mut h_n85.state,
+            &mut ev_n85,
+            SubmitAwakeAndLoadEntityNodeRequest {
+                TreeOwnerId: 146_850_003,
+                TreeIncId: sonoro_gamesv_logic::helpers::quest_types::bt_tree_inc_id(
+                    BtType::BtTypeLevelPlay,
+                    146_850_003,
+                ),
+                NodeId: 85,
+                ..Default::default()
+            },
+        )
+        .expect("submit N85");
+        assert_eq!(sub_resp.ErrorCode, Some(sonoro_proto::enums::ErrorCode::Success));
+        assert_eq!(
+            h_n85
+                .state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_awake_node:146850003"),
+            85
+        );
+
+        h_n85.state.scene = None;
+        {
+            let mut qctx = h_n85.state.quest_context(&mut ev_n85);
+            level_play::plan_lp_login_restore(&mut qctx).expect("pre-join plan_lp_login_restore");
+        }
+        assert_eq!(
+            h_n85
+                .state
+                .player_components
+                .progress
+                .info
+                .get_key_int("lp_awake_node:146850003"),
+            0,
+            "pre-join LP rollback must clear lp_awake_node:146850003"
+        );
+        assert!(
+            !h_n85
+                .state
+                .player_components
+                .quest
+                .info
+                .is_entity_shown_in_map(8, 146_850_283, false),
+            "pre-join LP rollback must clear shown_in_map for 146850283"
         );
     }
 
@@ -44728,3 +45019,198 @@ fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
         );
     }
 }
+
+#[test]
+fn audit_lp146_rollback_clears_slashed_gear_and_destructible_state() {
+        use sonoro_proto::pb::SceneLoadingFinishRequest;
+
+        let mut h = TestHarness::new("audit_lp146_slashed_gear_rollback", Some(8));
+        let pid = h.state.player_id;
+        let mut ev = EventQueue::new();
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = false;
+            let p_pos = [1_207_196.25, 1_164_551.375, 2_828.818];
+            if let Some(p0) = sc.instance.players.first_mut() {
+                p0.id = pid;
+                p0.location = p_pos;
+            } else {
+                sc.instance.players.push(ScenePlayer {
+                    id: pid,
+                    group_type: 1,
+                    location: p_pos,
+                    rotation: [0.0; 3],
+                });
+            }
+            let qi = &mut h.state.player_components.quest.info;
+            qi.finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+            qi.progress.entered_level_plays.push(146_850_003);
+            let multi_381 = quest_actions::is_multi_map_entity(&h.state.assets, 146_850_381);
+            qi.set_entity_hidden_in_map(8, 146_850_381, multi_381);
+            qi.set_entity_state_in_map(8, 146_850_381, "关卡.Common.状态.完成", multi_381);
+
+            let pi = &mut h.state.player_components.progress.info;
+            pi.set_key_int("lp_state:146850003", 2);
+            pi.mark_claim("lp_bt:146850003");
+            pi.mark_claim("lp_save_entered:146850003:8");
+            pi.mark_claim("lp_node:146850003:6");
+            pi.set_key_int("lp_act:146850003:1", 1);
+            pi.set_key_int("lp_act:146850003:8", 1);
+            pi.set_key_int("lp_act:146850003:9", 1);
+            pi.set_key_int("lp_act:146850003:12", 1);
+            // Simulate slashed/destroyed gear & destructible persistence from pre-reconnect run.
+            pi.set_key_int("gear_hit:146850381", 2);
+            pi.set_key_int("entity_dead:146850381", 1);
+            pi.mark_claim("be_ctrl:destroy:146850381");
+            pi.mark_claim("durability_empty:m8:146850285");
+            pi.set_key_int("durability:m8:146850285", 0);
+            pi.mark_claim("explore:durability_empty:143850047");
+        }
+        quest_engine::sync_on_login(&mut h.state.quest_context(&mut ev))
+            .expect("cold login sync");
+        crate::network::handlers::scene::handle_scene_loading_finish_request(
+            &mut h.state,
+            &mut ev,
+            SceneLoadingFinishRequest::default(),
+        )
+        .expect("SceneLoadingFinish");
+
+        let pi = &h.state.player_components.progress.info;
+        assert_eq!(
+            pi.get_key_int("gear_hit:146850381"),
+            0,
+            "LP 146850003 SaveBlock rollback must clear gear_hit:146850381"
+        );
+        assert_eq!(
+            pi.get_key_int("entity_dead:146850381"),
+            0,
+            "LP 146850003 SaveBlock rollback must clear entity_dead:146850381"
+        );
+        assert!(
+            !pi.has_claim("be_ctrl:destroy:146850381"),
+            "LP 146850003 SaveBlock rollback must clear be_ctrl:destroy:146850381"
+        );
+        assert!(
+            !pi.has_claim("durability_empty:m8:146850285")
+                && !pi.dynamic.ints.iter().any(|e| e.key == "durability:m8:146850285"),
+            "LP 146850003 SaveBlock rollback must clear destructible durability keys for 146850285"
+        );
+        assert!(
+            !pi.has_claim("explore:durability_empty:143850047"),
+            "LP 146850003 SaveBlock rollback must clear explore:durability_empty:143850047"
+        );
+        let qi = &h.state.player_components.quest.info;
+        let multi_381 = quest_actions::is_multi_map_entity(&h.state.assets, 146_850_381);
+        assert!(
+            !qi.is_entity_hidden_in_map(8, 146_850_381, multi_381),
+            "LP 146850003 SaveBlock rollback must unhide slashed entity 146850381"
+        );
+        assert!(
+            qi.get_entity_state_in_map(8, 146_850_381, multi_381).is_none(),
+            "LP 146850003 SaveBlock rollback must reset state of 146850381"
+        );
+    }
+
+    #[test]
+    fn audit_remove_buff_from_player_before_sync_role_removal_emits_remove_notify() {
+        use sonoro_gamesv_logic::component::entity::EntityComponentStorage;
+        use sonoro_gamesv_logic::component::entity::small::{
+            ConfigComponent, ConfigType, EntityState, EntityType,
+        };
+        use sonoro_proto::pb::{
+            CombatNotifyDataMessageOneof, CombatReceiveDataMessageOneof, CombatReceivePackNotify,
+        };
+
+        let mut h = TestHarness::new("audit_remove_buff_before_role_remove", Some(8));
+        let mut ev = EventQueue::new();
+        let role_nid = {
+            let sc = h.state.scene.as_mut().unwrap();
+            let mut role_storage = EntityComponentStorage::new(
+                110_301,
+                ConfigComponent {
+                    camp: 1,
+                    config_id: 1102,
+                    entity_type: EntityType::Player,
+                    config_type: ConfigType::Character,
+                    state: EntityState::Default,
+                },
+            );
+            role_storage.buffs = Some(FightBuffComponent::default());
+            role_storage.direct_control = true;
+            let r_ent = sc.spawn_with_net_id(110_301, role_storage).unwrap();
+            let r_nid = r_ent.net_id;
+            sc.formation_info.cur_formation = 0;
+            sc.formation_info.formations[0].cur_role = 1102;
+            sc.formation_info.formations[0].roles[0] = Some(FormationRole {
+                role_id: 1102,
+                entity_id: r_nid,
+                ..Default::default()
+            });
+            r_nid
+        };
+        assert!(role_nid > 0);
+        let role_handle = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity_handle(role_nid)
+            .expect("role handle");
+
+        ev.enqueue(Event::BuffAddition {
+            target: role_handle,
+            instigator: role_handle,
+            buffs: [600_100_115i64, 640_018_023, 640_018_035]
+                .into_iter()
+                .map(|id| sonoro_gamesv_logic::events::BuffAdditionEntry {
+                    id,
+                    stack_count: 1,
+                    is_active: true,
+                    ..Default::default()
+                })
+                .collect(),
+        });
+        crate::network::connection::drain_event_queue_best_effort(&mut ev, &mut h.state);
+        let _: Vec<CombatReceivePackNotify> = h.drain_decoded(CombatReceivePackNotify::MSG_ID);
+
+        let remove_actions = vec![serde_json::json!({
+            "Name": "RemoveBuffFromPlayer",
+            "Params": {
+                "BuffIds": [600_100_115, 640_018_023, 640_015_001, 640_018_035]
+            }
+        })];
+        {
+            let mut cbs = quest_engine::action_callbacks();
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_actions::execute_action_list(&mut qctx, &mut cbs, 146_850_003, 3, &remove_actions)
+                .expect("RemoveBuffFromPlayer");
+        }
+        // Simulate RemoveTrialCharacter removing the role entity synchronously BEFORE ev drains.
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            let _ = sc.remove(&h.state.fs, role_nid);
+        }
+        crate::network::connection::drain_event_queue_best_effort(&mut ev, &mut h.state);
+
+        let packs: Vec<CombatReceivePackNotify> = h.drain_decoded(CombatReceivePackNotify::MSG_ID);
+        let removed_handles: Vec<i32> = packs
+            .iter()
+            .flat_map(|p| p.Data.iter())
+            .filter_map(|d| match &d.Message {
+                Some(CombatReceiveDataMessageOneof::CombatNotifyData(n)) => match &n.Message {
+                    Some(CombatNotifyDataMessageOneof::RemoveGameplayEffectNotify(r))
+                        if r.EntityId == role_nid =>
+                    {
+                        Some(r.Handle)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            removed_handles.len(),
+            3,
+            "RemoveBuffFromPlayer must emit RemoveGameplayEffectNotify immediately even if the target role entity is synchronously removed before EventQueue drains; got {removed_handles:?}"
+        );
+    }

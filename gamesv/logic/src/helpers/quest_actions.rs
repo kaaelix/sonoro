@@ -6824,14 +6824,15 @@ fn destroy_quest_items<S: PushSink + ?Sized>(
     Ok(())
 }
 
-fn active_player_buff_targets(scene: &Scene) -> Vec<crate::events::EntityHandle> {
+fn player_buff_targets(scene: &Scene, include_stashed: bool) -> Vec<crate::events::EntityHandle> {
     let mut t: Vec<_> = scene
         .entities
         .iter()
         .enumerate()
         .filter(|(_, s)| {
             s.config.entity_type == EntityType::Player
-                && !scene.stashed_role_entities.values().any(|&sid| sid == s.net_id)
+                && (include_stashed
+                    || !scene.stashed_role_entities.values().any(|&sid| sid == s.net_id))
         })
         .map(|(index, s)| crate::events::EntityHandle {
             index,
@@ -6847,7 +6848,42 @@ fn active_player_buff_targets(scene: &Scene) -> Vec<crate::events::EntityHandle>
     t
 }
 
-/// Removes the given buff IDs from all currently active player role entities in the scene.
+/// Removes matching buffs immediately from live/stashed entities (so subsequent synchronous
+/// role removal cannot orphan formation buffs on the client) and enqueues `BuffRemovalById`
+/// for any remaining IDs in case an earlier same-tick `BuffAddition` is still queued.
+fn remove_buffs_from_targets<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    targets: &[crate::events::EntityHandle],
+    buff_ids: &[i64],
+) {
+    let valid_ids: Vec<i64> = buff_ids.iter().copied().filter(|&id| id > 0).collect();
+    if valid_ids.is_empty() || targets.is_empty() {
+        return;
+    }
+    let Some(scene) = ctx.scene.as_deref_mut() else {
+        return;
+    };
+    for &target_entity in targets {
+        let removed_now = crate::handlers::buff::remove_buffs_by_ids_immediate(
+            target_entity,
+            &valid_ids,
+            scene,
+            ctx.assets,
+            ctx.sink,
+            ctx.events,
+        );
+        for &raw_id in &valid_ids {
+            if !removed_now.contains(&raw_id) {
+                ctx.events.enqueue(Event::BuffRemovalById {
+                    entity: target_entity,
+                    buff_id: raw_id,
+                });
+            }
+        }
+    }
+}
+
+/// Removes the given buff IDs from all currently active or stashed player role entities in the scene.
 pub fn remove_player_buffs_by_ids<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     buff_ids: &[i64],
@@ -6858,17 +6894,8 @@ pub fn remove_player_buffs_by_ids<S: PushSink + ?Sized>(
     let Some(scene) = ctx.scene.as_deref() else {
         return;
     };
-    let targets = active_player_buff_targets(scene);
-    for target_entity in targets {
-        for &raw_id in buff_ids {
-            if raw_id > 0 {
-                ctx.events.enqueue(Event::BuffRemovalById {
-                    entity: target_entity,
-                    buff_id: raw_id,
-                });
-            }
-        }
-    }
+    let targets = player_buff_targets(scene, true);
+    remove_buffs_from_targets(ctx, &targets, buff_ids);
 }
 
 fn apply_quest_buff_action<S: PushSink + ?Sized>(
@@ -6886,7 +6913,7 @@ fn apply_quest_buff_action<S: PushSink + ?Sized>(
     }
 
     let targets = if is_player {
-        active_player_buff_targets(ctx.scene.as_deref().expect("checked"))
+        player_buff_targets(ctx.scene.as_deref().expect("checked"), is_remove)
     } else {
         let mut cfg_ids = Vec::new();
         if let Some(eid) = json_int(params.get("EntityId"))
@@ -6916,35 +6943,30 @@ fn apply_quest_buff_action<S: PushSink + ?Sized>(
         t
     };
 
-    for target_entity in targets {
-        if is_remove {
-            for v in buff_ids {
-                if let Some(raw_id) = json_i64(Some(v))
-                    && raw_id > 0
-                {
-                    ctx.events.enqueue(Event::BuffRemovalById {
-                        entity: target_entity,
-                        buff_id: raw_id,
-                    });
-                }
-            }
-        } else {
-            let additions: Vec<BuffAdditionEntry> = buff_ids
-                .iter()
-                .filter_map(|v| json_i64(Some(v)))
-                .filter(|&raw_id| raw_id > 0)
-                .map(|raw_id| BuffAdditionEntry {
-                    id: raw_id,
-                    stack_count: 1,
-                    is_active: true,
-                    ..Default::default()
-                })
-                .collect();
-            if !additions.is_empty() {
+    if is_remove {
+        let parsed_ids: Vec<i64> = buff_ids
+            .iter()
+            .filter_map(|v| json_i64(Some(v)))
+            .collect();
+        remove_buffs_from_targets(ctx, &targets, &parsed_ids);
+    } else {
+        let additions: Vec<BuffAdditionEntry> = buff_ids
+            .iter()
+            .filter_map(|v| json_i64(Some(v)))
+            .filter(|&raw_id| raw_id > 0)
+            .map(|raw_id| BuffAdditionEntry {
+                id: raw_id,
+                stack_count: 1,
+                is_active: true,
+                ..Default::default()
+            })
+            .collect();
+        if !additions.is_empty() {
+            for target_entity in targets {
                 ctx.events.enqueue(Event::BuffAddition {
                     target: target_entity,
                     instigator: target_entity,
-                    buffs: additions,
+                    buffs: additions.clone(),
                 });
             }
         }
@@ -8306,6 +8328,65 @@ pub fn ensure_quest_entity_awakened<S: PushSink + ?Sized>(
         grp.entity_ids.retain(|&id| id != entity_config_id);
     }
     ensure_quest_entity_spawned(ctx, entity_config_id);
+}
+
+/// Collects entity config IDs declared on an `AwakeAndLoadEntity` condition (`EntityId` / `EntityIds`).
+pub fn extract_awake_and_load_entity_ids(cond: &Map<String, Value>) -> Vec<i32> {
+    if json_str(cond.get("Type")) != Some("AwakeAndLoadEntity") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Some(eid) = json_int(cond.get("EntityId"))
+        && eid > 0
+        && !out.contains(&eid)
+    {
+        out.push(eid);
+    }
+    if let Some(Value::Array(arr)) = cond.get("EntityIds") {
+        for v in arr {
+            if let Some(eid) = json_int(Some(v))
+                && eid > 0
+                && !out.contains(&eid)
+            {
+                out.push(eid);
+            }
+        }
+    }
+    out
+}
+
+/// Ensures every non-hidden target of an `AwakeAndLoadEntity` condition is awakened and visible in `scene`.
+pub fn ensure_awake_and_load_targets_awakened<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    cond: &Map<String, Value>,
+) -> Vec<i32> {
+    let ids = extract_awake_and_load_entity_ids(cond);
+    if ids.is_empty() || ctx.scene.is_none() {
+        return Vec::new();
+    }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let mut awakened = Vec::new();
+    for eid in ids {
+        let multi_map = is_multi_map_entity(ctx.assets, i64::from(eid));
+        if ctx
+            .quest_comp
+            .info
+            .is_entity_hidden_in_map(map_id, eid, multi_map)
+        {
+            continue;
+        }
+        let needs_spawn = ctx
+            .scene
+            .as_deref()
+            .and_then(|s| s.find_entity_net_id_by_config_id(eid))
+            .and_then(|nid| ctx.scene.as_deref().and_then(|s| s.entity(nid)))
+            .is_none_or(|ent| !ent.visible || !ent.actor_visible);
+        if needs_spawn {
+            ensure_quest_entity_awakened(ctx, eid);
+            awakened.push(eid);
+        }
+    }
+    awakened
 }
 
 fn reset_trigger_counts_for_config_ids<S: PushSink + ?Sized>(

@@ -46,22 +46,45 @@ pub fn cleanup_gameplay(
         job.fail_and_signal("session closed");
     }
 
-    if handle.close_reason() == CloseReason::Replaced
-        && let Some(player_id) = gameplay.claimed_player_id
-        && session_manager.has_pending_replacement(player_id)
-        && let Some(live_state) = gameplay.state.take()
-        && session_manager.release_with_handoff(
-            handle,
-            player_id,
-            live_state,
-            gameplay.connection.seq(),
-            gameplay.connection.last_client_seq_no(),
-            gameplay.connection.last_scene_transition_seq(),
-            gameplay.connection.take_downlink_history(),
+    let reason = handle.close_reason();
+    let preserve_handoff = if reason == CloseReason::Replaced {
+        true
+    } else {
+        matches!(
+            reason,
+            CloseReason::KcpDeadLink | CloseReason::IdleTimeout | CloseReason::SendFailed
         )
+    };
+    if preserve_handoff
+        && let Some(player_id) = gameplay.claimed_player_id
+        && let Some(live_state) = gameplay.state.take()
     {
-        gameplay.claimed_player_id = None;
-        return;
+        let parked = if reason == CloseReason::Replaced {
+            session_manager.has_pending_replacement(player_id)
+                && session_manager.release_with_handoff(
+                    handle,
+                    player_id,
+                    live_state,
+                    gameplay.connection.seq(),
+                    gameplay.connection.last_client_seq_no(),
+                    gameplay.connection.last_scene_transition_seq(),
+                    gameplay.connection.take_downlink_history(),
+                )
+        } else {
+            session_manager.release_disconnect_handoff(
+                handle,
+                player_id,
+                live_state,
+                gameplay.connection.seq(),
+                gameplay.connection.last_client_seq_no(),
+                gameplay.connection.last_scene_transition_seq(),
+                gameplay.connection.take_downlink_history(),
+            )
+        };
+        if parked {
+            gameplay.claimed_player_id = None;
+            return;
+        }
     }
 
     if let Some(mut state) = gameplay.state.take() {

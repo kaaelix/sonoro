@@ -334,7 +334,7 @@ impl Session {
         let mut kcp = Kcp::new(handle.conv_id);
         kcp.stream = true;
         let _ = kcp.set_mtu(1000);
-        kcp.dead_link = 60;
+        kcp.dead_link = 120;
         kcp.set_nodelay(2, 10, 2, true);
         kcp.rx_minrto = 50;
         kcp.set_wnd_size(512, 512);

@@ -682,6 +682,35 @@ pub fn handle_submit_awake_and_load_entity_node_request(
     }
 
     let mut qctx = state.quest_context(events);
+    let awake_cond = if is_lp {
+        qctx.assets
+            .level_play_nodes
+            .get_owner_nodes(owner)
+            .ok()
+            .and_then(|nodes| {
+                nodes
+                    .iter()
+                    .find(|n| n.id == req.NodeId)
+                    .and_then(|n| quest_engine::get_child_condition_pub(&n.data).cloned())
+            })
+    } else {
+        qctx.assets
+            .quest_nodes
+            .get_owner_nodes(owner)
+            .ok()
+            .and_then(|nodes| {
+                nodes
+                    .iter()
+                    .find(|n| n.id == req.NodeId)
+                    .and_then(|n| quest_engine::get_child_condition_pub(&n.data).cloned())
+            })
+    };
+    if let Some(cond) = awake_cond.as_ref() {
+        let _ = sonoro_gamesv_logic::helpers::quest_actions::ensure_awake_and_load_targets_awakened(
+            &mut qctx,
+            cond,
+        );
+    }
     if is_lp {
         if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx) {
             let _ = level_play::on_submit_level_play_node(

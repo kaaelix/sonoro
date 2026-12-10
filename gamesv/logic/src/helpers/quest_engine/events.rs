@@ -5987,7 +5987,7 @@ fn start_entity_interact_flow<S: PushSink + ?Sized>(
             FlowListName: flow_name.as_bytes().to_vec(),
             FlowId: flow_id,
             StateId: state_id,
-            aAsync: is_async,
+            aAsync: is_async && !is_blocking_plot,
             GameCtx: Some(game_ctx),
             ..Default::default()
         },

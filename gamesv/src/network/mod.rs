@@ -37,7 +37,7 @@ const KRKCP_ACK: u8 = 0xEE;
 const UDP_RECEIVE_CAPACITY: usize = 1500;
 const REPLACEMENT_TIMEOUT: Duration = Duration::from_secs(15);
 const REPLACEMENT_POLL: Duration = Duration::from_millis(10);
-const HANDOFF_TTL: Duration = Duration::from_secs(30);
+const HANDOFF_TTL: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -333,6 +333,52 @@ impl SessionManager {
         last_scene_transition_seq: u32,
         downlink_history: connection::DownlinkHistory,
     ) -> bool {
+        self.park_handoff_if_owner(
+            handle,
+            player_id,
+            state,
+            seq,
+            last_client_seq_no,
+            last_scene_transition_seq,
+            downlink_history,
+            true,
+        )
+    }
+
+    pub fn release_disconnect_handoff(
+        &self,
+        handle: &Arc<ConnectionHandle>,
+        player_id: i32,
+        state: State,
+        seq: u32,
+        last_client_seq_no: u32,
+        last_scene_transition_seq: u32,
+        downlink_history: connection::DownlinkHistory,
+    ) -> bool {
+        self.park_handoff_if_owner(
+            handle,
+            player_id,
+            state,
+            seq,
+            last_client_seq_no,
+            last_scene_transition_seq,
+            downlink_history,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn park_handoff_if_owner(
+        &self,
+        handle: &Arc<ConnectionHandle>,
+        player_id: i32,
+        state: State,
+        seq: u32,
+        last_client_seq_no: u32,
+        last_scene_transition_seq: u32,
+        downlink_history: connection::DownlinkHistory,
+        require_live_waiter: bool,
+    ) -> bool {
         let (accepted, unclaimed_state, expired) = {
             let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());
             let mut expired = drain_expired_handoffs(&mut reg);
@@ -340,15 +386,16 @@ impl SessionManager {
                 .sessions
                 .get(&player_id)
                 .is_some_and(|existing| Arc::ptr_eq(existing, handle));
-            let has_live_waiter = reg
-                .pending_replacements
-                .get(&player_id)
-                .is_some_and(|waiters| {
-                    waiters
-                        .values()
-                        .any(|w| w.close_reason() == CloseReason::Active)
-                });
-            if is_owner && has_live_waiter {
+            let waiter_ok = !require_live_waiter
+                || reg
+                    .pending_replacements
+                    .get(&player_id)
+                    .is_some_and(|waiters| {
+                        waiters
+                            .values()
+                            .any(|w| w.close_reason() == CloseReason::Active)
+                    });
+            if is_owner && waiter_ok {
                 if let Some(prev) = reg.handoffs.insert(
                     player_id,
                     Handoff {

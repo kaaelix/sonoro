@@ -109,6 +109,36 @@ pub fn remove_buff_from_entity<S: PushSink + ?Sized>(
     tracing::debug!(target: "buff_removal", "removed buffs from {}: {:?}", entity.net_id, handle_ids);
 }
 
+pub fn remove_buffs_by_ids_immediate<S: PushSink + ?Sized>(
+    entity: EntityHandle,
+    buff_ids: &[i64],
+    scene: &mut Scene,
+    assets: &Assets,
+    sink: &mut S,
+    events: &mut EventQueue,
+) -> Vec<i64> {
+    let Some(handle) = scene.entity_handle(entity.net_id) else {
+        return Vec::new();
+    };
+    let Some(buffs) = scene.entities[handle.index].buffs.as_ref() else {
+        return Vec::new();
+    };
+    let mut handles = Vec::new();
+    let mut removed_ids = Vec::new();
+    for buff in &buffs.buffs {
+        if buff_ids.contains(&buff.BuffId) {
+            handles.push(buff.HandleId);
+            if !removed_ids.contains(&buff.BuffId) {
+                removed_ids.push(buff.BuffId);
+            }
+        }
+    }
+    if !handles.is_empty() {
+        remove_buff_handles_inner(entity, &handles, Some(scene), Some(assets), sink, events, None);
+    }
+    removed_ids
+}
+
 pub fn remove_buff_from_entity_by_id<S: PushSink + ?Sized>(
     sink: &mut S,
     events: &mut EventQueue,
@@ -265,6 +295,26 @@ pub fn remove_buff_handles_with_sync<S: PushSink + ?Sized>(
     events: &mut EventQueue,
     buff_timers: &mut BuffTimerScheduler,
 ) {
+    remove_buff_handles_inner(
+        entity,
+        handle_ids,
+        maybe_scene,
+        maybe_assets,
+        sink,
+        events,
+        Some(buff_timers),
+    );
+}
+
+fn remove_buff_handles_inner<S: PushSink + ?Sized>(
+    entity: EntityHandle,
+    handle_ids: &[i32],
+    maybe_scene: Option<&mut Scene>,
+    maybe_assets: Option<&Assets>,
+    sink: &mut S,
+    events: &mut EventQueue,
+    mut buff_timers: Option<&mut BuffTimerScheduler>,
+) {
     let Some(scene) = maybe_scene else {
         return;
     };
@@ -293,7 +343,9 @@ pub fn remove_buff_handles_with_sync<S: PushSink + ?Sized>(
                 maybe_attr.as_deref_mut(),
                 handle_id,
             );
-            buff_timers.cancel_handle(entity.net_id, handle_id);
+            if let Some(bt) = buff_timers.as_deref_mut() {
+                bt.cancel_handle(entity.net_id, handle_id);
+            }
             buffs.remove_by_handle(handle_id);
             notify_data.push(CombatReceiveData {
                 Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(

@@ -1127,10 +1127,102 @@ fn is_auto_clearable_black_screen_reason(reason: &[u8]) -> bool {
         || reason.starts_with(b"SpecialTransitionPb_")
 }
 
-pub fn handle_black_screen_state_push(
+fn find_skip_plot_async_flow_inc_id(state: &State, reason: &[u8]) -> Option<i64> {
+    let scene = state.scene.as_ref()?;
+    let active_inc = scene.active_async_blocking_flow_inc_id;
+    if let Some(raw_id) = reason.strip_prefix(b"SkipPlot_")
+        && let Ok(fmt_id) = std::str::from_utf8(raw_id)
+    {
+        let mut parts = fmt_id.rsplitn(3, ',');
+        if let (Some(sid_s), Some(fid_s), Some(name)) = (parts.next(), parts.next(), parts.next())
+            && let (Ok(fid), Ok(sid)) = (fid_s.parse::<i32>(), sid_s.parse::<i32>())
+            && let Some(af) = scene.async_flows.iter().find(|entry| {
+                entry.flow_list_name == name && entry.flow_id == fid && entry.state_id == sid
+            })
+        {
+            return Some(af.inc_id);
+        }
+    }
+    (active_inc != 0).then_some(active_inc)
+}
+
+fn should_finish_disable_auto_fade_async_on_last_fade_end(state: &State, inc_id: i64) -> bool {
+    let Some(scene) = state.scene.as_ref() else {
+        return false;
+    };
+    let Some(af) = scene.async_flows.iter().find(|entry| entry.inc_id == inc_id) else {
+        return false;
+    };
+    let Ok(Some(state_val)) = state.assets.flow_states.get_flow_state(
+        &af.flow_list_name,
+        af.flow_id,
+        af.state_id,
+    ) else {
+        return false;
+    };
+    if !sonoro_gamesv_data::lazy_flow_store::flow_has_disable_auto_fade_out(&state_val) {
+        return false;
+    }
+    let has_pending_set_pos = state_val
+        .get("Actions")
+        .and_then(Value::as_array)
+        .is_some_and(|acts| {
+            acts.iter().any(|act| {
+                act.get("Name").and_then(Value::as_str) == Some("SetPlayerPos")
+                    && act
+                        .get("ActionId")
+                        .and_then(Value::as_i64)
+                        .and_then(|v| i32::try_from(v).ok())
+                        .is_some_and(|aid| aid > 0 && !af.executed_action_ids.contains(&aid))
+            })
+        });
+    !has_pending_set_pos
+}
+
+pub fn handle_black_screen_state_push_ev(
     state: &mut State,
+    events: &mut EventQueue,
     push: BlackScreenStatePush,
 ) -> Result<(), String> {
+    if !push.IsOpen && push.BlackScreenReason.starts_with(b"SkipPlot_") {
+        if let Some(async_inc) = find_skip_plot_async_flow_inc_id(state, &push.BlackScreenReason) {
+            let mut qctx = state.quest_context(events);
+            let _ = quest_engine::on_flow_end_with_options(
+                &mut qctx,
+                async_inc,
+                &BTreeMap::new(),
+                false,
+            );
+        }
+        if let Some(scene) = state.scene.as_mut() {
+            scene.clear_active_async_blocking_flow();
+        }
+    } else if push.IsOpen && push.BlackScreenReason == b"Plot_LastFadeEnd" {
+        let async_inc = state
+            .scene
+            .as_ref()
+            .map_or(0, |s| s.active_async_blocking_flow_inc_id);
+        if async_inc != 0 && should_finish_disable_auto_fade_async_on_last_fade_end(state, async_inc) {
+            let mut qctx = state.quest_context(events);
+            let _ = quest_engine::on_flow_end_with_options(
+                &mut qctx,
+                async_inc,
+                &BTreeMap::new(),
+                false,
+            );
+        }
+    }
+
+    let defer_upcoming = state.scene.as_ref().is_some_and(|scene| {
+        let now_ms = sonoro_gamesv_logic::scene::now_millis();
+        quest_engine::should_defer_auto_black_screen_clear(
+            &state.assets,
+            &state.player_components.quest,
+            Some(&state.player_components.progress),
+            scene,
+            now_ms,
+        )
+    });
     if let Some(scene) = state.scene.as_mut() {
         let now_ms = sonoro_gamesv_logic::scene::now_millis();
         let auto_clearable =
@@ -1140,9 +1232,6 @@ pub fn handle_black_screen_state_push(
         } else {
             scene.clear_client_black_screen_flags();
         }
-        if !push.IsOpen && push.BlackScreenReason.starts_with(b"SkipPlot_") {
-            scene.clear_active_async_blocking_flow();
-        }
         if auto_clearable
             && !scene.client_black_screen_keep_after_tree_end
             && now_ms >= scene.client_black_screen_min_hold_until_ms
@@ -1150,6 +1239,7 @@ pub fn handle_black_screen_state_push(
             && !scene.has_pending_black_screen_transition()
             && !scene.is_scene_loading_or_transitioning()
             && !scene.has_any_paused_action_node()
+            && !defer_upcoming
         {
             scene.clear_client_black_screen_flags();
             scene.record_fade_out_pushed();
@@ -1163,6 +1253,14 @@ pub fn handle_black_screen_state_push(
         }
     }
     Ok(())
+}
+
+pub fn handle_black_screen_state_push(
+    state: &mut State,
+    push: BlackScreenStatePush,
+) -> Result<(), String> {
+    let mut events = EventQueue::new();
+    handle_black_screen_state_push_ev(state, &mut events, push)
 }
 
 pub fn handle_advice_set_request(

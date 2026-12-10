@@ -1740,7 +1740,7 @@ pub fn start_flow_params_bt<S: PushSink + ?Sized>(
             FlowListName: flow_name.as_bytes().to_vec(),
             FlowId: flow_id,
             StateId: state_id,
-            aAsync: is_async,
+            aAsync: is_async && !is_blocking_plot,
             GameCtx: Some(GameCtxPb {
                 CtxType: Some(GameCtxType::BehaviorTree),
                 CtxInfo: Some(GameCtxPbCtxInfoOneof::BehaviorTree(BehaviorTreeCtxPb {

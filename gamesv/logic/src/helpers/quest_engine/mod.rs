@@ -309,12 +309,38 @@ fn reset_quest_awakened_entity_states<S: PushSink + ?Sized>(
         }
     }
     let mut awake = Vec::new();
+    let mut state_check_ids = Vec::new();
     for &nid in node_ids {
         if let Some(node) = nodes.iter().find(|n| n.id == nid) {
             sonoro_gamesv_data::lazy_flow_store::collect_awake_entity_ids(&node.data, &mut awake);
+            if let Some(cond) = triggers::get_child_condition(&node.data)
+                && matches!(
+                    json_str(cond.get("Type")),
+                    Some("CheckEntityState" | "CompareEntityState")
+                )
+                && let Some(eid) = json_int(cond.get("EntityId"))
+                && eid > 0
+                && !state_check_ids.contains(&eid)
+            {
+                state_check_ids.push(eid);
+            }
         }
     }
     let mut shown_changed = false;
+    let mut state_changed = false;
+    for eid in state_check_ids {
+        if eid <= 0 || kept_awake.contains(&eid) {
+            continue;
+        }
+        let multi_map = quest_actions::is_multi_map_entity(ctx.assets, i64::from(eid));
+        if ctx
+            .quest_comp
+            .info
+            .clear_entity_state_in_map(map_id, i64::from(eid), multi_map)
+        {
+            state_changed = true;
+        }
+    }
     for eid in awake {
         if eid <= 0 || kept_awake.contains(&eid) {
             continue;
@@ -356,7 +382,7 @@ fn reset_quest_awakened_entity_states<S: PushSink + ?Sized>(
             );
         }
     }
-    if shown_changed {
+    if shown_changed || state_changed {
         let _ = ctx.save_quest_dirty();
     }
 }
@@ -367,7 +393,15 @@ fn forget_save_block_node_progress<S: PushSink + ?Sized>(
     nodes: &[NodeEntry],
     blocks: &[i32],
 ) -> io::Result<()> {
+    let map_id = ctx
+        .scene
+        .as_deref()
+        .map(|s| s.instance_id)
+        .or_else(|| ctx.scene_comp.as_deref().map(|sc| sc.last_scene_info.instance_id))
+        .unwrap_or(8);
+    let mut rolled_back_node_ids = Vec::new();
     let mut target_ids = Vec::new();
+    let mut unique_target_ids = Vec::new();
     for node in nodes {
         let in_block = blocks
             .iter()
@@ -375,12 +409,28 @@ fn forget_save_block_node_progress<S: PushSink + ?Sized>(
         if !in_block {
             continue;
         }
+        rolled_back_node_ids.push(node.id);
         for target_id in extract_node_target_entity_ids(node) {
             target_ids.push((node.id, target_id));
+            if target_id > 0 && !unique_target_ids.contains(&target_id) {
+                unique_target_ids.push(target_id);
+            }
         }
     }
 
-    let mut claims_changed = false;
+    let mut progress_changed = false;
+    let mut qte_ids = Vec::new();
+    let mut qte_events = vec!["LevelQteSuccess".to_owned(), "LevelQteFailure".to_owned()];
+    for &eid in &unique_target_ids {
+        quest_actions::collect_entity_qte_ids_and_events(
+            ctx.assets,
+            map_id,
+            eid,
+            &mut qte_ids,
+            &mut qte_events,
+        );
+    }
+
     for (node_id, target_id) in target_ids {
         if let Some(aq) = ctx.quest_comp.info.find_active_quest_mut(quest_id) {
             remove_int_value(&mut aq.killed_entities, target_id);
@@ -388,11 +438,56 @@ fn forget_save_block_node_progress<S: PushSink + ?Sized>(
         if let Some(progress) = ctx.progress_comp.as_deref_mut() {
             let key = format!("interact_done:{quest_id}:{node_id}:{target_id}");
             if progress.info.remove_claim(&key) {
-                claims_changed = true;
+                progress_changed = true;
             }
         }
     }
-    if claims_changed && ctx.progress_comp.is_some() {
+    if let Some(progress) = ctx.progress_comp.as_deref_mut() {
+        let bt_inc_id = crate::helpers::quest_types::bt_tree_inc_id(BtType::BtTypeQuest, quest_id);
+        for awake_key in [
+            format!("awake_node:{quest_id}"),
+            format!("awake_node:{bt_inc_id}"),
+        ] {
+            let cur_awake = progress.info.get_key_int(&awake_key) as i32;
+            if cur_awake != 0 && rolled_back_node_ids.contains(&cur_awake) {
+                progress.info.set_key_int(&awake_key, 0);
+                progress_changed = true;
+            }
+        }
+        let matches_reset = |key: &str| {
+            for &nid in &rolled_back_node_ids {
+                if key == format!("quest_sub:{quest_id}:{nid}")
+                    || key == format!("quest_psp:{quest_id}:{nid}")
+                {
+                    return true;
+                }
+            }
+            if unique_target_ids.iter().any(|&eid| key == format!("trig:cnt:{eid}")) {
+                return true;
+            }
+            if qte_ids.iter().any(|&qid| key == format!("qte:result:{qid}")) {
+                return true;
+            }
+            if let Some(rest) = key
+                .strip_prefix("ent_self_ev:")
+                .or_else(|| key.strip_prefix("ent_evt:"))
+                && let Some((id_str, ev_name)) = rest.split_once(':')
+                && let Ok(id) = id_str.parse::<i64>()
+                && unique_target_ids.iter().any(|&eid| i64::from(eid) == id)
+                && qte_events.iter().any(|e| e == ev_name)
+            {
+                return true;
+            }
+            false
+        };
+        if progress.info.retain_key_ints(|e| !matches_reset(&e.key)) {
+            progress_changed = true;
+        }
+        if progress.info.retain_claims(|c| !matches_reset(c)) {
+            progress_changed = true;
+        }
+    }
+    if progress_changed && ctx.progress_comp.is_some() {
         ctx.save_progress_dirty()?;
     }
     Ok(())
@@ -1476,8 +1571,248 @@ pub fn sync_active_quest_battle_tag_actions<S: PushSink + ?Sized>(
     Ok(())
 }
 
+pub const UPCOMING_FADE_OUT_MAX_HOLD_MS: i64 = 15_000;
+
+fn action_is_fade_out_screen(act: &Value) -> bool {
+    let Some(obj) = act.as_object() else {
+        return false;
+    };
+    if obj.get("Disabled").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    json_str(obj.get("Name")) == Some("FadeOutScreen")
+}
+
+fn actions_slice_has_fade_out(acts: &[Value], start_idx: usize) -> bool {
+    acts.get(start_idx..)
+        .is_some_and(|slice| slice.iter().any(action_is_fade_out_screen))
+}
+
+fn action_blocks_fade_lookahead(act: &Value) -> bool {
+    let Some(obj) = act.as_object() else {
+        return false;
+    };
+    if obj.get("Disabled").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    matches!(json_str(obj.get("Name")), Some("PlayFlow" | "FadeInScreen"))
+}
+
+fn subtree_has_upcoming_fade_out(
+    nodes: &[NodeEntry],
+    root_id: i32,
+    start_action_idx: Option<usize>,
+    visited: &mut HashSet<i32>,
+) -> (bool, bool) {
+    if visited.len() >= 64 || !visited.insert(root_id) {
+        return (false, false);
+    }
+    let Some(node) = nodes.iter().find(|n| n.id == root_id) else {
+        return (false, true);
+    };
+    match node.node_type.as_str() {
+        "Action" => {
+            let Some(acts) = node.data.get("Actions").and_then(Value::as_array) else {
+                return (false, true);
+            };
+            let idx = start_action_idx.unwrap_or(0);
+            if actions_slice_has_fade_out(acts, idx) {
+                return (true, false);
+            }
+            let blocked = acts
+                .get(idx..)
+                .is_some_and(|s| s.iter().any(action_blocks_fade_lookahead));
+            (false, !blocked)
+        }
+        "ChildQuest" => {
+            if let Some(acts) = node.data.get("EnterActions").and_then(Value::as_array)
+                && start_action_idx.is_none()
+                && actions_slice_has_fade_out(acts, 0)
+            {
+                return (true, false);
+            }
+            if let Some(acts) = node.data.get("FinishActions").and_then(Value::as_array)
+                && actions_slice_has_fade_out(acts, start_action_idx.unwrap_or(0))
+            {
+                return (true, false);
+            }
+            let can_chain = triggers::get_child_condition(&node.data)
+                .and_then(|c| json_str(c.get("Type")))
+                .is_some_and(|t| {
+                    matches!(
+                        t,
+                        "AwakeAndLoadEntity"
+                            | "CheckConditionGroup"
+                            | "CheckClientConditionGroup"
+                            | "CheckCurrentRole"
+                            | "CheckEntitesExist"
+                            | "Timer"
+                            | "CompareVar"
+                    )
+                });
+            (false, can_chain)
+        }
+        "Sequence" => {
+            for child in nodes.iter().filter(|n| n.parent_id == root_id) {
+                let (found, cont) = subtree_has_upcoming_fade_out(nodes, child.id, None, visited);
+                if found {
+                    return (true, false);
+                }
+                if !cont {
+                    return (false, false);
+                }
+            }
+            (false, true)
+        }
+        _ => (false, false),
+    }
+}
+
+fn node_chain_has_upcoming_fade_out(
+    nodes: &[NodeEntry],
+    active_node_id: i32,
+    start_action_idx: Option<usize>,
+) -> bool {
+    let mut visited = HashSet::new();
+    let (found, cont) =
+        subtree_has_upcoming_fade_out(nodes, active_node_id, start_action_idx, &mut visited);
+    if found {
+        return true;
+    }
+    if !cont {
+        return false;
+    }
+    let mut cur_id = active_node_id;
+    for _ in 0..32 {
+        let Some(cur_node) = nodes.iter().find(|n| n.id == cur_id) else {
+            break;
+        };
+        let parent_id = cur_node.parent_id;
+        if parent_id <= 0 {
+            break;
+        }
+        let Some(parent) = nodes.iter().find(|n| n.id == parent_id) else {
+            break;
+        };
+        if parent.node_type == "Sequence" {
+            let mut passed_cur = false;
+            let mut stopped = false;
+            for sib in nodes.iter().filter(|n| n.parent_id == parent_id) {
+                if !passed_cur {
+                    if sib.id == cur_id {
+                        passed_cur = true;
+                    }
+                    continue;
+                }
+                let (sib_found, sib_cont) =
+                    subtree_has_upcoming_fade_out(nodes, sib.id, None, &mut visited);
+                if sib_found {
+                    return true;
+                }
+                if !sib_cont {
+                    stopped = true;
+                    break;
+                }
+            }
+            if stopped {
+                break;
+            }
+        } else if !matches!(parent.node_type.as_str(), "Parallel" | "ParallelSelect") {
+            break;
+        }
+        cur_id = parent_id;
+    }
+    false
+}
+
+/// Returns `true` when an active Quest or LevelPlay in the current scene is inside an immediate
+/// transition sequence that contains a pending `FadeOutScreen` action (e.g., after a `DisableAutoFadeOut` flow).
+pub fn has_upcoming_tree_fade_out(
+    assets: &sonoro_gamesv_data::Assets,
+    quest_comp: &PlayerQuestComponent,
+    progress_comp: Option<&crate::component::player::PlayerProgressComponent>,
+    scene: &Scene,
+) -> bool {
+    for &lp_id in &quest_comp.info.progress.entered_level_plays {
+        if quest_comp.info.completed_level_plays.contains(&lp_id) {
+            continue;
+        }
+        let Some(lp) = assets.tables.level_play_data.get_data_by_id(&lp_id) else {
+            continue;
+        };
+        if !crate::helpers::level_play::matches_scene_instance_pub(assets, &lp, scene.instance_id) {
+            continue;
+        }
+        let Ok(nodes) = assets.level_play_nodes.get_owner_nodes(lp_id) else {
+            continue;
+        };
+        let paused_ids = scene.paused_action_node_ids_for_bt(BtType::BtTypeLevelPlay, lp_id);
+        for node in nodes.iter() {
+            let active = crate::helpers::level_play::is_lp_node_active_pub(progress_comp, lp_id, node.id);
+            let paused = paused_ids.contains(&node.id);
+            if !active && !paused {
+                continue;
+            }
+            let paused_idx = scene.get_action_node_next_idx(BtType::BtTypeLevelPlay, lp_id, node.id);
+            if node_chain_has_upcoming_fade_out(&nodes, node.id, paused_idx) {
+                return true;
+            }
+        }
+    }
+    for aq in &quest_comp.info.active_quests {
+        let Ok(nodes) = assets.quest_nodes.get_owner_nodes(aq.quest_id) else {
+            continue;
+        };
+        let paused_ids = scene.paused_action_node_ids_for_bt(BtType::BtTypeQuest, aq.quest_id);
+        for &nid in aq.active_nodes.iter().chain(paused_ids.iter()) {
+            let paused_idx = scene.get_action_node_next_idx(BtType::BtTypeQuest, aq.quest_id, nid);
+            if node_chain_has_upcoming_fade_out(&nodes, nid, paused_idx) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when an auto-clearable black screen should wait for an upcoming tree `FadeOutScreen`.
+pub fn should_defer_auto_black_screen_clear(
+    assets: &sonoro_gamesv_data::Assets,
+    quest_comp: &PlayerQuestComponent,
+    progress_comp: Option<&crate::component::player::PlayerProgressComponent>,
+    scene: &Scene,
+    now_ms: i64,
+) -> bool {
+    if !has_upcoming_tree_fade_out(assets, quest_comp, progress_comp, scene) {
+        return false;
+    }
+    scene.client_black_screen_opened_ms == 0
+        || now_ms.saturating_sub(scene.client_black_screen_opened_ms) < UPCOMING_FADE_OUT_MAX_HOLD_MS
+}
+
 pub fn ensure_active_quest_targets_spawned<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) {
     let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let awake_and_load_conds: Vec<serde_json::Map<String, Value>> = ctx
+        .quest_comp
+        .info
+        .active_quests
+        .iter()
+        .filter_map(|aq| {
+            let nodes = ctx.assets.quest_nodes.get_owner_nodes(aq.quest_id).ok()?;
+            Some(
+                aq.active_nodes
+                    .iter()
+                    .filter_map(|&nid| triggers::find_node_by_id(&nodes, nid))
+                    .filter_map(|n| triggers::get_child_condition(&n.data))
+                    .filter(|c| json_str(c.get("Type")) == Some("AwakeAndLoadEntity"))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .collect();
+    for cond in &awake_and_load_conds {
+        let _ = quest_actions::ensure_awake_and_load_targets_awakened(ctx, cond);
+    }
     let player_loc = ctx
         .scene
         .as_deref()
@@ -3306,6 +3641,14 @@ pub fn restart_flow<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>, flow_in
     } else {
         inc_id
     };
+    let is_blocking_plot =
+        !triggers::is_free_movement_plot_mode(ctx.assets, &flow_name, flow_id, state_id)
+            || triggers::flow_manages_own_black_screen_fade(
+                ctx.assets,
+                &flow_name,
+                flow_id,
+                state_id,
+            );
     ctx.sink.push(
         FlowStartNotify::MSG_ID,
         &FlowStartNotify {
@@ -3313,7 +3656,7 @@ pub fn restart_flow<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>, flow_in
             FlowListName: flow_name.into_bytes(),
             FlowId: flow_id,
             StateId: state_id,
-            aAsync: is_async,
+            aAsync: is_async && !is_blocking_plot,
             GameCtx: Some(GameCtxPb {
                 CtxType: Some(sonoro_proto::enums::GameCtxType::BehaviorTree),
                 CtxInfo: Some(GameCtxPbCtxInfoOneof::BehaviorTree(BehaviorTreeCtxPb {

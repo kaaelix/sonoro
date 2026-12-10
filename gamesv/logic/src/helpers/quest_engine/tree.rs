@@ -2540,6 +2540,13 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
             && !s.has_pending_black_screen_transition()
             && !s.is_scene_loading_or_transitioning()
             && !s.has_any_paused_action_node()
+            && !super::should_defer_auto_black_screen_clear(
+                ctx.assets,
+                ctx.quest_comp,
+                ctx.progress_comp.as_deref(),
+                s,
+                now_ms,
+            )
             && (drained_any_wait
                 || (s.client_black_screen_auto_clearable
                     && s.client_black_screen_opened_ms > 0
@@ -2802,6 +2809,11 @@ fn on_enter_child_quest_special<S: PushSink + ?Sized>(
                 ctx.quest_comp,
             );
         }
+    }
+    if let Some(cond) = get_child_condition(&node.data)
+        && json_str(cond.get("Type")) == Some("AwakeAndLoadEntity")
+    {
+        let _ = quest_actions::ensure_awake_and_load_targets_awakened(ctx, cond);
     }
     if !should_auto_complete_child_quest(ctx, quest_id, node) {
         hide_revealed_do_interact_replacements_while_active(ctx, node)?;

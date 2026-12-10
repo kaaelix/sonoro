@@ -39,8 +39,8 @@ use super::state::{PlayerComponentStorage, State};
 const GAMEPLAY_EVENT_LIMIT: usize = 512;
 const GAMEPLAY_TIME_LIMIT: Duration = Duration::from_millis(16);
 const INBOUND_BATCH_LIMIT: usize = 256;
-pub const MAX_DOWNLINK_HISTORY_FRAMES: usize = 2048;
-pub const MAX_DOWNLINK_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_DOWNLINK_HISTORY_FRAMES: usize = 4096;
+pub const MAX_DOWNLINK_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BufferedHeader {
@@ -670,9 +670,44 @@ fn drain_gameplay_deadlines(state: &mut State, now_ms: i64) -> bool {
             budget.complete();
             scheduled_changed = true;
         }
+
+        if black_screen_idle_wake_delay_ms(state, now_ms).is_some_and(|d| d <= 0)
+            && budget.can_start()
+        {
+            super::handlers::flow::clear_client_black_screen_if_idle(state);
+            budget.complete();
+            scheduled_changed = true;
+        }
     }
 
     scheduled_changed
+}
+
+fn black_screen_idle_wake_delay_ms(state: &State, now_ms: i64) -> Option<i64> {
+    let sc = state.scene.as_ref()?;
+    if !sc.client_black_screen_open
+        || sc.client_black_screen_keep_after_tree_end
+        || sc.has_any_active_blocking_flow()
+        || sc.has_pending_black_screen_transition()
+        || sc.is_scene_loading_or_transitioning()
+        || sc.has_any_paused_action_node()
+    {
+        return None;
+    }
+    let mut wake_at = sc.client_black_screen_min_hold_until_ms;
+    if sonoro_gamesv_logic::helpers::quest_engine::should_defer_auto_black_screen_clear(
+        &state.assets,
+        &state.player_components.quest,
+        Some(&state.player_components.progress),
+        sc,
+        now_ms,
+    ) {
+        let safety_at = sc.client_black_screen_opened_ms.saturating_add(
+            sonoro_gamesv_logic::helpers::quest_engine::UPCOMING_FADE_OUT_MAX_HOLD_MS,
+        );
+        wake_at = wake_at.max(safety_at);
+    }
+    Some((wake_at - now_ms).max(0))
 }
 
 fn next_gameplay_wake_delay_ms(state: Option<&State>, now_ms: i64) -> Option<i64> {
@@ -692,7 +727,8 @@ fn next_gameplay_wake_delay_ms(state: Option<&State>, now_ms: i64) -> Option<i64
     );
     let spatial = scene.and_then(|sc| sc.next_deferred_spatial_spawns_delay_ms(now_ms));
     let motion = scene.and_then(|sc| sc.next_movement_wake_delay_ms(now_ms));
-    [base, spatial, post_load, motion]
+    let black_screen = black_screen_idle_wake_delay_ms(s, now_ms);
+    [base, spatial, post_load, motion, black_screen]
         .into_iter()
         .flatten()
         .min()
@@ -1301,6 +1337,7 @@ async fn process_auth_inbound_message(
                     handoff.state.cleanup();
                     return None;
                 }
+                super::handlers::flow::clear_client_black_screen_if_idle(&mut handoff.state);
                 Some(handoff.state)
             } else {
                 if let Some(mut h) = maybe_handoff {

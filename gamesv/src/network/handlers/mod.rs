@@ -7901,12 +7901,12 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::SceneBlockSplitPlayerNeedBlockPush,
             minimal::handle_scene_block_split_player_need_block_push
         ),
-        pb::BlackScreenStatePush::MSG_ID => push_noev!(
+        pb::BlackScreenStatePush::MSG_ID => push_ev!(
             state,
             msg_id,
             payload,
             pb::BlackScreenStatePush,
-            minimal::handle_black_screen_state_push
+            minimal::handle_black_screen_state_push_ev
         ),
         pb::AdviceSetRequest::MSG_ID => req_noev!(
             state,
