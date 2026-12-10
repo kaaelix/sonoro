@@ -1715,20 +1715,26 @@ pub fn handle_character_death_push(
                     player_id: state.player_id,
                     role_id: cfg_id,
                 });
-                state.dirty_saves.mark_role_dirty(cfg_id);
+                if !state.player_components.role.is_trial_role(cfg_id) {
+                    state.dirty_saves.mark_role_dirty(cfg_id);
+                }
             }
             events.enqueue(Event::UpdateFormations {
                 player_id: state.player_id,
                 formation_id: scene.formation_info.cur_formation + 1,
                 role_ids: Vec::new(),
             });
-            role_helper::maybe_push_party_wipe_notify(&mut state.conn, scene);
             scene.mark_fsm_dirty(target_nid, wake_reason::ATTRIBUTE);
         }
     }
     {
         let mut qctx = state.quest_context(&mut events);
         let _ = quest_engine::on_condition_state_changed(&mut qctx);
+    }
+    if let Some(scene) = state.scene.as_ref()
+        && role_helper::is_cur_formation_wiped(scene)
+    {
+        role_helper::maybe_push_party_wipe_notify(&mut state.conn, scene);
     }
     drain_event_queue_best_effort(&mut events, state);
     Ok(())

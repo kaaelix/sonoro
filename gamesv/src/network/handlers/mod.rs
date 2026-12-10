@@ -774,7 +774,7 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             flow::handle_flow_action_request
         ),
         // combat
-        pb::CombatSendPackRequest::MSG_ID => req_ev!(
+        pb::CombatSendPackRequest::MSG_ID => req_ev_fast!(
             state,
             rpc_id,
             msg_id,

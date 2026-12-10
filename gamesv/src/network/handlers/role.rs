@@ -2471,7 +2471,9 @@ pub fn handle_character_death_request(
                 && let Some(role_info) = player_components.role.role_map.get_mut(&cfg_id)
             {
                 role_info.current_hp = Some(0);
-                dirty_saves.mark_role_dirty(cfg_id);
+                if !player_components.role.is_trial_role(cfg_id) {
+                    dirty_saves.mark_role_dirty(cfg_id);
+                }
             }
             let cur_form = usize::try_from(scene.formation_info.cur_formation).unwrap_or(0);
             if role_helper::ensure_alive_cur_role(scene, cur_form)
@@ -2480,7 +2482,6 @@ pub fn handle_character_death_request(
             {
                 coop.update_active_role(*player_id, form.cur_role);
             }
-            role_helper::maybe_push_party_wipe_notify(conn, scene);
             scene.mark_fsm_dirty(target_nid, wake_reason::ATTRIBUTE);
             dirty_saves.mark_scene_persistent_dirty();
         }
@@ -2489,6 +2490,11 @@ pub fn handle_character_death_request(
     {
         let mut qctx = state.quest_context(&mut events);
         let _ = quest_engine::on_condition_state_changed(&mut qctx);
+    }
+    if let Some(scene) = state.scene.as_ref()
+        && role_helper::is_cur_formation_wiped(scene)
+    {
+        role_helper::maybe_push_party_wipe_notify(&mut state.conn, scene);
     }
     Ok(CharacterDeathResponse {})
 }

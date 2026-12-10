@@ -45214,3 +45214,774 @@ fn audit_lp146_rollback_clears_slashed_gear_and_destructible_state() {
             "RemoveBuffFromPlayer must emit RemoveGameplayEffectNotify immediately even if the target role entity is synchronously removed before EventQueue drains; got {removed_handles:?}"
         );
     }
+
+#[test]
+fn audit_quest_125000125_node199_low_memory_scene_switch_advances_to_node191() {
+    use sonoro_proto::pb::{FlowStartNotify, LowMemoryChangeSceneStartNotify, SceneLoadingFinishRequest};
+
+    // Subcase A: Live progression after finishing Node 59 must push LowMemoryChangeSceneStartNotify
+    // for Node 199 and immediately advance Sequence 60 into Node 191 (Flow 5 State 3).
+    {
+        let mut h = TestHarness::new("audit_q125_n199_live", Some(8));
+        let mut ev = EventQueue::new();
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = true;
+            sc.join_scene_pushed = true;
+            sc.deferred_join_sync_pending = false;
+            let p_pos = [1_134_137.63, 1_115_127.0, 15_142.19];
+            if let Some(p0) = sc.instance.players.first_mut() {
+                p0.id = h.state.player_id;
+                p0.location = p_pos;
+            } else {
+                sc.instance.players.push(ScenePlayer {
+                    id: h.state.player_id,
+                    group_type: 1,
+                    location: p_pos,
+                    rotation: [0.0; 3],
+                });
+            }
+            let qi = &mut h.state.player_components.quest.info;
+            qi.finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+            qi.tracked_quest_id = 125_000_125;
+            let aq = qi.get_or_add_active_quest(125_000_125);
+            for fid in [
+                156, 155, 19, 166, 165, 46, 101, 18, 113, 190, 43, 97, 189, 99, 48, 123, 149,
+                109, 45, 2, 4, 68, 107, 108, 58, 125, 207, 205, 126, 196, 47, 12, 114, 119, 55,
+                57, 50, 115, 69, 197, 49, 59,
+            ] {
+                if !aq.finished_nodes.contains(&fid) {
+                    aq.finished_nodes.push(fid);
+                }
+            }
+            aq.active_nodes.clear();
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            quest_engine::tree::advance_quest_tree(&mut qctx, 125_000_125, true)
+                .expect("advance 125000125 past Node 59");
+        }
+        let aq = h
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(125_000_125)
+            .expect("125000125 active");
+        assert!(
+            aq.is_node_finished(199),
+            "Node 199 (LowMemorySceneSwitch) must auto-complete instead of deadlocking Sequence 60; active={:?}",
+            aq.active_nodes
+        );
+        assert!(
+            aq.is_node_active(191),
+            "Node 191 (PlayFlow 5/3) must activate immediately after Node 199; active={:?}",
+            aq.active_nodes
+        );
+        let msg_ids = h.drain_push_msg_ids();
+        assert!(
+            msg_ids.contains(&LowMemoryChangeSceneStartNotify::MSG_ID),
+            "Node 199 must push LowMemoryChangeSceneStartNotify; got {msg_ids:?}"
+        );
+        assert!(
+            msg_ids.contains(&FlowStartNotify::MSG_ID),
+            "Node 191 must start PlayFlow immediately; got {msg_ids:?}"
+        );
+    }
+
+    // Subcase B: Cold login while save already has active_nodes=[199] must recover cleanly in
+    // SceneLoadingFinish without manual save editing.
+    {
+        let mut h2 = TestHarness::new("audit_q125_n199_relog", Some(8));
+        let mut ev2 = EventQueue::new();
+        {
+            let sc = h2.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = false;
+            let p_pos = [1_134_137.63, 1_115_127.0, 15_142.19];
+            if let Some(p0) = sc.instance.players.first_mut() {
+                p0.id = h2.state.player_id;
+                p0.location = p_pos;
+            } else {
+                sc.instance.players.push(ScenePlayer {
+                    id: h2.state.player_id,
+                    group_type: 1,
+                    location: p_pos,
+                    rotation: [0.0; 3],
+                });
+            }
+            let qi = &mut h2.state.player_components.quest.info;
+            qi.finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+            qi.tracked_quest_id = 125_000_125;
+            let aq = qi.get_or_add_active_quest(125_000_125);
+            for fid in [
+                156, 155, 19, 166, 165, 46, 101, 18, 113, 190, 43, 97, 189, 99, 48, 123, 149,
+                109, 45, 2, 4, 68, 107, 108, 58, 125, 207, 205, 126, 196, 47, 12, 114, 119, 55,
+                57, 50, 115, 69, 197, 49, 59,
+            ] {
+                if !aq.finished_nodes.contains(&fid) {
+                    aq.finished_nodes.push(fid);
+                }
+            }
+            aq.active_nodes = vec![199];
+        }
+        quest_engine::sync_on_login(&mut h2.state.quest_context(&mut ev2))
+            .expect("sync_on_login");
+        let _ = h2.drain_push_msg_ids();
+        crate::network::handlers::scene::handle_scene_loading_finish_request(
+            &mut h2.state,
+            &mut ev2,
+            SceneLoadingFinishRequest::default(),
+        )
+        .expect("SceneLoadingFinish");
+        let aq2 = h2
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(125_000_125)
+            .expect("125000125 active");
+        assert!(
+            aq2.is_node_finished(199) && aq2.is_node_active(191),
+            "SceneLoadingFinish must unstick already-active Node 199 and advance into Node 191; active={:?}",
+            aq2.active_nodes
+        );
+        let msg_ids2 = h2.drain_push_msg_ids();
+        assert!(
+            msg_ids2.contains(&LowMemoryChangeSceneStartNotify::MSG_ID)
+                && msg_ids2.contains(&FlowStartNotify::MSG_ID),
+            "Relog recovery on Node 199 must push LowMemoryChangeSceneStartNotify & FlowStartNotify; got {msg_ids2:?}"
+        );
+    }
+}
+
+#[test]
+fn audit_quest_death_rollback_packet_order_and_level_play_revive() {
+    use sonoro_gamesv_logic::helpers::{attributes, level_play, quest_engine, role};
+    use sonoro_proto::enums::{FailReason, LivingStatus};
+    use sonoro_proto::pb::{
+        BtRollbackNotify, CombatCommon, CombatNotifyDataMessageOneof, CombatReceiveDataMessageOneof,
+        CombatReceivePackNotify, CombatRequestData, CombatRequestDataMessageOneof,
+        CombatResponseDataMessageOneof, CombatSendData, CombatSendDataMessageOneof,
+        CombatSendPackRequest, CombatSendPackResponse, DamageExecuteRequest, PlayerDeadNotify,
+        PlayerLivingStatesNotify, PlayerReviveNotify,
+    };
+
+    // Helper: collect decoded frames in exact wire transmission order.
+    let drain_wire_frames = |h: &mut TestHarness| -> Vec<(u16, bool, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                let is_resp = matches!(msg.header, crate::network::message::Header::Response(_));
+                out.push((msg.header.message_id(), is_resp, msg.payload));
+            }
+        }
+        out
+    };
+
+    // Helper: ensure an active formation role entity exists with alive Life = 50 / LifeMax = 5000
+    // and all other player character entities are at 0 HP so killing this one wipes the party.
+    let setup_single_alive_player = |h: &mut TestHarness| -> i64 {
+        let sc = h.state.scene.as_mut().unwrap();
+        let existing_eid = sc.entities.iter().find_map(|e| {
+            (e.config.entity_type == EntityType::Player
+                && e.config.config_type == ConfigType::Character
+                && e.attribute.is_some())
+            .then_some(e.net_id)
+        });
+        let player_eid = if let Some(eid) = existing_eid {
+            eid
+        } else {
+            let mut role_attr = AttributeComponent::default();
+            role_attr.set_prop(EAttributeType::Lv, 90);
+            role_attr.set_prop(EAttributeType::LifeMax, 5000);
+            role_attr.set_prop(EAttributeType::Life, 50);
+            let mut st = EntityComponentStorage::new(
+                0,
+                ConfigComponent {
+                    camp: 1,
+                    config_id: 1102,
+                    config_type: ConfigType::Character,
+                    entity_type: EntityType::Player,
+                    state: EntityState::Default,
+                },
+            );
+            st.player_id = Some(sc.player_id);
+            st.direct_control = true;
+            st.attribute = Some(role_attr);
+            st.buffs = Some(FightBuffComponent::default());
+            st.tag = Some(TagComponent::default());
+            let role_ent = sc.spawn(st);
+            let cfg_id = 1102i32;
+            let net_id = role_ent.net_id;
+            sc.formation_info.cur_formation = 0;
+            sc.formation_info.formations[0].cur_role = cfg_id;
+            sc.formation_info.formations[0].roles[0] = Some(FormationRole {
+                role_id: cfg_id,
+                entity_id: net_id,
+                ..Default::default()
+            });
+            net_id
+        };
+
+        let others: Vec<i64> = sc
+            .entities
+            .iter()
+            .filter(|e| {
+                e.config.entity_type == EntityType::Player
+                    && e.config.config_type == ConfigType::Character
+                    && e.net_id != player_eid
+            })
+            .map(|e| e.net_id)
+            .collect();
+        for oid in others {
+            if let Some(attr) = sc.entity_mut(oid).and_then(|e| e.attribute.as_mut()) {
+                attributes::set_life_unconditional(attr, 0);
+            }
+        }
+        if let Some(ent) = sc.entity_mut(player_eid) {
+            ent.dead_notified = false;
+            if let Some(attr) = ent.attribute.as_mut() {
+                attr.set_prop(EAttributeType::LifeMax, 5000);
+                attributes::set_life_unconditional(attr, 50);
+            }
+            if ent.buffs.is_none() {
+                ent.buffs = Some(FightBuffComponent::default());
+            }
+            if ent.tag.is_none() {
+                ent.tag = Some(TagComponent::default());
+            }
+        }
+        player_eid
+    };
+
+    let real_damage_id = 1i64;
+
+    // Subtest A: Lethal DamageExecuteRequest inside CombatSendPackRequest during Quest 125000125
+    // (Node 76 + Node 77 QuestFailed { IsTeamDeathFailure: true }) must send CombatSendPackResponse
+    // FIRST, then drain Event::PlayerCharacterKilled -> BtRollbackNotify(CharacterDieFail) ->
+    // CombatReceivePackNotify(Alive) + PlayerLivingStatesNotify(Alive) + PlayerReviveNotify,
+    // without locking the client with PlayerDeadNotify.
+    {
+        let mut h = TestHarness::new("audit_death_pkt_order_quest", Some(8));
+        let dmg_id = real_damage_id;
+
+        let player_eid = setup_single_alive_player(&mut h);
+        let attacker_eid = 900_777i64;
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = true;
+            sc.join_scene_pushed = true;
+            sc.deferred_join_sync_pending = false;
+
+            let mut atk_attr = AttributeComponent::default();
+            atk_attr.set_prop(EAttributeType::Lv, 90);
+            atk_attr.set_prop(EAttributeType::Atk, 1_000_000);
+            atk_attr.set_prop(EAttributeType::Crit, 0);
+            atk_attr.set_prop(EAttributeType::CritDamage, 15000);
+            let mut atk_s = EntityComponentStorage::new(
+                attacker_eid,
+                ConfigComponent {
+                    camp: 2,
+                    config_id: 147_902_300,
+                    config_type: ConfigType::Level,
+                    entity_type: EntityType::Monster,
+                    state: EntityState::Default,
+                },
+            );
+            atk_s.attribute = Some(atk_attr);
+            atk_s.buffs = Some(FightBuffComponent::default());
+            atk_s.tag = Some(TagComponent::default());
+            sc.spawn_with_net_id(attacker_eid, atk_s).unwrap();
+
+            let qi = &mut h.state.player_components.quest.info;
+            qi.finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+            qi.tracked_quest_id = 125_000_125;
+            let aq = qi.get_or_add_active_quest(125_000_125);
+            aq.active_nodes = vec![76, 77];
+        }
+        let _ = h.drain_push_msg_ids();
+
+        let pack_req = CombatSendPackRequest {
+            HostPlayerId: 0,
+            Data: vec![CombatSendData {
+                Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                    RequestId: 1,
+                    CombatCommon: Some(CombatCommon {
+                        EntityId: player_eid,
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatRequestDataMessageOneof::DamageExecuteRequest(
+                        DamageExecuteRequest {
+                            DamageId: dmg_id,
+                            SkillLevel: 1,
+                            AttackerEntityId: attacker_eid,
+                            TargetEntityId: player_eid,
+                            RandomSeed: 5000,
+                            ..Default::default()
+                        },
+                    )),
+                })),
+            }],
+        };
+        let wire_msg = crate::network::message::Message {
+            header: crate::network::message::Header::Request(
+                crate::network::message::RequestHeader {
+                    seq_no: 1,
+                    rpc_id: 901,
+                    msg_id: CombatSendPackRequest::MSG_ID,
+                },
+            ),
+            payload: sonoro_proto::PbMessage::encode_to_vec(&pack_req),
+        };
+        crate::network::handlers::dispatch_message(&mut h.state, &wire_msg)
+            .expect("dispatch CombatSendPackRequest");
+
+        let frames = drain_wire_frames(&mut h);
+        let resp_pos = frames
+            .iter()
+            .position(|(id, is_resp, _)| *id == CombatSendPackResponse::MSG_ID && *is_resp)
+            .expect("CombatSendPackResponse must be sent");
+        let rb_pos = frames
+            .iter()
+            .position(|(id, _, _)| *id == BtRollbackNotify::MSG_ID)
+            .expect("BtRollbackNotify must be sent");
+        let revive_pos = frames
+            .iter()
+            .position(|(id, _, _)| *id == PlayerReviveNotify::MSG_ID)
+            .expect("PlayerReviveNotify must be sent");
+        let living_pos = frames
+            .iter()
+            .position(|(id, _, _)| *id == PlayerLivingStatesNotify::MSG_ID)
+            .expect("PlayerLivingStatesNotify must be sent");
+
+        assert!(
+            resp_pos < rb_pos && resp_pos < revive_pos && resp_pos < living_pos,
+            "CombatSendPackResponse (pos={resp_pos}) MUST precede BtRollbackNotify ({rb_pos}), PlayerReviveNotify ({revive_pos}), and PlayerLivingStatesNotify ({living_pos})"
+        );
+        assert!(
+            !frames.iter().any(|(id, _, _)| *id == PlayerDeadNotify::MSG_ID),
+            "Quest CharacterDieFail auto-revive must NOT send PlayerDeadNotify locking client input"
+        );
+
+        let resp_decoded =
+            <CombatSendPackResponse as sonoro_proto::PbMessage>::decode(&frames[resp_pos].2)
+                .expect("decode CombatSendPackResponse");
+        let mut saw_killed_resp = false;
+        let mut saw_dead_in_resp = false;
+        if let Some(pack) = resp_decoded.ReceivePackNotify {
+            for item in pack.Data {
+                match item.Message {
+                    Some(CombatReceiveDataMessageOneof::CombatResponseData(r)) => {
+                        if let Some(CombatResponseDataMessageOneof::DamageExecuteResponse(d)) =
+                            r.Message
+                        {
+                            saw_killed_resp |= d.KilledTarget;
+                        }
+                    }
+                    Some(CombatReceiveDataMessageOneof::CombatNotifyData(n)) => {
+                        if let Some(CombatNotifyDataMessageOneof::EntityLivingStatusNotify(s)) =
+                            n.Message
+                        {
+                            if s.Id == player_eid && s.LivingStatus == Some(LivingStatus::Dead) {
+                                saw_dead_in_resp = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_killed_resp && saw_dead_in_resp,
+            "CombatSendPackResponse must carry KilledTarget=true and EntityLivingStatusNotify(Dead) before revive"
+        );
+
+        let rb_decoded = <BtRollbackNotify as sonoro_proto::PbMessage>::decode(&frames[rb_pos].2)
+            .expect("decode BtRollbackNotify");
+        assert_eq!(rb_decoded.FailReason, Some(FailReason::CharacterDieFail));
+
+        let living_decoded =
+            <PlayerLivingStatesNotify as sonoro_proto::PbMessage>::decode(&frames[living_pos].2)
+                .expect("decode PlayerLivingStatesNotify");
+        assert!(
+            living_decoded
+                .LivingList
+                .iter()
+                .any(|s| s.LivingStatus == Some(LivingStatus::Alive)),
+            "Revive must push PlayerLivingStatesNotify(Alive); got {living_decoded:?}"
+        );
+
+        let has_alive_pack = frames.iter().skip(resp_pos + 1).any(|(id, _, payload)| {
+            if *id != CombatReceivePackNotify::MSG_ID {
+                return false;
+            }
+            let Ok(pack) = <CombatReceivePackNotify as sonoro_proto::PbMessage>::decode(payload)
+            else {
+                return false;
+            };
+            pack.Data.iter().any(|item| {
+                matches!(
+                    &item.Message,
+                    Some(CombatReceiveDataMessageOneof::CombatNotifyData(n))
+                        if matches!(
+                            &n.Message,
+                            Some(CombatNotifyDataMessageOneof::EntityLivingStatusNotify(s))
+                                if s.Id == player_eid && s.LivingStatus == Some(LivingStatus::Alive)
+                        )
+                )
+            })
+        });
+        assert!(
+            has_alive_pack,
+            "CombatReceivePackNotify(Alive) must follow CombatSendPackResponse"
+        );
+        assert!(
+            !role::is_cur_formation_wiped(h.state.scene.as_ref().unwrap()),
+            "Party must be alive after CharacterDieFail rollback"
+        );
+    }
+
+    // Subtest B: Open-world lethal hit WITHOUT QuestFailed must emit CombatSendPackResponse first,
+    // then PlayerLivingStatesNotify(Dead) + PlayerDeadNotify(IsShowRevive=true).
+    {
+        let mut h = TestHarness::new("audit_death_pkt_order_openworld", Some(8));
+        let dmg_id = real_damage_id;
+        let player_eid = setup_single_alive_player(&mut h);
+        let attacker_eid = 900_778i64;
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            let mut atk_attr = AttributeComponent::default();
+            atk_attr.set_prop(EAttributeType::Lv, 90);
+            atk_attr.set_prop(EAttributeType::Atk, 1_000_000);
+            let mut atk_s = EntityComponentStorage::new(
+                attacker_eid,
+                ConfigComponent {
+                    camp: 2,
+                    config_id: 147_902_300,
+                    config_type: ConfigType::Level,
+                    entity_type: EntityType::Monster,
+                    state: EntityState::Default,
+                },
+            );
+            atk_s.attribute = Some(atk_attr);
+            atk_s.buffs = Some(FightBuffComponent::default());
+            atk_s.tag = Some(TagComponent::default());
+            sc.spawn_with_net_id(attacker_eid, atk_s).unwrap();
+        }
+        let _ = h.drain_push_msg_ids();
+        let pack_req = CombatSendPackRequest {
+            HostPlayerId: 0,
+            Data: vec![CombatSendData {
+                Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                    RequestId: 1,
+                    CombatCommon: Some(CombatCommon {
+                        EntityId: player_eid,
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatRequestDataMessageOneof::DamageExecuteRequest(
+                        DamageExecuteRequest {
+                            DamageId: dmg_id,
+                            SkillLevel: 1,
+                            AttackerEntityId: attacker_eid,
+                            TargetEntityId: player_eid,
+                            RandomSeed: 5000,
+                            ..Default::default()
+                        },
+                    )),
+                })),
+            }],
+        };
+        let wire_msg = crate::network::message::Message {
+            header: crate::network::message::Header::Request(
+                crate::network::message::RequestHeader {
+                    seq_no: 1,
+                    rpc_id: 902,
+                    msg_id: CombatSendPackRequest::MSG_ID,
+                },
+            ),
+            payload: sonoro_proto::PbMessage::encode_to_vec(&pack_req),
+        };
+        crate::network::handlers::dispatch_message(&mut h.state, &wire_msg)
+            .expect("dispatch CombatSendPackRequest");
+
+        let frames = drain_wire_frames(&mut h);
+        let resp_pos = frames
+            .iter()
+            .position(|(id, is_resp, _)| *id == CombatSendPackResponse::MSG_ID && *is_resp)
+            .expect("CombatSendPackResponse");
+        let living_pos = frames
+            .iter()
+            .position(|(id, _, _)| *id == PlayerLivingStatesNotify::MSG_ID)
+            .expect("PlayerLivingStatesNotify");
+        let dead_pos = frames
+            .iter()
+            .position(|(id, _, _)| *id == PlayerDeadNotify::MSG_ID)
+            .expect("PlayerDeadNotify");
+        assert!(resp_pos < living_pos && resp_pos < dead_pos);
+        let living =
+            <PlayerLivingStatesNotify as sonoro_proto::PbMessage>::decode(&frames[living_pos].2)
+                .unwrap();
+        assert!(living
+            .LivingList
+            .iter()
+            .any(|s| s.LivingStatus == Some(LivingStatus::Dead)));
+        let dead =
+            <PlayerDeadNotify as sonoro_proto::PbMessage>::decode(&frames[dead_pos].2).unwrap();
+        assert!(dead.IsShowRevive);
+    }
+
+    // Subtest C: LevelPlay CharacterDieFail rollback must revive wiped party.
+    {
+        let mut h = TestHarness::new("audit_death_lp_revive", Some(8));
+        let mut ev = EventQueue::new();
+        let lp_id = h
+            .state
+            .assets
+            .tables
+            .level_play_data
+            .items
+            .iter()
+            .next()
+            .map(|lp| lp.LevelPlayId)
+            .expect("level_play_data table non-empty");
+        let _ = setup_single_alive_player(&mut h);
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            for e in &mut sc.entities {
+                if e.config.entity_type == EntityType::Player
+                    && e.config.config_type == ConfigType::Character
+                {
+                    if let Some(attr) = e.attribute.as_mut() {
+                        attributes::set_life_unconditional(attr, 0);
+                    }
+                }
+            }
+        }
+        assert!(role::is_cur_formation_wiped(h.state.scene.as_ref().unwrap()));
+        let _ = h.drain_push_msg_ids();
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            let mut lp_ctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            let _ = level_play::on_bt_rollback_with_select(
+                &mut lp_ctx,
+                lp_id,
+                1,
+                FailReason::CharacterDieFail,
+                2,
+            );
+        }
+        let ids = h.drain_push_msg_ids();
+        assert!(
+            ids.contains(&PlayerReviveNotify::MSG_ID)
+                && ids.contains(&PlayerLivingStatesNotify::MSG_ID),
+            "LevelPlay CharacterDieFail rollback must revive wiped party; pushes={ids:?}"
+        );
+        assert!(!role::is_cur_formation_wiped(h.state.scene.as_ref().unwrap()));
+    }
+
+    // Subtest D: Treasure box opening increments explore:chest_cnt and explore:treasure_opened once.
+    {
+        let mut h = TestHarness::new("audit_chest_counters", Some(8));
+        let mut ev = EventQueue::new();
+        let chest_cfg_id = h
+            .state
+            .assets
+            .indexes
+            .entity_by_map_pair
+            .iter()
+            .find_map(|(k, &idx)| {
+                if k.map_id != 8 {
+                    return None;
+                }
+                let cfg = h.state.assets.get_level_entity_by_idx(idx)?;
+                let resolved = level_play::resolve_entity_config(&h.state.assets, 8, cfg.EntityId)?;
+                resolved.components.TreasureBoxComponent.as_ref()?;
+                let rc = resolved.components.RewardComponent.as_ref()?;
+                let rid = rc.RewardId?;
+                (rid > 0).then(|| i32::try_from(cfg.EntityId).ok()).flatten()
+            })
+            .expect("find chest cfg id");
+        let net_id = 777_009i64;
+        h.state
+            .scene
+            .as_mut()
+            .unwrap()
+            .spawn_with_net_id(
+                net_id,
+                EntityComponentStorage::new(
+                    net_id,
+                    ConfigComponent {
+                        camp: 0,
+                        config_id: chest_cfg_id,
+                        config_type: ConfigType::Level,
+                        entity_type: EntityType::SceneItem,
+                        state: EntityState::Default,
+                    },
+                ),
+            )
+            .expect("spawn chest");
+        {
+            let mut qctx = h.state.quest_context(&mut ev);
+            let mut lctx = level_play::LevelPlayContext::from_quest_ctx(&mut qctx).unwrap();
+            level_play::on_get_reward_treasure_box(&mut lctx, net_id)
+                .expect("first chest open");
+            level_play::on_get_reward_treasure_box(&mut lctx, net_id)
+                .expect("duplicate chest open");
+        }
+        let pinfo = &h.state.player_components.progress.info;
+        assert_eq!(pinfo.get_key_int("explore:chest_cnt"), 1);
+        assert_eq!(pinfo.get_key_int("explore:treasure_opened"), 1);
+    }
+
+    // Subtest E: Follow-up SwitchLogicStateRequest / RoleTrialSceneRollbackPush in the SAME
+    // CombatSendPackRequest after a lethal DamageExecuteRequest must NOT fire synchronous
+    // Quest 125000125 IsTeamDeathFailure rollback before CombatSendPackResponse (Dead) is sent.
+    {
+        use sonoro_proto::pb::{
+            CombatPushData, CombatPushDataMessageOneof, LogicStateComponentPb,
+            RoleTrialSceneRollbackPush, SwitchLogicStateRequest, UpdateFormationNotify,
+        };
+
+        let mut h = TestHarness::new("audit_death_pkt_order_batched_hooks", Some(8));
+        let dmg_id = real_damage_id;
+        let player_eid = setup_single_alive_player(&mut h);
+        let attacker_eid = 900_779i64;
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.scene_loading_finished = true;
+            sc.join_scene_pushed = true;
+            sc.deferred_join_sync_pending = false;
+
+            let mut atk_attr = AttributeComponent::default();
+            atk_attr.set_prop(EAttributeType::Lv, 90);
+            atk_attr.set_prop(EAttributeType::Atk, 1_000_000);
+            let mut atk_s = EntityComponentStorage::new(
+                attacker_eid,
+                ConfigComponent {
+                    camp: 2,
+                    config_id: 147_902_300,
+                    config_type: ConfigType::Level,
+                    entity_type: EntityType::Monster,
+                    state: EntityState::Default,
+                },
+            );
+            atk_s.attribute = Some(atk_attr);
+            atk_s.buffs = Some(FightBuffComponent::default());
+            atk_s.tag = Some(TagComponent::default());
+            sc.spawn_with_net_id(attacker_eid, atk_s).unwrap();
+
+            let qi = &mut h.state.player_components.quest.info;
+            qi.finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+            qi.tracked_quest_id = 125_000_125;
+            let aq = qi.get_or_add_active_quest(125_000_125);
+            aq.active_nodes = vec![76, 77];
+        }
+        let _ = h.drain_push_msg_ids();
+
+        let pack_req = CombatSendPackRequest {
+            HostPlayerId: 0,
+            Data: vec![
+                CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                        RequestId: 1,
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: player_eid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatRequestDataMessageOneof::DamageExecuteRequest(
+                            DamageExecuteRequest {
+                                DamageId: dmg_id,
+                                SkillLevel: 1,
+                                AttackerEntityId: attacker_eid,
+                                TargetEntityId: player_eid,
+                                RandomSeed: 5000,
+                                ..Default::default()
+                            },
+                        )),
+                    })),
+                },
+                CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                        RequestId: 2,
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: player_eid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatRequestDataMessageOneof::SwitchLogicStateRequest(
+                            SwitchLogicStateRequest {
+                                States: Some(LogicStateComponentPb {
+                                    PositionState: 0,
+                                    MoveState: 2,
+                                    DirectionState: 0,
+                                    PositionSubState: 0,
+                                }),
+                                ClientEntityId: player_eid,
+                            },
+                        )),
+                    })),
+                },
+                CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Push(CombatPushData {
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: player_eid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatPushDataMessageOneof::RoleTrialSceneRollbackPush(
+                            RoleTrialSceneRollbackPush {},
+                        )),
+                    })),
+                },
+            ],
+        };
+        let wire_msg = crate::network::message::Message {
+            header: crate::network::message::Header::Request(
+                crate::network::message::RequestHeader {
+                    seq_no: 1,
+                    rpc_id: 903,
+                    msg_id: CombatSendPackRequest::MSG_ID,
+                },
+            ),
+            payload: sonoro_proto::PbMessage::encode_to_vec(&pack_req),
+        };
+        crate::network::handlers::dispatch_message(&mut h.state, &wire_msg)
+            .expect("dispatch batched CombatSendPackRequest");
+
+        let frames = drain_wire_frames(&mut h);
+        let resp_pos = frames
+            .iter()
+            .position(|(id, is_resp, _)| *id == CombatSendPackResponse::MSG_ID && *is_resp)
+            .expect("CombatSendPackResponse must be sent");
+        let rb_pos = frames
+            .iter()
+            .position(|(id, _, _)| *id == BtRollbackNotify::MSG_ID)
+            .expect("BtRollbackNotify must be sent");
+        let revive_pos = frames
+            .iter()
+            .position(|(id, _, _)| *id == PlayerReviveNotify::MSG_ID)
+            .expect("PlayerReviveNotify must be sent");
+        let living_pos = frames
+            .iter()
+            .position(|(id, _, _)| *id == PlayerLivingStatesNotify::MSG_ID)
+            .expect("PlayerLivingStatesNotify must be sent");
+        assert!(
+            resp_pos < rb_pos && resp_pos < revive_pos && resp_pos < living_pos,
+            "CombatSendPackResponse ({resp_pos}) MUST precede BtRollbackNotify ({rb_pos}), PlayerReviveNotify ({revive_pos}), and PlayerLivingStatesNotify ({living_pos})"
+        );
+
+        let update_formation_count = frames
+            .iter()
+            .filter(|(id, _, _)| *id == UpdateFormationNotify::MSG_ID)
+            .count();
+        assert!(
+            update_formation_count <= 2,
+            "Coalesced UpdateFormations must not emit 3 duplicate notifies; got {update_formation_count}"
+        );
+        assert!(
+            !role::is_cur_formation_wiped(h.state.scene.as_ref().unwrap()),
+            "Party must be alive after batched rollback"
+        );
+    }
+}

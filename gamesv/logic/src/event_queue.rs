@@ -27,6 +27,19 @@ impl EventQueue {
     }
 
     pub fn enqueue(&mut self, event: Event) {
+        match &event {
+            Event::UpdateFormations { .. } => {
+                // Keep only the latest formation sync in a queued burst.
+                self.queue
+                    .retain(|queued| !matches!(queued, Event::UpdateFormations { .. }));
+            }
+            Event::QuestConditionStateChanged => {
+                // Re-evaluate quest conditions once at the latest queued point.
+                self.queue
+                    .retain(|queued| !matches!(queued, Event::QuestConditionStateChanged));
+            }
+            _ => {}
+        }
         self.queue.push_back(event);
     }
 
@@ -44,5 +57,33 @@ impl EventQueue {
 
     pub fn clear(&mut self) {
         self.queue.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enqueue_coalesces_duplicate_formations_and_condition_refresh() {
+        let mut q = EventQueue::new();
+        q.enqueue(Event::UpdateFormations {
+            player_id: 1,
+            formation_id: 0,
+            role_ids: vec![],
+        });
+        q.enqueue(Event::QuestConditionStateChanged);
+        q.enqueue(Event::PlayerCharacterKilled { entity_id: 10 });
+        q.enqueue(Event::UpdateFormations {
+            player_id: 1,
+            formation_id: 0,
+            role_ids: vec![],
+        });
+        q.enqueue(Event::QuestConditionStateChanged);
+
+        assert_eq!(q.len(), 3);
+        assert!(matches!(q.dequeue(), Some(Event::PlayerCharacterKilled { entity_id: 10 })));
+        assert!(matches!(q.dequeue(), Some(Event::UpdateFormations { .. })));
+        assert!(matches!(q.dequeue(), Some(Event::QuestConditionStateChanged)));
     }
 }

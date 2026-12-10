@@ -113,7 +113,15 @@ fn notify_quest_fsm_state_changed(
     events: &mut EventQueue,
     config_id: i32,
     state_name: &str,
+    defer_quest_hooks: bool,
 ) {
+    if defer_quest_hooks {
+        events.enqueue(sonoro_gamesv_logic::events::Event::QuestFsmEntityStateChanged {
+            config_id,
+            state_name: state_name.to_string(),
+        });
+        return;
+    }
     let mut qctx = state.quest_context(events);
     if let Err(err) = quest_engine::on_entity_state_changed(&mut qctx, config_id, state_name) {
         tracing::warn!(target: "fsm", "onEntityStateChanged failed: {err}");
@@ -865,6 +873,17 @@ pub fn handle_change_state_request(
     pack: &mut Vec<CombatReceiveData>,
     req: ChangeStateRequest,
 ) -> ChangeStateResponse {
+    handle_change_state_request_with_defer(state, events, common, pack, req, false)
+}
+
+pub fn handle_change_state_request_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    pack: &mut Vec<CombatReceiveData>,
+    req: ChangeStateRequest,
+    defer_quest_hooks: bool,
+) -> ChangeStateResponse {
     let Some(target_id) = common_entity_id(common) else {
         return ChangeStateResponse {
             FsmId: req.FsmId,
@@ -1050,7 +1069,13 @@ pub fn handle_change_state_request(
             quest_state,
         } => {
             if let Some((config_id, state_name)) = quest_state {
-                notify_quest_fsm_state_changed(state, events, config_id, &state_name);
+                notify_quest_fsm_state_changed(
+                    state,
+                    events,
+                    config_id,
+                    &state_name,
+                    defer_quest_hooks,
+                );
             }
             ChangeStateResponse {
                 FsmId: req.FsmId,
@@ -1082,6 +1107,7 @@ fn apply_change_state_confirm(
     pack: &mut Vec<CombatReceiveData>,
     fsm_id: i32,
     confirm_state: i32,
+    defer_quest_hooks: bool,
 ) -> (i32, Option<DErrorResult>) {
     let Some(target_id) = common_entity_id(common) else {
         return (0, derror_code(ErrorCode::ErrEntityNotFound, &[]));
@@ -1167,7 +1193,7 @@ fn apply_change_state_confirm(
     };
 
     if let Some((config_id, state_name)) = quest_state {
-        notify_quest_fsm_state_changed(state, events, config_id, &state_name);
+        notify_quest_fsm_state_changed(state, events, config_id, &state_name, defer_quest_hooks);
     }
     (response_state, response_error)
 }
@@ -1179,7 +1205,26 @@ pub fn handle_change_state_confirm_push(
     pack: &mut Vec<CombatReceiveData>,
     push: ChangeStateConfirmPush,
 ) {
-    let _ = apply_change_state_confirm(state, events, common, pack, push.FsmId, push.State);
+    handle_change_state_confirm_push_with_defer(state, events, common, pack, push, false);
+}
+
+pub fn handle_change_state_confirm_push_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    pack: &mut Vec<CombatReceiveData>,
+    push: ChangeStateConfirmPush,
+    defer_quest_hooks: bool,
+) {
+    let _ = apply_change_state_confirm(
+        state,
+        events,
+        common,
+        pack,
+        push.FsmId,
+        push.State,
+        defer_quest_hooks,
+    );
 }
 
 pub fn handle_change_state_confirm_request(
@@ -1189,8 +1234,26 @@ pub fn handle_change_state_confirm_request(
     pack: &mut Vec<CombatReceiveData>,
     req: ChangeStateConfirmRequest,
 ) -> ChangeStateConfirmResponse {
-    let (resp_state, err) =
-        apply_change_state_confirm(state, events, common, pack, req.FsmId, req.State);
+    handle_change_state_confirm_request_with_defer(state, events, common, pack, req, false)
+}
+
+pub fn handle_change_state_confirm_request_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    pack: &mut Vec<CombatReceiveData>,
+    req: ChangeStateConfirmRequest,
+    defer_quest_hooks: bool,
+) -> ChangeStateConfirmResponse {
+    let (resp_state, err) = apply_change_state_confirm(
+        state,
+        events,
+        common,
+        pack,
+        req.FsmId,
+        req.State,
+        defer_quest_hooks,
+    );
     ChangeStateConfirmResponse {
         FsmId: req.FsmId,
         State: resp_state,
@@ -1429,6 +1492,7 @@ fn apply_ai_hate(
     hate_list: &[AiHateEntity],
     ai_blackboards: Option<&[sonoro_proto::pb::BlackboardParam]>,
     defer_transition_check: bool,
+    defer_quest_hooks: bool,
 ) {
     let Some(target_id) = common_entity_id(common) else {
         return;
@@ -1638,10 +1702,7 @@ fn apply_ai_hate(
     }
 
     if hate_changed && has_target {
-        let mut qctx = state.quest_context(events);
-        if let Err(err) = quest_engine::on_condition_state_changed(&mut qctx) {
-            tracing::warn!(target: "fsm", "onConditionStateChanged failed: {err}");
-        }
+        state.trigger_or_defer_quest_condition_changed(events, defer_quest_hooks, "fsm");
     }
 }
 
@@ -1653,7 +1714,7 @@ pub fn handle_ai_hate_push(
     pack: &mut Vec<CombatReceiveData>,
     push: AiHatePush,
 ) {
-    handle_ai_hate_push_with_defer(state, events, common, pack, push, false);
+    handle_ai_hate_push_with_defer(state, events, common, pack, push, false, false);
 }
 
 pub fn handle_ai_hate_push_with_defer(
@@ -1663,6 +1724,7 @@ pub fn handle_ai_hate_push_with_defer(
     pack: &mut Vec<CombatReceiveData>,
     push: AiHatePush,
     defer_transition_check: bool,
+    defer_quest_hooks: bool,
 ) {
     apply_ai_hate(
         state,
@@ -1672,6 +1734,7 @@ pub fn handle_ai_hate_push_with_defer(
         &push.HateList,
         None,
         defer_transition_check,
+        defer_quest_hooks,
     );
 }
 
@@ -1683,7 +1746,7 @@ pub fn handle_ai_hate_request(
     pack: &mut Vec<CombatReceiveData>,
     req: AiHateRequest,
 ) -> AiHateResponse {
-    handle_ai_hate_request_with_defer(state, events, common, pack, req, false)
+    handle_ai_hate_request_with_defer(state, events, common, pack, req, false, false)
 }
 
 pub fn handle_ai_hate_request_with_defer(
@@ -1693,6 +1756,7 @@ pub fn handle_ai_hate_request_with_defer(
     pack: &mut Vec<CombatReceiveData>,
     req: AiHateRequest,
     defer_transition_check: bool,
+    defer_quest_hooks: bool,
 ) -> AiHateResponse {
     apply_ai_hate(
         state,
@@ -1702,6 +1766,7 @@ pub fn handle_ai_hate_request_with_defer(
         &req.HateList,
         None,
         defer_transition_check,
+        defer_quest_hooks,
     );
     AiHateResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1715,6 +1780,7 @@ fn apply_ai_information(
     pack: &mut Vec<CombatReceiveData>,
     ai_info: Option<&AiInformation>,
     defer_transition_check: bool,
+    defer_quest_hooks: bool,
 ) {
     let Some(info) = ai_info else {
         return;
@@ -1727,6 +1793,7 @@ fn apply_ai_information(
         &info.HateList,
         Some(&info.AiBlackboards),
         defer_transition_check,
+        defer_quest_hooks,
     );
 }
 
@@ -1738,7 +1805,7 @@ pub fn handle_ai_information_push(
     pack: &mut Vec<CombatReceiveData>,
     push: AiInformationPush,
 ) {
-    handle_ai_information_push_with_defer(state, events, common, pack, push, false);
+    handle_ai_information_push_with_defer(state, events, common, pack, push, false, false);
 }
 
 pub fn handle_ai_information_push_with_defer(
@@ -1748,6 +1815,7 @@ pub fn handle_ai_information_push_with_defer(
     pack: &mut Vec<CombatReceiveData>,
     push: AiInformationPush,
     defer_transition_check: bool,
+    defer_quest_hooks: bool,
 ) {
     apply_ai_information(
         state,
@@ -1756,6 +1824,7 @@ pub fn handle_ai_information_push_with_defer(
         pack,
         push.AiInfo.as_ref(),
         defer_transition_check,
+        defer_quest_hooks,
     );
 }
 
@@ -1767,7 +1836,7 @@ pub fn handle_ai_information_request(
     pack: &mut Vec<CombatReceiveData>,
     req: AiInformationRequest,
 ) -> AiInformationResponse {
-    handle_ai_information_request_with_defer(state, events, common, pack, req, false)
+    handle_ai_information_request_with_defer(state, events, common, pack, req, false, false)
 }
 
 pub fn handle_ai_information_request_with_defer(
@@ -1777,6 +1846,7 @@ pub fn handle_ai_information_request_with_defer(
     pack: &mut Vec<CombatReceiveData>,
     req: AiInformationRequest,
     defer_transition_check: bool,
+    defer_quest_hooks: bool,
 ) -> AiInformationResponse {
     apply_ai_information(
         state,
@@ -1785,6 +1855,7 @@ pub fn handle_ai_information_request_with_defer(
         pack,
         req.AiInfo.as_ref(),
         defer_transition_check,
+        defer_quest_hooks,
     );
     AiInformationResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1920,6 +1991,7 @@ fn handle_switch_logic_state_common(
     events: &mut EventQueue,
     common: Option<&CombatCommon>,
     states: Option<&LogicStateComponentPb>,
+    defer_quest_hooks: bool,
 ) {
     let (target_id, changed) = update_logic_state(state, 0, common, states);
     let is_current_role = changed
@@ -1931,10 +2003,7 @@ fn handle_switch_logic_state_common(
         if let Some(scene) = state.scene.as_mut() {
             scene.has_player_motion = true;
         }
-        let mut qctx = state.quest_context(events);
-        if let Err(err) = quest_engine::on_condition_state_changed(&mut qctx) {
-            tracing::warn!(target: "fsm", "onConditionStateChanged failed: {err}");
-        }
+        state.trigger_or_defer_quest_condition_changed(events, defer_quest_hooks, "fsm");
     }
 }
 
@@ -1942,20 +2011,42 @@ pub fn handle_switch_logic_state_push(
     state: &mut State,
     events: &mut EventQueue,
     common: Option<&CombatCommon>,
-    _pack: &mut Vec<CombatReceiveData>,
+    pack: &mut Vec<CombatReceiveData>,
     push: SwitchLogicStatePush,
 ) {
-    handle_switch_logic_state_common(state, events, common, push.States.as_ref());
+    handle_switch_logic_state_push_with_defer(state, events, common, pack, push, false);
+}
+
+pub fn handle_switch_logic_state_push_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    _pack: &mut Vec<CombatReceiveData>,
+    push: SwitchLogicStatePush,
+    defer_quest_hooks: bool,
+) {
+    handle_switch_logic_state_common(state, events, common, push.States.as_ref(), defer_quest_hooks);
 }
 
 pub fn handle_switch_logic_state_request(
     state: &mut State,
     events: &mut EventQueue,
     common: Option<&CombatCommon>,
-    _pack: &mut Vec<CombatReceiveData>,
+    pack: &mut Vec<CombatReceiveData>,
     req: SwitchLogicStateRequest,
 ) -> SwitchLogicStateResponse {
-    handle_switch_logic_state_common(state, events, common, req.States.as_ref());
+    handle_switch_logic_state_request_with_defer(state, events, common, pack, req, false)
+}
+
+pub fn handle_switch_logic_state_request_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    _pack: &mut Vec<CombatReceiveData>,
+    req: SwitchLogicStateRequest,
+    defer_quest_hooks: bool,
+) -> SwitchLogicStateResponse {
+    handle_switch_logic_state_common(state, events, common, req.States.as_ref(), defer_quest_hooks);
     SwitchLogicStateResponse {
         ErrorCode: Some(ErrorCode::Success),
     }

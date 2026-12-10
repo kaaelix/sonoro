@@ -57,7 +57,7 @@ pub(super) fn dispatch_combat_push(
     push: CombatPushDataMessageOneof,
     pack: &mut Vec<CombatReceiveData>,
 ) {
-    handle_combat_push(state, events, common, push, pack, false);
+    handle_combat_push(state, events, common, push, pack, false, false);
 }
 
 pub(super) fn dispatch_combat_request(
@@ -67,7 +67,7 @@ pub(super) fn dispatch_combat_request(
     req: CombatRequestDataMessageOneof,
     pack: &mut Vec<CombatReceiveData>,
 ) -> Option<CombatResponseDataMessageOneof> {
-    handle_combat_request_inner(state, events, common, req, pack, false)
+    handle_combat_request_inner(state, events, common, req, pack, false, false)
 }
 
 fn handle_combat_push(
@@ -77,6 +77,7 @@ fn handle_combat_push(
     push: CombatPushDataMessageOneof,
     pack: &mut Vec<CombatReceiveData>,
     defer_pass_transition: bool,
+    defer_quest_hooks: bool,
 ) {
     match push {
         CombatPushDataMessageOneof::EndSkillPush(p) => {
@@ -118,13 +119,33 @@ fn handle_combat_push(
             damage::handle_drown_push(state, events, common.as_ref(), pack, p);
         }
         CombatPushDataMessageOneof::MonsterDrownPush(p) => {
-            damage::handle_monster_drown_push(state, events, common.as_ref(), pack, p);
+            damage::handle_monster_drown_push_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                p,
+                defer_quest_hooks,
+            );
         }
         CombatPushDataMessageOneof::MonsterBoomPush(p) => {
-            damage::handle_monster_boom_push(state, events, common.as_ref(), pack, p);
+            damage::handle_monster_boom_push_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                p,
+                defer_quest_hooks,
+            );
         }
         CombatPushDataMessageOneof::RoleGoDownPush(p) => {
-            damage::handle_role_go_down_push(state, events, common.as_ref(), p);
+            damage::handle_role_go_down_push_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                p,
+                defer_quest_hooks,
+            );
         }
         CombatPushDataMessageOneof::ApplyGameplayEffectPush(p) => {
             buff::handle_apply_gameplay_effect_push(state, events, common.as_ref(), pack, p);
@@ -208,6 +229,7 @@ fn handle_combat_push(
                 pack,
                 p,
                 defer_pass_transition,
+                defer_quest_hooks,
             );
         }
         CombatPushDataMessageOneof::AiInformationPush(p) => {
@@ -218,19 +240,34 @@ fn handle_combat_push(
                 pack,
                 p,
                 defer_pass_transition,
+                defer_quest_hooks,
             );
         }
         CombatPushDataMessageOneof::BattleStateChangePush(p) => {
             fsm::handle_battle_state_change_push(state, events, common.as_ref(), pack, p);
         }
         CombatPushDataMessageOneof::ChangeStateConfirmPush(p) => {
-            fsm::handle_change_state_confirm_push(state, events, common.as_ref(), pack, p);
+            fsm::handle_change_state_confirm_push_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                p,
+                defer_quest_hooks,
+            );
         }
         CombatPushDataMessageOneof::LogicStateInitPush(p) => {
             fsm::handle_logic_state_init_push(state, events, common.as_ref(), pack, p);
         }
         CombatPushDataMessageOneof::SwitchLogicStatePush(p) => {
-            fsm::handle_switch_logic_state_push(state, events, common.as_ref(), pack, p);
+            fsm::handle_switch_logic_state_push_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                p,
+                defer_quest_hooks,
+            );
         }
         CombatPushDataMessageOneof::AiBlackboardsPush(p) => {
             let eid = common.as_ref().map_or(0, |c| c.EntityId);
@@ -333,9 +370,10 @@ fn handle_combat_push(
             }
         }
         CombatPushDataMessageOneof::RoleTrialSceneRollbackPush(_) => {
-            let mut qctx = state.quest_context(events);
-            let _ = sonoro_gamesv_logic::helpers::quest_engine::events::on_condition_state_changed(
-                &mut qctx,
+            state.trigger_or_defer_quest_condition_changed(
+                events,
+                defer_quest_hooks,
+                "RoleTrialSceneRollbackPush",
             );
         }
         other => {
@@ -352,6 +390,7 @@ fn handle_combat_request(
     req: CombatRequestDataMessageOneof,
     pack: &mut Vec<CombatReceiveData>,
     defer_pass_transition: bool,
+    defer_quest_hooks: bool,
 ) {
     if let Some(resp) = handle_combat_request_inner(
         state,
@@ -360,6 +399,7 @@ fn handle_combat_request(
         req,
         pack,
         defer_pass_transition,
+        defer_quest_hooks,
     ) {
         push_combat_response(pack, request_id, common, resp);
     }
@@ -372,6 +412,7 @@ fn handle_combat_request_inner(
     req: CombatRequestDataMessageOneof,
     pack: &mut Vec<CombatReceiveData>,
     defer_pass_transition: bool,
+    defer_quest_hooks: bool,
 ) -> Option<CombatResponseDataMessageOneof> {
     use CombatRequestDataMessageOneof as Req;
     use CombatResponseDataMessageOneof as Resp;
@@ -503,7 +544,13 @@ fn handle_combat_request_inner(
             Resp::SwitchRoleResponse(super::role::handle_switch_role_request(state, r))
         }
         Req::DamageExecuteRequest(r) => Resp::DamageExecuteResponse(
-            damage::handle_damage_execute_request(state, events, pack, r),
+            damage::handle_damage_execute_request_with_defer(
+                state,
+                events,
+                pack,
+                r,
+                defer_quest_hooks,
+            ),
         ),
         Req::FragileChangeRequest(r) => Resp::FragileChangeResponse(
             damage::handle_fragile_change_request(state, common.as_ref(), pack, r),
@@ -512,10 +559,24 @@ fn handle_combat_request_inner(
             Resp::DrownResponse(damage::handle_drown_request(state, events, common.as_ref(), pack, r))
         }
         Req::MonsterDrownRequest(r) => Resp::MonsterDrownResponse(
-            damage::handle_monster_drown_request(state, events, common.as_ref(), pack, r),
+            damage::handle_monster_drown_request_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                r,
+                defer_quest_hooks,
+            ),
         ),
         Req::MonsterBoomRequest(r) => Resp::MonsterBoomResponse(
-            damage::handle_monster_boom_request(state, events, common.as_ref(), pack, r),
+            damage::handle_monster_boom_request_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                r,
+                defer_quest_hooks,
+            ),
         ),
         Req::OrderApplyBuffRequest(r) => Resp::OrderApplyBuffResponse(
             buff::handle_order_apply_buff_request(state, events, common.as_ref(), pack, r),
@@ -581,15 +642,25 @@ fn handle_combat_request_inner(
         Req::AnimationGameplayTagRequest(r) => Resp::AnimationGameplayTagResponse(
             fsm::handle_animation_gameplay_tag_request(state, events, common.as_ref(), pack, r),
         ),
-        Req::ChangeStateRequest(r) => Resp::ChangeStateResponse(fsm::handle_change_state_request(
-            state,
-            events,
-            common.as_ref(),
-            pack,
-            r,
-        )),
+        Req::ChangeStateRequest(r) => Resp::ChangeStateResponse(
+            fsm::handle_change_state_request_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                r,
+                defer_quest_hooks,
+            ),
+        ),
         Req::ChangeStateConfirmRequest(r) => Resp::ChangeStateConfirmResponse(
-            fsm::handle_change_state_confirm_request(state, events, common.as_ref(), pack, r),
+            fsm::handle_change_state_confirm_request_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                r,
+                defer_quest_hooks,
+            ),
         ),
         Req::FsmConditionPassRequest(r) => Resp::FsmConditionPassResponse(
             fsm::handle_fsm_condition_pass_request_with_defer(
@@ -628,6 +699,7 @@ fn handle_combat_request_inner(
             pack,
             r,
             defer_pass_transition,
+            defer_quest_hooks,
         )),
         Req::AiInformationRequest(r) => {
             Resp::AiInformationResponse(fsm::handle_ai_information_request_with_defer(
@@ -637,13 +709,21 @@ fn handle_combat_request_inner(
                 pack,
                 r,
                 defer_pass_transition,
+                defer_quest_hooks,
             ))
         }
         Req::LogicStateInitRequest(r) => Resp::LogicStateInitResponse(
             fsm::handle_logic_state_init_request(state, events, common.as_ref(), pack, r),
         ),
         Req::SwitchLogicStateRequest(r) => Resp::SwitchLogicStateResponse(
-            fsm::handle_switch_logic_state_request(state, events, common.as_ref(), pack, r),
+            fsm::handle_switch_logic_state_request_with_defer(
+                state,
+                events,
+                common.as_ref(),
+                pack,
+                r,
+                defer_quest_hooks,
+            ),
         ),
         Req::BattleStateChangeRequest(r) => Resp::BattleStateChangeResponse(
             fsm::handle_battle_state_change_request(state, events, common.as_ref(), pack, r),
@@ -793,6 +873,7 @@ pub fn handle_combat_send_pack_request(
                         msg,
                         &mut receive_data_pack,
                         defer,
+                        true,
                     );
                 }
             }
@@ -832,6 +913,7 @@ pub fn handle_combat_send_pack_request(
                         msg,
                         &mut receive_data_pack,
                         defer,
+                        true,
                     );
                 }
             }

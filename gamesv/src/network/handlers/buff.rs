@@ -172,9 +172,21 @@ fn apply_buff_request_impl(
             effective_level,
         );
         for killed_id in scene.take_pending_buff_kills() {
-            events.enqueue(Event::NonPlayerEntityKilled {
-                entity_id: killed_id,
+            let is_player_char = scene.entity(killed_id).is_some_and(|e| {
+                e.config.entity_type
+                    == sonoro_gamesv_logic::component::entity::small::EntityType::Player
+                    && e.config.config_type
+                        == sonoro_gamesv_logic::component::entity::small::ConfigType::Character
             });
+            if is_player_char {
+                events.enqueue(Event::PlayerCharacterKilled {
+                    entity_id: killed_id,
+                });
+            } else {
+                events.enqueue(Event::NonPlayerEntityKilled {
+                    entity_id: killed_id,
+                });
+            }
         }
         return true;
     }

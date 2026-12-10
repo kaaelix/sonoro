@@ -594,6 +594,103 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                 );
             }
         }
+        Event::CombatEntityKilled { entity_id } => {
+            let mut qctx = rt.as_quest_ctx();
+            if let Err(err) =
+                crate::helpers::quest_engine::events::on_entity_killed(&mut qctx, entity_id, None)
+            {
+                tracing::warn!(target: "damage", "on_entity_killed failed: {err}");
+            }
+            if let Some(mut lp_ctx) =
+                crate::helpers::level_play::LevelPlayContext::from_quest_ctx(&mut qctx)
+                && let Err(err) = crate::helpers::level_play::on_entity_killed_with_conditions(
+                    &mut lp_ctx,
+                    entity_id,
+                    None,
+                )
+            {
+                tracing::warn!(target: "level_play", "on_entity_killed failed: {err}");
+            }
+        }
+        Event::CombatEntityHit {
+            entity_id,
+            hp_ratio,
+        } => {
+            let mut qctx = rt.as_quest_ctx();
+            if let Err(err) =
+                crate::helpers::quest_engine::events::on_entity_hit(&mut qctx, entity_id, hp_ratio)
+            {
+                tracing::warn!(target: "damage", "on_entity_hit failed: {err}");
+            }
+        }
+        Event::QuestConditionStateChanged => {
+            let mut qctx = rt.as_quest_ctx();
+            if let Err(err) = crate::helpers::quest_engine::events::on_condition_state_changed(&mut qctx) {
+                tracing::warn!(target: "quest", "onConditionStateChanged failed: {err}");
+            }
+        }
+        Event::QuestFsmEntityStateChanged {
+            config_id,
+            state_name,
+        } => {
+            let mut qctx = rt.as_quest_ctx();
+            if let Err(err) =
+                crate::helpers::quest_engine::on_entity_state_changed(&mut qctx, config_id, &state_name)
+            {
+                tracing::warn!(target: "fsm", "onEntityStateChanged failed: {err}");
+            }
+        }
+        Event::PlayerCharacterKilled { entity_id } => {
+            if let Some(active_scene) = rt.scene.as_ref()
+                && let Some(ent) = active_scene.entity(entity_id)
+                && ent.config.entity_type
+                    == crate::component::entity::small::EntityType::Player
+                && ent.config.config_type
+                    == crate::component::entity::small::ConfigType::Character
+            {
+                let cfg_id = ent.config.config_id;
+                let cur_hp = ent.attribute.as_ref().map_or(0, |a| {
+                    crate::helpers::attributes::get_attr_value(
+                        a,
+                        sonoro_proto::enums::EAttributeType::Life,
+                    )
+                    .max(0)
+                });
+                if let Some(ri) = rt.role_comp.role_map.get_mut(&cfg_id)
+                    && ri.current_hp != Some(cur_hp)
+                {
+                    ri.current_hp = Some(cur_hp);
+                    rt.events.enqueue(Event::RoleInfoModified {
+                        player_id: active_scene.player_id,
+                        role_id: cfg_id,
+                    });
+                    if !rt.role_comp.is_trial_role(cfg_id) {
+                        rt.dirty_saves.mark_role_dirty(cfg_id);
+                    }
+                }
+                rt.events.enqueue(Event::UpdateFormations {
+                    player_id: active_scene.player_id,
+                    formation_id: active_scene.formation_info.cur_formation,
+                    role_ids: Vec::new(),
+                });
+            }
+            {
+                let mut qctx = rt.as_quest_ctx();
+                if let Err(err) =
+                    crate::helpers::quest_engine::events::on_condition_state_changed(&mut qctx)
+                {
+                    tracing::warn!(
+                        target: "damage",
+                        "on_condition_state_changed after player death failed: {err}"
+                    );
+                }
+            }
+            if let Some(active_scene) = rt.scene.as_ref()
+                && crate::helpers::role::is_cur_formation_wiped(active_scene)
+            {
+                crate::helpers::role::maybe_push_party_wipe_notify(rt.sink, active_scene);
+            }
+        }
     }
     Ok(())
 }

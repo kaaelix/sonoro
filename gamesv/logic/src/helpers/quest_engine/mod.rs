@@ -34,7 +34,8 @@ use crate::sink::PushSink;
 pub use events::*;
 pub use tree::{
     FixProcessorOutcome, StepResult, check_node_occupation_and_save_pub,
-    eval_quest_failed_condition_for_bt_pub, eval_quest_failed_condition_pub, now_ms_pub,
+    eval_quest_failed_condition_for_bt_pub, eval_quest_failed_condition_pub,
+    is_low_memory_scene_switch_node, maybe_push_low_memory_scene_switch_notify, now_ms_pub,
     parse_timer_delay_ms_pub, run_node_fix_processor_for_bt, step_pending_control_nodes,
 };
 pub use triggers::{
@@ -942,6 +943,30 @@ pub fn resync_on_reconnect<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) 
     if client_loaded && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
         crate::helpers::level_play::sync_on_login(&mut lp_ctx)?;
     }
+    if client_loaded {
+        let low_mem_qids: Vec<i32> = ctx
+            .quest_comp
+            .info
+            .active_quests
+            .iter()
+            .filter_map(|aq| {
+                let qid = aq.quest_id;
+                let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
+                    return None;
+                };
+                let has_pending_low_mem = aq.active_nodes.iter().any(|&nid| {
+                    triggers::find_node_by_id(&nodes, nid)
+                        .is_some_and(tree::is_low_memory_scene_switch_node)
+                });
+                (has_pending_low_mem
+                    && !is_off_map_background_quest(ctx, qid, &nodes, &aq.active_nodes, &[]))
+                .then_some(qid)
+            })
+            .collect();
+        for qid in low_mem_qids {
+            tree::advance_quest_tree(ctx, qid, true)?;
+        }
+    }
     ctx.sink.push(
         TraceQuestNotify::MSG_ID,
         &TraceQuestNotify {
@@ -1134,19 +1159,27 @@ pub fn on_scene_loading_finish<S: PushSink + ?Sized>(
     {
         crate::helpers::level_play::sync_on_login(&mut lp_ctx)?;
     }
-    let empty_active_qids: Vec<i32> = ctx
+    let ready_advance_qids: Vec<i32> = ctx
         .quest_comp
         .info
         .active_quests
         .iter()
         .filter_map(|aq| {
             let qid = aq.quest_id;
-            if !aq.active_nodes.is_empty() || is_login_reentry_pending(ctx, qid) {
+            if is_login_reentry_pending(ctx, qid) {
                 return None;
             }
-            if let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid)
-                && is_off_map_background_quest(ctx, qid, &nodes, &aq.active_nodes, &[])
-            {
+            let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
+                return aq.active_nodes.is_empty().then_some(qid);
+            };
+            let has_pending_low_mem = aq.active_nodes.iter().any(|&nid| {
+                triggers::find_node_by_id(&nodes, nid)
+                    .is_some_and(tree::is_low_memory_scene_switch_node)
+            });
+            if !aq.active_nodes.is_empty() && !has_pending_low_mem {
+                return None;
+            }
+            if is_off_map_background_quest(ctx, qid, &nodes, &aq.active_nodes, &[]) {
                 return None;
             }
             let busy = ctx.scene.as_deref().is_some_and(|s| {
@@ -1161,7 +1194,7 @@ pub fn on_scene_loading_finish<S: PushSink + ?Sized>(
             (!busy).then_some(qid)
         })
         .collect();
-    for qid in empty_active_qids {
+    for qid in ready_advance_qids {
         tree::advance_quest_tree(ctx, qid, true)?;
     }
     ensure_active_quest_targets_spawned(ctx);

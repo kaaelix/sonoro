@@ -313,4 +313,22 @@ impl State {
             Some(&mut self.dirty_saves),
         );
     }
+
+    pub fn trigger_or_defer_quest_condition_changed(
+        &mut self,
+        events: &mut EventQueue,
+        defer: bool,
+        log_target: &str,
+    ) {
+        if defer {
+            events.enqueue(sonoro_gamesv_logic::events::Event::QuestConditionStateChanged);
+            return;
+        }
+        let mut qctx = self.quest_context(events);
+        if let Err(err) =
+            sonoro_gamesv_logic::helpers::quest_engine::events::on_condition_state_changed(&mut qctx)
+        {
+            tracing::warn!(target: "combat", "{log_target} onConditionStateChanged failed: {err}");
+        }
+    }
 }

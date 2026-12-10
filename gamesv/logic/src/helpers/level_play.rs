@@ -3863,6 +3863,23 @@ fn step_level_play_node<S: PushSink + ?Sized>(
                     satisfied_now = is_lp_child_quest_satisfied_now(ctx, lp_id, node, player_pos_opt);
                 }
             }
+            if !satisfied_now
+                && push_updates
+                && !defer_bt_notifies
+                && can_eval_now
+                && ctx.scene.scene_loading_finished
+                && !ctx.scene.is_scene_loading_or_transitioning()
+                && quest_engine::is_low_memory_scene_switch_node(node)
+            {
+                let mut qctx = ctx.as_quest_ctx();
+                let _ = quest_engine::maybe_push_low_memory_scene_switch_notify(&mut qctx, node);
+                if let Some(pc) = ctx.progress_comp.as_deref_mut()
+                    && pc.info.mark_claim(&format!("quest_psp:{lp_id}:{}", node.id))
+                {
+                    *dirty_pc = true;
+                }
+                satisfied_now = true;
+            }
             if satisfied_now {
                 if !was_active && !tip_already_pushed && !defer_bt_notifies && push_updates {
                     let mut qctx = ctx.as_quest_ctx();
@@ -5406,7 +5423,7 @@ pub fn on_get_reward_treasure_box<S: PushSink + ?Sized>(
     if cfg_id > 0 {
         let map_id = ctx.scene.instance_id;
         let cfg64 = i64::from(cfg_id);
-        ctx.quest_comp.info.mark_chest_opened(cfg_id);
+        let newly_opened = ctx.quest_comp.info.mark_chest_opened(cfg_id);
         ctx.quest_comp.info.set_entity_state_in_map(
             map_id,
             cfg64,
@@ -5414,6 +5431,11 @@ pub fn on_get_reward_treasure_box<S: PushSink + ?Sized>(
             quest_actions::is_multi_map_entity(ctx.assets, cfg64),
         );
         ctx.save_quest_dirty()?;
+        if newly_opened && let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            pc.info.add_key_int("explore:chest_cnt", 1);
+            pc.info.add_key_int("explore:treasure_opened", 1);
+            let _ = ctx.save_progress_dirty();
+        }
     }
 
     if let Some(upd) = ctx.scene.update_entity_state_tag(
@@ -9277,6 +9299,7 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
         ctx.scene.suppressed_auto_enter_lps.insert(lp_id);
         ctx.scene.lp_rollback_history.remove(&lp_id);
         disable_level_play_with_reason(ctx, lp_id, true)?;
+        revive_wiped_party_after_lp_rollback(ctx, reason, None);
         return Ok(());
     }
 
@@ -9450,10 +9473,11 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
                 .insert(lp_id, (fail_node_id, now_ms, next_win_start, next_count));
         }
         disable_level_play_with_reason(ctx, lp_id, true)?;
+        revive_wiped_party_after_lp_rollback(ctx, reason, None);
         return Ok(());
     }
 
-    let (teleported, force_closed_node_id) =
+    let (teleported, force_closed_node_id, revive_target) =
         apply_rollback_teleport_if_any(ctx, &nodes, fail_node_id, latest_ckpt_id)?;
     let post_pos = current_player_pos(ctx);
     let still_immediately_failed = if !teleported
@@ -9499,6 +9523,7 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
     if still_immediately_failed {
         ctx.scene.suppressed_auto_enter_lps.insert(lp_id);
         disable_level_play_with_reason(ctx, lp_id, true)?;
+        revive_wiped_party_after_lp_rollback(ctx, reason, revive_target);
         return Ok(());
     }
 
@@ -9599,6 +9624,7 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
                 FailNodeId: fail_node_id,
             },
         );
+        revive_wiped_party_after_lp_rollback(ctx, reason, revive_target);
         let rollback_tree_info = build_level_play_tree_info(ctx, lp_id, &nodes);
         ctx.sink.push(
             BtRollbackInfoNotify::MSG_ID,
@@ -9620,12 +9646,38 @@ pub fn on_bt_rollback_with_select<S: PushSink + ?Sized>(
     Ok(())
 }
 
+type RevivePoseTarget = ([f32; 3], Option<[f32; 3]>, Option<[f32; 3]>);
+
+fn revive_wiped_party_after_lp_rollback<S: PushSink + ?Sized>(
+    ctx: &mut LevelPlayContext<'_, S>,
+    reason: FailReason,
+    revive_target: Option<RevivePoseTarget>,
+) {
+    if (reason == FailReason::CharacterDieFail
+        || crate::helpers::role::is_cur_formation_wiped(ctx.scene))
+        && let Some(role_comp) = ctx.role_comp.as_deref_mut()
+    {
+        let _ = crate::helpers::role::push_revive_notify_and_heal_with_dirty(
+            ctx.sink,
+            ctx.scene,
+            ctx.assets,
+            ctx.fs,
+            role_comp,
+            Some(&ctx.map_comp.info),
+            ctx.events,
+            1,
+            revive_target,
+            ctx.dirty_saves.as_deref_mut(),
+        );
+    }
+}
+
 fn apply_rollback_teleport_if_any<S: PushSink + ?Sized>(
     ctx: &mut LevelPlayContext<'_, S>,
     nodes: &[NodeEntry],
     fail_node_id: i32,
     ckpt_id: i32,
-) -> io::Result<(bool, i32)> {
+) -> io::Result<(bool, i32, Option<RevivePoseTarget>)> {
     let failed_tp = (fail_node_id > 0)
         .then(|| find_lp_node_by_id(nodes, fail_node_id))
         .flatten()
@@ -9706,12 +9758,12 @@ fn apply_rollback_teleport_if_any<S: PushSink + ?Sized>(
     }
 
     let Some(pos) = target_pos else {
-        return Ok((false, force_closed_node_id));
+        return Ok((false, force_closed_node_id, None));
     };
     let mut qctx = ctx.as_quest_ctx();
     let grav = target_grav.or(if flip_grav { Some([0.0, 0.0, -1.0]) } else { None });
     quest_actions::apply_quest_rollback_teleport(&mut qctx, pos, target_rot, grav)?;
-    Ok((true, force_closed_node_id))
+    Ok((true, force_closed_node_id, Some((pos, target_rot, grav))))
 }
 
 pub fn on_flow_end<S: PushSink + ?Sized>(

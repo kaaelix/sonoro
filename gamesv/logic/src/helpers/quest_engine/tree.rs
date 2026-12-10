@@ -2110,6 +2110,62 @@ fn is_quest_subtree_child_quests_finished<S: PushSink + ?Sized>(
     saw_child_quest
 }
 
+pub fn is_low_memory_scene_switch_node(node: &NodeEntry) -> bool {
+    get_child_condition(&node.data).is_some_and(|cond| {
+        json_str(cond.get("Type")) == Some("ProgramSpecialProcess")
+            && cond
+                .get("SpecialProcess")
+                .and_then(Value::as_object)
+                .is_some_and(|sp| json_str(sp.get("Type")) == Some("LowMemorySceneSwitch"))
+    })
+}
+
+pub fn maybe_push_low_memory_scene_switch_notify<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    node: &NodeEntry,
+) -> bool {
+    let Some(cond) = get_child_condition(&node.data) else {
+        return false;
+    };
+    if json_str(cond.get("Type")) != Some("ProgramSpecialProcess") {
+        return false;
+    }
+    let Some(sp) = cond.get("SpecialProcess").and_then(Value::as_object) else {
+        return false;
+    };
+    if json_str(sp.get("Type")) != Some("LowMemorySceneSwitch") {
+        return false;
+    }
+    let mut img_path = String::new();
+    let mut is_switch_hlod = false;
+    if let Some(Value::Array(ops)) = sp.get("Operations") {
+        for op in ops {
+            let Some(obj) = op.as_object() else {
+                continue;
+            };
+            match json_str(obj.get("Type")) {
+                Some("AssignLoadingBackground") if img_path.is_empty() => {
+                    if let Some(p) = json_str(obj.get("ImagePath")) {
+                        img_path = p.to_string();
+                    }
+                }
+                Some("DisableHLOD") => {
+                    is_switch_hlod = json_bool(obj.get("IsDisable")).unwrap_or(true);
+                }
+                _ => {}
+            }
+        }
+    }
+    ctx.sink.push(
+        LowMemoryChangeSceneStartNotify::MSG_ID,
+        &LowMemoryChangeSceneStartNotify {
+            IsSwitchHLOD: is_switch_hlod,
+            AssignLoadingBackgroundImagePath: img_path.into_bytes(),
+        },
+    );
+    true
+}
+
 fn step_child_quest<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     quest_id: i32,
@@ -2146,6 +2202,10 @@ fn step_child_quest<S: PushSink + ?Sized>(
                     start_offset: 0,
                     condition_index: None,
                 });
+            } else {
+                // Suppress PlayFlow during NoopSink pre-passes so ghost active flows cannot block post-load flows.
+                cbs.start_flow = None;
+                cbs.start_flow_state = None;
             }
             quest_actions::execute_action_list(ctx, &mut cbs, quest_id, node.id, acts)?;
         }
@@ -2177,6 +2237,22 @@ fn step_child_quest<S: PushSink + ?Sized>(
         });
         if defer_same_tick_reach || (is_reach_area && prev_deferred_reach) || scene_loading {
             return Ok(StepResult::Running);
+        }
+    }
+
+    let can_dispatch_low_mem = push_updates
+        && ctx
+            .scene
+            .as_deref()
+            .is_some_and(|s| s.scene_loading_finished && !s.is_scene_loading_or_transitioning());
+    if can_dispatch_low_mem && is_low_memory_scene_switch_node(node) {
+        if !newly_entered {
+            let _ = maybe_push_low_memory_scene_switch_notify(ctx, node);
+        }
+        if let Some(pc) = ctx.progress_comp.as_deref_mut()
+            && pc.info.mark_claim(&format!("quest_psp:{quest_id}:{}", node.id))
+        {
+            ctx.save_progress_dirty()?;
         }
     }
 
@@ -2879,29 +2955,16 @@ fn on_enter_child_quest_special<S: PushSink + ?Sized>(
         if can_start_now && !already_running {
             start_flow_from_obj(ctx, quest_id, node.id, flow_val)?;
         }
-    } else if ctype == "ProgramSpecialProcess"
-        && let Some(Value::Object(sp)) = cond.get("SpecialProcess")
-        && json_str(sp.get("Type")) == Some("LowMemorySceneSwitch")
+    } else if push_updates
+        && ctx
+            .scene
+            .as_deref()
+            .is_some_and(|s| s.scene_loading_finished && !s.is_scene_loading_or_transitioning())
+        && maybe_push_low_memory_scene_switch_notify(ctx, node)
     {
-        let mut img_path = String::new();
-        if let Some(Value::Array(ops)) = sp.get("Operations") {
-            for op in ops {
-                if let Some(obj) = op.as_object()
-                    && json_str(obj.get("Type")) == Some("AssignLoadingBackground")
-                    && let Some(p) = json_str(obj.get("ImagePath"))
-                {
-                    img_path = p.to_string();
-                    break;
-                }
-            }
-        }
-        ctx.sink.push(
-            LowMemoryChangeSceneStartNotify::MSG_ID,
-            &LowMemoryChangeSceneStartNotify {
-                IsSwitchHLOD: false,
-                AssignLoadingBackgroundImagePath: img_path.into_bytes(),
-            },
-        );
+        // LowMemorySceneSwitch only arms ForceClientTravel + LoadingTexturePathOverride on the
+        // client until the next SetPlayerPos/LoadWorld finishes, so quest progression cannot wait
+        // on LowMemoryChangeSceneFinishRequest before advancing to the node that triggers travel.
     }
     Ok(())
 }

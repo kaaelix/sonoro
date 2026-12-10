@@ -84,11 +84,45 @@ fn persist_role_hp(
     false
 }
 
+fn notify_or_defer_non_player_entity_killed(
+    state: &mut State,
+    events: &mut EventQueue,
+    eid: i64,
+    defer_quest_hooks: bool,
+) {
+    if defer_quest_hooks {
+        events.enqueue(Event::CombatEntityKilled { entity_id: eid });
+    } else {
+        let mut qctx = state.quest_context(events);
+        if let Err(err) = quest_engine::events::on_entity_killed(&mut qctx, eid, None) {
+            tracing::warn!(target: "damage", "on_entity_killed failed: {err}");
+        }
+        if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx)
+            && let Err(err) = level_play::on_entity_killed_with_conditions(&mut lp_ctx, eid, None)
+        {
+            tracing::warn!(target: "level_play", "on_entity_killed failed: {err}");
+        }
+    }
+    if let Some(scene) = state.scene.as_mut() {
+        scene.queue_killed_monster_removal_at(eid, now_ms() + KILLED_MONSTER_REMOVAL_DELAY_MS);
+    }
+}
+
 pub fn handle_damage_execute_request(
     state: &mut State,
     events: &mut EventQueue,
     receive_data_pack: &mut Vec<CombatReceiveData>,
     req: DamageExecuteRequest,
+) -> DamageExecuteResponse {
+    handle_damage_execute_request_with_defer(state, events, receive_data_pack, req, false)
+}
+
+pub fn handle_damage_execute_request_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    receive_data_pack: &mut Vec<CombatReceiveData>,
+    req: DamageExecuteRequest,
+    defer_quest_hooks: bool,
 ) -> DamageExecuteResponse {
     if req.TargetEntityId > 0
         && state
@@ -157,66 +191,53 @@ pub fn handle_damage_execute_request(
 
     if let Some((entity_type, config_type, _cfg_id, hp_ratio)) = target_info {
         let target_is_player = entity_type == EntityType::Player;
-        if target_is_player
-            && config_type == ConfigType::Character
-            && persist_role_hp(
+        if target_is_player && config_type == ConfigType::Character {
+            let _ = persist_role_hp(
                 state,
                 events,
                 execute_data.TargetEntityId,
                 execute_data.KilledTarget,
-            )
-            && execute_data.KilledTarget
-        {
-            let formation_id = state
-                .scene
-                .as_ref()
-                .map_or(0, |s| s.formation_info.cur_formation);
-            events.enqueue(Event::UpdateFormations {
-                player_id: state.player_id,
-                formation_id,
-                role_ids: Vec::new(),
-            });
-            if let Some(scene) = state.scene.as_ref() {
-                role_helper::maybe_push_party_wipe_notify(&mut state.conn, scene);
-            }
-            let mut qctx = state.quest_context(events);
-            if let Err(err) = quest_engine::events::on_condition_state_changed(&mut qctx) {
-                tracing::warn!(target: "damage", "on_condition_state_changed failed: {err}");
+            );
+            if execute_data.KilledTarget {
+                let formation_id = state
+                    .scene
+                    .as_ref()
+                    .map_or(0, |s| s.formation_info.cur_formation);
+                events.enqueue(Event::UpdateFormations {
+                    player_id: state.player_id,
+                    formation_id,
+                    role_ids: Vec::new(),
+                });
+                events.enqueue(Event::PlayerCharacterKilled {
+                    entity_id: execute_data.TargetEntityId,
+                });
             }
         }
 
         if execute_data.KilledTarget && !target_is_player {
-            let mut qctx = state.quest_context(events);
-            if let Err(err) = quest_engine::events::on_entity_killed(
-                &mut qctx,
+            notify_or_defer_non_player_entity_killed(
+                state,
+                events,
                 execute_data.TargetEntityId,
-                None,
-            ) {
-                tracing::warn!(target: "damage", "on_entity_killed failed: {err}");
-            }
-            if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx)
-                && let Err(err) = level_play::on_entity_killed_with_conditions(
-                    &mut lp_ctx,
-                    execute_data.TargetEntityId,
-                    None,
-                )
-            {
-                tracing::warn!(target: "level_play", "on_entity_killed failed: {err}");
-            }
-            if let Some(scene) = state.scene.as_mut() {
-                scene.queue_killed_monster_removal_at(
-            execute_data.TargetEntityId,
-            now_ms() + KILLED_MONSTER_REMOVAL_DELAY_MS,
-        );
-            }
+                defer_quest_hooks,
+            );
         } else if !execute_data.KilledTarget
             && let Some(ratio) = hp_ratio
         {
-            let mut qctx = state.quest_context(events);
-            if let Err(err) =
-                quest_engine::events::on_entity_hit(&mut qctx, execute_data.TargetEntityId, ratio)
-            {
-                tracing::warn!(target: "damage", "on_entity_hit failed: {err}");
+            if defer_quest_hooks {
+                events.enqueue(Event::CombatEntityHit {
+                    entity_id: execute_data.TargetEntityId,
+                    hp_ratio: ratio,
+                });
+            } else {
+                let mut qctx = state.quest_context(events);
+                if let Err(err) = quest_engine::events::on_entity_hit(
+                    &mut qctx,
+                    execute_data.TargetEntityId,
+                    ratio,
+                ) {
+                    tracing::warn!(target: "damage", "on_entity_hit failed: {err}");
+                }
             }
         }
     }
@@ -503,13 +524,7 @@ fn handle_drown_impl(
             formation_id,
             role_ids: Vec::new(),
         });
-        if let Some(scene) = state.scene.as_ref() {
-            role_helper::maybe_push_party_wipe_notify(&mut state.conn, scene);
-        }
-        let mut qctx = state.quest_context(events);
-        if let Err(err) = quest_engine::events::on_condition_state_changed(&mut qctx) {
-            tracing::warn!(target: "damage", "on_condition_state_changed after drown failed: {err}");
-        }
+        events.enqueue(Event::PlayerCharacterKilled { entity_id: eid });
     }
 }
 
@@ -518,6 +533,7 @@ fn kill_entity_direct(
     events: &mut EventQueue,
     eid: i64,
     receive_data_pack: &mut Vec<CombatReceiveData>,
+    defer_quest_hooks: bool,
 ) {
     let cfg_opt = {
         let Some(scene) = state.scene.as_mut() else {
@@ -589,26 +605,9 @@ fn kill_entity_direct(
             formation_id,
             role_ids: Vec::new(),
         });
-        if let Some(scene) = state.scene.as_ref() {
-            role_helper::maybe_push_party_wipe_notify(&mut state.conn, scene);
-        }
-        let mut qctx = state.quest_context(events);
-        if let Err(err) = quest_engine::events::on_condition_state_changed(&mut qctx) {
-            tracing::warn!(target: "damage", "kill_entity_direct player quest hook failed: {err}");
-        }
+        events.enqueue(Event::PlayerCharacterKilled { entity_id: eid });
     } else if cfg.entity_type != EntityType::Player {
-        let mut qctx = state.quest_context(events);
-        if let Err(err) = quest_engine::events::on_entity_killed(&mut qctx, eid, None) {
-            tracing::warn!(target: "damage", "on_entity_killed failed: {err}");
-        }
-        if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx)
-            && let Err(err) = level_play::on_entity_killed_with_conditions(&mut lp_ctx, eid, None)
-        {
-            tracing::warn!(target: "level_play", "on_entity_killed failed: {err}");
-        }
-        if let Some(scene) = state.scene.as_mut() {
-            scene.queue_killed_monster_removal_at(eid, now_ms() + KILLED_MONSTER_REMOVAL_DELAY_MS);
-        }
+        notify_or_defer_non_player_entity_killed(state, events, eid, defer_quest_hooks);
     }
 }
 
@@ -640,12 +639,23 @@ pub fn handle_monster_drown_request(
     events: &mut EventQueue,
     common: Option<&CombatCommon>,
     receive_data_pack: &mut Vec<CombatReceiveData>,
+    req: MonsterDrownRequest,
+) -> MonsterDrownResponse {
+    handle_monster_drown_request_with_defer(state, events, common, receive_data_pack, req, false)
+}
+
+pub fn handle_monster_drown_request_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    receive_data_pack: &mut Vec<CombatReceiveData>,
     _req: MonsterDrownRequest,
+    defer_quest_hooks: bool,
 ) -> MonsterDrownResponse {
     if let Some(c) = common
         && c.EntityId != 0
     {
-        kill_entity_direct(state, events, c.EntityId, receive_data_pack);
+        kill_entity_direct(state, events, c.EntityId, receive_data_pack, defer_quest_hooks);
     }
     MonsterDrownResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -657,12 +667,23 @@ pub fn handle_monster_drown_push(
     events: &mut EventQueue,
     common: Option<&CombatCommon>,
     receive_data_pack: &mut Vec<CombatReceiveData>,
+    push: MonsterDrownPush,
+) {
+    handle_monster_drown_push_with_defer(state, events, common, receive_data_pack, push, false);
+}
+
+pub fn handle_monster_drown_push_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    receive_data_pack: &mut Vec<CombatReceiveData>,
     _push: MonsterDrownPush,
+    defer_quest_hooks: bool,
 ) {
     if let Some(c) = common
         && c.EntityId != 0
     {
-        kill_entity_direct(state, events, c.EntityId, receive_data_pack);
+        kill_entity_direct(state, events, c.EntityId, receive_data_pack, defer_quest_hooks);
     }
 }
 
@@ -671,12 +692,23 @@ pub fn handle_monster_boom_request(
     events: &mut EventQueue,
     common: Option<&CombatCommon>,
     receive_data_pack: &mut Vec<CombatReceiveData>,
+    req: MonsterBoomRequest,
+) -> MonsterBoomResponse {
+    handle_monster_boom_request_with_defer(state, events, common, receive_data_pack, req, false)
+}
+
+pub fn handle_monster_boom_request_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    receive_data_pack: &mut Vec<CombatReceiveData>,
     _req: MonsterBoomRequest,
+    defer_quest_hooks: bool,
 ) -> MonsterBoomResponse {
     if let Some(c) = common
         && c.EntityId != 0
     {
-        kill_entity_direct(state, events, c.EntityId, receive_data_pack);
+        kill_entity_direct(state, events, c.EntityId, receive_data_pack, defer_quest_hooks);
     }
     MonsterBoomResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -688,12 +720,23 @@ pub fn handle_monster_boom_push(
     events: &mut EventQueue,
     common: Option<&CombatCommon>,
     receive_data_pack: &mut Vec<CombatReceiveData>,
+    push: MonsterBoomPush,
+) {
+    handle_monster_boom_push_with_defer(state, events, common, receive_data_pack, push, false);
+}
+
+pub fn handle_monster_boom_push_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
+    receive_data_pack: &mut Vec<CombatReceiveData>,
     _push: MonsterBoomPush,
+    defer_quest_hooks: bool,
 ) {
     if let Some(c) = common
         && c.EntityId != 0
     {
-        kill_entity_direct(state, events, c.EntityId, receive_data_pack);
+        kill_entity_direct(state, events, c.EntityId, receive_data_pack, defer_quest_hooks);
     }
 }
 
@@ -701,7 +744,17 @@ pub fn handle_role_go_down_push(
     state: &mut State,
     events: &mut EventQueue,
     common: Option<&CombatCommon>,
+    push: RoleGoDownPush,
+) {
+    handle_role_go_down_push_with_defer(state, events, common, push, false);
+}
+
+pub fn handle_role_go_down_push_with_defer(
+    state: &mut State,
+    events: &mut EventQueue,
+    common: Option<&CombatCommon>,
     _push: RoleGoDownPush,
+    defer_quest_hooks: bool,
 ) {
     let Some(eid) = state
         .scene
@@ -713,8 +766,5 @@ pub fn handle_role_go_down_push(
     let _ = state
         .conn
         .push_msg(RoleGoDownNotify::MSG_ID, &RoleGoDownNotify { EntityId: eid });
-    let mut qctx = state.quest_context(events);
-    if let Err(err) = quest_engine::events::on_condition_state_changed(&mut qctx) {
-        tracing::warn!(target: "damage", "role_go_down quest hook failed: {err}");
-    }
+    state.trigger_or_defer_quest_condition_changed(events, defer_quest_hooks, "role_go_down");
 }

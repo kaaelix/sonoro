@@ -18,7 +18,8 @@ use sonoro_proto::pb::{
     CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof, CombatReceiveData,
     CombatReceiveDataMessageOneof, EntityAddNotify,
     EntityLivingStatusNotify, EntityRemoveInfo, EntityRemoveNotify, FightRoleInfo, FightRoleInfos,
-    GameplayAttributeData, GroupFormation, PlayerDeadNotify, PlayerReviveNotify,
+    GameplayAttributeData, GroupFormation, LivingState, PlayerDeadNotify,
+    PlayerLivingStatesNotify, PlayerReviveNotify,
     ReviveRoleInformation, RoleChangeUnlockNotify, RoleFavor, RoleFavorListNotify, RoleMotion,
     RoleMotionListNotify, Rotator, UpdateGroupFormationNotify, Vector, VehicleUpdateNotify,
 };
@@ -1045,7 +1046,7 @@ pub fn revive_and_heal_formation_with_dirty<S: PushSink + ?Sized>(
         if let Some(attr) = e.attribute.as_mut() {
             let life_max = attributes::get_attr_value(attr, EAttributeType::LifeMax).max(1);
             let cur_life = attributes::get_attr_value(attr, EAttributeType::Life);
-            let was_dead = cur_life <= 0;
+            let was_dead = cur_life <= 0 || e.dead_notified;
             if was_dead || cur_life < life_max {
                 let _ = attributes::revive_entity(attr, None);
                 e.dead_notified = false;
@@ -1116,12 +1117,30 @@ pub fn revive_and_heal_formation_with_dirty<S: PushSink + ?Sized>(
         scene.push_combat_receive_pack(sink, battle_data);
     }
     if any_revived {
+        push_cur_formation_living_state(sink, scene, LivingStatus::Alive);
         events.enqueue(Event::UpdateFormations {
             player_id: scene.player_id,
             formation_id: scene.formation_info.cur_formation,
             role_ids: Vec::new(),
         });
     }
+}
+
+pub fn push_cur_formation_living_state<S: PushSink + ?Sized>(
+    sink: &mut S,
+    scene: &Scene,
+    status: LivingStatus,
+) {
+    sink.push(
+        PlayerLivingStatesNotify::MSG_ID,
+        &PlayerLivingStatesNotify {
+            PlayerId: scene.player_id,
+            LivingList: vec![LivingState {
+                Group: 1,
+                LivingStatus: Some(status),
+            }],
+        },
+    );
 }
 
 pub fn maybe_push_party_wipe_notify<S: PushSink + ?Sized>(sink: &mut S, scene: &Scene) {
@@ -1132,6 +1151,7 @@ pub fn maybe_push_party_wipe_notify<S: PushSink + ?Sized>(sink: &mut S, scene: &
         return;
     };
     if formation_living_status(scene, form) == LivingStatus::Dead {
+        push_cur_formation_living_state(sink, scene, LivingStatus::Dead);
         sink.push(
             PlayerDeadNotify::MSG_ID,
             &PlayerDeadNotify {

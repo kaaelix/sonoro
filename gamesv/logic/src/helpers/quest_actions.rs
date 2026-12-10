@@ -9245,7 +9245,10 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
                 record_progress_claim(ctx, &format!("sun_spirit:{cfg_id}"))?;
                 ctx.quest_comp.info.mark_chest_opened(cfg_id);
             } else if is_lp_reward || tb_type > 0 || !has_refresh {
-                ctx.quest_comp.info.mark_chest_opened(cfg_id);
+                if ctx.quest_comp.info.mark_chest_opened(cfg_id) && (is_lp_reward || tb_type > 0) {
+                    record_progress_add(ctx, "explore:chest_cnt", 1)?;
+                    record_progress_add(ctx, "explore:treasure_opened", 1)?;
+                }
             } else {
                 let due_ms = crate::helpers::world_controllers::resolve_entity_refresh_due_ms(
                     ctx.assets,

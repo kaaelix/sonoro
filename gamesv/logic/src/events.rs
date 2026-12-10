@@ -215,4 +215,19 @@ pub enum Event {
     NonPlayerEntityKilled {
         entity_id: i64,
     },
+    CombatEntityKilled {
+        entity_id: i64,
+    },
+    CombatEntityHit {
+        entity_id: i64,
+        hp_ratio: f32,
+    },
+    QuestConditionStateChanged,
+    QuestFsmEntityStateChanged {
+        config_id: i32,
+        state_name: String,
+    },
+    PlayerCharacterKilled {
+        entity_id: i64,
+    },
 }

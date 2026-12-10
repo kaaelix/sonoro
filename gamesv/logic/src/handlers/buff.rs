@@ -791,13 +791,31 @@ pub fn add_buff_to_entity<S: PushSink + ?Sized>(
         buff_helper::sync_continuous_buff_modifiers(&mut notify_data, scene, target.net_id, assets);
     }
 
-    for killed_id in scene.take_pending_buff_kills() {
-        events.enqueue(Event::NonPlayerEntityKilled {
-            entity_id: killed_id,
-        });
-    }
+    let killed_ids = scene.take_pending_buff_kills();
+    let player_kills: Vec<i64> = killed_ids
+        .iter()
+        .copied()
+        .filter(|&eid| {
+            scene.entity(eid).is_some_and(|e| {
+                e.config.entity_type == crate::component::entity::small::EntityType::Player
+                    && e.config.config_type
+                        == crate::component::entity::small::ConfigType::Character
+            })
+        })
+        .collect();
 
     scene.push_combat_receive_pack(sink, notify_data);
+    for killed_id in killed_ids {
+        if player_kills.contains(&killed_id) {
+            events.enqueue(Event::PlayerCharacterKilled {
+                entity_id: killed_id,
+            });
+        } else {
+            events.enqueue(Event::NonPlayerEntityKilled {
+                entity_id: killed_id,
+            });
+        }
+    }
     tracing::debug!(
         target: "buff_addition",
         "eid {}: added {} buffs to {}",
@@ -1024,12 +1042,30 @@ pub fn handle_buff_timers_due<S: PushSink + ?Sized>(
 ) -> Result<(), &'static str> {
     let mut combat_receive_pack = Vec::new();
     buff_timers.drain_one_due(now_ms, events, scene, assets, &mut combat_receive_pack)?;
-    for killed_id in scene.take_pending_buff_kills() {
-        events.enqueue(Event::NonPlayerEntityKilled {
-            entity_id: killed_id,
-        });
-    }
+    let killed_ids = scene.take_pending_buff_kills();
+    let player_kills: Vec<i64> = killed_ids
+        .iter()
+        .copied()
+        .filter(|&eid| {
+            scene.entity(eid).is_some_and(|e| {
+                e.config.entity_type == crate::component::entity::small::EntityType::Player
+                    && e.config.config_type
+                        == crate::component::entity::small::ConfigType::Character
+            })
+        })
+        .collect();
     scene.push_combat_receive_pack(sink, combat_receive_pack);
+    for killed_id in killed_ids {
+        if player_kills.contains(&killed_id) {
+            events.enqueue(Event::PlayerCharacterKilled {
+                entity_id: killed_id,
+            });
+        } else {
+            events.enqueue(Event::NonPlayerEntityKilled {
+                entity_id: killed_id,
+            });
+        }
+    }
     Ok(())
 }
 

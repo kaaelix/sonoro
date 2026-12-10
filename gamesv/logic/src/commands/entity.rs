@@ -485,8 +485,10 @@ fn spawn_camp(
         .and_then(|b| b.Camp);
     if spawn_base.entity_type == EntityType::Monster
         && let Some(camp) = tpl_camp
-        && matches!(base_camp.unwrap_or(0), 0 | 2)
+        && matches!(base_camp, None | Some(2))
     {
+        // Only unset (`None`) or neutral-default (`2`) monster configs inherit the template camp;
+        // explicit `Some(0)` (ECamp.Player, e.g. ally NPC-monsters like Lupa 159850044) stays ally.
         return camp;
     }
     base_camp.or(tpl_camp).unwrap_or(0)
@@ -2152,5 +2154,68 @@ pub mod reset_formation {
         )?;
         respond(events, scene.player_id, "reset formation successfully");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_camp_preserves_explicit_ally_camp_on_monster_level_entities() {
+        let assets = Assets::load_default().expect("load default assets");
+        let lupa_cfg = assets
+            .find_level_entity(8, 159_850_044)
+            .expect("159850044 TsEntity_NPC怪物_露帕 on map 8");
+        let blueprint_config = assets
+            .find_blueprint_config(&lupa_cfg.BlueprintType)
+            .expect("blueprint for 159850044");
+        let lupa_tpl = assets
+            .find_template_config(&lupa_cfg.BlueprintType)
+            .expect("template for 159850044");
+        let base_info = lupa_cfg
+            .ComponentsData
+            .BaseInfoComponent
+            .as_ref()
+            .expect("BaseInfoComponent on 159850044");
+        assert_eq!(base_info.Camp, Some(0));
+        let spawn_base =
+            spawn_base_from_logic(blueprint_config.EntityLogic).expect("spawn_base for 159850044");
+        assert_eq!(spawn_base.entity_type, EntityType::Monster);
+        assert_eq!(
+            spawn_camp(base_info, &lupa_tpl, spawn_base),
+            0,
+            "Explicit Camp=0 ally monster (159850044) must NOT be overwritten by template camp"
+        );
+
+        let unset_base = BaseInfoComponent {
+            Camp: None,
+            ..base_info.clone()
+        };
+        assert_eq!(
+            spawn_camp(&unset_base, &lupa_tpl, spawn_base),
+            lupa_tpl
+                .ComponentsData
+                .BaseInfoComponent
+                .as_ref()
+                .and_then(|b| b.Camp)
+                .unwrap_or(0),
+            "Monster with Camp: None must inherit template camp"
+        );
+
+        let default_base = BaseInfoComponent {
+            Camp: Some(2),
+            ..base_info.clone()
+        };
+        assert_eq!(
+            spawn_camp(&default_base, &lupa_tpl, spawn_base),
+            lupa_tpl
+                .ComponentsData
+                .BaseInfoComponent
+                .as_ref()
+                .and_then(|b| b.Camp)
+                .unwrap_or(0),
+            "Monster with default Camp: Some(2) must still inherit template camp"
+        );
     }
 }
