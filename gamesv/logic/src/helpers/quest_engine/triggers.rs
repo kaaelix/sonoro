@@ -1012,6 +1012,11 @@ pub fn check_auto_interact_triggers<S: PushSink + ?Sized>(
                 }
             }
             if events::on_interact_handled(ctx, net_id, opt_idx as i32)? {
+                if let Some(scene) = ctx.scene.as_deref_mut()
+                    && scene.entity(net_id).is_none()
+                {
+                    scene.record_consumed_interact_entity(net_id, now_millis());
+                }
                 break;
             }
         }
@@ -1779,11 +1784,35 @@ pub fn prepare_flow_state_entities<S: PushSink + ?Sized>(
             let _ = quest_actions::destroy_live_monsters_by_config_ids(ctx, &destroy_ids);
         }
     }
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let mut need_visibility_ids = Vec::new();
     for &eid in &awake_ids {
+        if eid <= 0 {
+            continue;
+        }
+        let multi_map = quest_actions::is_multi_map_entity(ctx.assets, i64::from(eid));
+        let was_hidden_in_quest = ctx
+            .quest_comp
+            .info
+            .is_entity_hidden_in_map(map_id, eid, multi_map);
+        let was_deferred = ctx
+            .scene
+            .as_deref()
+            .is_some_and(|s| s.flow_deferred_awake_ids.contains(&eid));
+        let already_visible = !was_hidden_in_quest
+            && !was_deferred
+            && ctx.scene.as_deref().is_some_and(|s| {
+                s.entities
+                    .iter()
+                    .any(|e| e.config.config_id == eid && e.visible && e.actor_visible)
+            });
         quest_actions::ensure_quest_entity_awakened(ctx, eid);
+        if !already_visible {
+            need_visibility_ids.push(eid);
+        }
     }
-    if !awake_ids.is_empty() {
-        let _ = quest_actions::send_quest_entity_visibility(ctx, &awake_ids, true);
+    if !need_visibility_ids.is_empty() {
+        let _ = quest_actions::send_quest_entity_visibility(ctx, &need_visibility_ids, true);
     }
 
     let mut entity_ids = Vec::new();
@@ -4471,6 +4500,27 @@ pub fn push_node_status<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn is_quest_trackable_in_panel(d: &QuestDataEntry) -> bool {
+    d.Id > 0 && !d.IsHideInTaskList && !matches!(d.Type, 11 | 12 | 14 | 15 | 100)
+}
+
+fn quest_has_direct_pre_quest(provide_val: Option<&Value>, pre_quest_id: i32) -> bool {
+    let Some(conds) = provide_val
+        .and_then(Value::as_object)
+        .and_then(|pv| pv.get("Conditions"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    conds.iter().any(|item| {
+        let Some(obj) = item.as_object() else {
+            return false;
+        };
+        obj.get("Type").and_then(Value::as_str) == Some("PreQuest")
+            && json_int(obj.get("PreQuest")) == Some(pre_quest_id)
+    })
+}
+
 pub fn resolve_successive_track_quest<S: PushSink + ?Sized>(
     ctx: &QuestContext<'_, S>,
     finished_quest_id: i32,
@@ -4478,7 +4528,8 @@ pub fn resolve_successive_track_quest<S: PushSink + ?Sized>(
     if finished_quest_id <= 0 {
         return None;
     }
-    ctx.assets
+    if let Some(cfg) = ctx
+        .assets
         .tables
         .quest_tracking_config
         .as_slice()
@@ -4493,7 +4544,47 @@ pub fn resolve_successive_track_quest<S: PushSink + ?Sized>(
                     .all(|&pid| ctx.quest_comp.info.has_finished_quest(pid))
         })
         .max_by_key(|cfg| (cfg.Priority, std::cmp::Reverse(cfg.Id)))
-        .map(|cfg| cfg.TrackQuestId)
+    {
+        return Some(cfg.TrackQuestId);
+    }
+
+    let finished_entry = ctx
+        .assets
+        .tables
+        .quest_data
+        .get_data_by_id(&finished_quest_id);
+    let finished_chapter = finished_entry.as_ref().map_or(0, |q| q.Data.ChapterId);
+    let finished_type = finished_entry.as_ref().map_or(0, |q| q.Data.Type);
+
+    ctx.quest_comp
+        .info
+        .active_quests
+        .iter()
+        .filter_map(|aq| {
+            let q = ctx.assets.tables.quest_data.get_data_by_id(&aq.quest_id)?;
+            let d = &q.Data;
+            if !is_quest_trackable_in_panel(d)
+                || !quest_has_direct_pre_quest(d.ProvideType.as_ref(), finished_quest_id)
+            {
+                return None;
+            }
+            let same_chapter = finished_chapter > 0 && d.ChapterId == finished_chapter;
+            let same_type = finished_type > 0 && d.Type == finished_type;
+            Some((
+                (
+                    same_chapter,
+                    d.IsAutoCoverCurTrack,
+                    d.IsAutoTrack,
+                    same_type,
+                    d.Type == 1,
+                    d.RecommendationPriority,
+                    std::cmp::Reverse(d.Id),
+                ),
+                d.Id,
+            ))
+        })
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, id)| id)
 }
 
 pub fn ensure_tracked_focus_valid<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) {
@@ -4512,22 +4603,74 @@ pub fn ensure_tracked_focus_valid<S: PushSink + ?Sized>(ctx: &mut QuestContext<'
     }
 
     if let Some(next_qid) = resolve_successive_track_quest(ctx, cur) {
+        tracing::info!(
+            target: "quest_engine",
+            "player({}) ensure_tracked_focus_valid: inactive {} -> successive {}",
+            ctx.basic_comp.player_id,
+            cur,
+            next_qid
+        );
         ctx.quest_comp.info.tracked_quest_id = next_qid;
         return;
     }
 
-    let mut best = 0;
-    for aq in &ctx.quest_comp.info.active_quests {
-        if best == 0 {
-            best = aq.quest_id;
-        }
-        if let Some(q) = ctx.assets.tables.quest_data.get_data_by_id(&aq.quest_id)
-            && q.Data.Type == 1
-        {
-            best = aq.quest_id;
-            break;
-        }
-    }
+    let cur_chapter = ctx
+        .assets
+        .tables
+        .quest_data
+        .get_data_by_id(&cur)
+        .map_or(0, |q| q.Data.ChapterId);
+    let same_chapter_best = if cur_chapter > 0 {
+        ctx.quest_comp
+            .info
+            .active_quests
+            .iter()
+            .filter_map(|aq| {
+                let q = ctx.assets.tables.quest_data.get_data_by_id(&aq.quest_id)?;
+                let d = &q.Data;
+                (is_quest_trackable_in_panel(d) && d.ChapterId == cur_chapter).then_some((
+                    (
+                        d.IsAutoCoverCurTrack,
+                        d.IsAutoTrack,
+                        d.RecommendationPriority,
+                        std::cmp::Reverse(d.Id),
+                    ),
+                    d.Id,
+                ))
+            })
+            .max_by_key(|(key, _)| *key)
+            .map(|(_, id)| id)
+    } else {
+        None
+    };
+
+    let best = same_chapter_best.unwrap_or_else(|| {
+        ctx.quest_comp
+            .info
+            .active_quests
+            .iter()
+            .filter_map(|aq| {
+                let q = ctx.assets.tables.quest_data.get_data_by_id(&aq.quest_id)?;
+                let d = &q.Data;
+                (is_quest_trackable_in_panel(d) && d.RecommendationPriority > 0).then_some((
+                    (
+                        d.RecommendationPriority,
+                        d.Type == 1,
+                        std::cmp::Reverse(d.Id),
+                    ),
+                    d.Id,
+                ))
+            })
+            .max_by_key(|(key, _)| *key)
+            .map_or(0, |(_, id)| id)
+    });
+    tracing::info!(
+        target: "quest_engine",
+        "player({}) ensure_tracked_focus_valid: inactive {} -> fallback {}",
+        ctx.basic_comp.player_id,
+        cur,
+        best
+    );
     ctx.quest_comp.info.tracked_quest_id = best;
 }
 

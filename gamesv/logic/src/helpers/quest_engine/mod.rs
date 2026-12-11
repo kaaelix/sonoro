@@ -3517,7 +3517,17 @@ pub fn set_tracked_quest<S: PushSink + ?Sized>(
     quest_id: i32,
 ) -> io::Result<()> {
     if quest_id == 0 || ctx.quest_comp.info.has_active_quest(quest_id) {
+        let prev = ctx.quest_comp.info.tracked_quest_id;
         ctx.quest_comp.info.tracked_quest_id = quest_id;
+        if prev != quest_id {
+            tracing::info!(
+                target: "quest_engine",
+                "player({}) set_tracked_quest: {} -> {}",
+                ctx.basic_comp.player_id,
+                prev,
+                quest_id
+            );
+        }
         if let Some(scene) = ctx.scene.as_deref_mut() {
             scene.current_quest_id = quest_id;
         }

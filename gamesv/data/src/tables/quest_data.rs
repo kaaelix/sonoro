@@ -25,6 +25,8 @@ pub struct DataEntry {
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub IsAutoTrack: bool,
     #[serde(default, deserialize_with = "super::de_null_default")]
+    pub IsAutoCoverCurTrack: bool,
+    #[serde(default, deserialize_with = "super::de_null_default")]
     pub IsHideInTaskList: bool,
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub FunctionId: i32,

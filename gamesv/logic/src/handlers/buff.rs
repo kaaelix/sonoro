@@ -383,6 +383,47 @@ fn remove_buff_handles_inner<S: PushSink + ?Sized>(
     });
 }
 
+/// Speed relay pickup carrier buffs (`GrantedTags: []`) whose actual BulletRun/SlashRun
+/// buffs live in `PrematureExpirationEffects` and should activate immediately upon touch
+/// instead of stalling for their 4-5s fallback duration timer.
+fn is_immediate_speed_relay_carrier_buff(buff_id: i64) -> bool {
+    matches!(buff_id, 640003017 | 640003022 | 640003025 | 640003035)
+}
+
+fn enqueue_premature_expiration_effects(
+    events: &mut EventQueue,
+    target: EntityHandle,
+    instigator: EntityHandle,
+    buff_data: &sonoro_gamesv_data::tables::buff::Buff,
+    level: i32,
+    notify_client: bool,
+) {
+    if buff_data.PrematureExpirationEffects.is_empty() {
+        return;
+    }
+    let followups: Vec<BuffAdditionEntry> = buff_data
+        .PrematureExpirationEffects
+        .iter()
+        .map(|&child_id| BuffAdditionEntry {
+            id: child_id,
+            is_active: true,
+            stack_count: 1,
+            duration_seconds: None,
+            fsm_bind_source: None,
+            client_handle: None,
+            message_id: -1,
+            skill_id: 0,
+            level: level.max(1),
+            notify_client,
+        })
+        .collect();
+    events.enqueue(Event::BuffAddition {
+        target,
+        instigator,
+        buffs: followups,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn add_buff_to_entity<S: PushSink + ?Sized>(
     sink: &mut S,
@@ -759,6 +800,37 @@ pub fn add_buff_to_entity<S: PushSink + ?Sized>(
                 });
             }
             enqueue_buff_change_once(events, target, &mut buff_change_enqueued, player_id);
+            if is_immediate_speed_relay_carrier_buff(entry.id) {
+                if entry.notify_client {
+                    notify_data.push(CombatReceiveData {
+                        Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
+                            CombatNotifyData {
+                                CombatCommon: Some(combat_common.clone()),
+                                Message: Some(
+                                    CombatNotifyDataMessageOneof::RemoveGameplayEffectNotify(
+                                        RemoveGameplayEffectNotify {
+                                            EntityId: target.net_id,
+                                            Handle: new_buff.HandleId,
+                                            InstigatorId: instigator.net_id,
+                                        },
+                                    ),
+                                ),
+                            },
+                        )),
+                    });
+                }
+                // Client runs PrematureExpirationEffects locally upon RemoveGameplayEffectNotify;
+                // sync server-side state without duplicate ApplyGameplayEffectNotify packets.
+                enqueue_premature_expiration_effects(
+                    events,
+                    target,
+                    instigator,
+                    &buff_data,
+                    new_buff.Level,
+                    false,
+                );
+                continue;
+            }
             buff_timers.schedule_new_buff(&new_buff, &buff_data, target.net_id, now_ms);
             if let Some(buffs) = scene.entities[handle.index].buffs.as_mut() {
                 buffs.buffs.push(new_buff.clone());

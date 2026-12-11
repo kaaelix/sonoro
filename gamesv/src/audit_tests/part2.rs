@@ -45985,3 +45985,470 @@ fn audit_quest_death_rollback_packet_order_and_level_play_revive() {
         );
     }
 }
+
+#[test]
+fn audit_127_speed_relay_immediate_flow_visibility_and_showtalk_branching() {
+    use sonoro_proto::pb::{
+        CombatNotifyDataMessageOneof, CombatReceiveDataMessageOneof, CombatReceivePackNotify,
+        EntityInteractRequest, FlowEndRequest, FlowOptionInfo, FlowOptionInfoList,
+        FlowShowEntityNotify,
+    };
+
+    fn spawn_player_role(h: &mut TestHarness) -> i64 {
+        let sc = h.state.scene.as_mut().unwrap();
+        let mut role_attr = AttributeComponent::default();
+        role_attr.set_prop(EAttributeType::Lv, 90);
+        role_attr.set_prop(EAttributeType::LifeMax, 5000);
+        role_attr.set_prop(EAttributeType::Life, 5000);
+        let mut st = EntityComponentStorage::new(
+            0,
+            ConfigComponent {
+                camp: 1,
+                config_id: 1102,
+                config_type: ConfigType::Character,
+                entity_type: EntityType::Player,
+                state: EntityState::Default,
+            },
+        );
+        st.player_id = Some(sc.player_id);
+        st.direct_control = true;
+        st.attribute = Some(role_attr);
+        st.buffs = Some(FightBuffComponent::default());
+        st.tag = Some(TagComponent::default());
+        let net_id = sc.spawn(st).net_id;
+        sc.formation_info.cur_formation = 0;
+        sc.formation_info.formations[0].cur_role = 1102;
+        sc.formation_info.formations[0].roles[0] = Some(FormationRole {
+            role_id: 1102,
+            entity_id: net_id,
+            ..Default::default()
+        });
+        net_id
+    }
+
+    // Subtest A: Speed relay carrier buff 640003025 expires prematurely immediately on touch,
+    // emits ApplyGameplayEffectNotify + RemoveGameplayEffectNotify back-to-back, applies
+    // PrematureExpirationEffects server-side without waiting 5s, and deduplicates client's
+    // concurrent EntityInteractRequest after auto-interact Collect removal.
+    {
+        let mut h = TestHarness::new("audit_speed_relay_immediate", Some(8));
+        let player_eid = spawn_player_role(&mut h);
+        let mut events = EventQueue::new();
+        let orb_pos = [1_195_569.4f32, 1_141_242.4, 23_536.46];
+        {
+            let mut sc = h.state.scene.take().unwrap();
+            if let Some(p) = sc.entity_mut(player_eid) {
+                p.position = Some(PositionComponent {
+                    location: [orb_pos[0] + 1000.0, orb_pos[1], orb_pos[2]],
+                    rotation: [0.0; 3],
+                });
+            }
+            entity_cmd::call(
+                &mut events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut h.state.conn,
+                &h.state.player_components.basic,
+                159_850_101,
+                None,
+                None,
+            )
+            .expect("spawn SlashRunPoint 159850101");
+            h.state.scene = Some(sc);
+        }
+        let orb_nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(159_850_101)
+            .expect("orb net_id");
+        let orb_pos = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(orb_nid)
+            .and_then(|e| e.position.as_ref())
+            .map(|p| p.location)
+            .unwrap_or(orb_pos);
+        let _ = h.drain_count();
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::triggers::check_auto_interact_triggers(&mut qctx, orb_pos)
+                .expect("check_auto_interact_triggers");
+        }
+        crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+
+        let sc = h.state.scene.as_ref().unwrap();
+        assert!(
+            sc.entity(orb_nid).is_none(),
+            "auto-interact Collect must remove orb entity 159850101"
+        );
+        let p_buffs = sc
+            .entity(player_eid)
+            .and_then(|e| e.buffs.as_ref())
+            .expect("player buffs");
+        assert!(
+            p_buffs.get_by_buff_id(640_003_025).is_none(),
+            "carrier buff 640003025 must not linger on entity waiting for 5s timer"
+        );
+        for child_id in [640_003_016i64, 640_003_027, 640_003_029, 640_003_026] {
+            assert!(
+                p_buffs.get_by_buff_id(child_id).is_some(),
+                "expected immediate PrematureExpirationEffect buff {child_id} on player"
+            );
+        }
+
+        let packs: Vec<CombatReceivePackNotify> =
+            h.drain_decoded::<CombatReceivePackNotify>(CombatReceivePackNotify::MSG_ID);
+        let mut saw_apply = false;
+        let mut saw_remove_after_apply = false;
+        let mut applied_handle = 0;
+        let mut duplicate_child_notify = false;
+        for pack in &packs {
+            for item in &pack.Data {
+                if let Some(CombatReceiveDataMessageOneof::CombatNotifyData(cn)) = &item.Message {
+                    match &cn.Message {
+                        Some(CombatNotifyDataMessageOneof::ApplyGameplayEffectNotify(app))
+                            if app.Id == 640_003_025 =>
+                        {
+                            saw_apply = true;
+                            applied_handle = app.Handle;
+                        }
+                        Some(CombatNotifyDataMessageOneof::RemoveGameplayEffectNotify(rem))
+                            if saw_apply && rem.Handle == applied_handle =>
+                        {
+                            saw_remove_after_apply = true;
+                        }
+                        Some(CombatNotifyDataMessageOneof::ApplyGameplayEffectNotify(app))
+                            if matches!(
+                                app.Id,
+                                640_003_016 | 640_003_027 | 640_003_029 | 640_003_026
+                            ) =>
+                        {
+                            duplicate_child_notify = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_apply && saw_remove_after_apply,
+            "must push Apply(640003025) immediately followed by RemoveGameplayEffectNotify"
+        );
+        assert!(
+            !duplicate_child_notify,
+            "server must not emit duplicate ApplyGameplayEffectNotify for client-generated PrematureExpirationEffects"
+        );
+
+        let interact_resp = crate::network::handlers::scene::handle_entity_interact_request(
+            &mut h.state,
+            &mut events,
+            EntityInteractRequest {
+                EntityId: orb_nid,
+                OptionIndex: 0,
+                ..Default::default()
+            },
+        )
+        .expect("concurrent auto EntityInteractRequest");
+        assert_eq!(
+            interact_resp.ErrorCode,
+            Some(ErrorCode::Success),
+            "concurrent auto-interact after Collect removal must return Success, not ErrSceneEntityNotExist"
+        );
+    }
+
+    // Subtest B: prepare_flow_state_entities must not emit redundant FlowShowEntityNotify
+    // for already-visible interact NPCs (159000034), and ShowTalk JumpTalk/FinishTalk
+    // branching must not execute TalkItem 2 FinishDoInteract when option 1 ("belum siap") is chosen.
+    {
+        let mut h = TestHarness::new("audit_flow_option_jump_talk", Some(8));
+        let _player_eid = spawn_player_role(&mut h);
+        let mut events = EventQueue::new();
+        {
+            let mut sc = h.state.scene.take().unwrap();
+            entity_cmd::call(
+                &mut events,
+                &mut sc,
+                &h.state.fs,
+                &h.state.assets,
+                &mut h.state.conn,
+                &h.state.player_components.basic,
+                159_000_034,
+                None,
+                None,
+            )
+            .expect("spawn NPC 159000034");
+            h.state.scene = Some(sc);
+            let qi = &mut h.state.player_components.quest.info;
+            qi.finish_quest(quest_engine::PROLOGUE_QUEST_ID);
+            let aq = qi.get_or_add_active_quest(125_000_125);
+            aq.active_nodes = vec![81];
+        }
+        let npc_nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(159_000_034)
+            .expect("npc 159000034 net_id");
+        let _ = h.drain_count();
+
+        let mut events = EventQueue::new();
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::triggers::prepare_flow_state_entities(
+                &mut qctx,
+                "剧情_2_4_七丘主线_上1",
+                7,
+                1,
+            );
+        }
+        let redundant_shows: Vec<FlowShowEntityNotify> =
+            h.drain_decoded::<FlowShowEntityNotify>(FlowShowEntityNotify::MSG_ID);
+        assert!(
+            redundant_shows
+                .iter()
+                .all(|n| !n.EntityIds.contains(&159_000_034)),
+            "already-visible NPC 159000034 must not receive redundant FlowShowEntityNotify: {redundant_shows:?}"
+        );
+
+        // End-to-end interact on 159000034 starts Flow 7,1 without emitting redundant FlowShowEntityNotify,
+        // then Option 1 ("belum siap") keeps node 81 active, and Option 0 ("siap") completes it.
+        let r1 = crate::network::handlers::scene::handle_entity_interact_request(
+            &mut h.state,
+            &mut events,
+            EntityInteractRequest {
+                EntityId: npc_nid,
+                OptionIndex: 0,
+                ..Default::default()
+            },
+        )
+        .expect("interact 159000034 first time");
+        assert_eq!(r1.ErrorCode, Some(ErrorCode::Success));
+        let redundant_shows_on_interact: Vec<FlowShowEntityNotify> =
+            h.drain_decoded::<FlowShowEntityNotify>(FlowShowEntityNotify::MSG_ID);
+        assert!(
+            redundant_shows_on_interact
+                .iter()
+                .all(|n| !n.EntityIds.contains(&159_000_034)),
+            "EntityInteract flow start on already-visible NPC 159000034 must not emit redundant FlowShowEntityNotify: {redundant_shows_on_interact:?}"
+        );
+        let inc1 = h.state.scene.as_ref().unwrap().active_flow_inc_id;
+        assert_ne!(inc1, 0, "interact must start Flow 7,1");
+        let mut not_ready_opts = std::collections::BTreeMap::new();
+        not_ready_opts.insert(
+            5_000_075,
+            FlowOptionInfoList {
+                OptionIndexList: vec![FlowOptionInfo {
+                    TalkId: 1,
+                    OptionIndex: 1,
+                }],
+            },
+        );
+        crate::network::handlers::flow::handle_flow_end_request(
+            &mut h.state,
+            &mut events,
+            FlowEndRequest {
+                FlowIncId: inc1,
+                OptionInfos: not_ready_opts,
+                ..Default::default()
+            },
+        )
+        .expect("flow end with option 1");
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .find_active_quest(125_000_125)
+                .is_some_and(|aq| aq.is_node_active(81)),
+            "choosing option 1 (belum siap / JumpTalk 3 -> FinishTalk) must NOT complete DoInteract node 81"
+        );
+
+        // Interact again and choose Option 0 ("Ya, aku siap.") -> JumpTalk(2) -> FinishDoInteract -> FinishTalk.
+        let r2 = crate::network::handlers::scene::handle_entity_interact_request(
+            &mut h.state,
+            &mut events,
+            EntityInteractRequest {
+                EntityId: npc_nid,
+                OptionIndex: 0,
+                ..Default::default()
+            },
+        )
+        .expect("interact 159000034 second time");
+        assert_eq!(r2.ErrorCode, Some(ErrorCode::Success));
+        let inc2 = h.state.scene.as_ref().unwrap().active_flow_inc_id;
+        assert_ne!(inc2, 0, "second interact must re-open Flow 7,1");
+        let mut ready_opts = std::collections::BTreeMap::new();
+        ready_opts.insert(
+            5_000_075,
+            FlowOptionInfoList {
+                OptionIndexList: vec![FlowOptionInfo {
+                    TalkId: 1,
+                    OptionIndex: 0,
+                }],
+            },
+        );
+        crate::network::handlers::flow::handle_flow_end_request(
+            &mut h.state,
+            &mut events,
+            FlowEndRequest {
+                FlowIncId: inc2,
+                OptionInfos: ready_opts,
+                ..Default::default()
+            },
+        )
+        .expect("flow end with option 0");
+        assert!(
+            !h.state
+                .player_components
+                .quest
+                .info
+                .find_active_quest(125_000_125)
+                .is_some_and(|aq| aq.is_node_active(81)),
+            "choosing option 0 (siap / JumpTalk 2 -> FinishDoInteract) must complete DoInteract node 81"
+        );
+    }
+}
+
+#[test]
+fn audit_364_successive_prequest_and_fallback_avoid_chapter_hijack() {
+    let mut h = TestHarness::new("audit364", Some(8));
+    let mut events = EventQueue::new();
+
+    // Case 1: Finishing tracked 125000125 with 880000044 (Chapter 25) already earlier in active_quests
+    // must advance tracking to direct PreQuest sequel 125000126 (Chapter 16), NOT jump to 880000044.
+    h.state.player_components.basic.info.attributes.level = 40;
+    h.state
+        .player_components
+        .quest
+        .info
+        .finish_quest(139_000_025);
+    h.state
+        .player_components
+        .quest
+        .info
+        .finish_quest(145_000_005);
+    h.state
+        .player_components
+        .quest
+        .info
+        .finish_quest(114_000_026);
+    h.state
+        .player_components
+        .quest
+        .info
+        .get_or_add_active_quest(880_000_044);
+    h.state
+        .player_components
+        .quest
+        .info
+        .get_or_add_active_quest(125_000_125);
+    h.state.player_components.quest.info.tracked_quest_id = 125_000_125;
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::succeed_quest(&mut qctx, 125_000_125).expect("succeed 125000125");
+    }
+    assert_eq!(
+        h.state.player_components.quest.info.tracked_quest_id,
+        125_000_126,
+        "finishing 125000125 must follow PreQuest sequel 125000126 instead of jumping to 880000044"
+    );
+    let traces = h.drain_decoded::<TraceQuestNotify>(TraceQuestNotify::MSG_ID);
+    assert_eq!(traces.last().map(|t| t.QuestId), Some(125_000_126));
+
+    // Case 2: Side quest chain (151000000 -> 151000001) follows direct Type=2 PreQuest sequel.
+    h.state
+        .player_components
+        .quest
+        .info
+        .finish_quest(145_000_004);
+    h.state
+        .player_components
+        .quest
+        .info
+        .get_or_add_active_quest(151_000_000);
+    h.state.player_components.quest.info.tracked_quest_id = 151_000_000;
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::succeed_quest(&mut qctx, 151_000_000).expect("succeed 151000000");
+    }
+    assert_eq!(
+        h.state.player_components.quest.info.tracked_quest_id,
+        151_000_001,
+        "finishing 151000000 must follow its direct Type=2 PreQuest sequel 151000001"
+    );
+    h.drain_count();
+
+    // Case 3: When an inactive tracked quest has no sequel and no RecommendationPriority > 0 quest
+    // (only 880000044 with RecPrio=0 active), ensure_tracked_focus_valid must not hijack to 880000044.
+    h.state
+        .player_components
+        .quest
+        .info
+        .active_quests
+        .retain(|aq| aq.quest_id == 880_000_044);
+    h.state.player_components.quest.info.tracked_quest_id = 151_000_001;
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::ensure_tracked_focus_valid(&mut qctx);
+    }
+    assert_eq!(
+        h.state.player_components.quest.info.tracked_quest_id,
+        0,
+        "ensure_tracked_focus_valid must not jump to unrelated Type=1 chapter 880000044"
+    );
+
+    // Case 4: Same-chapter active quest takes precedence in ensure_tracked_focus_valid.
+    h.state
+        .player_components
+        .quest
+        .info
+        .get_or_add_active_quest(125_000_126);
+    h.state.player_components.quest.info.tracked_quest_id = 125_000_125;
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::triggers::ensure_tracked_focus_valid(&mut qctx);
+    }
+    assert_eq!(
+        h.state.player_components.quest.info.tracked_quest_id,
+        125_000_126,
+        "ensure_tracked_focus_valid must prefer active same-chapter quest 125000126"
+    );
+
+    // Case 5: Finishing an untracked side quest while player has manual untrack (0)
+    // must not force-track a non-IsAutoTrack sequel.
+    h.state
+        .player_components
+        .quest
+        .info
+        .active_quests
+        .retain(|aq| aq.quest_id == 880_000_044);
+    h.state
+        .player_components
+        .quest
+        .info
+        .finished_quests
+        .retain(|&q| q != 151_000_000 && q != 151_000_001);
+    h.state
+        .player_components
+        .quest
+        .info
+        .get_or_add_active_quest(151_000_000);
+    h.state.player_components.quest.info.tracked_quest_id = 0;
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::succeed_quest(&mut qctx, 151_000_000).expect("succeed untracked 151000000");
+    }
+    assert_eq!(
+        h.state.player_components.quest.info.tracked_quest_id,
+        0,
+        "finishing untracked 151000000 while tracked=0 must not force-track non-auto-track 151000001"
+    );
+}

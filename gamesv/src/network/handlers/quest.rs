@@ -315,6 +315,16 @@ pub fn handle_trace_quest_request(
         let blocked_by_focus = cur_focus > 0 && req.QuestId != cur_focus;
         let blocked_by_existing_track = cur_tracked > 0 && req.QuestId != cur_tracked;
         if blocked_by_focus || blocked_by_existing_track {
+            tracing::info!(
+                target: "quest",
+                "player({}) blocked auto TraceQuestRequest(qid={}, TraceType={}, Operate={}): cur_tracked={}, cur_focus={}",
+                state.player_id,
+                req.QuestId,
+                req.TraceType,
+                req.Operate,
+                cur_tracked,
+                cur_focus
+            );
             let _ = state.conn.push_msg(
                 TraceQuestNotify::MSG_ID,
                 &TraceQuestNotify {
@@ -334,6 +344,19 @@ pub fn handle_trace_quest_request(
     {
         let mut qctx = state.quest_context(events);
         quest_engine::set_tracked_quest(&mut qctx, qid).map_err(|e| e.to_string())?;
+    }
+    let new_tracked = state.player_components.quest.info.tracked_quest_id;
+    if new_tracked != cur_tracked {
+        tracing::info!(
+            target: "quest",
+            "player({}) TraceQuestRequest(qid={}, TraceType={}, Operate={}): tracked {} -> {}",
+            state.player_id,
+            req.QuestId,
+            req.TraceType,
+            req.Operate,
+            cur_tracked,
+            new_tracked
+        );
     }
     let _ = state.conn.push_msg(
         TraceQuestNotify::MSG_ID,

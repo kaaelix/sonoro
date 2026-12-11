@@ -5008,10 +5008,30 @@ pub fn succeed_quest<S: PushSink + ?Sized>(
     let _ = recheck_pending_conditions(ctx)?;
 
     let cur_tracked = ctx.quest_comp.info.tracked_quest_id;
-    if (was_tracked || cur_tracked <= 0 || !ctx.quest_comp.info.has_active_quest(cur_tracked))
+    let needs_track_recovery =
+        was_tracked || (cur_tracked > 0 && !ctx.quest_comp.info.has_active_quest(cur_tracked));
+    if (needs_track_recovery || cur_tracked <= 0)
         && let Some(next_qid) = super::triggers::resolve_successive_track_quest(ctx, quest_id)
     {
-        ctx.quest_comp.info.tracked_quest_id = next_qid;
+        let allow_from_untracked = cur_tracked > 0
+            || was_tracked
+            || ctx
+                .assets
+                .tables
+                .quest_data
+                .get_data_by_id(&next_qid)
+                .is_some_and(|q| q.Data.IsAutoTrack || q.Data.IsAutoCoverCurTrack);
+        if allow_from_untracked {
+            tracing::info!(
+                target: "quest_engine",
+                "player({}) quest {} finished: tracked_quest_id {} -> {}",
+                ctx.basic_comp.player_id,
+                quest_id,
+                cur_tracked,
+                next_qid
+            );
+            ctx.quest_comp.info.tracked_quest_id = next_qid;
+        }
     }
 
     let target_wl = {

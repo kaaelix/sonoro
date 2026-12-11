@@ -3732,6 +3732,56 @@ fn filter_replay_action_for_later_destroyed<'a>(
     Some(Cow::Owned(Value::Object(cloned)))
 }
 
+fn inspect_talk_control_flow(acts: &[Value]) -> (bool, Option<i32>) {
+    for act in acts {
+        let Some(obj) = act.as_object() else {
+            continue;
+        };
+        let Some(name) = json_str(obj.get("Name")) else {
+            continue;
+        };
+        match name {
+            "FinishTalk" => return (true, None),
+            "JumpTalk" => {
+                if let Some(tid) = obj
+                    .get("Params")
+                    .and_then(Value::as_object)
+                    .and_then(|p| json_int(p.get("TalkId")))
+                {
+                    return (false, Some(tid));
+                }
+            }
+            "RunActions" => {
+                if let Some(al) = obj
+                    .get("Params")
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get("ActionList"))
+                    .and_then(Value::as_array)
+                {
+                    let (fin, jmp) = inspect_talk_control_flow(al);
+                    if fin || jmp.is_some() {
+                        return (fin, jmp);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (false, None)
+}
+
+fn option_list_branches_talk(opts: &[Value]) -> bool {
+    opts.iter().any(|opt| {
+        opt.as_object()
+            .and_then(|o| o.get("Actions"))
+            .and_then(Value::as_array)
+            .is_some_and(|acts| {
+                let (fin, jmp) = inspect_talk_control_flow(acts);
+                fin || jmp.is_some()
+            })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_single_flow_replay_action<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
@@ -3859,8 +3909,11 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
                 continue;
             };
 
-            for ti in tis {
-                let Some(ti_obj) = ti.as_object() else {
+            let mut cur_idx = 0usize;
+            let mut visited = HashSet::new();
+            while cur_idx < tis.len() && visited.insert(cur_idx) {
+                let Some(ti_obj) = tis[cur_idx].as_object() else {
+                    cur_idx += 1;
                     continue;
                 };
                 let tid = json_int(ti_obj.get("Id")).unwrap_or(0);
@@ -3880,6 +3933,16 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
                         }
                     }
                 }
+
+                if has_options
+                    && selected_indices.is_empty()
+                    && opts_opt.is_some_and(|opts| option_list_branches_talk(opts))
+                {
+                    break;
+                }
+
+                let mut act_finish = false;
+                let mut act_jump: Option<i32> = None;
 
                 if !has_options || !selected_indices.is_empty() || is_skip {
                     if let Some(Value::Array(iacts)) = ti_obj.get("IntroActions") {
@@ -3913,9 +3976,16 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
                                 &mut outcome,
                             )?;
                         }
+                        let (fin, jmp) = inspect_talk_control_flow(tacts);
+                        act_finish |= fin;
+                        if jmp.is_some() {
+                            act_jump = jmp;
+                        }
                     }
                 }
 
+                let mut opt_finish = false;
+                let mut opt_jump: Option<i32> = None;
                 if let Some(opts) = opts_opt {
                     for idx in selected_indices {
                         let Some(opt_obj) = opts.get(idx).and_then(Value::as_object) else {
@@ -3945,8 +4015,32 @@ fn replay_flow_state_on_end<S: PushSink + ?Sized>(
                                     &mut outcome,
                                 )?;
                             }
+                            let (fin, jmp) = inspect_talk_control_flow(oacts);
+                            if fin {
+                                opt_finish = true;
+                                break;
+                            }
+                            if jmp.is_some() {
+                                opt_jump = jmp;
+                            }
                         }
                     }
+                }
+
+                if opt_finish || act_finish {
+                    break;
+                }
+                if let Some(target_tid) = opt_jump.or(act_jump) {
+                    if let Some(next_idx) = tis
+                        .iter()
+                        .position(|t| json_int(t.get("Id")) == Some(target_tid))
+                    {
+                        cur_idx = next_idx;
+                    } else {
+                        break;
+                    }
+                } else {
+                    cur_idx += 1;
                 }
             }
             continue;
