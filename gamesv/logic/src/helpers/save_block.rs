@@ -33,7 +33,7 @@ fn find_node(nodes: &[NodeEntry], node_id: i32) -> Option<&NodeEntry> {
     nodes.iter().find(|n| n.id == node_id)
 }
 
-fn save_config_of(node: &NodeEntry) -> Option<&serde_json::Map<String, Value>> {
+pub fn save_config_of(node: &NodeEntry) -> Option<&serde_json::Map<String, Value>> {
     node.data.as_object()?.get("SaveConfig")?.as_object()
 }
 
@@ -282,7 +282,25 @@ pub fn disable_rollback_while_reconnect(nodes: &[NodeEntry], block_id: i32) -> b
     false
 }
 
+/// On cold login, rolls back active `SaveConfig` blocks to their outer non-`IsTemp` checkpoint.
 pub fn plan_login_discard_with_extra(
+    nodes: &[NodeEntry],
+    active_nodes: &[i32],
+    finished_nodes: &[i32],
+    extra_paused_nodes: &[i32],
+) -> Discard {
+    plan_discard_filtered(
+        nodes,
+        active_nodes,
+        finished_nodes,
+        extra_paused_nodes,
+        |_| true,
+        false,
+    )
+}
+
+/// Computes save-block discard on reconnect, skipping `DisableRollbackWhileReconnect=true` blocks.
+pub fn plan_reconnect_discard_with_extra(
     nodes: &[NodeEntry],
     active_nodes: &[i32],
     finished_nodes: &[i32],
@@ -298,21 +316,14 @@ pub fn plan_login_discard_with_extra(
     )
 }
 
-/// Computes save-block discard unconditionally (ignoring `DisableRollbackWhileReconnect`) for mid-run LevelPlay recovery.
+/// Computes unconditional save-block discard (now identical to `plan_login_discard_with_extra`).
 pub fn plan_force_login_discard_with_extra(
     nodes: &[NodeEntry],
     active_nodes: &[i32],
     finished_nodes: &[i32],
     extra_paused_nodes: &[i32],
 ) -> Discard {
-    plan_discard_filtered(
-        nodes,
-        active_nodes,
-        finished_nodes,
-        extra_paused_nodes,
-        |_| true,
-        false,
-    )
+    plan_login_discard_with_extra(nodes, active_nodes, finished_nodes, extra_paused_nodes)
 }
 
 /// Computes save blocks that must roll back when switching online/co-op mode.
@@ -606,10 +617,16 @@ mod tests {
         let outside = plan_login_discard(&nodes, &[8, 190], &[111, 99, 148]);
         assert!(outside.is_empty());
 
-        let persisted = plan_login_discard(&nodes, &[299], &[211, 248]);
+        let login_persisted = plan_login_discard(&nodes, &[299], &[211, 248]);
+        assert_eq!(login_persisted.blocks, vec![211]);
+        assert_eq!(login_persisted.reenter, vec![299]);
+        assert_eq!(login_persisted.unfinish, vec![248]);
+
+        let reconnect_persisted =
+            plan_reconnect_discard_with_extra(&nodes, &[299], &[211, 248], &[]);
         assert!(
-            persisted.is_empty(),
-            "DisableRollbackWhileReconnect=true must preserve progress across reconnect"
+            reconnect_persisted.is_empty(),
+            "DisableRollbackWhileReconnect=true must preserve progress across silent reconnect"
         );
     }
 
@@ -678,8 +695,14 @@ mod tests {
             "nested SaveConfig without explicit flag must inherit enclosing DisableRollbackWhileReconnect=true"
         );
         assert!(
-            plan_login_discard(&nodes, &[12], &[10, 11]).is_empty(),
-            "active node inside nested SaveConfig inheriting DisableRollbackWhileReconnect=true must preserve progress"
+            plan_reconnect_discard_with_extra(&nodes, &[12], &[10, 11], &[]).is_empty(),
+            "active node inside nested SaveConfig inheriting DisableRollbackWhileReconnect=true must preserve progress on silent reconnect"
+        );
+        let login_nested = plan_login_discard(&nodes, &[12], &[10, 11]);
+        assert_eq!(
+            login_nested.blocks,
+            vec![11],
+            "cold login must roll back nested non-temp DisableRollbackWhileReconnect=true block 11"
         );
     }
 

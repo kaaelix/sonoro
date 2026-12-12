@@ -4571,8 +4571,6 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
     };
 
     if matched_inc != 0 && (matched_inc == flow_inc_id || flow_inc_id == 0) {
-        let saved_pre_flow = ctx.scene.as_deref().and_then(|s| s.pre_flow_player_pos);
-        let saved_pre_flow_grav = ctx.scene.as_deref().and_then(|s| s.pre_flow_player_gravity);
         let replay = if !prev_flow_name.is_empty() && prev_flow_id > 0 && prev_state_id > 0 {
             let mut executed_ids = ctx
                 .scene
@@ -4620,8 +4618,6 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
             )?;
             if let Some(scene) = ctx.scene.as_deref_mut() {
                 scene.active_flow_owner_entity_id = owner_entity_id;
-                scene.pre_flow_player_pos = saved_pre_flow;
-                scene.pre_flow_player_gravity = saved_pre_flow_grav;
                 let new_inc = scene.active_flow_inc_id;
                 scene.rebind_post_flow_actions(matched_inc, new_inc);
             }
@@ -4643,42 +4639,8 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
             is_skip,
             &replay,
         );
-        if res.is_ok()
-            && let Some((pre_pos, pre_rot)) = saved_pre_flow
-            && !super::triggers::is_free_movement_plot_mode(
-                ctx.assets,
-                &prev_flow_name,
-                prev_flow_id,
-                prev_state_id,
-            )
-            && let Some(scene) = ctx.scene.as_deref_mut()
-        {
-            let still_idle = scene.active_flow_inc_id == 0
-                && scene.pending_transition_instance_id.is_none();
-            let teleported = scene.flow_teleported_player;
-            let in_vehicle = scene.entities.iter().any(|s| {
-                s.player_id == Some(scene.player_id) && s.vehicle.is_some_and(|v| v.occupied)
-            });
-            let cur_pos = scene.instance.players.first().map(|p| p.location);
-            let rollback_grav = saved_pre_flow_grav.or_else(|| scene.current_role_gravity());
+        if let Some(scene) = ctx.scene.as_deref_mut() {
             scene.flow_teleported_player = false;
-            if still_idle
-                && !teleported
-                && !in_vehicle
-                && let Some(cp) = cur_pos
-            {
-                let dx = cp[0] - pre_pos[0];
-                let dy = cp[1] - pre_pos[1];
-                let dz = cp[2] - pre_pos[2];
-                if dx * dx + dy * dy + dz * dz > 5_000.0 * 5_000.0 {
-                    let _ = quest_actions::apply_quest_rollback_teleport(
-                        ctx,
-                        pre_pos,
-                        Some(pre_rot),
-                        rollback_grav,
-                    );
-                }
-            }
         }
         return res;
     }

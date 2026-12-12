@@ -415,58 +415,6 @@ fn has_pending_wait_for_lp_node<S: PushSink + ?Sized>(
     })
 }
 
-fn lp_has_mid_run_disable_reconnect_progress(
-    nodes: &[NodeEntry],
-    active_nodes: &[i32],
-    finished_nodes: &[i32],
-    paused_nodes: &[i32],
-) -> bool {
-    let has_timed_fail_in_block = |block_id: i32| {
-        nodes.iter().any(|n| {
-            n.id != block_id
-                && n.node_type == "QuestFailed"
-                && n.data
-                    .get("FailedCondition")
-                    .and_then(|fc| fc.get("Timer"))
-                    .is_some()
-                && crate::helpers::save_block::is_in_block(nodes, n.id, block_id)
-        })
-    };
-    active_nodes.iter().chain(paused_nodes.iter()).any(|&nid| {
-        let Some(block_id) = crate::helpers::save_block::find_enclosing_checkpoint(nodes, nid, false)
-            .or_else(|| crate::helpers::save_block::find_enclosing_save_node(nodes, nid))
-        else {
-            return false;
-        };
-        if !crate::helpers::save_block::disable_rollback_while_reconnect(nodes, block_id) {
-            return false;
-        }
-        let paused_in_block = paused_nodes.iter().any(|&pid| {
-            pid != block_id && crate::helpers::save_block::is_in_block(nodes, pid, block_id)
-        });
-        if paused_in_block {
-            return true;
-        }
-        if !has_timed_fail_in_block(block_id) {
-            return false;
-        }
-        finished_nodes
-            .iter()
-            .any(|&fid| fid != block_id && crate::helpers::save_block::is_in_block(nodes, fid, block_id))
-            || active_nodes.iter().any(|&aid| {
-                aid != block_id
-                    && crate::helpers::save_block::is_in_block(nodes, aid, block_id)
-                    && nodes.iter().find(|n| n.id == aid).is_some_and(|n| {
-                        n.node_type == "QuestFailed"
-                            && n.data
-                                .get("FailedCondition")
-                                .and_then(|fc| fc.get("Timer"))
-                                .is_some()
-                    })
-            })
-    })
-}
-
 fn next_lp_action_slice_end(
     items: &[Value],
     start_idx: usize,
@@ -6790,6 +6738,8 @@ fn plan_single_lp_login_restore(
     quest_comp: &mut PlayerQuestComponent,
     mut progress_comp: Option<&mut PlayerProgressComponent>,
     lp_id: i32,
+    queue_pos_rollback: bool,
+    cold_login: bool,
 ) -> Option<(Vec<i32>, Vec<i32>)> {
     if lp_id <= 0 || quest_comp.info.completed_level_plays.contains(&lp_id) {
         return None;
@@ -6814,27 +6764,23 @@ fn plan_single_lp_login_restore(
         .as_deref()
         .map(|s| s.paused_action_node_ids_for_bt(BtType::BtTypeLevelPlay, lp_id))
         .unwrap_or_default();
-    let mut discard = crate::helpers::save_block::plan_login_discard_with_extra(
-        &nodes,
-        &active_nodes,
-        &finished_nodes,
-        &paused_nodes,
-    );
-    if discard.is_empty()
-        && lp_has_mid_run_disable_reconnect_progress(
+    // Cold login (pre-JoinScene) rolls back every SaveConfig; the post-load / silent-reconnect
+    // fallback honours `DisableRollbackWhileReconnect`.
+    let discard = if cold_login {
+        crate::helpers::save_block::plan_login_discard_with_extra(
             &nodes,
             &active_nodes,
             &finished_nodes,
             &paused_nodes,
         )
-    {
-        discard = crate::helpers::save_block::plan_force_login_discard_with_extra(
+    } else {
+        crate::helpers::save_block::plan_reconnect_discard_with_extra(
             &nodes,
             &active_nodes,
             &finished_nodes,
             &paused_nodes,
-        );
-    }
+        )
+    };
     if discard.is_empty() {
         return None;
     }
@@ -6912,15 +6858,18 @@ fn plan_single_lp_login_restore(
         full_block_rollback,
         &preserved_awake_ids,
     );
-    for &block_id in &discard.blocks {
-        if let Some(rb) = crate::helpers::save_block::pos_rollback_of(&nodes, block_id) {
-            quest_comp.login_restore.push_pos_rollback_candidate(rb);
-        } else if let Some((pos, rot)) =
-            crate::helpers::save_block::enter_action_set_player_pos(&nodes, block_id)
-        {
-            quest_comp
-                .login_restore
-                .push_pos_rollback_fallback(expected_inst_id, pos, rot);
+    if queue_pos_rollback {
+        for &block_id in &discard.blocks {
+            if let Some(rb) = crate::helpers::save_block::pos_rollback_of(&nodes, block_id) {
+                quest_comp.login_restore.push_pos_rollback_candidate(rb);
+            } else if expected_inst_id != 8
+                && let Some((pos, rot)) =
+                    crate::helpers::save_block::enter_action_set_player_pos(&nodes, block_id)
+            {
+                quest_comp
+                    .login_restore
+                    .push_pos_rollback_fallback(expected_inst_id, pos, rot);
+            }
         }
     }
     tracing::info!(
@@ -6936,15 +6885,39 @@ fn plan_single_lp_login_restore(
 pub fn plan_lp_login_restore<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
 ) -> io::Result<()> {
+    plan_lp_login_restore_with_superseded(ctx, &HashSet::new())
+}
+
+pub fn plan_lp_login_restore_with_superseded<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    superseded_lps: &HashSet<i32>,
+) -> io::Result<()> {
     let entered = ctx.quest_comp.info.progress.entered_level_plays.clone();
     let mut restored_any = false;
+    let mut superseded_cleaned = false;
     for lp_id in entered {
+        let superseded = superseded_lps.contains(&lp_id);
         let scene_ref = ctx.scene.as_deref_mut();
         let prog_ref = ctx.progress_comp.as_deref_mut();
-        if let Some((blocks, reset_nodes)) =
-            plan_single_lp_login_restore(ctx.assets, scene_ref, ctx.quest_comp, prog_ref, lp_id)
-        {
+        if let Some((blocks, reset_nodes)) = plan_single_lp_login_restore(
+            ctx.assets,
+            scene_ref,
+            ctx.quest_comp,
+            prog_ref,
+            lp_id,
+            !superseded,
+            true,
+        ) {
             restored_any = true;
+            if superseded {
+                ctx.quest_comp
+                    .info
+                    .progress
+                    .entered_level_plays
+                    .retain(|&id| id != lp_id);
+                superseded_cleaned = true;
+                continue;
+            }
             if let Some(existing) = ctx
                 .quest_comp
                 .login_restore
@@ -6968,7 +6941,17 @@ pub fn plan_lp_login_restore<S: PushSink + ?Sized>(
                     .reenter_level_play_blocks
                     .push((lp_id, blocks, reset_nodes));
             }
+        } else if superseded {
+            ctx.quest_comp
+                .info
+                .progress
+                .entered_level_plays
+                .retain(|&id| id != lp_id);
+            superseded_cleaned = true;
         }
+    }
+    if superseded_cleaned {
+        ctx.save_quest_dirty()?;
     }
     if restored_any && ctx.progress_comp.is_some() {
         ctx.save_progress_dirty()?;
@@ -7149,6 +7132,8 @@ fn sync_on_login_inner<S: PushSink + ?Sized>(
                     ctx.quest_comp,
                     ctx.progress_comp.as_deref_mut(),
                     lp_id,
+                    true,
+                    false,
                 )
             {
                 dirty_entered = true;

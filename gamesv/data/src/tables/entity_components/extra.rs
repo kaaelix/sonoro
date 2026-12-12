@@ -1343,6 +1343,8 @@ pub struct RotatorComponent2 {
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct SceneActorRefComponent {
     #[serde(default)]
+    pub ActorRefGroups: Option<serde_json::Value>,
+    #[serde(default)]
     pub Disabled: Option<bool>,
     #[serde(default)]
     pub LiftFloorSeqMarks: Option<serde_json::Value>,

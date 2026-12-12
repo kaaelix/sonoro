@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde_json::Value;
 
@@ -1073,42 +1074,9 @@ impl SlotSemantics {
                         }
                     }
                 }
-                "SetEntityVisible" if !ctx.is_fail => {
-                    let vis = p.get("Visible").and_then(Value::as_bool).unwrap_or(true);
-                    if vis {
-                        let target = if ctx.is_finish {
-                            &mut self.awake_finish_entities
-                        } else {
-                            &mut self.awake_entities
-                        };
-                        collect_param_entity_ids(p, target);
-                    } else if !ctx.is_enter && !ctx.indirect_producer_only {
-                        let target = if ctx.is_finish {
-                            &mut self.destroy_finish_entities
-                        } else {
-                            &mut self.destroy_entities
-                        };
-                        collect_param_entity_ids(p, target);
-                    }
-                }
-                "ShowSpecificEntities" if !ctx.is_fail => {
-                    let target = if ctx.is_finish {
-                        &mut self.awake_finish_entities
-                    } else {
-                        &mut self.awake_entities
-                    };
-                    collect_param_entity_ids(p, target);
-                }
-                "HideSpecificEntities"
-                    if !ctx.is_fail && !ctx.is_enter && !ctx.indirect_producer_only =>
-                {
-                    let target = if ctx.is_finish {
-                        &mut self.destroy_finish_entities
-                    } else {
-                        &mut self.destroy_entities
-                    };
-                    collect_param_entity_ids(p, target);
-                }
+                // Visibility toggles do not prove lifecycle create/destroy ordering;
+                // hidden entities may pre-exist or become visible later in the quest.
+                "SetEntityVisible" | "ShowSpecificEntities" | "HideSpecificEntities" => {}
                 "DestroyEntity" if !ctx.is_fail && !ctx.indirect_producer_only => {
                     let mut eids = Vec::new();
                     collect_param_entity_ids(p, &mut eids);
@@ -3309,8 +3277,11 @@ fn build_sequence_causal_edges(
                 candidates.push((7, raw_tie, u, v));
             }
 
-            // P6a: ChangeEntityState(E, 激活) -> ChangeEntityState(E, 常态) when E has a unique
-            // pure activator or unique pure resetter across sibling slots.
+            // P6a: Soft paired-scope heuristic for ChangeEntityState(E, 激活) -> ChangeEntityState(E, 常态)
+            // when E has a unique pure activator or unique pure resetter across sibling slots.
+            // Kept at priority 12 (below PlotHandBook prio 0, P1..P6, Flow.States prio 9,
+            // paired_scope prio 10, and P8c prio 11) because default-active overworld controllers
+            // (e.g. 125850033 in Quest 125000126) are turned 常态 at quest start and restored to 激活 at quest end.
             let state_activate_to_normal = su.set_entity_states.iter().any(|(e, st)| {
                 st.contains("激活")
                     && !su
@@ -3354,7 +3325,7 @@ fn build_sequence_causal_edges(
                     }
             });
             if state_activate_to_normal {
-                candidates.push((7, raw_tie, u, v));
+                candidates.push((12, raw_tie, u, v));
             }
 
             // P6b: Start-wait (E == 激活 / DoInteract(E)) before terminal Reset-to-Normal (E -> 常态)
@@ -3538,15 +3509,15 @@ fn build_sequence_causal_edges(
                         .count()
                         == 1);
 
-            // P_PHB (prio 8): Official PlotHandBookConfig chronology takes precedence over
-            // soft paired scopes, Flow.States, and camera heuristics when acyclic under P1..P6.
+            // P_PHB (prio 0): Official PlotHandBookConfig chronology takes top precedence over
+            // heuristic entity/flow/camera guesses when acyclic.
             if let (Some(&ru), Some(&rv)) = (
                 slot_ids.get(u).and_then(|id| phb_ranks.get(id)),
                 slot_ids.get(v).and_then(|id| phb_ranks.get(id)),
             ) && ru < rv
             {
                 let phb_tie = ((ru as usize) << 16) | (rv as usize).min(0xFFFF);
-                candidates.push((8, phb_tie, u, v));
+                candidates.push((0, phb_tie, u, v));
             }
 
             // P8 (prio 9): Same-(FlowListName, FlowId) chronological Flow.States index
@@ -4630,7 +4601,11 @@ fn collect_phb_match_keys(
                     ids.push(nid);
                 }
             }
-            for v in map.values() {
+            for (k, v) in map {
+                // Do not descend into child subtree containers so parent nodes do not inherit descendant TidTip/Flow keys.
+                if k == "Slots" || k == "Children" {
+                    continue;
+                }
                 collect_phb_match_keys(v, nid, tid_to_ids, flow_to_ids);
             }
         }
@@ -4660,9 +4635,7 @@ fn build_plot_handbook_ranks(
     let mut info_by_id: HashMap<i32, (&str, i32)> = HashMap::with_capacity(nodes.len());
     for node in nodes {
         info_by_id.insert(node.id, (node.node_type.as_str(), node.parent_id));
-        if node.node_type != "AlwaysFalse" {
-            collect_phb_match_keys(&node.data, node.id, &mut tid_to_ids, &mut flow_to_ids);
-        }
+        collect_phb_match_keys(&node.data, node.id, &mut tid_to_ids, &mut flow_to_ids);
     }
 
     let mut ranks: HashMap<i32, u32> = HashMap::new();
@@ -4696,23 +4669,26 @@ fn build_plot_handbook_ranks(
     for _ in 0..nodes.len() {
         let mut changed = false;
         for node in nodes {
-            if node.node_type == "AlwaysFalse"
-                || is_terminal_quest_node(&node.node_type)
-                || node.parent_id <= 0
-            {
+            if is_terminal_quest_node(&node.node_type) || node.parent_id <= 0 {
                 continue;
             }
             let Some(&(ptype, _)) = info_by_id.get(&node.parent_id) else {
                 continue;
             };
-            if ptype == "AlwaysFalse" || is_terminal_quest_node(ptype) {
+            if is_terminal_quest_node(ptype) {
                 continue;
             }
             if let Some(&r) = ranks.get(&node.id) {
-                let entry = ranks.entry(node.parent_id).or_insert(r);
-                if r < *entry {
-                    *entry = r;
-                    changed = true;
+                match ranks.entry(node.parent_id) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(r);
+                        changed = true;
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut e) if r < *e.get() => {
+                        *e.get_mut() = r;
+                        changed = true;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -5286,6 +5262,288 @@ pub fn normalize_sequence_child_order_with_db(
     normalize_sequence_child_order_with_kind_and_db(0, owner_id, nodes, db);
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(untagged)]
+enum OwnerSequenceOverride {
+    /// Map of `parent_id` (decimal string) -> ordered direct child node IDs.
+    ByParent(HashMap<String, Vec<i32>>),
+    /// Flat ordered list of node IDs for the owner (implied order per `parent_id`).
+    FlatOrder(Vec<i32>),
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct QuestSequenceOverridesFile {
+    #[serde(default)]
+    quests: HashMap<String, OwnerSequenceOverride>,
+    #[serde(default)]
+    level_plays: HashMap<String, OwnerSequenceOverride>,
+}
+
+type SequenceOverridesCache =
+    Option<(PathBuf, Option<SystemTime>, Arc<QuestSequenceOverridesFile>)>;
+
+static SEQUENCE_OVERRIDES_CACHE: OnceLock<Mutex<SequenceOverridesCache>> = OnceLock::new();
+
+fn resolve_sequence_overrides_path(db: Option<&AssetsDb>) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("SONORO_QUEST_SEQUENCE_OVERRIDES")
+        && !p.is_empty()
+    {
+        return Some(PathBuf::from(p));
+    }
+    if let Some(dir) = db.and_then(AssetsDb::db_dir) {
+        let candidate = dir.join("quest_sequence_overrides.json");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let fallback =
+        Path::new(crate::assets_db::DEFAULT_ASSETS_DB_PATH).with_file_name("quest_sequence_overrides.json");
+    if fallback.is_file() {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+fn load_sequence_overrides(db: Option<&AssetsDb>) -> Option<Arc<QuestSequenceOverridesFile>> {
+    let path = resolve_sequence_overrides_path(db)?;
+    let modified = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+    let cache = SEQUENCE_OVERRIDES_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_path, cached_mtime, cached_data)) = guard.as_ref()
+        && *cached_path == path
+        && *cached_mtime == modified
+    {
+        return Some(Arc::clone(cached_data));
+    }
+
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let parsed: QuestSequenceOverridesFile = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!(
+                "[LazyNodeStore] Failed to parse {}: {err}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let arc = Arc::new(parsed);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((path, modified, Arc::clone(&arc)));
+    }
+    Some(arc)
+}
+
+fn reorder_parent_children_by_rank(
+    nodes: &mut [NodeEntry],
+    parent_id: i32,
+    rank_map: &HashMap<i32, usize>,
+) {
+    let mut positions = Vec::new();
+    let mut children = Vec::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.parent_id == parent_id {
+            positions.push(idx);
+            children.push(node.clone());
+        }
+    }
+    if positions.len() <= 1 {
+        return;
+    }
+    children.sort_by_key(|entry| rank_map.get(&entry.id).copied().unwrap_or(usize::MAX));
+    for (write_i, entry) in children.into_iter().enumerate() {
+        nodes[positions[write_i]] = entry;
+    }
+}
+
+const MAIN_QUEST_SEQUENCE_OVERRIDES: &[(i32, i32, &[i32])] = &[
+    // 125000120 - 1.1主线_梦境遗尘 (pure twin: 121800000)
+    (125000120, 1, &[103, 93, 3]),
+    (125000120, 93, &[95, 96, 94, 106, 107]),
+    (125000120, 103, &[104, 109, 108]),
+    // 125000121 - 1.1主线_远赴乘霄&山间古镇 (pure twin: 121800001)
+    (125000121, 1, &[87, 88, 86, 3]),
+    (125000121, 86, &[38, 39, 40]),
+    (125000121, 87, &[2, 4, 5, 109, 110, 167, 8, 9, 10, 11, 13, 157, 168, 158, 14, 15, 16, 111, 19]),
+    (125000121, 88, &[20, 33, 145, 35, 160, 36, 166]),
+    (125000121, 118, &[149, 150, 163]),
+    (125000121, 166, &[132, 140, 141]),
+    // 125000122 - 1.1主线_朝觐之路 (pure twin: 121800003)
+    (125000122, 1, &[2, 85, 3]),
+    (125000122, 2, &[117, 118, 116, 47, 49, 122, 135, 50, 51]),
+    (125000122, 85, &[52, 53, 54, 55, 56, 58, 59, 60, 134, 61, 62]),
+    (125000122, 143, &[137, 145]),
+    // 125000123 - 1.1主线_时序之主 (pure twin: 121800005)
+    (125000123, 1, &[2, 76, 3]),
+    (125000123, 2, &[64, 80, 83, 65]),
+    (125000123, 76, &[78, 79]),
+    // 125000124 - 1.1主线_风消雪霁 (pure twin: 121800006)
+    (125000124, 1, &[80, 86, 89, 85]),
+    // 133000009 - 乘宵山主线_叩天关 (pure twin: 121800002)
+    (133000009, 1, &[149, 42, 43, 89, 144, 94, 95, 126, 103, 90, 108, 92, 45, 141, 148, 150, 101, 3]),
+    (133000009, 95, &[104, 96, 145, 97, 117, 105]),
+    (133000009, 101, &[112, 147, 98, 100, 102]),
+    (133000009, 108, &[109, 110, 146, 111]),
+    (133000009, 127, &[128, 133]),
+    (133000009, 149, &[118, 119, 120, 121, 135, 41]),
+    (133000009, 150, &[93, 99, 143, 142]),
+    // 140800000 - 千里卷戎旌 (no twin; verified via entity/state/trial chain)
+    (140800000, 1, &[332, 333, 290, 6, 3]),
+    (140800000, 261, &[263, 266]),
+    (140800000, 262, &[259, 264]),
+    (140800000, 291, &[292, 321]),
+    (140800000, 294, &[295, 325]),
+    (140800000, 332, &[331, 260]),
+    (140800000, 333, &[2, 330]),
+    // 146000002 - 眠龙庭 (pure twin: 121800004)
+    (146000002, 1, &[11, 30, 3]),
+    (146000002, 11, &[13, 4, 12]),
+    (146000002, 20, &[15, 55, 53, 18, 35, 39, 7]),
+    (146000002, 24, &[27, 6]),
+    (146000002, 31, &[9, 5, 51, 19, 22, 8]),
+    (146000002, 33, &[34, 32, 49]),
+    (146000002, 41, &[42, 59]),
+    (146000002, 57, &[58, 16]),
+    (146000002, 59, &[61, 63]),
+    (146000002, 65, &[67, 64]),
+    // 880000017 - 第一阶段必要委托 (pure twin: 32750004)
+    (880000017, 1, &[46, 3]),
+    (880000017, 5, &[2, 16, 19, 36, 11, 6]),
+    (880000017, 39, &[40, 41]),
+    (880000017, 46, &[35, 5]),
+    // 880000021 - 第二阶段必要委托 (pure twin: 32750005)
+    (880000021, 1, &[52, 3]),
+    (880000021, 31, &[2, 27, 4, 19, 28, 29, 30]),
+    (880000021, 39, &[40, 50]),
+    (880000021, 46, &[37, 48]),
+    (880000021, 52, &[54, 32, 61, 31]),
+    (880000021, 55, &[56, 57]),
+    (880000021, 61, &[51, 26]),
+    // 880000025 - 第三阶段必要委托 (pure twin: 32750006)
+    (880000025, 1, &[31, 3]),
+    (880000025, 20, &[22, 21]),
+    (880000025, 27, &[26, 4, 10, 6, 20, 19]),
+    (880000025, 31, &[34, 28, 49, 27]),
+    (880000025, 40, &[41, 42]),
+    (880000025, 43, &[44, 45]),
+    (880000025, 46, &[47, 48]),
+    (880000025, 49, &[32, 5]),
+    // 880000032 - 第四阶段必要委托 (pure twin: 32750027)
+    (880000032, 1, &[39, 3]),
+    (880000032, 38, &[8, 9]),
+    (880000032, 39, &[40, 61, 12, 63, 38, 21]),
+    (880000032, 40, &[47, 44, 45]),
+    (880000032, 52, &[53, 54]),
+    (880000032, 55, &[56, 57]),
+    (880000032, 58, &[59, 60]),
+    (880000032, 61, &[20, 11]),
+    (880000032, 62, &[25, 24, 26, 27, 22, 46]),
+];
+
+fn apply_builtin_main_quest_overrides(kind: i32, owner_id: i32, nodes: &mut [NodeEntry]) -> bool {
+    if kind != 0 {
+        return false;
+    }
+    let mut applied = false;
+    for &(qid, parent_id, child_order) in MAIN_QUEST_SEQUENCE_OVERRIDES {
+        if qid != owner_id || child_order.is_empty() {
+            continue;
+        }
+        let rank_map: HashMap<i32, usize> = child_order
+            .iter()
+            .enumerate()
+            .map(|(rank, &cid)| (cid, rank))
+            .collect();
+        reorder_parent_children_by_rank(nodes, parent_id, &rank_map);
+        applied = true;
+    }
+    if applied {
+        reflatten_preorder_dfs(nodes);
+    }
+    applied
+}
+
+fn apply_owner_sequence_override(nodes: &mut [NodeEntry], ov: &OwnerSequenceOverride) -> bool {
+    let applied = match ov {
+        OwnerSequenceOverride::ByParent(parent_map) => {
+            if parent_map.is_empty() {
+                return false;
+            }
+            let mut applied = false;
+            for (pid_str, child_order) in parent_map {
+                let Ok(parent_id) = pid_str.parse::<i32>() else {
+                    continue;
+                };
+                if child_order.is_empty() {
+                    continue;
+                }
+                let mut rank_map = HashMap::with_capacity(child_order.len());
+                for (rank, &cid) in child_order.iter().enumerate() {
+                    rank_map.entry(cid).or_insert(rank);
+                }
+                reorder_parent_children_by_rank(nodes, parent_id, &rank_map);
+                applied = true;
+            }
+            applied
+        }
+        OwnerSequenceOverride::FlatOrder(flat_ids) => {
+            if flat_ids.is_empty() {
+                return false;
+            }
+            let mut rank_map = HashMap::with_capacity(flat_ids.len());
+            for (rank, &nid) in flat_ids.iter().enumerate() {
+                rank_map.entry(nid).or_insert(rank);
+            }
+            let mut parent_ids = Vec::new();
+            let mut seen = HashSet::new();
+            for node in nodes.iter() {
+                if node.parent_id > 0 && seen.insert(node.parent_id) {
+                    parent_ids.push(node.parent_id);
+                }
+            }
+            for parent_id in parent_ids {
+                reorder_parent_children_by_rank(nodes, parent_id, &rank_map);
+            }
+            true
+        }
+    };
+    if applied {
+        reflatten_preorder_dfs(nodes);
+    }
+    applied
+}
+
+fn apply_sequence_overrides_from_file(
+    kind: i32,
+    owner_id: i32,
+    nodes: &mut [NodeEntry],
+    file: &QuestSequenceOverridesFile,
+) -> bool {
+    let owner_key = owner_id.to_string();
+    let map = if kind == 0 {
+        &file.quests
+    } else {
+        &file.level_plays
+    };
+    let Some(ov) = map.get(&owner_key) else {
+        return false;
+    };
+    apply_owner_sequence_override(nodes, ov)
+}
+
+fn try_apply_sequence_overrides(
+    kind: i32,
+    owner_id: i32,
+    nodes: &mut [NodeEntry],
+    db: Option<&AssetsDb>,
+) -> bool {
+    let Some(file) = load_sequence_overrides(db) else {
+        return false;
+    };
+    apply_sequence_overrides_from_file(kind, owner_id, nodes, &file)
+}
+
 pub fn normalize_sequence_child_order_with_kind_and_db(
     kind: i32,
     owner_id: i32,
@@ -5293,6 +5551,12 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
     db: Option<&AssetsDb>,
 ) {
     if nodes.len() <= 1 {
+        return;
+    }
+
+    if try_apply_sequence_overrides(kind, owner_id, nodes, db)
+        || apply_builtin_main_quest_overrides(kind, owner_id, nodes)
+    {
         return;
     }
 
@@ -5974,8 +6238,12 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
         }
     }
 
-    // Re-flatten in pre-order DFS so flat array positions match execution order
-    // (required for SaveConfig rollback checkpoints using flat sequence positions).
+    reflatten_preorder_dfs(nodes);
+}
+
+/// Re-flattens `nodes` in pre-order DFS so flat array positions match execution order
+/// (required for `SaveConfig` rollback checkpoints using flat sequence positions).
+fn reflatten_preorder_dfs(nodes: &mut [NodeEntry]) {
     let mut id_to_idx: HashMap<i32, usize> = HashMap::with_capacity(nodes.len());
     for (i, n) in nodes.iter().enumerate() {
         id_to_idx.entry(n.id).or_insert(i);
@@ -6353,8 +6621,20 @@ mod tests {
         check_before(&quests, 915000003, 1, 179, 12);
         check_before(&quests, 915000003, 1, 12, 318);
         check_before(&quests, 915000003, 1, 12, 18);
+        // PlotHandBookConfig steps 0..10 (27: rooftop -> TeleportDungeon 8), 11..25 (11: icefield ->
+        // TeleportDungeon 906), and 26..30 (17: return to academy + DestroyEntity 114750014).
+        check_before(&quests, 114000032, 1, 27, 11);
         check_before(&quests, 114000032, 1, 11, 17);
-        check_before(&quests, 114000032, 1, 17, 27);
+
+        // Hardcoded 12 Type 1 Main Quests (without PlotHandBookConfig) exact sequence ordering.
+        for &(qid, pid, expected) in MAIN_QUEST_SEQUENCE_OVERRIDES {
+            let nodes = quests.get_owner_nodes(qid).unwrap();
+            assert_eq!(
+                children_ids(&nodes, pid),
+                expected,
+                "hardcoded Type 1 main quest override mismatch for {qid}:{pid}"
+            );
+        }
         // PlotHandBookConfig steps 26..30 place ReachArea (21) before PlayFlow 57 (37).
         assert_eq!(
             children_ids(&quests.get_owner_nodes(114000032).unwrap(), 17),
@@ -6927,8 +7207,8 @@ mod tests {
             // Owner 301 (no twin): PlotHandBookConfig test:
             // - Swapped TidTip: node 10 has TidTip 90, node 20 has TidTip 10, yet PlotHandBook says 10 then 20
             //   while giving spatial zigzag (0->10000->500->9000->1000->11000) so Held-Karp Pass 2 MUST NOT reorder!
-            // - Causal hard rule: node 30 (consumer of Entity 888) comes BEFORE node 40 (AwakeEntity 888) in PlotHandBook,
-            //   so causal AwakeEntity(888)->DoInteract(888) MUST win without cycle!
+            // - Official PlotHandBookConfig (P_PHB prio 0) takes top precedence over heuristic AwakeEntity(888)->DoInteract(888)
+            //   when a real quest reuses or splits entities across acts (so node 30 step 0 precedes node 40 step 4).
             // - Untagged Flow action node 50 (no TidTip) matched cleanly by (flow_list, flow_id, state_id).
             for (seq, j) in [
                 r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
@@ -6971,10 +7251,10 @@ mod tests {
         // Mismatched tree 203 rejects twin 202 cleanly and falls back to TidTip heuristic ([30, 10, 99] under 1)
         assert_eq!(children_ids(&store.get_owner_nodes(203).unwrap(), 1), vec![30, 10, 99]);
 
-        // PlotHandBookConfig ordering + causal precedence + Pass 2 protection
+        // PlotHandBookConfig ordering (P_PHB prio 0) + Flow lookup + Pass 2 protection
         let ord301 = children_ids(&store.get_owner_nodes(301).unwrap(), 1);
         let pos301 = |id: i32| ord301.iter().position(|&x| x == id).unwrap();
-        assert!(pos301(40) < pos301(30), "Causal AwakeEntity(40) must stay before DoInteract(30): {ord301:?}");
+        assert!(pos301(30) < pos301(40), "PlotHandBook (prio 0) must keep step 0 (30) before step 4 (40): {ord301:?}");
         assert!(pos301(50) < pos301(10), "PlotHandBook Flow action 50 must precede 10: {ord301:?}");
         assert!(pos301(10) < pos301(20), "PlotHandBook must beat swapped TidTip & Pass 2 spatial Held-Karp: {ord301:?}");
         assert_eq!(ord301.last().copied(), Some(99));
@@ -7462,7 +7742,7 @@ mod tests {
         let ord401 = children_ids(&synth_store.get_owner_nodes(401).unwrap(), 1);
         let pos401 = |id: i32| ord401.iter().position(|&x| x == id).unwrap();
         assert!(pos401(2) < pos401(108), "PlotHandBook must beat EnableSystem/Camera: {ord401:?}");
-        assert!(pos401(130) < pos401(126), "Hard AwakeEntity(999) must still precede DoInteract(999): {ord401:?}");
+        assert!(pos401(126) < pos401(130), "PlotHandBook (prio 0) must keep step 2 (126) before step 3 (130): {ord401:?}");
         let _ = std::fs::remove_file(&db_path);
 
         let qte_nodes = build_and_normalize(
@@ -7498,6 +7778,32 @@ mod tests {
             vec![2, 4, 68, 107, 108, 126, 196],
             "Quest 125000125 Sequence 47 must preserve Arrival in Septimont chronology"
         );
+
+        let q126 = quests.get_owner_nodes(125_000_126).unwrap();
+        assert_eq!(
+            children_ids(&q126, 1),
+            vec![27, 28, 36, 46, 3],
+            "Quest 125000126 root Sequence 1 must preserve Act chronology"
+        );
+        assert_eq!(
+            children_ids(&q126, 28).first().copied(),
+            Some(86),
+            "Quest 125000126 Sequence 28 must run N86 (SwitchDataLayers 850002/850001) first"
+        );
+        let ord126_46 = children_ids(&q126, 46);
+        let p126_46 = |id: i32| ord126_46.iter().position(|&x| x == id).unwrap();
+        assert!(
+            p126_46(158) < p126_46(133)
+                && p126_46(133) < p126_46(47)
+                && p126_46(47) < p126_46(172)
+                && p126_46(172) < p126_46(228)
+                && p126_46(228) < p126_46(53)
+                && p126_46(53) < p126_46(138)
+                && p126_46(138) < p126_46(55)
+                && p126_46(55) < p126_46(75),
+            "Quest 125000126 Sequence 46 must preserve Finals chronology: {ord126_46:?}"
+        );
+        assert_eq!(children_ids(&q126, 172), vec![221, 168]);
 
         let lp143 = lps.get_owner_nodes(143_850_005).unwrap();
         assert_eq!(
@@ -7716,5 +8022,102 @@ mod tests {
             ],
         );
         assert_eq!(children_ids(&fade_nodes, 1), vec![20, 10]);
+    }
+
+    #[test]
+    fn quest_sequence_overrides_and_phb_always_false_condition_selector() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "sonoro_seq_override_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("assets.db");
+        let ov_path = tmp_dir.join("quest_sequence_overrides.json");
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE node_trees (kind INTEGER NOT NULL, owner_id INTEGER NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (kind, owner_id, seq));
+                CREATE TABLE node_tree_twins (kind INTEGER NOT NULL, owner_id INTEGER NOT NULL, twin_owner_id INTEGER NOT NULL, PRIMARY KEY (kind, owner_id));
+                CREATE TABLE plot_handbook_steps (quest_id INTEGER NOT NULL, step_idx INTEGER NOT NULL, tid_tip TEXT NOT NULL, flow_list TEXT NOT NULL, flow_id INTEGER NOT NULL, state_id INTEGER NOT NULL, PRIMARY KEY (quest_id, step_idx));
+                ",
+            )
+            .unwrap();
+
+            // Owner 501: ConditionSelector inline Slots[] must not steal TidTip from child 25,
+            // and AlwaysFalse node 30 must propagate its child PHB rank up to ParallelSelect 29.
+            for (seq, j) in [
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ParallelSelect","Id":29,"ParentNodeId":1}"#,
+                r#"{"Type":"AlwaysFalse","Id":30,"ParentNodeId":29}"#,
+                r#"{"Type":"ConditionSelector","Id":20,"ParentNodeId":1,"Slots":[{"Node":{"Type":"ChildQuest","Id":25,"ParentNodeId":20,"TidTip":"Quest_501_ChildQuestTip_1_2"}}]}"#,
+                r#"{"Type":"ChildQuest","Id":40,"ParentNodeId":1,"TidTip":"Quest_501_ChildQuestTip_1_3"}"#,
+                r#"{"Type":"ChildQuest","Id":25,"ParentNodeId":20,"TidTip":"Quest_501_ChildQuestTip_1_2"}"#,
+                r#"{"Type":"ChildQuest","Id":31,"ParentNodeId":30,"TidTip":"Quest_501_ChildQuestTip_1_1"}"#,
+                r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO node_trees VALUES (0, 501, ?1, ?2)",
+                    rusqlite::params![seq as i32, j],
+                )
+                .unwrap();
+            }
+            for (idx, tt) in [
+                (0, "Quest_501_ChildQuestTip_1_1"),
+                (1, "Quest_501_ChildQuestTip_1_3"),
+                (2, "Quest_501_ChildQuestTip_1_2"),
+            ] {
+                conn.execute(
+                    "INSERT INTO plot_handbook_steps VALUES (501, ?1, ?2, '', 0, 0)",
+                    rusqlite::params![idx, tt],
+                )
+                .unwrap();
+            }
+
+            // Owner 502: external JSON override (sibling to assets.db) must win before heuristics.
+            for (seq, j) in [
+                r#"{"Type":"Sequence","Id":1,"ParentNodeId":0}"#,
+                r#"{"Type":"ChildQuest","Id":10,"ParentNodeId":1,"TidTip":"Quest_502_ChildQuestTip_1_1"}"#,
+                r#"{"Type":"ChildQuest","Id":20,"ParentNodeId":1,"TidTip":"Quest_502_ChildQuestTip_1_2"}"#,
+                r#"{"Type":"ChildQuest","Id":30,"ParentNodeId":1,"TidTip":"Quest_502_ChildQuestTip_1_3"}"#,
+                r#"{"Type":"QuestSucceed","Id":99,"ParentNodeId":1}"#,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO node_trees VALUES (0, 502, ?1, ?2)",
+                    rusqlite::params![seq as i32, j],
+                )
+                .unwrap();
+            }
+        }
+
+        std::fs::write(
+            &ov_path,
+            r#"{
+              "quests": {
+                "502": { "1": [30, 10, 20] }
+              },
+              "level_plays": {}
+            }"#,
+        )
+        .unwrap();
+
+        let db = AssetsDb::open(&db_path).unwrap();
+        let store = LazyNodeStore::with_db(Arc::clone(&db), 0, "");
+
+        let ord501 = children_ids(&store.get_owner_nodes(501).unwrap(), 1);
+        assert_eq!(ord501, vec![29, 40, 20, 99]);
+
+        let ord502 = children_ids(&store.get_owner_nodes(502).unwrap(), 1);
+        assert_eq!(ord502, vec![30, 10, 20, 99]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

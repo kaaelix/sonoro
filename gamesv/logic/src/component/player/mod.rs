@@ -261,6 +261,9 @@ pub struct LoginRestore {
     pub pos_rollback: Option<crate::helpers::save_block::PosRollback>,
     pub pos_rollback_candidates: Vec<crate::helpers::save_block::PosRollback>,
     pub pos_rollback_fallback: Option<(i32, [f32; 3], Option<[f32; 3]>)>,
+    /// `(quest_id, save_block_id)` checkpoints rolled back on cold login; used as the resume anchor
+    /// for ancestor `Sequence` nodes when rollback leaves `active_nodes` empty.
+    pub resume_anchors: Vec<(i32, i32)>,
 }
 
 impl LoginRestore {

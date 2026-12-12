@@ -895,14 +895,16 @@ pub fn spawn_synthetic_template_entity<S: PushSink + ?Sized>(
         let ai_id = components_data.AiComponent.as_ref().and_then(|c| c.AiId);
         storage.fsm =
             ai_id.and_then(|aid| FsmComponent::from_ai_base_id(assets, aid, now_millis()).ok().flatten());
+        let trial_max_level = scene.active_trial_max_level(assets);
         storage.attribute = Some(
-            entity_attributes::create_combat_attributes(
+            entity_attributes::create_combat_attributes_with_trial(
                 assets,
                 components_data,
                 blueprint_config.EntityLogic,
                 scene.instance_id,
                 1,
                 basic_comp.info.attributes.cur_world_level,
+                trial_max_level,
             )
             .unwrap_or_default(),
         );
@@ -1364,14 +1366,16 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     if ai_runtime {
         fsm_component =
             ai_id.and_then(|aid| FsmComponent::from_ai_base_id(assets, aid, now_millis()).ok().flatten());
+        let trial_max_level = scene.active_trial_max_level(assets);
         attribute_component = Some(
-            entity_attributes::create_combat_attributes(
+            entity_attributes::create_combat_attributes_with_trial(
                 assets,
                 components_data,
                 blueprint_config.EntityLogic,
                 scene.instance_id,
                 entity_config.AreaId,
                 basic_comp.info.attributes.cur_world_level,
+                trial_max_level,
             )
             .unwrap_or_default(),
         );

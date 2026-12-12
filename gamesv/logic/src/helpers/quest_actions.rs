@@ -4421,6 +4421,68 @@ fn is_scene_ref_or_air_wall(assets: &Assets, cfg: &sonoro_gamesv_data::tables::l
         })
 }
 
+fn scene_actor_groups_open_air_wall(groups: &Value, state_name: &str) -> bool {
+    let Some(items) = groups.as_array() else {
+        return false;
+    };
+    items.iter().any(|g| {
+        json_str(g.get("EntityState")) == Some(state_name)
+            && g.get("Actions")
+                .and_then(Value::as_array)
+                .is_some_and(|acts| {
+                    acts.iter().any(|a| {
+                        json_str(a.get("Name")) == Some("ToggleAirWall") && {
+                            let toggle_ty = a
+                                .get("Params")
+                                .and_then(|p| {
+                                    p.get("Option")
+                                        .and_then(|o| json_str(o.get("Type")))
+                                        .or_else(|| json_str(p.get("Type")))
+                                })
+                                .unwrap_or("Open");
+                            toggle_ty != "Close"
+                        }
+                    })
+                })
+    })
+}
+
+/// Returns `true` when transitioning `entity_id` to `state_name` executes a `ToggleAirWall`
+/// action with type `"Open"` (not `"Close"`).
+pub fn entity_state_opens_air_wall(
+    assets: &Assets,
+    map_id: i32,
+    entity_id: i64,
+    state_name: &str,
+) -> bool {
+    use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind};
+    if entity_id <= 0 || state_name.is_empty() {
+        return false;
+    }
+    let Some(cfg) = assets.find_level_entity(map_id, entity_id) else {
+        return false;
+    };
+    let (ent, tpl) = cfg
+        .ComponentsData
+        .find_extra_entry_pair(ExtraKind::SceneActorRefComponent);
+    for entry in [ent, tpl].into_iter().flatten() {
+        if let ExtraEntry::SceneActorRefComponent(comp) = entry
+            && let Some(groups) = comp.ActorRefGroups.as_ref()
+        {
+            return scene_actor_groups_open_air_wall(groups, state_name);
+        }
+    }
+    if let Some(tpl_cfg) = assets.find_template_config(&cfg.BlueprintType)
+        && let Some(ExtraEntry::SceneActorRefComponent(comp)) = tpl_cfg
+            .ComponentsData
+            .find_extra_entry(ExtraKind::SceneActorRefComponent)
+        && let Some(groups) = comp.ActorRefGroups.as_ref()
+    {
+        return scene_actor_groups_open_air_wall(groups, state_name);
+    }
+    false
+}
+
 fn apply_toggle_air_wall<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     callbacks: &ActionCallbacks<'_, S>,
@@ -7455,6 +7517,15 @@ pub fn apply_quest_rollback_teleport<S: PushSink + ?Sized>(
         Reason: Some(TeleportReason::BtRollbackFailed),
         ..Default::default()
     };
+    tracing::info!(
+        target: "quest_actions",
+        "rollback teleport player {} -> inst {} pos=({:.1}, {:.1}, {:.1})",
+        ctx.basic_comp.player_id,
+        inst_id,
+        pos[0],
+        pos[1],
+        pos[2]
+    );
     push_teleport_notify(ctx, &notify);
     Ok(())
 }

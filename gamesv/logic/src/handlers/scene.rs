@@ -1301,6 +1301,15 @@ pub fn on_initial_scene_join_with_transition(
                     == assets.resolve_map_config_id(scene.instance_id))
             && let Some(p0) = scene.instance.players.first_mut()
         {
+            tracing::info!(
+                target: "initial_scene_join",
+                "login restore: moving player to save block fallback position ({:.1}, {:.1}, {:.1}) (expected_inst={}, scene={})",
+                pos[0],
+                pos[1],
+                pos[2],
+                exp_inst,
+                scene.instance_id
+            );
             p0.location = pos;
             if let Some(rot) = rot_opt {
                 p0.rotation = rot;
@@ -1363,6 +1372,7 @@ pub fn on_initial_scene_join_with_transition(
         basic_comp,
         &quest_comp.info.env.trial_roles,
     );
+    scene.set_trial_roles(&quest_comp.info.env.trial_roles);
     trial_roles::ensure_prologue_yangyang_in_formation_login(
         fs,
         assets,

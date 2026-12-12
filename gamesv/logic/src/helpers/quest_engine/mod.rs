@@ -24,7 +24,9 @@ use crate::helpers::condition;
 use crate::helpers::level_play::LevelPlayContext;
 use crate::helpers::prologue_quest;
 use crate::helpers::quest_actions;
-use crate::helpers::quest_types::{ActionCallbacks, QuestContext, json_bool, json_int, json_str};
+use crate::helpers::quest_types::{
+    ActionCallbacks, QuestContext, json_bool, json_int, json_str, parse_int_list,
+};
 use crate::helpers::reward;
 use crate::helpers::role::{self, RoleRepairSummary};
 use crate::helpers::save_block;
@@ -143,13 +145,69 @@ fn is_off_map_background_quest<S: PushSink + ?Sized>(
     !targets_cur_inst
 }
 
+fn collect_level_play_ids_from_actions(val: &Value, out: &mut HashSet<i32>) {
+    let mut actions = Vec::new();
+    collect_quest_actions_recursive(&mut actions, val, 0);
+    for act in actions {
+        if act.get("Disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if json_str(act.get("Name")) != Some("EnableLevelPlay") {
+            continue;
+        }
+        let Some(params) = act.get("Params").and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(cfgs) = params.get("Configs").and_then(Value::as_array) {
+            for entry in cfgs {
+                if let Some(lpid) = entry.get("LevelPlayId").and_then(|v| json_int(Some(v)))
+                    && lpid > 0
+                {
+                    out.insert(lpid);
+                }
+            }
+        } else if let Some(lpid) = params.get("LevelPlayId").and_then(|v| json_int(Some(v)))
+            && lpid > 0
+        {
+            out.insert(lpid);
+        }
+    }
+}
+
+fn collect_level_play_ids_from_condition(val: &Value, out: &mut HashSet<i32>) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if json_str(obj.get("Type")) == Some("CheckLevelPlay")
+        && let Some(Value::Array(ids)) = obj.get("LevelPlayIds")
+    {
+        for v in ids {
+            if let Some(lpid) = json_int(Some(v))
+                && lpid > 0
+            {
+                out.insert(lpid);
+            }
+        }
+    }
+    if let Some(Value::Array(subs)) = obj.get("Conditions") {
+        for sub in subs {
+            collect_level_play_ids_from_condition(sub, out);
+        }
+    }
+    if let Some(inner) = obj.get("Condition") {
+        collect_level_play_ids_from_condition(inner, out);
+    }
+}
+
 fn discard_save_block_progress_on_login<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
 ) -> io::Result<()> {
     ctx.quest_comp.login_restore.reenter_quests.clear();
     ctx.quest_comp.login_restore.reenter_level_play_blocks.clear();
     ctx.quest_comp.login_restore.clear_pos_rollback();
+    ctx.quest_comp.login_restore.resume_anchors.clear();
 
+    let mut superseded_lps = HashSet::new();
     let tracked_id = ctx.quest_comp.info.tracked_quest_id;
     let mut quest_ids = triggers::snapshot_active_quest_ids(ctx);
     if tracked_id > 0
@@ -218,9 +276,39 @@ fn discard_save_block_progress_on_login<S: PushSink + ?Sized>(
         forget_save_block_node_progress(ctx, quest_id, &nodes, &discard.blocks)?;
         let mut redo_ids = discard.reenter.clone();
         redo_ids.extend(discard.unfinish.iter().copied());
+        for &block_id in &discard.blocks {
+            if let Some(node) = nodes.iter().find(|n| n.id == block_id)
+                && let Some(sc) = save_block::save_config_of(node)
+                && let Some(enter_acts) = sc.get("EnterActions")
+            {
+                collect_level_play_ids_from_actions(enter_acts, &mut superseded_lps);
+            }
+        }
+        for &nid in &redo_ids {
+            let Some(node) = nodes.iter().find(|n| n.id == nid) else {
+                continue;
+            };
+            if let Some(cond) = triggers::get_child_condition(&node.data) {
+                collect_level_play_ids_from_condition(
+                    &Value::Object(cond.clone()),
+                    &mut superseded_lps,
+                );
+            }
+            for key in ["EnterActions", "Actions", "Action"] {
+                if let Some(acts) = node.data.get(key) {
+                    collect_level_play_ids_from_actions(acts, &mut superseded_lps);
+                }
+            }
+        }
         reset_quest_awakened_entity_states(ctx, quest_id, &nodes, &redo_ids);
 
         ctx.quest_comp.login_restore.reenter_quests.push(quest_id);
+        for &block_id in &discard.blocks {
+            let anchor = (quest_id, block_id);
+            if !ctx.quest_comp.login_restore.resume_anchors.contains(&anchor) {
+                ctx.quest_comp.login_restore.resume_anchors.push(anchor);
+            }
+        }
         for &block_id in &discard.blocks {
             if let Some(rollback) = save_block::pos_rollback_of(&nodes, block_id) {
                 ctx.quest_comp
@@ -229,40 +317,18 @@ fn discard_save_block_progress_on_login<S: PushSink + ?Sized>(
             } else if let Some((pos, rot)) =
                 save_block::enter_action_set_player_pos(&nodes, block_id)
             {
-                let mut cur = block_id;
-                let mut block_dungeon_id = None;
-                for _ in 0..32 {
-                    if cur <= 0 {
-                        break;
-                    }
-                    let Some(node) = nodes.iter().find(|n| n.id == cur) else {
-                        break;
-                    };
-                    if let Some(did) = node
-                        .data
-                        .get("DungeonId")
-                        .and_then(Value::as_i64)
-                        .and_then(|v| i32::try_from(v).ok())
-                        .filter(|&d| d > 0)
-                    {
-                        block_dungeon_id = Some(did);
-                        break;
-                    }
-                    cur = node.parent_id;
+                let expected_inst_id =
+                    resolve_node_expected_inst_id(ctx.assets, quest_id, &nodes, block_id);
+                let is_focused_or_dungeon = expected_inst_id != 8
+                    || ctx.quest_comp.info.focus_quest_id == quest_id
+                    || ctx.quest_comp.info.tracked_quest_id == quest_id
+                    || (ctx.quest_comp.info.tracked_quest_id <= 0
+                        && ctx.quest_comp.info.focus_quest_id <= 0);
+                if is_focused_or_dungeon {
+                    ctx.quest_comp
+                        .login_restore
+                        .push_pos_rollback_fallback(expected_inst_id, pos, rot);
                 }
-                let expected_inst_id = block_dungeon_id
-                    .or_else(|| {
-                        ctx.assets
-                            .tables
-                            .quest_data
-                            .get_data_by_id(&quest_id)
-                            .map(|q| q.Data.DungeonId)
-                            .filter(|&d| d > 0)
-                    })
-                    .unwrap_or(8);
-                ctx.quest_comp
-                    .login_restore
-                    .push_pos_rollback_fallback(expected_inst_id, pos, rot);
             }
         }
         tracing::info!(
@@ -273,14 +339,137 @@ fn discard_save_block_progress_on_login<S: PushSink + ?Sized>(
             discard.unfinish.len()
         );
     }
-    crate::helpers::level_play::plan_lp_login_restore(ctx)?;
+    crate::helpers::level_play::plan_lp_login_restore_with_superseded(ctx, &superseded_lps)?;
     Ok(())
+}
+
+fn resolve_node_expected_inst_id(
+    assets: &sonoro_gamesv_data::Assets,
+    quest_id: i32,
+    nodes: &[NodeEntry],
+    start_node_id: i32,
+) -> i32 {
+    let mut cur = start_node_id;
+    let mut node_dungeon_id = None;
+    for _ in 0..32 {
+        if cur <= 0 {
+            break;
+        }
+        let Some(node) = nodes.iter().find(|n| n.id == cur) else {
+            break;
+        };
+        if let Some(did) = node
+            .data
+            .get("DungeonId")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&d| d > 0)
+        {
+            node_dungeon_id = Some(did);
+            break;
+        }
+        cur = node.parent_id;
+    }
+    node_dungeon_id
+        .or_else(|| {
+            assets
+                .tables
+                .quest_data
+                .get_data_by_id(&quest_id)
+                .map(|q| q.Data.DungeonId)
+                .filter(|&d| d > 0)
+        })
+        .unwrap_or(8)
+}
+
+fn collect_opened_airwall_states_from_val(
+    assets: &sonoro_gamesv_data::Assets,
+    map_id: i32,
+    val: &Value,
+    out: &mut Vec<(i32, String)>,
+) {
+    let mut acts = Vec::new();
+    collect_quest_actions_recursive(&mut acts, val, 0);
+    for act in acts {
+        let Some(name) = json_str(act.get("Name")) else {
+            continue;
+        };
+        let Some(params) = act.get("Params").and_then(Value::as_object) else {
+            continue;
+        };
+        match name {
+            "ChangeEntityState" => {
+                let Some(state_str) = json_str(params.get("State")) else {
+                    continue;
+                };
+                if json_str(params.get("Type")) == Some("BatchDirectly") {
+                    for eid in parse_int_list(params.get("EntityIds")) {
+                        if eid > 0
+                            && quest_actions::entity_state_opens_air_wall(
+                                assets,
+                                map_id,
+                                i64::from(eid),
+                                state_str,
+                            )
+                        {
+                            out.push((eid, state_str.to_string()));
+                        }
+                    }
+                } else if let Some(eid) = json_int(params.get("EntityId")).filter(|&id| id > 0)
+                    && quest_actions::entity_state_opens_air_wall(
+                        assets,
+                        map_id,
+                        i64::from(eid),
+                        state_str,
+                    )
+                {
+                    out.push((eid, state_str.to_string()));
+                }
+            }
+            "ToggleAirWall" => {
+                let toggle_ty = params
+                    .get("Option")
+                    .and_then(|o| json_str(o.get("Type")))
+                    .or_else(|| json_str(params.get("Type")))
+                    .unwrap_or("Open");
+                let state_str = if toggle_ty == "Close" {
+                    "关卡.Common.状态.常态"
+                } else {
+                    "关卡.Common.状态.激活"
+                };
+                if let Some(eid) = json_int(params.get("EntityId")).filter(|&id| id > 0)
+                    && quest_actions::entity_state_opens_air_wall(
+                        assets,
+                        map_id,
+                        i64::from(eid),
+                        state_str,
+                    )
+                {
+                    out.push((eid, state_str.to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_opened_airwall_states_for_node(
+    assets: &sonoro_gamesv_data::Assets,
+    map_id: i32,
+    node: &NodeEntry,
+    out: &mut Vec<(i32, String)>,
+) {
+    for key in ["EnterActions", "Actions", "Action"] {
+        if let Some(val) = node.data.get(key) {
+            collect_opened_airwall_states_from_val(assets, map_id, val, out);
+        }
+    }
 }
 
 /// Entities spawned by `AwakeEntity` inside nodes that will run again must come back in their
 /// configured default state. Otherwise a stale state (for example a kite hook left in
 /// `激活`) hides the hook prompt and instantly satisfies state conditions on re-entry.
-fn reset_quest_awakened_entity_states<S: PushSink + ?Sized>(
+pub fn reset_quest_awakened_entity_states<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     quest_id: i32,
     nodes: &[NodeEntry],
@@ -296,6 +485,7 @@ fn reset_quest_awakened_entity_states<S: PushSink + ?Sized>(
         return;
     };
     let mut kept_awake = HashSet::new();
+    let mut kept_opened_airwalls = HashSet::new();
     if let Some(aq) = ctx.quest_comp.info.find_active_quest(quest_id) {
         let mut tmp = Vec::new();
         for &nid in aq.finished_nodes.iter().chain(aq.active_nodes.iter()) {
@@ -308,12 +498,32 @@ fn reset_quest_awakened_entity_states<S: PushSink + ?Sized>(
                 kept_awake.extend(tmp.iter().copied().filter(|&id| id > 0));
             }
         }
+        let mut aw_pairs = Vec::new();
+        for &nid in &aq.active_nodes {
+            if node_ids.contains(&nid) {
+                continue;
+            }
+            if let Some(node) = nodes.iter().find(|n| n.id == nid) {
+                aw_pairs.clear();
+                collect_opened_airwall_states_for_node(ctx.assets, map_id, node, &mut aw_pairs);
+                kept_opened_airwalls.extend(aw_pairs.iter().map(|(eid, _)| *eid));
+            }
+        }
     }
     let mut awake = Vec::new();
     let mut state_check_ids = Vec::new();
+    let mut rollback_opened_airwalls = Vec::new();
+    let mut tmp_airwalls = Vec::new();
     for &nid in node_ids {
         if let Some(node) = nodes.iter().find(|n| n.id == nid) {
             sonoro_gamesv_data::lazy_flow_store::collect_awake_entity_ids(&node.data, &mut awake);
+            tmp_airwalls.clear();
+            collect_opened_airwall_states_for_node(ctx.assets, map_id, node, &mut tmp_airwalls);
+            for (eid, _) in &tmp_airwalls {
+                if *eid > 0 && !rollback_opened_airwalls.contains(eid) {
+                    rollback_opened_airwalls.push(*eid);
+                }
+            }
             if let Some(cond) = triggers::get_child_condition(&node.data)
                 && matches!(
                     json_str(cond.get("Type")),
@@ -329,6 +539,23 @@ fn reset_quest_awakened_entity_states<S: PushSink + ?Sized>(
     }
     let mut shown_changed = false;
     let mut state_changed = false;
+    for eid in rollback_opened_airwalls {
+        if eid <= 0 || kept_opened_airwalls.contains(&eid) {
+            continue;
+        }
+        let multi_map = quest_actions::is_multi_map_entity(ctx.assets, i64::from(eid));
+        if ctx
+            .quest_comp
+            .info
+            .clear_entity_state_in_map(map_id, i64::from(eid), multi_map)
+        {
+            state_changed = true;
+            tracing::info!(
+                target: "quest_engine",
+                "login restore: reset stale opened airwall entity {eid} state on map {map_id}"
+            );
+        }
+    }
     for eid in state_check_ids {
         if eid <= 0 || kept_awake.contains(&eid) {
             continue;
@@ -820,6 +1047,19 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io:
         // BehaviorTreeInfoNotify have registered the trees on the client.
         let mut noop = crate::sink::NoopSink;
         let mut pre_ctx = ctx.with_sink(&mut noop);
+        let pre_discard_active: std::collections::HashMap<i32, (Vec<i32>, Vec<i32>)> = pre_ctx
+            .quest_comp
+            .info
+            .active_quests
+            .iter()
+            .filter(|aq| !aq.active_nodes.is_empty())
+            .map(|aq| {
+                (
+                    aq.quest_id,
+                    (aq.active_nodes.clone(), aq.finished_nodes.clone()),
+                )
+            })
+            .collect();
         discard_save_block_progress_on_login(&mut pre_ctx)?;
         let _ = heal_wiped_active_quest_progress(&mut pre_ctx)?;
         pre_ctx.quest_comp.info.unlock_system(10035);
@@ -834,6 +1074,7 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io:
         let _ = tree::recheck_pending_conditions(&mut pre_ctx)?;
         let _ = tree::step_pending_control_nodes(&mut pre_ctx)?;
         let _ = reconcile_account_state(&mut pre_ctx, false)?;
+        let _ = reconcile_active_quest_skipped_datalayers(&mut pre_ctx, &pre_discard_active)?;
         let _ = cleanup_orphaned_quest_environment(&mut pre_ctx, false)?;
         let leaked_shown = crate::helpers::level_play::sanitize_leaked_lp_shown_entities(
             pre_ctx.assets,
@@ -871,6 +1112,8 @@ pub fn sync_on_login<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) -> io:
     ensure_active_quest_targets_spawned(ctx);
     sync_active_quest_battle_tag_actions(ctx)?;
     tree::reconcile_do_interact_doorway_visibility(ctx)?;
+    let _ = heal_active_quest_missing_child_rewards(ctx)?;
+    let _ = sync_active_quest_explore_special_items(ctx)?;
     if let Some(scene) = ctx.scene.as_deref_mut() {
         scene.login_world_synced = true;
         scene.synced_world_instance_id = Some(scene.instance_id);
@@ -3133,6 +3376,319 @@ fn replay_quest_progression_effects<S: PushSink + ?Sized>(
     Ok(())
 }
 
+fn subtree_contains_any_id(
+    nodes: &[NodeEntry],
+    root_id: i32,
+    target_ids: &[i32],
+    visited: &mut HashSet<i32>,
+) -> bool {
+    if root_id <= 0 || target_ids.is_empty() || !visited.insert(root_id) {
+        return false;
+    }
+    if target_ids.contains(&root_id) {
+        return true;
+    }
+    let Some(node) = nodes.iter().find(|n| n.id == root_id) else {
+        return false;
+    };
+    if node.node_type == "ConditionSelector"
+        && let Some(Value::Array(slots)) = node.data.get("Slots")
+    {
+        for slot in slots {
+            if let Some(cid) = slot
+                .get("Node")
+                .and_then(|sn| sn.get("Id"))
+                .and_then(|v| json_int(Some(v)))
+                && subtree_contains_any_id(nodes, cid, target_ids, visited)
+            {
+                return true;
+            }
+        }
+    }
+    for child in nodes.iter().filter(|c| c.parent_id == root_id) {
+        if subtree_contains_any_id(nodes, child.id, target_ids, visited) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_switch_datalayers_from_val(val: &Value, ops: &mut Vec<(Vec<i32>, Vec<i32>)>) {
+    let mut acts = Vec::new();
+    collect_quest_actions_recursive(&mut acts, val, 0);
+    for act in acts {
+        if json_str(act.get("Name")) == Some("SwitchDataLayers")
+            && let Some(params) = act.get("Params").and_then(Value::as_object)
+        {
+            let load = parse_int_list(params.get("LoadDataLayers"));
+            let unload = parse_int_list(params.get("UnloadDataLayers"));
+            if !load.is_empty() || !unload.is_empty() {
+                ops.push((load, unload));
+            }
+        }
+    }
+}
+
+fn collect_skipped_subtree_datalayer_ops(
+    nodes: &[NodeEntry],
+    root_id: i32,
+    ops: &mut Vec<(Vec<i32>, Vec<i32>)>,
+    visited: &mut HashSet<i32>,
+) {
+    if root_id <= 0 || !visited.insert(root_id) {
+        return;
+    }
+    let Some(node) = nodes.iter().find(|n| n.id == root_id) else {
+        return;
+    };
+    if !matches!(
+        node.node_type.as_str(),
+        "Sequence"
+            | "Parallel"
+            | "ParallelSelect"
+            | "ChildQuest"
+            | "Action"
+            | "ActionWithResult"
+            | "Repeater"
+    ) {
+        return;
+    }
+    for key in ["EnterActions", "Actions", "Action"] {
+        if let Some(val) = node.data.get(key) {
+            collect_switch_datalayers_from_val(val, ops);
+        }
+    }
+    for child in nodes.iter().filter(|c| c.parent_id == root_id) {
+        collect_skipped_subtree_datalayer_ops(nodes, child.id, ops, visited);
+    }
+    if let Some(fin) = node.data.get("FinishActions") {
+        collect_switch_datalayers_from_val(fin, ops);
+    }
+}
+
+fn collect_progressed_subtree_datalayer_ops(
+    nodes: &[NodeEntry],
+    root_id: i32,
+    active_nodes: &[i32],
+    finished_nodes: &[i32],
+    reached_nodes: &[i32],
+    ops: &mut Vec<(Vec<i32>, Vec<i32>)>,
+    visited: &mut HashSet<i32>,
+) {
+    if root_id <= 0 || !visited.insert(root_id) {
+        return;
+    }
+    let Some(node) = nodes.iter().find(|n| n.id == root_id) else {
+        return;
+    };
+    if matches!(
+        node.node_type.as_str(),
+        "QuestFailed" | "AlwaysFalse" | "QuestSucceed"
+    ) {
+        return;
+    }
+    let is_finished = finished_nodes.contains(&node.id);
+    let is_active = active_nodes.contains(&node.id);
+    let is_reached = is_finished
+        || is_active
+        || subtree_contains_any_id(nodes, node.id, reached_nodes, &mut HashSet::new());
+    if !is_reached {
+        return;
+    }
+    if is_finished || is_active {
+        for key in ["EnterActions", "Actions", "Action"] {
+            if let Some(val) = node.data.get(key) {
+                collect_switch_datalayers_from_val(val, ops);
+            }
+        }
+    }
+    if node.node_type == "ConditionSelector"
+        && let Some(Value::Array(slots)) = node.data.get("Slots")
+    {
+        for slot in slots {
+            if let Some(cid) = slot
+                .get("Node")
+                .and_then(|sn| sn.get("Id"))
+                .and_then(|v| json_int(Some(v)))
+                && subtree_contains_any_id(nodes, cid, reached_nodes, &mut HashSet::new())
+            {
+                collect_progressed_subtree_datalayer_ops(
+                    nodes,
+                    cid,
+                    active_nodes,
+                    finished_nodes,
+                    reached_nodes,
+                    ops,
+                    visited,
+                );
+            }
+        }
+    } else {
+        for child in nodes.iter().filter(|c| c.parent_id == root_id) {
+            collect_progressed_subtree_datalayer_ops(
+                nodes,
+                child.id,
+                active_nodes,
+                finished_nodes,
+                reached_nodes,
+                ops,
+                visited,
+            );
+        }
+    }
+    if is_finished
+        && let Some(fin) = node.data.get("FinishActions")
+    {
+        collect_switch_datalayers_from_val(fin, ops);
+    }
+}
+
+/// Self-heals `world.loaded_datalayers` / `world.unloaded_datalayers` on login when an older save
+/// is mid-way through a `Sequence` whose earlier sibling branch was skipped (for example, Quest
+/// `125000126` active in `N46` after earlier builds skipped `N28`/`N86` switching `850001 -> 850002`).
+pub(crate) fn reconcile_active_quest_skipped_datalayers<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    pre_discard_active: &std::collections::HashMap<i32, (Vec<i32>, Vec<i32>)>,
+) -> io::Result<()> {
+    let snap: Vec<(i32, Vec<i32>, Vec<i32>)> = ctx
+        .quest_comp
+        .info
+        .active_quests
+        .iter()
+        .filter_map(|aq| {
+            if !aq.active_nodes.is_empty() {
+                Some((
+                    aq.quest_id,
+                    aq.active_nodes.clone(),
+                    aq.finished_nodes.clone(),
+                ))
+            } else {
+                pre_discard_active
+                    .get(&aq.quest_id)
+                    .map(|(act, fin)| (aq.quest_id, act.clone(), fin.clone()))
+            }
+        })
+        .collect();
+    for (quest_id, active_nodes, finished_nodes) in snap {
+        let qtype = ctx
+            .assets
+            .tables
+            .quest_data
+            .get_data_by_id(&quest_id)
+            .map_or(0, |q| q.Data.Type);
+        if !matches!(qtype, 1 | 3 | 9 | 16) {
+            continue;
+        }
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(quest_id) else {
+            continue;
+        };
+        let mut ancestor_seqs: Vec<(usize, usize, i32)> = Vec::new();
+        for &nid in &active_nodes {
+            let mut chain = Vec::new();
+            let mut cur = nid;
+            for _ in 0..32 {
+                if cur <= 0 {
+                    break;
+                }
+                let Some(n) = nodes.iter().find(|x| x.id == cur) else {
+                    break;
+                };
+                chain.push(n.parent_id);
+                cur = n.parent_id;
+            }
+            chain.reverse();
+            let mut depth = 0usize;
+            for pid in chain {
+                if pid <= 0 {
+                    continue;
+                }
+                if let Some((pos, pnode)) = nodes.iter().enumerate().find(|(_, x)| x.id == pid)
+                    && pnode.node_type == "Sequence"
+                {
+                    if !ancestor_seqs.iter().any(|&(_, _, id)| id == pid) {
+                        ancestor_seqs.push((depth, pos, pid));
+                    }
+                    depth += 1;
+                }
+            }
+        }
+        ancestor_seqs.sort_by_key(|&(depth, pos, _)| (depth, pos));
+
+        let mut reached_nodes = finished_nodes.clone();
+        reached_nodes.extend(active_nodes.iter().copied());
+        for &(_, _, seq_id) in &ancestor_seqs {
+            let seq_children: Vec<&NodeEntry> = nodes
+                .iter()
+                .filter(|c| {
+                    c.parent_id == seq_id
+                        && !matches!(
+                            c.node_type.as_str(),
+                            "QuestFailed" | "AlwaysFalse" | "QuestSucceed"
+                        )
+                })
+                .collect();
+            let Some(active_idx) = seq_children.iter().position(|c| {
+                subtree_contains_any_id(&nodes, c.id, &active_nodes, &mut HashSet::new())
+            }) else {
+                continue;
+            };
+            if active_idx == 0 {
+                continue;
+            }
+            let mut ops: Vec<(Vec<i32>, Vec<i32>)> = Vec::new();
+            let mut skipped_vis = HashSet::new();
+            for sib in &seq_children[..active_idx] {
+                if subtree_contains_any_id(&nodes, sib.id, &reached_nodes, &mut HashSet::new()) {
+                    continue;
+                }
+                collect_skipped_subtree_datalayer_ops(&nodes, sib.id, &mut ops, &mut skipped_vis);
+            }
+            if ops.is_empty() {
+                continue;
+            }
+            let mut prog_vis = HashSet::new();
+            collect_progressed_subtree_datalayer_ops(
+                &nodes,
+                seq_children[active_idx].id,
+                &active_nodes,
+                &finished_nodes,
+                &reached_nodes,
+                &mut ops,
+                &mut prog_vis,
+            );
+            let mut net_load: Vec<i32> = Vec::new();
+            let mut net_unload: Vec<i32> = Vec::new();
+            for (load, unload) in ops {
+                for dl in load {
+                    if dl > 0 {
+                        net_unload.retain(|&x| x != dl);
+                        if !net_load.contains(&dl) {
+                            net_load.push(dl);
+                        }
+                    }
+                }
+                for dl in unload {
+                    if dl > 0 {
+                        net_load.retain(|&x| x != dl);
+                        if !net_unload.contains(&dl) {
+                            net_unload.push(dl);
+                        }
+                    }
+                }
+            }
+            if !net_load.is_empty() || !net_unload.is_empty() {
+                quest_actions::apply_data_layer_change_with_notify(
+                    ctx,
+                    &net_load,
+                    &net_unload,
+                    false,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn reconcile_account_state<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     deep_repair: bool,
@@ -3369,11 +3925,150 @@ pub fn reconcile_account_state<S: PushSink + ?Sized>(
         }
     }
 
+    if deep_repair {
+        let _ = heal_active_quest_missing_child_rewards(ctx)?;
+        let tools_updated = sync_active_quest_explore_special_items(ctx)?;
+        if tools_updated
+            && let Some(scene) = ctx.scene.as_deref()
+            && scene.login_world_synced
+        {
+            crate::handlers::scene::explore_skill_notify(scene, ctx.sink);
+        }
+    }
+
     if progress_dirty && ctx.progress_comp.is_some() {
         ctx.save_progress_dirty()?;
     }
     ctx.save_quest_dirty()?;
     Ok(report)
+}
+
+/// Self-heals SpecialItem rewards (e.g. Copper Mirror of Truth `71250005` from Quest `125000126` `N38`)
+/// for existing accounts that completed a `ChildQuest` node before `ChildQuest.RewardId` drops existed.
+fn heal_active_quest_missing_child_rewards<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) -> io::Result<bool> {
+    let active_snap: Vec<(i32, Vec<i32>)> = ctx
+        .quest_comp
+        .info
+        .active_quests
+        .iter()
+        .map(|aq| (aq.quest_id, aq.finished_nodes.clone()))
+        .collect();
+    let mut healed = false;
+    for (qid, mut fin_nodes) in active_snap {
+        if qid <= 0 {
+            continue;
+        }
+        for rec in &ctx.quest_comp.info.finished_child_quests {
+            if rec.quest_id == qid && rec.node_id > 0 && !fin_nodes.contains(&rec.node_id) {
+                fin_nodes.push(rec.node_id);
+            }
+        }
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
+            continue;
+        };
+        for nid in fin_nodes {
+            let Some(node) = triggers::find_node_by_id(&nodes, nid).cloned() else {
+                continue;
+            };
+            if node.reward_id <= 0 || node.node_type != "ChildQuest" {
+                continue;
+            }
+            if let Some(pc) = ctx.progress_comp.as_deref()
+                && pc.info.has_claim(&format!("qreward:{qid}:{}", node.id))
+            {
+                continue;
+            }
+            let preview = crate::helpers::reward::preview_drop_items(ctx.assets, node.reward_id);
+            let missing_special = preview.iter().any(|entry| {
+                ctx.assets
+                    .tables
+                    .item_info
+                    .get_data_by_id(&entry.item_id)
+                    .is_some_and(|cfg| cfg.ItemType == 13)
+                    && ctx.inventory_comp.info.normal_item_count(entry.item_id) == 0
+            });
+            if missing_special {
+                tree::grant_quest_node_reward_once(ctx, qid, node.id, node.reward_id)?;
+                healed = true;
+            }
+        }
+    }
+    Ok(healed)
+}
+
+/// Ensures active `UseSkill` quest nodes requiring a `SpecialItem` skill (e.g. `210025` for `71250005`)
+/// have that owned item slotted into the explore roulette `ExtraItemId` and `3001` active on login
+/// when `explore_extra_item_id` is still unset (`0`).
+fn sync_active_quest_explore_special_items<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) -> io::Result<bool> {
+    let extra_unset = ctx
+        .scene
+        .as_deref()
+        .is_some_and(|s| s.explore_tools_info.explore_extra_item_id == 0);
+    if !extra_unset {
+        return Ok(false);
+    }
+    let mut required_skills = Vec::new();
+    for aq in &ctx.quest_comp.info.active_quests {
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(aq.quest_id) else {
+            continue;
+        };
+        for node in nodes.iter() {
+            if node.node_type != "ChildQuest" || aq.finished_nodes.contains(&node.id) {
+                continue;
+            }
+            let Some(cond) = triggers::get_child_condition(&node.data) else {
+                continue;
+            };
+            if json_str(cond.get("Type")) != Some("UseSkill") {
+                continue;
+            }
+            let Some(Value::Object(chk)) = cond.get("Check") else {
+                continue;
+            };
+            if json_str(chk.get("Type")) != Some("CheckBySkillId") {
+                continue;
+            }
+            if let Some(sid) = json_int(chk.get("SkillId")).filter(|&v| v > 0) {
+                append_unique_int(&mut required_skills, sid);
+            }
+        }
+    }
+    if required_skills.is_empty() {
+        return Ok(false);
+    }
+    let matched_item_id = ctx
+        .inventory_comp
+        .info
+        .normal_items
+        .iter()
+        .filter(|it| it.count > 0)
+        .find_map(|it| {
+            let cfg = ctx.assets.tables.item_info.get_data_by_id(&it.id)?;
+            let param_skill = cfg.Parameters.get(&21).copied()?;
+            (cfg.ItemType == 13 && required_skills.contains(&param_skill)).then_some(it.id)
+        });
+    let Some(item_id) = matched_item_id else {
+        return Ok(false);
+    };
+    if let Some(scene) = ctx.scene.as_deref_mut() {
+        if !scene.explore_tools_info.unlocked_explore_skills.contains(&3001) {
+            scene.explore_tools_info.unlocked_explore_skills.push(3001);
+        }
+        scene.explore_tools_info.explore_extra_item_id = item_id;
+        scene.explore_tools_info.active_explore_skill = 3001;
+        ctx.save_scene_persistent_dirty()?;
+    }
+    if let Some(pc) = ctx.progress_comp.as_deref_mut()
+        && pc.info.get_key_int("special_item:equip") == 0
+    {
+        pc.info.set_key_int("special_item:equip", i64::from(item_id));
+        ctx.save_progress_dirty()?;
+    }
+    Ok(true)
 }
 
 pub fn gm_skip_quest<S: PushSink + ?Sized>(

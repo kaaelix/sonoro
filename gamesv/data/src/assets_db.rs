@@ -1,7 +1,7 @@
 use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -143,6 +143,7 @@ struct DbInner {
 }
 
 pub struct AssetsDb {
+    db_dir: Option<PathBuf>,
     inner: Mutex<DbInner>,
 }
 
@@ -207,11 +208,20 @@ impl AssetsDb {
     }
 
     pub fn open(db_path: impl AsRef<Path>) -> Result<Arc<Self>, SqliteError> {
+        let db_path = db_path.as_ref();
+        let db_dir = db_path.parent().map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                p.to_path_buf()
+            }
+        });
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.execute_batch(
             "PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456;",
         )?;
         Ok(Arc::new(Self {
+            db_dir,
             inner: Mutex::new(DbInner {
                 conn,
                 buff_cache: RingCache::new(4096),
@@ -239,6 +249,11 @@ impl AssetsDb {
                 child_entity_owners_fallback: None,
             }),
         }))
+    }
+
+    /// Directory containing this `assets.db` (if known), used for sibling override files.
+    pub fn db_dir(&self) -> Option<&Path> {
+        self.db_dir.as_deref()
     }
 
     pub fn get_level_entity_by_idx(&self, idx: u32) -> Option<Arc<LevelEntityConfig>> {

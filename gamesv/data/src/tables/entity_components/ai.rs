@@ -14,6 +14,8 @@ pub struct AiComponent {
     #[serde(default)]
     pub AiId: Option<i32>,
     #[serde(default)]
+    pub AiTeamLevelId: Option<i32>,
+    #[serde(default)]
     pub WeaponId: Option<serde_json::Value>,
     #[serde(default)]
     pub InitState: Option<serde_json::Value>,

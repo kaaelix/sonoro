@@ -2587,6 +2587,31 @@ impl Scene {
         self.trial_role_ids.extend_from_slice(role_ids);
     }
 
+    /// Returns the highest configured `TrialRoleInfo.Level` among currently active trial roles
+    /// (`trial_role_ids` or active formation slots), or `None` if no trial role is active.
+    pub fn active_trial_max_level(&self, assets: &Assets) -> Option<i32> {
+        let mut max_lv: Option<i32> = None;
+        for &rid in &self.trial_role_ids {
+            if let Some(trial) = assets.tables.trial_role_info.get_data_by_id(&rid) {
+                let lv = trial.Level.max(1);
+                max_lv = Some(max_lv.map_or(lv, |m| m.max(lv)));
+            }
+        }
+        if let Some(formation) = self
+            .formation_info
+            .formations
+            .get(usize::try_from(self.formation_info.cur_formation).unwrap_or(usize::MAX))
+        {
+            for slot in formation.roles.iter().flatten() {
+                if let Some(trial) = assets.tables.trial_role_info.get_data_by_id(&slot.role_id) {
+                    let lv = trial.Level.max(1);
+                    max_lv = Some(max_lv.map_or(lv, |m| m.max(lv)));
+                }
+            }
+        }
+        max_lv
+    }
+
     pub fn wall_to_flow_timestamp(&self, wall_ms: i64, now_ms: i64) -> i64 {
         let flow_now = self.scene_time.current_flow_timestamp(now_ms);
         flow_now.saturating_add(wall_ms.saturating_sub(now_ms))

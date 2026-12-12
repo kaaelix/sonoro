@@ -230,6 +230,19 @@ fn chest_drop_override_items(drop_id: i32) -> Option<&'static [RewardItem]> {
     }
 }
 
+fn quest_drop_override_items(drop_id: i32) -> Option<&'static [RewardItem]> {
+    const COPPER_MIRROR_OF_TRUTH: &[RewardItem] = &[RewardItem {
+        item_id: 71_250_005,
+        count: 1,
+    }];
+
+    match drop_id {
+        // Quest 125000126 N38 rewards Copper Mirror of Truth; DropPackage 45117 ships an empty DropPreview.
+        45_117 => Some(COPPER_MIRROR_OF_TRUTH),
+        _ => None,
+    }
+}
+
 fn preview_item_count(drop_id: i32, item_id: i32, raw_count: i32) -> i32 {
     if raw_count > 0 {
         return raw_count;
@@ -263,7 +276,7 @@ pub fn preview_drop_items(assets: &Assets, drop_id: i32) -> Vec<RewardItem> {
     if drop_id <= 0 {
         return Vec::new();
     }
-    if let Some(items) = chest_drop_override_items(drop_id) {
+    if let Some(items) = chest_drop_override_items(drop_id).or_else(|| quest_drop_override_items(drop_id)) {
         return items.to_vec();
     }
     let Some(pkg) = assets.tables.drop_package.get_data_by_id(&drop_id) else {

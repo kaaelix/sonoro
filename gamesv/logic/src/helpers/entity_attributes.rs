@@ -10,6 +10,10 @@ use sonoro_proto::wire::PbEnum;
 use crate::component::entity::AttributeComponent;
 
 const SCALE: i64 = 10000;
+const WORLD_LEVEL_BONUS_FIXED_ID: i32 = 10011;
+const RED_NAME_ELITE_BUFF_ID: i64 = 600_000_004;
+const RED_NAME_AI_TEAM_LEVEL_ID: i32 = 901;
+const HIGH_STORY_TRIAL_THRESHOLD: i32 = 80;
 
 fn attr_index(attr_type: EAttributeType) -> usize {
     attr_type.to_i32() as usize
@@ -98,40 +102,74 @@ fn fallback_monster_level(world_level: i32) -> Option<i32> {
     }
 }
 
+fn is_fixed_special_elite(components: &Components, explicit_level: Option<i32>) -> bool {
+    if explicit_level.is_some_and(|lv| lv >= 120) {
+        return true;
+    }
+    if components
+        .AttributeComponent
+        .as_ref()
+        .and_then(|a| a.AppendBuffIds.as_ref())
+        .is_some_and(|buffs| buffs.contains(&RED_NAME_ELITE_BUFF_ID))
+    {
+        return true;
+    }
+    components
+        .AiComponent
+        .as_ref()
+        .and_then(|ai| ai.AiTeamLevelId)
+        == Some(RED_NAME_AI_TEAM_LEVEL_ID)
+}
+
 fn effective_level(
     area_table: &Table<Area, i32>,
     components: &Components,
-    is_dungeon: bool,
     dungeon_entity_level: i32,
     area_id: i32,
     world_level: i32,
+    trial_max_level: Option<i32>,
 ) -> i32 {
     if dungeon_entity_level > 0 {
         return clamp_level(dungeon_entity_level);
     }
+    let world_cap = area_monster_level(area_table, area_id, world_level)
+        .or_else(|| fallback_monster_level(world_level));
     let attr = components.AttributeComponent.as_ref();
     let explicit_level = attr.and_then(|a| a.Level).map(clamp_level);
+    if is_fixed_special_elite(components, explicit_level)
+        && let Some(level) = explicit_level
+    {
+        return level;
+    }
+    // Open-world story bosses/challengers (e.g. Lv 100 Boss 125850038 paired with Trial 14091005
+    // Lv 90) keep their authored high level when a fixed Lv 80+ story trial is active.
+    if trial_max_level.is_some_and(|lv| lv >= HIGH_STORY_TRIAL_THRESHOLD)
+        && let Some(level) = explicit_level.filter(|&lv| lv >= HIGH_STORY_TRIAL_THRESHOLD)
+    {
+        return level;
+    }
     let world_bonus_type = attr
         .and_then(|a| a.WorldLevelBonusType.as_ref())
         .and_then(|w| w.Type)
         .unwrap_or(0);
-    let world_bonus_id = attr
-        .and_then(|a| a.WorldLevelBonusId)
-        .or_else(|| {
-            attr.and_then(|a| a.WorldLevelBonusType.as_ref())
-                .and_then(|w| w.WorldLevelBonusId)
-        })
-        .unwrap_or(0);
-    if world_bonus_type != 1
-        && let Some(level) = explicit_level
-        && !(is_dungeon && level == 1 && world_bonus_id > 0)
-    {
-        return level;
+    if world_bonus_type == 1 {
+        return world_cap.or(explicit_level).unwrap_or(1);
     }
-    area_monster_level(area_table, area_id, world_level)
-        .or_else(|| fallback_monster_level(world_level))
-        .or(explicit_level)
-        .unwrap_or(1)
+    // Check WorldLevelBonusType.WorldLevelBonusId first (2.4+ bosses like 125850038
+    // override top-level 10011 with WorldLevelBonusType.WorldLevelBonusId = 201001).
+    let world_bonus_id = attr
+        .and_then(|a| a.WorldLevelBonusType.as_ref())
+        .and_then(|w| w.WorldLevelBonusId)
+        .filter(|&id| id > 0)
+        .or_else(|| attr.and_then(|a| a.WorldLevelBonusId))
+        .unwrap_or(0);
+    if world_bonus_id > 0 && world_bonus_id != WORLD_LEVEL_BONUS_FIXED_ID {
+        return world_cap.or(explicit_level).unwrap_or(1);
+    }
+    if let Some(level) = explicit_level {
+        return world_cap.map_or(level, |cap| level.min(cap));
+    }
+    world_cap.unwrap_or(1)
 }
 
 fn configured_curve_id(components: &Components, dungeon_curve_id: i32) -> i32 {
@@ -227,22 +265,39 @@ pub fn create_combat_attributes(
     area_id: i32,
     world_level: i32,
 ) -> Option<AttributeComponent> {
+    create_combat_attributes_with_trial(
+        assets,
+        components,
+        entity_logic,
+        instance_id,
+        area_id,
+        world_level,
+        None,
+    )
+}
+
+pub fn create_combat_attributes_with_trial(
+    assets: &Assets,
+    components: &Components,
+    entity_logic: EntityLogic,
+    instance_id: i32,
+    area_id: i32,
+    world_level: i32,
+    trial_max_level: Option<i32>,
+) -> Option<AttributeComponent> {
     let prop_id = property_id(components, entity_logic)?;
     let instance_dungeon = (instance_id > 0 && instance_id != 8)
         .then(|| assets.tables.instance_dungeon.get_data_by_id(&instance_id))
         .flatten();
-    let is_dungeon = instance_dungeon
-        .as_deref()
-        .is_some_and(|d| d.InstType != 1);
     let dungeon_entity_level = instance_dungeon.as_deref().map_or(0, |d| d.EntityLevel);
     let dungeon_curve_id = instance_dungeon.as_deref().map_or(0, |d| d.CurveId);
     let level = effective_level(
         &assets.tables.area,
         components,
-        is_dungeon,
         dungeon_entity_level,
         area_id,
         world_level,
+        trial_max_level,
     );
     let mut props = assets.tables.get_props(prop_id);
     if props.is_empty() {

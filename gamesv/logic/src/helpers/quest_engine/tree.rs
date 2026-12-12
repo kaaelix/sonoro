@@ -1192,7 +1192,31 @@ fn step_node_inner<S: PushSink + ?Sized>(
                 .map(|aq| aq.active_nodes.clone())
                 .unwrap_or_default();
             let skip_until_child_id = if seq_active_nodes.is_empty() {
-                None
+                // Cold-login SaveConfig rollback: resume at the rolled-back checkpoint instead of
+                // restarting the Sequence from its first child (kept until that block finishes).
+                let anchors: Vec<i32> = ctx
+                    .quest_comp
+                    .login_restore
+                    .resume_anchors
+                    .iter()
+                    .filter(|&&(qid, _)| qid == quest_id)
+                    .map(|&(_, bid)| bid)
+                    .filter(|&bid| {
+                        !ctx.quest_comp
+                            .info
+                            .find_active_quest(quest_id)
+                            .is_some_and(|aq| aq.is_node_finished(bid))
+                    })
+                    .collect();
+                if anchors.is_empty() {
+                    None
+                } else {
+                    nodes
+                        .iter()
+                        .filter(|c| c.parent_id == node.id)
+                        .find(|c| subtree_contains_any_active(nodes, c.id, &anchors))
+                        .map(|c| c.id)
+                }
             } else {
                 nodes
                     .iter()
@@ -3141,6 +3165,7 @@ pub fn complete_child_quest_without_advance<S: PushSink + ?Sized>(
         )?;
     }
     run_node_finish_effects_with_updates(ctx, quest_id, node, push_updates)?;
+    grant_quest_node_reward_once(ctx, quest_id, node.id, node.reward_id)?;
     let _ = run_node_fix_processor_for_bt(
         ctx,
         BtType::BtTypeQuest,
@@ -3156,6 +3181,32 @@ pub fn complete_child_quest_without_advance<S: PushSink + ?Sized>(
     crate::helpers::level_ai::evaluate_spawned_level_ai_entities(ctx)
 }
 
+pub(crate) fn grant_quest_node_reward_once<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    quest_id: i32,
+    node_id: i32,
+    reward_id: i32,
+) -> io::Result<()> {
+    if reward_id <= 0 {
+        return Ok(());
+    }
+    if quest_id > 0 && node_id > 0 {
+        let claim_key = format!("qreward:{quest_id}:{node_id}");
+        let newly_claimed = ctx
+            .progress_comp
+            .as_deref_mut()
+            .is_none_or(|pc| pc.info.mark_claim(&claim_key));
+        if !newly_claimed {
+            return Ok(());
+        }
+        if ctx.progress_comp.is_some() {
+            ctx.save_progress_dirty()?;
+        }
+    }
+    let _ = reward::grant_drop_package(&mut ctx.make_reward_context(), reward_id, 6003)?;
+    Ok(())
+}
+
 pub fn finish_non_child_node<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     quest_id: i32,
@@ -3166,9 +3217,7 @@ pub fn finish_non_child_node<S: PushSink + ?Sized>(
         scene.release_occupations_for_node_bt(BtType::BtTypeQuest, quest_id, node.id);
         scene.clear_stuck_checks_for_node(BtType::BtTypeQuest, quest_id, node.id);
     }
-    if node.reward_id > 0 {
-        let _ = reward::grant_drop_package(&mut ctx.make_reward_context(), node.reward_id, 6003)?;
-    }
+    grant_quest_node_reward_once(ctx, quest_id, node.id, node.reward_id)?;
     if !ctx.quest_comp.info.has_active_quest(quest_id) {
         return Ok(());
     }

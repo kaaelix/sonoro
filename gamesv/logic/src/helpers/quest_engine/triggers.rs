@@ -1100,6 +1100,34 @@ fn trigger_is_reversible_self_state(trig: &TriggerComponent) -> bool {
         )
 }
 
+fn action_list_has_explore_or_buff(val: &Value) -> bool {
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    arr.iter().any(|act| {
+        act.as_object()
+            .and_then(|o| o.get("Name"))
+            .and_then(Value::as_str)
+            .is_some_and(|n| {
+                matches!(
+                    n,
+                    "AddBuffToPlayer" | "RemoveBuffFromPlayer" | "ToggleHighlightExploreUi"
+                )
+            })
+    })
+}
+
+fn trigger_is_reversible_explore_or_buff(trig: &TriggerComponent) -> bool {
+    action_list_has_explore_or_buff(&trig.Actions)
+        && matches!(
+            &trig.ExitConfig,
+            Value::Object(exit_obj)
+                if exit_obj
+                    .get("Actions")
+                    .is_some_and(action_list_has_explore_or_buff)
+        )
+}
+
 fn trigger_enter_target_state(trig: &TriggerComponent) -> Option<&str> {
     let arr = trig.Actions.as_array()?;
     for act in arr {
@@ -1229,11 +1257,17 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
         let is_teleport = trigger_has_teleport_action(trig);
         let is_rev_state =
             !is_preload && !is_teleport && trigger_is_reversible_self_state(trig) && trigger_match_allows_player(trig);
-        if trig.Disabled.unwrap_or(false) || (!is_preload && !is_teleport && !is_rev_state) {
+        let is_rev_explore = !is_preload
+            && !is_teleport
+            && !is_rev_state
+            && trigger_is_reversible_explore_or_buff(trig)
+            && trigger_match_allows_player(trig);
+        let is_rev_zone = is_rev_state || is_rev_explore;
+        if trig.Disabled.unwrap_or(false) || (!is_preload && !is_teleport && !is_rev_zone) {
             continue;
         }
         let range_shape = ctx.assets.merged_entity_range_shape(&lcfg);
-        if (is_teleport && !is_preload) || is_rev_state {
+        if (is_teleport && !is_preload) || is_rev_zone {
             let is_volume = range_shape
                 .as_ref()
                 .and_then(|sh| sh.Type.as_deref())
@@ -1253,7 +1287,7 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
             .as_deref()
             .and_then(|sc| sc.player_range_states.get(&net_id))
             .is_some_and(|st| st.in_range);
-        let extra = if was_in_range && is_rev_state {
+        let extra = if was_in_range && is_rev_zone {
             trigger_exit_extra_range(trig)
         } else {
             0.0
@@ -1273,7 +1307,7 @@ pub fn evaluate_preload_range_triggers<S: PushSink + ?Sized>(
         } else {
             inside_enter
         };
-        if is_rev_state && loading {
+        if is_rev_zone && loading {
             continue;
         }
         if is_teleport

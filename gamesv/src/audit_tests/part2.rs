@@ -14478,7 +14478,7 @@ fn audit_244_client_log_gameplay_fixes() {
     };
 
     // 1. SkipPlot when server black screen is closed must NOT push FlowServerSkipNotify,
-    //    and distant non-async cutscene end (>50m) must restore pre-flow position.
+    //    and non-async cutscene end (>50m) must NOT yank the player back to pre_flow_player_pos.
     {
         let mut h = TestHarness::new("audit_244_flow", Some(8));
         let mut events = EventQueue::new();
@@ -14509,10 +14509,37 @@ fn audit_244_client_log_gameplay_fixes() {
             skips.is_empty(),
             "SkipPlot must not open a second black screen when server black screen is already closed"
         );
-        let restored_pos = h.state.scene.as_ref().unwrap().instance.players[0].location;
+        let tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
         assert!(
-            (restored_pos[0] - 1000.0).abs() < 1.0 && (restored_pos[1] - 2000.0).abs() < 1.0,
-            "Distant non-async cutscene must restore pre-flow position, got {restored_pos:?}"
+            tps.is_empty(),
+            "Cutscene end must not emit unexpected TeleportNotify back to pre_flow_player_pos: {tps:?}"
+        );
+        let kept_pos = h.state.scene.as_ref().unwrap().instance.players[0].location;
+        assert!(
+            (kept_pos[0] - 210_000.0).abs() < 1.0 && (kept_pos[1] - 2000.0).abs() < 1.0,
+            "Non-async cutscene end must keep current position without pre-flow yank, got {kept_pos:?}"
+        );
+
+        // Untracked open-world background quest must NOT queue pos_rollback_fallback when another quest is tracked.
+        h.state.player_components.quest.info.tracked_quest_id = 125_000_126;
+        let bg_aq = h
+            .state
+            .player_components
+            .quest
+            .info
+            .get_or_add_active_quest(125_000_125);
+        bg_aq.active_nodes = vec![125];
+        bg_aq.finished_nodes = vec![205];
+        quest_engine::sync_on_login(&mut h.state.quest_context(&mut events))
+            .expect("sync_on_login untracked fallback check");
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .login_restore
+                .pos_rollback_fallback
+                .is_none(),
+            "Untracked background quest on Map 8 must not enqueue pos_rollback_fallback"
         );
     }
 
@@ -19721,7 +19748,8 @@ fn audit_164_avinoleum_lift_noop_state_lp169000002_offmap_login_and_leveld_gravi
         "player must keep moved position after LevelD flow ends"
     );
 
-    // 4b. Non-LevelD cutscene flow >50m rollback in inverted gravity must preserve Gravity (0,0,+1).
+    // 4b. Non-LevelD cutscene flow >50m must NOT rollback-teleport the player to pre_flow_player_pos,
+    //     and explicit apply_quest_rollback_teleport preserves Gravity (0,0,+1).
     let cutscene_inc = {
         let mut qctx = h.state.quest_context(&mut events);
         let sc = qctx.scene.as_deref_mut().unwrap();
@@ -19757,17 +19785,36 @@ fn audit_164_avinoleum_lift_noop_state_lp169000002_offmap_login_and_leveld_gravi
     )
     .expect("end cutscene flow");
     let cutscene_tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
-    let rb_tp = cutscene_tps
+    assert!(
+        cutscene_tps.is_empty(),
+        "non-LevelD cutscene end must not yank player back to pre_flow_player_pos: {cutscene_tps:?}"
+    );
+    assert!(
+        (h.state.scene.as_ref().unwrap().instance.players[0].location[0] - 210_000.0).abs() < 1.0,
+        "player must keep current position after non-LevelD cutscene ends"
+    );
+
+    // Explicit rollback teleport (e.g. SaveConfig / QuestFailed) still preserves custom Gravity (0,0,+1).
+    let _ = h.drain_count();
+    quest_actions::apply_quest_rollback_teleport(
+        &mut h.state.quest_context(&mut events),
+        [1_000.0, 2_000.0, 300.0],
+        Some([0.0, 0.0, 0.0]),
+        Some([0.0, 0.0, 1.0]),
+    )
+    .expect("explicit rollback teleport");
+    let explicit_tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    let rb_tp = explicit_tps
         .iter()
         .find(|tp| tp.Reason == Some(TeleportReason::BtRollbackFailed))
-        .expect("cutscene >50m rollback must emit TeleportNotify");
+        .expect("explicit rollback must emit TeleportNotify");
     let grav = rb_tp
         .Gravity
         .as_ref()
-        .expect("cutscene rollback TeleportNotify must preserve Gravity");
+        .expect("rollback TeleportNotify must preserve Gravity");
     assert!(
         grav.X.abs() < 1e-4 && grav.Y.abs() < 1e-4 && (grav.Z - 1.0).abs() < 1e-4,
-        "cutscene rollback Gravity must stay (0, 0, +1), got {grav:?}"
+        "rollback Gravity must stay (0, 0, +1), got {grav:?}"
     );
 }
 
@@ -42888,12 +42935,24 @@ fn audit_146850003_complete_flow_and_wuthering_relogin_restore() {
         );
     }
 
-    // 4. WuWa relogin restore:
+    // 4. WuWa relogin restore vs silent reconnect:
     //    (a) Quest 125000125 N125 inside N205 (DisableRollbackWhileReconnect: true) preserves
-    //        N125, entered LP 146850003, and custom player position across login!
+    //        N125 on silent reconnect, but cold login DOES roll back N205 and queues PosRollback
+    //        to N205's SetPlayerPos (1212767.3, 1163894.3, 5661.2).
     let mut h_persist = TestHarness::new("audit_persist_125_n205", Some(8));
     let mut ev_p = EventQueue::new();
     let custom_pos = [1_205_000.0, 1_161_000.0, 4_200.0];
+    let q125_nodes = h_persist
+        .state
+        .assets
+        .quest_nodes
+        .get_owner_nodes(125_000_125)
+        .expect("125000125 nodes");
+    assert!(
+        save_block::plan_reconnect_discard_with_extra(&q125_nodes, &[125], &[205, 74, 80, 93], &[])
+            .is_empty(),
+        "DisableRollbackWhileReconnect=true block N205 must preserve N125 on silent reconnect"
+    );
     {
         h_persist.state.player_components.quest.info.tracked_quest_id = 125_000_125;
         let aq = h_persist
@@ -42928,16 +42987,16 @@ fn audit_146850003_complete_flow_and_wuthering_relogin_restore() {
         sc.save_persistent(&h_persist.state.fs).unwrap();
     }
     quest_engine::sync_on_login(&mut h_persist.state.quest_context(&mut ev_p))
-        .expect("sync_on_login persist");
+        .expect("sync_on_login rollback n205");
     assert!(
-        !h_persist
+        h_persist
             .state
             .player_components
             .quest
             .login_restore
             .reenter_quests
             .contains(&125_000_125),
-        "DisableRollbackWhileReconnect=true block N205 must NOT roll back Quest 125000125"
+        "cold login MUST roll back Quest 125000125 N205"
     );
     let aq_after = h_persist
         .state
@@ -42947,19 +43006,21 @@ fn audit_146850003_complete_flow_and_wuthering_relogin_restore() {
         .find_active_quest(125_000_125)
         .expect("active 125000125");
     assert!(
-        aq_after.active_nodes.contains(&125),
-        "DisableRollbackWhileReconnect=true block N205 must preserve active node 125, got {:?}",
+        !aq_after.active_nodes.contains(&125),
+        "cold login rollback must remove N125 from active_nodes, got {:?}",
         aq_after.active_nodes
     );
+    let (rb_inst, rb_pos, _) = h_persist
+        .state
+        .player_components
+        .quest
+        .login_restore
+        .pos_rollback_fallback
+        .expect("N205 SetPlayerPos rollback fallback queued");
+    assert_eq!(rb_inst, 8);
     assert!(
-        h_persist
-            .state
-            .player_components
-            .quest
-            .info
-            .progress
-            .entered_level_plays
-            .contains(&146_850_003)
+        (rb_pos[0] - 1_212_767.3).abs() < 1.0 && (rb_pos[1] - 1_163_894.3).abs() < 1.0,
+        "N205 cold login must queue fallback to (1212767.3, 1163894.3, 5661.2), got {rb_pos:?}"
     );
 
     //    (b) Quest 139000025 N97 (no DisableRollbackWhileReconnect) DOES roll back AND applies
@@ -43671,12 +43732,22 @@ fn audit_four_edge_case_fixes_end_to_end() {
             data: serde_json::json!({"Id": 5, "ParentId": 2, "Type": "Action"}),
         },
     ];
-    let temp_discard = save_block::plan_login_discard(&nested_nodes, &[3], &[1, 2, 5]);
-    assert_eq!(temp_discard.blocks, vec![2]);
-    assert_eq!(temp_discard.reenter, vec![3]);
-    assert_eq!(temp_discard.unfinish, vec![5]);
-    let outer_preserved = save_block::plan_login_discard(&nested_nodes, &[4], &[1, 2, 5]);
-    assert!(outer_preserved.is_empty());
+    let reconnect_temp = save_block::plan_reconnect_discard_with_extra(&nested_nodes, &[3], &[1, 2, 5], &[]);
+    assert_eq!(reconnect_temp.blocks, vec![2]);
+    assert_eq!(reconnect_temp.reenter, vec![3]);
+    assert_eq!(reconnect_temp.unfinish, vec![5]);
+    let reconnect_outer_preserved =
+        save_block::plan_reconnect_discard_with_extra(&nested_nodes, &[4], &[1, 2, 5], &[]);
+    assert!(reconnect_outer_preserved.is_empty());
+
+    // On cold login, BOTH inner temp (3) and outer DisableRollbackWhileReconnect=true (4) roll back to formal block 1.
+    let login_temp = save_block::plan_login_discard(&nested_nodes, &[3], &[1, 2, 5]);
+    assert_eq!(login_temp.blocks, vec![1]);
+    assert_eq!(login_temp.reenter, vec![3]);
+    assert_eq!(login_temp.unfinish, vec![2, 5]);
+    let login_outer = save_block::plan_login_discard(&nested_nodes, &[4], &[1, 2, 5]);
+    assert_eq!(login_outer.blocks, vec![1]);
+    assert_eq!(login_outer.reenter, vec![4]);
 }
 
 #[test]
@@ -43844,10 +43915,69 @@ fn audit_quest_125_n205_relogin_lp_146850003_sleep_trigger_and_qte_failure() {
         EntitySendEventRequest, JoinSceneNotify, SceneLoadingFinishRequest, TeleportNotify,
     };
 
-    // 1. Preserved DisableRollbackWhileReconnect=true Quest 125000125 Node 205 must NOT
-    //    re-run SaveConfig.EnterActions on relogin (no SetPlayerPos(1212767.3,...) or DisableLP 146850003).
+    // 1. Quest 125000125 N125 inside N205 (DisableRollbackWhileReconnect: true):
+    //    (a) Silent reconnect preserves N125 and entered LP 146850003 without teleporting back to N205 entry.
+    //    (b) Cold login rolls back N205, pre-positions player to (1212767.3, 1163894.3, 5661.2) during
+    //        on_initial_scene_join (without redundant post-join TeleportNotify on SceneLoadingFinish),
+    //        disables stale LP 146850003, and re-activates N58.
     {
-        let mut h1 = TestHarness::new("audit_125_n205_relogin_no_reenter", Some(8));
+        let mut h_rec = TestHarness::new("audit_125_n205_silent_reconnect_preserves", Some(8));
+        let mut ev_rec = EventQueue::new();
+        {
+            h_rec.state.scene.as_mut().unwrap().scene_loading_finished = true;
+            h_rec.state.player_components.quest.info.tracked_quest_id = 125_000_125;
+            let aq = h_rec
+                .state
+                .player_components
+                .quest
+                .info
+                .get_or_add_active_quest(125_000_125);
+            aq.active_nodes = vec![125];
+            aq.finished_nodes = vec![205, 74, 80, 93];
+            h_rec
+                .state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays = vec![146_850_003];
+        }
+        let _ = h_rec.drain_count();
+        quest_engine::resync_on_reconnect(&mut h_rec.state.quest_context(&mut ev_rec))
+            .expect("resync_on_reconnect q125");
+        let rec_tps: Vec<TeleportNotify> = h_rec.drain_decoded(TeleportNotify::MSG_ID);
+        assert!(
+            !rec_tps.iter().any(|tp| {
+                tp.Pos.as_ref().is_some_and(|p| {
+                    (p.X - 1_212_767.3).abs() < 500.0 && (p.Y - 1_163_894.3).abs() < 500.0
+                })
+            }),
+            "silent reconnect on N205 must NOT teleport player back to N205 entry: {rec_tps:?}"
+        );
+        assert!(
+            h_rec
+                .state
+                .player_components
+                .quest
+                .info
+                .progress
+                .entered_level_plays
+                .contains(&146_850_003),
+            "LP 146850003 must remain active across silent reconnect"
+        );
+        assert!(
+            h_rec
+                .state
+                .player_components
+                .quest
+                .info
+                .find_active_quest(125_000_125)
+                .is_some_and(|aq| aq.active_nodes.contains(&125)),
+            "Quest 125000125 Node 125 must remain active across silent reconnect"
+        );
+    }
+    {
+        let mut h1 = TestHarness::new("audit_125_n205_cold_login_rolls_back", Some(8));
         let mut ev1 = EventQueue::new();
         let saved_pos = [1_207_704.6_f32, 1_164_050.6, 2_435.7];
         {
@@ -43910,6 +44040,13 @@ fn audit_quest_125_n205_relogin_lp_146850003_sleep_trigger_and_qte_failure() {
             &mut h1.state.dirty_saves,
         )
         .expect("on_initial_scene_join q125");
+        let join_loc = h1.state.scene.as_ref().unwrap().instance.players[0].location;
+        assert!(
+            (join_loc[0] - 1_212_767.3).abs() < 10.0
+                && (join_loc[1] - 1_163_894.3).abs() < 10.0
+                && (join_loc[2] - 5_661.2).abs() < 10.0,
+            "cold login must pre-position player to N205 entry (1212767.3, 1163894.3, 5661.2), got {join_loc:?}"
+        );
         {
             let mut sc = h1.state.scene.take().expect("scene");
             scene_logic::notify_join_scene(
@@ -43952,17 +44089,17 @@ fn audit_quest_125_n205_relogin_lp_146850003_sleep_trigger_and_qte_failure() {
                     (p.X - 1_212_767.3).abs() < 500.0 && (p.Y - 1_163_894.3).abs() < 500.0
                 })
             }),
-            "preserved Q125000125 Node 205 must NOT teleport player back to Node 205 entry: {teleports:?}"
+            "pre-positioned cold login rollback must NOT emit redundant TeleportNotify on SceneLoadingFinish: {teleports:?}"
         );
         assert!(
-            h1.state
+            !h1.state
                 .player_components
                 .quest
                 .info
                 .progress
                 .entered_level_plays
                 .contains(&146_850_003),
-            "LP 146850003 must remain active across Node 205 relogin"
+            "cold login rollback of N205 must disable stale LP 146850003"
         );
         assert!(
             h1.state
@@ -43970,8 +44107,8 @@ fn audit_quest_125_n205_relogin_lp_146850003_sleep_trigger_and_qte_failure() {
                 .quest
                 .info
                 .find_active_quest(125_000_125)
-                .is_some_and(|aq| aq.active_nodes.contains(&125)),
-            "Quest 125000125 Node 125 must remain active"
+                .is_some_and(|aq| aq.active_nodes.contains(&58)),
+            "cold login rollback of N205 must re-activate ReachArea Node 58"
         );
     }
 
@@ -44393,7 +44530,8 @@ fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
     }
 
     // 2. Relogin with Quest 125000125 N125 active while LP 146850003 is not yet entered:
-    //    must clean leaked 146850278 before JoinSceneNotify and auto-enter LP 146850003 on SceneLoadingFinish.
+    //    must clean leaked 146850278 before JoinSceneNotify, roll back N205 -> N58 on cold login,
+    //    and enter LP 146850003 cleanly once player reaches N58's altar area.
     {
         let mut h2 = TestHarness::new("audit_lp146_login_reenter_q125_n125", Some(8));
         let pid2 = h2.state.player_id;
@@ -44520,10 +44658,34 @@ fn audit_lp_146850003_non_entered_qte_leak_dialog_defer_and_timeout_rollback() {
                 .player_components
                 .quest
                 .info
+                .find_active_quest(125_000_125)
+                .is_some_and(|aq| aq.active_nodes.contains(&58)),
+            "cold login N205 rollback must resume at N58 ReachArea"
+        );
+        let altar_pos = [1_210_566.13_f32, 1_163_353.25, 6_082.64];
+        {
+            // Simulate the player walking from the N205 entry to the altar after the post-join
+            // teleport fall-immunity window has elapsed.
+            let sc = h2.state.scene.as_mut().unwrap();
+            sc.teleport_fall_immune_until_ms = 0;
+            sc.instance.players[0].location = altar_pos;
+        }
+        quest_engine::on_player_move(
+            &mut h2.state.quest_context(&mut ev2),
+            altar_pos[0],
+            altar_pos[1],
+            altar_pos[2],
+        )
+        .expect("reach N58 altar");
+        assert!(
+            h2.state
+                .player_components
+                .quest
+                .info
                 .progress
                 .entered_level_plays
                 .contains(&146_850_003),
-            "SceneLoadingFinish must auto-enter active CheckLevelPlay LP 146850003"
+            "reaching N58 altar must activate N125 CheckLevelPlay and auto-enter LP 146850003"
         );
         assert!(
             h2.state
@@ -46451,4 +46613,670 @@ fn audit_364_successive_prequest_and_fallback_avoid_chapter_hijack() {
         0,
         "finishing untracked 151000000 while tracked=0 must not force-track non-auto-track 151000001"
     );
+}
+
+#[test]
+fn audit_365_septimont_colosseum_datalayer_and_airwall_reentry() {
+    use sonoro_gamesv_data::tables::blueprint_config::EntityLogic;
+    use sonoro_gamesv_logic::helpers::{entity_attributes, save_block};
+
+    // 1. Entity state airwall helper distinguishes Open ("159850154 激活") vs Close ("159850149 激活").
+    {
+        let h = TestHarness::new("audit_365_airwall_helper", Some(8));
+        assert!(
+            quest_actions::entity_state_opens_air_wall(
+                &h.state.assets,
+                8,
+                159_850_154,
+                "关卡.Common.状态.激活",
+            ),
+            "159850154 激活 must be recognized as opening circular Colosseum airwall"
+        );
+        assert!(
+            !quest_actions::entity_state_opens_air_wall(
+                &h.state.assets,
+                8,
+                159_850_154,
+                "关卡.Common.状态.常态",
+            ),
+            "159850154 常态 must NOT open airwall"
+        );
+        assert!(
+            !quest_actions::entity_state_opens_air_wall(
+                &h.state.assets,
+                8,
+                159_850_149,
+                "关卡.Common.状态.激活",
+            ),
+            "159850149 激活 executes ToggleAirWall Close and must NOT be treated as opening airwall"
+        );
+    }
+
+    // 2a. Mid-125000126 N172 cold login:
+    //     - self-heals skipped DataLayers (850001 -> 850002) and embeds 850002 in JoinSceneNotify
+    //     - rolls back SaveConfig N172 (does NOT drop player back into active combat or teleport into arena)
+    //     - clears persisted opened airwall 159850154 state
+    //     - keeps silent reconnect preservation for live N172 combat
+    {
+        let mut h = TestHarness::new("audit_365_q126_n172_cold_login", Some(8));
+        let mut events = EventQueue::new();
+        let outside_pos = [1_255_630.25, 1_178_500.0, 45_202.54];
+        let q126_nodes = h
+            .state
+            .assets
+            .quest_nodes
+            .get_owner_nodes(125_000_126)
+            .expect("125000126 nodes");
+        assert!(
+            save_block::plan_reconnect_discard_with_extra(
+                &q126_nodes,
+                &[82, 183],
+                &[225, 224, 221, 92],
+                &[],
+            )
+            .is_empty(),
+            "silent reconnect must preserve live N172 combat"
+        );
+
+        {
+            let info = &mut h.state.player_components.quest.info;
+            info.tracked_quest_id = 125_000_126;
+            let aq = info.get_or_add_active_quest(125_000_126);
+            aq.active_nodes = vec![82, 183];
+            aq.finished_nodes = vec![78, 158, 135, 134, 133, 47, 225, 224, 221, 92];
+            info.set_entity_state_in_map(8, 159_850_154, "关卡.Common.状态.激活", false);
+            info.world.loaded_datalayers.clear();
+            info.world.unloaded_datalayers.clear();
+
+            h.state.scene = None;
+            h.state.player_components.scene.last_scene_info.instance_id = 8;
+            let mut sc = sonoro_gamesv_logic::scene::Scene::init(&h.state.fs, 1, 8).unwrap();
+            sc.instance.players = vec![ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: outside_pos,
+                rotation: [0.0; 3],
+            }];
+            sc.save_persistent(&h.state.fs).unwrap();
+        }
+
+        quest_engine::sync_on_login(&mut h.state.quest_context(&mut events))
+            .expect("sync_on_login q126");
+        {
+            let q = &h.state.player_components.quest;
+            assert!(
+                q.info.world.loaded_datalayers.contains(&850_002),
+                "self-heal must load Finals DataLayer 850002"
+            );
+            assert!(
+                q.info.world.unloaded_datalayers.contains(&850_001),
+                "self-heal must unload stale normal DataLayer 850001"
+            );
+            assert!(
+                q.login_restore.reenter_quests.contains(&125_000_126),
+                "cold login must roll back N172 checkpoint of Quest 125000126"
+            );
+            let aq = q
+                .info
+                .find_active_quest(125_000_126)
+                .expect("125000126 still active");
+            assert!(
+                !aq.active_nodes.contains(&82) && !aq.active_nodes.contains(&183),
+                "cold login rollback must remove N82/N183 from active_nodes, got {:?}",
+                aq.active_nodes
+            );
+            for rolled_fin in [225, 224, 221, 92] {
+                assert!(
+                    !aq.finished_nodes.contains(&rolled_fin),
+                    "cold login rollback must unfinish N{rolled_fin} inside N172: {:?}",
+                    aq.finished_nodes
+                );
+            }
+            assert!(
+                q.info
+                    .get_entity_state_in_map(8, 159_850_154, false)
+                    .is_none(),
+                "cold login rollback of N82 must clear opened airwall 159850154 state"
+            );
+        }
+
+        scene_logic::on_initial_scene_join(
+            Some(8),
+            None,
+            None,
+            None,
+            &mut events,
+            &h.state.fs,
+            h.state.player_id,
+            &h.state.assets,
+            &mut h.state.player_components.scene,
+            &h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &h.state.player_components.quest,
+            &mut h.state.scene,
+            &mut h.state.buff_timers,
+            &mut h.state.dirty_saves,
+        )
+        .expect("on_initial_scene_join q126");
+
+        let final_loc = h.state.scene.as_ref().unwrap().instance.players[0].location;
+        assert!(
+            (final_loc[0] - outside_pos[0]).abs() < 0.1
+                && (final_loc[1] - outside_pos[1]).abs() < 0.1
+                && (final_loc[2] - outside_pos[2]).abs() < 0.1,
+            "cold login rollback must NOT teleport player into the combat arena, got {final_loc:?}"
+        );
+
+        let mut sc = h.state.scene.take().expect("scene");
+        let _ = h.drain_count();
+        scene_logic::notify_join_scene(
+            None,
+            &mut events,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            h.state.player_id,
+            &mut h.state.player_components.scene,
+            &h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.motor,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.map,
+            &mut h.state.player_components.quest,
+            &mut h.state.player_components.progress,
+            &mut sc,
+            &mut h.state.buff_timers,
+        )
+        .expect("notify_join_scene q126");
+        h.state.scene = Some(sc);
+
+        let joins: Vec<JoinSceneNotify> = h.drain_decoded(JoinSceneNotify::MSG_ID);
+        assert_eq!(joins.len(), 1);
+        let scene_layers = &joins[0].SceneInfo.as_ref().expect("SceneInfo").DataLayers;
+        assert!(
+            scene_layers.contains(&850_002),
+            "JoinSceneNotify.DataLayers must include 850002: {scene_layers:?}"
+        );
+        assert!(
+            !scene_layers.contains(&850_001),
+            "JoinSceneNotify.DataLayers must exclude 850001: {scene_layers:?}"
+        );
+    }
+
+    // 2b. Mid-125000126 N138 (DisableRollbackWhileReconnect: true + PosRollbackCfg 125850053 -> 125850054):
+    //     cold login while saved inside RangeEntityId 125850053 MUST roll player position back to 125850054.
+    {
+        let mut h = TestHarness::new("audit_365_q126_n138_pos_rollback", Some(8));
+        let mut events = EventQueue::new();
+        let in_range_pos = [1_255_651.2_f32, 1_175_826.6, 45_202.5];
+        {
+            let info = &mut h.state.player_components.quest.info;
+            info.tracked_quest_id = 125_000_126;
+            let aq = info.get_or_add_active_quest(125_000_126);
+            aq.active_nodes = vec![54];
+            aq.finished_nodes = vec![138, 139];
+            h.state.scene = None;
+            h.state.player_components.scene.last_scene_info.instance_id = 8;
+            let mut sc = sonoro_gamesv_logic::scene::Scene::init(&h.state.fs, 1, 8).unwrap();
+            sc.instance.players = vec![ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: in_range_pos,
+                rotation: [0.0; 3],
+            }];
+            sc.save_persistent(&h.state.fs).unwrap();
+        }
+        quest_engine::sync_on_login(&mut h.state.quest_context(&mut events))
+            .expect("sync_on_login q126 n138");
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .login_restore
+                .pos_rollback_candidates
+                .iter()
+                .any(|rb| rb.range_entity_id == 125_850_053 && rb.position_entity_id == 125_850_054),
+            "N138 cold login must queue PosRollbackCfg (125850053 -> 125850054)"
+        );
+        scene_logic::on_initial_scene_join(
+            Some(8),
+            Some(in_range_pos),
+            None,
+            None,
+            &mut events,
+            &h.state.fs,
+            h.state.player_id,
+            &h.state.assets,
+            &mut h.state.player_components.scene,
+            &h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+            &h.state.player_components.quest,
+            &mut h.state.scene,
+            &mut h.state.buff_timers,
+            &mut h.state.dirty_saves,
+        )
+        .expect("on_initial_scene_join n138");
+        let loc = h.state.scene.as_ref().unwrap().instance.players[0].location;
+        assert!(
+            (loc[0] - 1_256_220.1).abs() < 5.0
+                && (loc[1] - 1_177_625.1).abs() < 5.0
+                && (loc[2] - 45_202.5).abs() < 200.0,
+            "cold login inside RangeEntityId 125850053 must roll player back to 125850054, got {loc:?}"
+        );
+    }
+
+    // 3. Later-stage 125000126 (N53 after N50) reconciles DataLayers to 850003 loaded and
+    //    850001/850002 unloaded, and repeat sync_on_login stays idempotent.
+    {
+        let mut h = TestHarness::new("audit_365_n53_datalayer", Some(8));
+        let mut events = EventQueue::new();
+        {
+            let info = &mut h.state.player_components.quest.info;
+            info.tracked_quest_id = 125_000_126;
+            let aq = info.get_or_add_active_quest(125_000_126);
+            aq.active_nodes = vec![53];
+            aq.finished_nodes = vec![78, 158, 133, 47, 172, 221, 168, 82, 183, 228, 50];
+            info.world.loaded_datalayers.clear();
+            info.world.unloaded_datalayers.clear();
+        }
+        quest_engine::sync_on_login(&mut h.state.quest_context(&mut events))
+            .expect("sync_on_login n53 first");
+        {
+            let world = &h.state.player_components.quest.info.world;
+            assert!(
+                world.loaded_datalayers.contains(&850_003),
+                "N53 must load 850003: {:?}",
+                world.loaded_datalayers
+            );
+            assert!(
+                !world.loaded_datalayers.contains(&850_002),
+                "N53 after N50 must NOT keep 850002 loaded: {:?}",
+                world.loaded_datalayers
+            );
+            assert!(
+                world.unloaded_datalayers.contains(&850_001)
+                    && world.unloaded_datalayers.contains(&850_002),
+                "N53 after N50 must unload 850001 & 850002: {:?}",
+                world.unloaded_datalayers
+            );
+        }
+        let prev_loaded = h.state.player_components.quest.info.world.loaded_datalayers.clone();
+        let prev_unloaded = h.state.player_components.quest.info.world.unloaded_datalayers.clone();
+        h.state.dirty_saves.flush_due_ms = None;
+        quest_engine::sync_on_login(&mut h.state.quest_context(&mut events))
+            .expect("sync_on_login n53 repeat");
+        assert_eq!(
+            h.state.player_components.quest.info.world.loaded_datalayers,
+            prev_loaded
+        );
+        assert_eq!(
+            h.state.player_components.quest.info.world.unloaded_datalayers,
+            prev_unloaded
+        );
+    }
+
+    // 4. Rollback clears stale opened airwall entity states unless another remaining active node keeps it open.
+    {
+        let mut h = TestHarness::new("audit_365_rollback_airwall", Some(8));
+        let mut events = EventQueue::new();
+        let q126_nodes = h
+            .state
+            .assets
+            .quest_nodes
+            .get_owner_nodes(125_000_126)
+            .expect("125000126 nodes");
+        {
+            let info = &mut h.state.player_components.quest.info;
+            let aq = info.get_or_add_active_quest(125_000_126);
+            aq.active_nodes = vec![82];
+            info.set_entity_state_in_map(8, 159_850_154, "关卡.Common.状态.激活", false);
+        }
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::reset_quest_awakened_entity_states(
+                &mut qctx,
+                125_000_126,
+                &q126_nodes,
+                &[102],
+            );
+        }
+        assert_eq!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .get_entity_state_in_map(8, 159_850_154, false),
+            Some("关卡.Common.状态.激活"),
+            "rolling back 102 must preserve 159850154 while active node 82 still opens it"
+        );
+
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            quest_engine::reset_quest_awakened_entity_states(
+                &mut qctx,
+                125_000_126,
+                &q126_nodes,
+                &[82],
+            );
+        }
+        assert!(
+            h.state
+                .player_components
+                .quest
+                .info
+                .get_entity_state_in_map(8, 159_850_154, false)
+                .is_none(),
+            "rolling back 82 with no other active opener must clear 159850154 opened state"
+        );
+    }
+
+    // 5. Monster level scaling: 2.4+ story monsters cap to SOL3 Phase world cap when using
+    //    player characters, keep authored Lv 90/100 when a fixed Lv 90 story trial is active,
+    //    Prologue stays Lv 1, Red-name specials stay 90/120.
+    {
+        let mut h = TestHarness::new("audit_365_monster_level_scaling", Some(8));
+        let lv_for = |eid: i64, world_level: i32, trial_max_level: Option<i32>| -> i32 {
+            let cfg = h
+                .state
+                .assets
+                .find_level_entity(8, eid)
+                .expect("monster entity");
+            let mut merged = cfg.ComponentsData.clone();
+            if let Some(tpl) = h.state.assets.find_template_config(&cfg.BlueprintType) {
+                tpl.ComponentsData.merge_into(&mut merged);
+            }
+            entity_attributes::create_combat_attributes_with_trial(
+                &h.state.assets,
+                &merged,
+                EntityLogic::Monster,
+                8,
+                cfg.AreaId,
+                world_level,
+                trial_max_level,
+            )
+            .expect("combat attributes")
+            .get_current(EAttributeType::Lv)
+        };
+
+        // 125850049: 2.4 Colosseum Gladiator (Level 90, WorldLevelBonusId 10011) -> capped by SOL3 cap
+        assert_eq!(lv_for(125_850_049, 3, None), 42);
+        assert_eq!(lv_for(125_850_049, 4, None), 54);
+        assert_eq!(lv_for(125_850_049, 8, None), 90);
+
+        // 125850038: 2.4 Colosseum Boss (Level 100, WorldLevelBonusType.WorldLevelBonusId 201001)
+        assert_eq!(lv_for(125_850_038, 3, None), 42);
+        assert_eq!(lv_for(125_850_038, 8, None), 94);
+
+        // With a WL-scaled mid-level trial (e.g. Lv 50), open-world enemies still obey SOL3 cap;
+        // with fixed Lv 90 story trial active, Lv 90/100 story enemies keep 90/100, Prologue stays Lv 1.
+        assert_eq!(lv_for(125_850_038, 3, Some(50)), 42);
+        assert_eq!(lv_for(125_850_038, 3, Some(90)), 100);
+        assert_eq!(lv_for(125_850_049, 3, Some(90)), 90);
+        assert_eq!(lv_for(310_000_569, 3, Some(90)), 1);
+
+        // Live spawn of 125850038 with Trial 14091005 (Cartethyia Lv 90) active in Scene at WL3
+        h.state.player_components.basic.info.attributes.cur_world_level = 3;
+        h.state.scene.as_mut().unwrap().set_trial_roles(&[14_091_005]);
+        let mut events = EventQueue::new();
+        let mut sc = h.state.scene.take().unwrap();
+        let boss_handle = entity_cmd::spawn_with_location_and_progress(
+            &mut events,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            125_850_038,
+            Some(false),
+            Some(false),
+            Some(8),
+            None,
+            true,
+            &h.state.player_components.progress.info,
+            false,
+            false,
+        )
+        .expect("spawn 125850038")
+        .expect("125850038 handle");
+        assert_eq!(
+            sc.entity(boss_handle.net_id)
+                .and_then(|e| e.attribute.as_ref())
+                .map(|a| a.get_current(EAttributeType::Lv)),
+            Some(100),
+            "125850038 spawned alongside Trial 14091005 (Lv 90) must stay Lv 100 at WL3"
+        );
+        h.state.scene = Some(sc);
+
+        // 310000569: Prologue Lv 1 quest mob stays Lv 1 across world levels
+        assert_eq!(lv_for(310_000_569, 3, None), 1);
+        assert_eq!(lv_for(310_000_569, 8, None), 1);
+
+        // Red-name overworld special elites stay fixed at 90 and 120 even at SOL3 Phase 3
+        assert_eq!(lv_for(111_003_826, 3, None), 90);
+        assert_eq!(lv_for(111_800_019, 3, None), 120);
+    }
+}
+
+#[test]
+fn audit_126_copper_mirror_of_truth_child_quest_drop_trigger_and_login_heal() {
+    use sonoro_proto::enums::GameCtxType;
+    use sonoro_proto::pb::{
+        ExploreSkillRouletteUpdateNotify, GameCtxPbCtxInfoOneof, ItemUseRequest,
+        LevelEventNotify, NormalItemAddNotify,
+    };
+
+    // 1) Fresh completion of Quest 125000126 N38 (ChildQuest, RewardId 45117) grants Copper Mirror of Truth (71250005).
+    {
+        let mut h = TestHarness::new("audit_126_copper_mirror_fresh_drop", Some(8));
+            let mut events = EventQueue::new();
+            let aq = h
+                .state
+                .player_components
+                .quest
+                .info
+                .get_or_add_active_quest(125_000_126);
+            aq.active_nodes = vec![38];
+            let nodes = h
+                .state
+                .assets
+                .quest_nodes
+                .get_owner_nodes(125_000_126)
+                .expect("125000126 nodes");
+            let n38 = quest_engine::triggers::find_node_by_id(&nodes, 38)
+                .expect("N38")
+                .clone();
+            let _ = h.drain_count();
+            quest_engine::tree::complete_child_quest_without_advance(
+                &mut h.state.quest_context(&mut events),
+                125_000_126,
+                &n38,
+                true,
+            )
+            .expect("complete N38");
+
+            assert_eq!(
+                h.state.player_components.inventory.info.normal_item_count(71_250_005),
+                1,
+                "ChildQuest N38 (RewardId 45117) must grant Copper Mirror of Truth 71250005"
+            );
+            let adds: Vec<NormalItemAddNotify> = h.drain_decoded(NormalItemAddNotify::MSG_ID);
+            assert!(
+                adds.iter()
+                    .any(|n| n.NormalItemList.iter().any(|it| it.Id == 71_250_005 && it.Count == 1)),
+                "completing N38 must push NormalItemAddNotify for 71250005: {adds:?}"
+            );
+        }
+
+        // 2) Existing account stuck past N38 (active N40, no 71250005, ExtraItemId=0, spawning inside LE 125850089):
+        //    sync_on_login -> notify_join_scene -> on_scene_loading_finish -> ItemUseRequest(71250005) -> on_skill_used(210025).
+        let mut h = TestHarness::new("audit_126_copper_mirror_relogin_heal", Some(8));
+        let mut events = EventQueue::new();
+        let mirror2_pos = [1_246_225.0, 1_174_350.875, 51_324.195];
+        {
+            let qinfo = &mut h.state.player_components.quest.info;
+            qinfo.tracked_quest_id = 125_000_126;
+            let aq = qinfo.get_or_add_active_quest(125_000_126);
+            aq.active_nodes = vec![40];
+            aq.finished_nodes = vec![38, 113];
+            qinfo.set_entity_shown_in_map(8, 125_850_089, false);
+
+            h.state.scene = None;
+            h.state.player_components.scene.last_scene_info.instance_id = 8;
+            let mut sc = sonoro_gamesv_logic::scene::Scene::init(&h.state.fs, 1, 8).unwrap();
+            sc.instance.players = vec![ScenePlayer {
+                id: 1,
+                group_type: 1,
+                location: mirror2_pos,
+                rotation: [0.0; 3],
+            }];
+            sc.explore_tools_info.active_explore_skill = 1015;
+            sc.explore_tools_info.explore_extra_item_id = 0;
+            sc.save_persistent(&h.state.fs).unwrap();
+            h.state.scene = Some(sc);
+        }
+
+        let _ = h.drain_count();
+        quest_engine::sync_on_login(&mut h.state.quest_context(&mut events))
+            .expect("sync_on_login mirror self-heal");
+
+        assert_eq!(
+            h.state.player_components.inventory.info.normal_item_count(71_250_005),
+            1,
+            "sync_on_login must self-heal missing 71250005 from finished N38"
+        );
+        {
+            let sc = h.state.scene.as_ref().expect("scene");
+            assert_eq!(sc.explore_tools_info.explore_extra_item_id, 71_250_005);
+            assert_eq!(sc.explore_tools_info.active_explore_skill, 3001);
+        }
+
+        let mut sc = h.state.scene.take().expect("scene");
+        let _ = h.drain_count();
+        scene_logic::notify_join_scene(
+            None,
+            &mut events,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            h.state.player_id,
+            &mut h.state.player_components.scene,
+            &h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.motor,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.map,
+            &mut h.state.player_components.quest,
+            &mut h.state.player_components.progress,
+            &mut sc,
+            &mut h.state.buff_timers,
+        )
+        .expect("notify_join_scene mirror");
+        h.state.scene = Some(sc);
+
+        let roulettes: Vec<ExploreSkillRouletteUpdateNotify> =
+            h.drain_decoded(ExploreSkillRouletteUpdateNotify::MSG_ID);
+        assert!(
+            roulettes.iter().any(|r| {
+                r.RouletteInfo
+                    .first()
+                    .is_some_and(|e| e.ExtraItemId == 71_250_005 && e.ExploreSkill == 3001)
+            }),
+            "notify_join_scene must push ExtraItemId=71250005 & ExploreSkill=3001: {roulettes:?}"
+        );
+
+        // Simulate client finishing scene load inside LE 125850089's range sphere
+        if let Some(sc) = h.state.scene.as_mut() {
+            sc.scene_loading_finished = true;
+            sc.deferred_join_sync_pending = false;
+        }
+        let _ = h.drain_count();
+        events.clear();
+        sonoro_gamesv_logic::helpers::quest_actions::sync_world_state_on_join(
+            &mut h.state.quest_context(&mut events),
+        )
+        .expect("sync_world_state_on_join");
+        quest_engine::on_scene_loading_finish(&mut h.state.quest_context(&mut events))
+            .expect("on_scene_loading_finish inside 125850089");
+
+        let level_evs: Vec<LevelEventNotify> = h.drain_decoded(LevelEventNotify::MSG_ID);
+        assert!(
+            level_evs.iter().any(|ev| {
+                ev.GameCtx.as_ref().is_some_and(|gc| {
+                    gc.CtxType == Some(GameCtxType::EntityTrigger)
+                        && matches!(
+                            &gc.CtxInfo,
+                            Some(GameCtxPbCtxInfoOneof::EntityTrigger(et))
+                                if et.EntityCtx.as_ref().is_some_and(|ec| ec.ConfigId == 125_850_089)
+                        )
+                })
+            }),
+            "on_scene_loading_finish inside 125850089 must emit EntityTrigger LevelEventNotify (ToggleHighlightExploreUi): {level_evs:?}"
+        );
+        let mut has_add_mirror_buff = false;
+        while let Some(ev) = events.dequeue() {
+            if matches!(
+                ev,
+                sonoro_gamesv_logic::events::Event::BuffAddition { ref buffs, .. }
+                    if buffs.iter().any(|b| b.id == 61_259_0001)
+            ) {
+                has_add_mirror_buff = true;
+            }
+        }
+        assert!(
+            has_add_mirror_buff,
+            "entering/spawning inside 125850089 must enqueue BuffAddition 612590001"
+        );
+
+        // Ensure ReachArea(N113) advances to N40 while standing at mirror 2 before casting 210025
+        quest_engine::events::on_player_move(
+            &mut h.state.quest_context(&mut events),
+            mirror2_pos[0],
+            mirror2_pos[1],
+            mirror2_pos[2],
+        )
+        .expect("on_player_move at mirror2");
+
+        // Use special item 71250005 -> ItemUseResponse Success + skill 210025 completes N40 & sets Mirror2 var
+        let use_resp = crate::network::handlers::inventory::handle_item_use_request(
+            &mut h.state,
+            &mut events,
+            ItemUseRequest {
+                ItemId: 71_250_005,
+                Count: 1,
+            },
+        )
+        .expect("handle_item_use_request 71250005");
+        assert_eq!(use_resp.ErrCode, Some(ErrorCode::Success));
+
+        quest_engine::events::on_skill_used(&mut h.state.quest_context(&mut events), 210_025)
+            .expect("on_skill_used 210025");
+        let aq = h
+            .state
+            .player_components
+            .quest
+            .info
+            .find_active_quest(125_000_126)
+            .expect("125000126 still active");
+        assert!(
+            aq.finished_nodes.contains(&40),
+            "using skill 210025 inside mirror-2 sphere must finish N40: {:?}",
+            aq.finished_nodes
+        );
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("ent_var:125850089:铜镜2使用"),
+            1,
+            "completing N40 must set entity var 铜镜2使用=true on 125850089"
+        );
 }
