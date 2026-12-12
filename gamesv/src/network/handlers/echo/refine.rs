@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::tables::calabash_level::CalabashLevel;
@@ -13,8 +14,8 @@ use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
     AddCountItemInfo, PhantomBatchDirectRefiningRequest, PhantomBatchDirectRefiningResponse,
     PhantomBatchRefiningRequest, PhantomBatchRefiningResponse, PhantomItem,
-    PhantomItemAddNotify, PhantomItemRemoveNotify, PhantomRefiningRequest,
-    PhantomRefiningResponse, PhantomStackConsumeEntry,
+    PhantomItemAddNotify, PhantomItemRemoveNotify, PhantomItemUpdateNotify,
+    PhantomRefiningRequest, PhantomRefiningResponse, PhantomStackConsumeEntry,
 };
 
 use super::super::State;
@@ -62,10 +63,28 @@ pub fn handle_phantom_batch_refining_request(
     }
 }
 
+fn current_refine_week_index() -> i64 {
+    const MON_0400_UTC_OFFSET: i64 = 4 * 86_400 + 4 * 3_600;
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    (now_s - MON_0400_UTC_OFFSET).div_euclid(604_800)
+}
+
 pub fn handle_phantom_batch_direct_refining_request(
     state: &mut State,
     req: PhantomBatchDirectRefiningRequest,
 ) -> Result<PhantomBatchDirectRefiningResponse, String> {
+    let cur_week = current_refine_week_index();
+    if state.player_components.echo.calabash_info.direct_refine_week != cur_week {
+        state.player_components.echo.calabash_info.direct_refine_week = cur_week;
+        state
+            .player_components
+            .echo
+            .calabash_info
+            .direct_refine_week_times = 0;
+        state.dirty_saves.mark_echo_calabash_dirty();
+    }
     let week_times = state
         .player_components
         .echo
@@ -80,7 +99,25 @@ pub fn handle_phantom_batch_direct_refining_request(
             ..Default::default()
         });
     }
-    let requested_batches = (req.StackEntries.len() / 5) as i32;
+    let mut total_count = 0i32;
+    for entry in &req.StackEntries {
+        if entry.Count <= 0 {
+            return Ok(PhantomBatchDirectRefiningResponse {
+                ErrorCode: Some(ErrorCode::ErrPhantomConsumeItemCount),
+                DirectRefineWeekTimes: week_times,
+                ..Default::default()
+            });
+        }
+        let Some(next) = total_count.checked_add(entry.Count) else {
+            return Ok(PhantomBatchDirectRefiningResponse {
+                ErrorCode: Some(ErrorCode::ErrPhantomRefiningMaxCount),
+                DirectRefineWeekTimes: week_times,
+                ..Default::default()
+            });
+        };
+        total_count = next;
+    }
+    let requested_batches = total_count / 5;
     if requested_batches > 0 && week_times + requested_batches > 10 {
         return Ok(PhantomBatchDirectRefiningResponse {
             ErrorCode: Some(ErrorCode::ErrPhantomRefiningMaxCount),
@@ -117,16 +154,14 @@ fn execute_refine(
     entries: &[PhantomStackConsumeEntry],
     target_fetter: Option<i32>,
 ) -> Result<Result<RefineResult, ErrorCode>, String> {
-    if entries.len() < 5 || !entries.len().is_multiple_of(5) {
+    if entries.is_empty() {
         return Ok(Err(ErrorCode::ErrPhantomRefiningCount));
-    }
-    if entries.len() > 100 {
-        return Ok(Err(ErrorCode::ErrPhantomRefiningMaxCount));
     }
 
     let mut seen = HashSet::with_capacity(entries.len());
+    let mut total_count = 0i32;
     for entry in entries {
-        if entry.Count != 1 {
+        if entry.Count <= 0 {
             return Ok(Err(ErrorCode::ErrPhantomConsumeItemCount));
         }
         if !seen.insert(entry.IncrId) {
@@ -135,7 +170,10 @@ fn execute_refine(
         let Some(item) = state.player_components.echo.echo_map.get(&entry.IncrId) else {
             return Ok(Err(ErrorCode::ErrPhantomItemNotExist));
         };
-        if item.func_value == 1 {
+        if entry.Count > item.stack_count.max(1) {
+            return Ok(Err(ErrorCode::ErrPhantomConsumeItemCount));
+        }
+        if (item.func_value & 1) != 0 {
             return Ok(Err(ErrorCode::ErrPhantomLevelUpMaterialLock));
         }
         if item.role_id.is_some() {
@@ -144,6 +182,25 @@ fn execute_refine(
         if item.level != 0 || item.exp != 0 {
             return Ok(Err(ErrorCode::ErrPhantomRefiningDeveloped));
         }
+        if target_fetter.is_some() {
+            let Some(cfg) = state.assets.tables.phantom_item.get_data_by_id(&item.id) else {
+                return Ok(Err(ErrorCode::ErrPhantomConfigNotFound));
+            };
+            if cfg.QualityId != 5 {
+                return Ok(Err(ErrorCode::ErrPhantomRefiningCount));
+            }
+        }
+        let Some(next_total) = total_count.checked_add(entry.Count) else {
+            return Ok(Err(ErrorCode::ErrPhantomRefiningMaxCount));
+        };
+        total_count = next_total;
+    }
+
+    if total_count < 5 || total_count % 5 != 0 {
+        return Ok(Err(ErrorCode::ErrPhantomRefiningCount));
+    }
+    if total_count > 100 {
+        return Ok(Err(ErrorCode::ErrPhantomRefiningMaxCount));
     }
 
     let mut seed_bytes = [0u8; 8];
@@ -163,22 +220,40 @@ fn execute_refine(
         .map(|r| r.into_owned());
 
     let mut res = RefineResult::default();
-    let mut removed_ids = Vec::with_capacity(entries.len());
+    let mut removed_ids = Vec::new();
+    let mut updated_protos = Vec::new();
     for entry in entries {
         let inc_id = entry.IncrId;
-        if let Some(old) = state.player_components.echo.echo_map.remove(&inc_id) {
-            res.cost_phantoms.push(old.to_proto(inc_id));
+        let remove_item = if let Some(item) = state.player_components.echo.echo_map.get_mut(&inc_id) {
+            let mut cost_proto = item.to_proto(inc_id);
+            cost_proto.StackCount = entry.Count;
+            res.cost_phantoms.push(cost_proto);
+            let remaining = item.stack_count.max(1) - entry.Count;
+            if remaining <= 0 {
+                true
+            } else {
+                item.stack_count = remaining;
+                updated_protos.push(item.to_proto(inc_id));
+                false
+            }
+        } else {
+            false
+        };
+        if remove_item {
+            state.player_components.echo.echo_map.remove(&inc_id);
+            PlayerEchoComponent::delete_echo_file(&state.fs, state.player_id, inc_id)
+                .map_err(|e| e.to_string())?;
+            removed_ids.push(inc_id);
+        } else {
+            state.dirty_saves.mark_echo_dirty(inc_id);
         }
-        PlayerEchoComponent::delete_echo_file(&state.fs, state.player_id, inc_id)
-            .map_err(|e| e.to_string())?;
-        removed_ids.push(inc_id);
     }
 
     let mut added_protos = Vec::new();
     let mut bonus_union_exp = 0i32;
     let mut calabash_dirty = false;
 
-    let refine_batches = entries.len() / 5;
+    let refine_batches = (total_count / 5) as usize;
     for _ in 0..refine_batches {
         let main_quality = roll_quality(calabash_cfg.as_ref(), &mut rng);
         let Some(produced) = pick_echo_candidate(
@@ -255,12 +330,22 @@ fn execute_refine(
         calabash_dirty = true;
     }
 
-    state.conn.push(
-        PhantomItemRemoveNotify::MSG_ID,
-        &PhantomItemRemoveNotify {
-            PhantomItemIncrIdList: removed_ids,
-        },
-    );
+    if !removed_ids.is_empty() {
+        state.conn.push(
+            PhantomItemRemoveNotify::MSG_ID,
+            &PhantomItemRemoveNotify {
+                PhantomItemIncrIdList: removed_ids,
+            },
+        );
+    }
+    if !updated_protos.is_empty() {
+        state.conn.push(
+            PhantomItemUpdateNotify::MSG_ID,
+            &PhantomItemUpdateNotify {
+                UpdateInfo: updated_protos,
+            },
+        );
+    }
     if !added_protos.is_empty() {
         state.conn.push(
             PhantomItemAddNotify::MSG_ID,

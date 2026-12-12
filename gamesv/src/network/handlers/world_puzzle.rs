@@ -5278,77 +5278,45 @@ pub fn handle_pick_up_drop_item_request(
 ) -> Result<PickUpDropItemResponse, String> {
     let key = format!("drop_pickup:{}", req.DropEntityId);
     if !state.player_components.progress.info.has_claim(&key) {
-        let mut granted_any = false;
-        if let Some(flow) = &req.ItemGetFlow
-            && flow.ItemID > 0
-            && flow.ItemCount > 0
+        let Some(cfg_id) = state
+            .scene
+            .as_ref()
+            .and_then(|sc| sc.find_config_id_by_net_id(req.DropEntityId))
+            .map(i64::from)
+        else {
+            return Ok(PickUpDropItemResponse {
+                ErrorCode: Some(ErrorCode::Success),
+            });
+        };
+        let scene_instance_id = state.scene.as_ref().map(|sc| sc.instance_id).unwrap_or(0);
+        if let Some(resolved) =
+            level_play::resolve_entity_config(&state.assets, scene_instance_id, cfg_id)
         {
+            let reward_id = resolved
+                .components
+                .RewardComponent
+                .as_ref()
+                .and_then(|rc| rc.RewardId)
+                .unwrap_or(0);
+            let tb_type = resolved
+                .components
+                .TreasureBoxComponent
+                .as_ref()
+                .and_then(|tb| tb.TypeId)
+                .unwrap_or(0);
             let mut rctx = state.reward_context();
-            let res = reward::grant_items(
-                &mut rctx,
-                0,
-                true,
-                &[RewardItem {
-                    item_id: flow.ItemID,
-                    count: flow.ItemCount,
-                }],
-                1,
-            )
-            .map_err(|e| e.to_string())?;
-            granted_any = res.granted_count > 0;
-        }
-        if !granted_any
-            && let Some(scene) = state.scene.as_ref()
-        {
-            let cfg_id = scene
-                .find_config_id_by_net_id(req.DropEntityId)
-                .map(i64::from)
-                .unwrap_or(req.DropEntityId);
-            if let Some(resolved) =
-                level_play::resolve_entity_config(&state.assets, scene.instance_id, cfg_id)
-            {
-                let reward_id = resolved
-                    .components
-                    .RewardComponent
-                    .as_ref()
-                    .and_then(|rc| rc.RewardId)
-                    .unwrap_or(0);
-                let tb_type = resolved
-                    .components
-                    .TreasureBoxComponent
-                    .as_ref()
-                    .and_then(|tb| tb.TypeId)
-                    .unwrap_or(0);
-                let mut rctx = state.reward_context();
-                if tb_type > 0 {
-                    let res = reward::grant_treasure_box_reward(
-                        &mut rctx,
-                        tb_type,
-                        reward_id,
-                        reward::CHEST_REWARD_REASON,
-                    )
+            if tb_type > 0 {
+                reward::grant_treasure_box_reward(
+                    &mut rctx,
+                    tb_type,
+                    reward_id,
+                    reward::CHEST_REWARD_REASON,
+                )
+                .map_err(|e| e.to_string())?;
+            } else if reward_id > 0 {
+                reward::grant_drop_package(&mut rctx, reward_id, 1)
                     .map_err(|e| e.to_string())?;
-                    granted_any = res.granted_count > 0;
-                } else if reward_id > 0 {
-                    let res = reward::grant_drop_package(&mut rctx, reward_id, 1)
-                        .map_err(|e| e.to_string())?;
-                    granted_any = res.granted_count > 0;
-                }
             }
-        }
-        if !granted_any {
-            let mut rctx = state.reward_context();
-            reward::grant_items(
-                &mut rctx,
-                0,
-                true,
-                &[RewardItem {
-                    item_id: 2,
-                    count: 150,
-                }],
-                1,
-            )
-            .map_err(|e| e.to_string())?;
         }
         if let Some(scene) = state.scene.as_mut()
             && scene.net_id_map.contains_key(&req.DropEntityId)
@@ -5711,10 +5679,10 @@ pub fn handle_add_decal_request(
     })
 }
 
-fn material_replace_exchange_ratio(assets: &sonoro_gamesv_data::Assets, item_id: i32) -> i32 {
-    static RATIOS: std::sync::OnceLock<std::collections::HashMap<i32, i32>> =
+fn material_replace_entry(assets: &sonoro_gamesv_data::Assets, item_id: i32) -> Option<(i32, i32)> {
+    static ENTRIES: std::sync::OnceLock<std::collections::HashMap<i32, (i32, i32)>> =
         std::sync::OnceLock::new();
-    let map = RATIOS.get_or_init(|| {
+    let map = ENTRIES.get_or_init(|| {
         let mut param_ratios = std::collections::HashMap::new();
         for ep in assets.read_raw_json_array("ExchangeParam") {
             let Some(obj) = ep.as_object() else {
@@ -5748,17 +5716,22 @@ fn material_replace_exchange_ratio(assets: &sonoro_gamesv_data::Assets, item_id:
             else {
                 continue;
             };
+            let group_id = obj
+                .get("GroupId")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
             let param_id = obj
                 .get("ExchangeParam")
                 .and_then(Value::as_i64)
                 .and_then(|v| i32::try_from(v).ok())
                 .unwrap_or(1);
             let ratio = param_ratios.get(&param_id).copied().unwrap_or(2);
-            out.insert(id, ratio);
+            out.insert(id, (group_id, ratio));
         }
         out
     });
-    map.get(&item_id).copied().unwrap_or(2)
+    map.get(&item_id).copied()
 }
 
 fn execute_material_replace(
@@ -5771,10 +5744,26 @@ fn execute_material_replace(
     if target_replace_item_id <= 0 || costs.is_empty() || total_consume <= 0 {
         return Ok(ErrorCode::RequestParamError);
     }
-    let ratio = i64::from(material_replace_exchange_ratio(
-        &state.assets,
-        target_replace_item_id,
-    ));
+    let Some((target_group, target_ratio)) =
+        material_replace_entry(&state.assets, target_replace_item_id)
+    else {
+        return Ok(ErrorCode::RequestParamError);
+    };
+    if target_group <= 0 {
+        return Ok(ErrorCode::RequestParamError);
+    }
+    for cost in costs {
+        if cost.id == target_replace_item_id {
+            return Ok(ErrorCode::RequestParamError);
+        }
+        let Some((cost_group, _)) = material_replace_entry(&state.assets, cost.id) else {
+            return Ok(ErrorCode::RequestParamError);
+        };
+        if cost_group != target_group {
+            return Ok(ErrorCode::RequestParamError);
+        }
+    }
+    let ratio = i64::from(target_ratio);
     let max_grant = (total_consume / ratio).clamp(0, i64::from(i32::MAX)) as i32;
     let grant_num = requested_target_num.map_or(max_grant, |n| n.min(max_grant));
     if grant_num <= 0 {
@@ -6277,7 +6266,14 @@ pub fn handle_action_reset_pos_pre_performance_end_request(
                     },
                 );
             } else {
-                super::teleport::enqueue_scene_transfer(state, &mut events, inst_id, pos, rot[2])?;
+                super::teleport::enqueue_scene_transfer(
+                    state,
+                    &mut events,
+                    inst_id,
+                    pos,
+                    rot[2],
+                    None,
+                )?;
                 drain_event_queue_best_effort(&mut events, state);
             }
         }
@@ -6922,7 +6918,14 @@ pub fn handle_inst_entity_teleport_request(
                 },
             );
         } else {
-            super::teleport::enqueue_scene_transfer(state, &mut events, inst_id, pos, rot[2])?;
+            super::teleport::enqueue_scene_transfer(
+                state,
+                &mut events,
+                inst_id,
+                pos,
+                rot[2],
+                None,
+            )?;
             drain_event_queue_best_effort(&mut events, state);
         }
     }
@@ -8108,6 +8111,17 @@ pub fn handle_explore_activity_task_reward_request(
     state: &mut State,
     req: ExploreActivityTaskRewardRequest,
 ) -> Result<ExploreActivityTaskRewardResponse, String> {
+    if req.TaskId <= 0
+        || state
+            .assets
+            .reward_index
+            .get_row("ExploreActivityTask", i64::from(req.TaskId))
+            .is_none()
+    {
+        return Ok(ExploreActivityTaskRewardResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
     let key = format!("explore_task:{}", req.TaskId);
     if state.player_components.progress.info.mark_claim(&key) {
         let mut rctx = state.reward_context();
@@ -8118,16 +8132,7 @@ pub fn handle_explore_activity_task_reward_request(
             false,
             true,
             1,
-            &[
-                RewardItem {
-                    item_id: 3,
-                    count: 20,
-                },
-                RewardItem {
-                    item_id: 2,
-                    count: 10000,
-                },
-            ],
+            &[],
             None,
         )
         .map_err(|e| e.to_string())?;
@@ -8142,7 +8147,17 @@ pub fn handle_mul_fishing_illustrated_reward_request(
     state: &mut State,
     req: MulFishingIllustratedRewardRequest,
 ) -> Result<MulFishingIllustratedRewardResponse, String> {
+    let mut claimed = Vec::new();
     for &rid in &req.RewardId {
+        if rid <= 0
+            || state
+                .assets
+                .reward_index
+                .get_row("FishingIllustratedReward", i64::from(rid))
+                .is_none()
+        {
+            continue;
+        }
         if state
             .player_components
             .progress
@@ -8152,23 +8167,23 @@ pub fn handle_mul_fishing_illustrated_reward_request(
             let mut rctx = state.reward_context();
             reward::grant_table_reward(
                 &mut rctx,
-                "FishingHandBook",
+                "FishingIllustratedReward",
                 i64::from(rid),
                 false,
                 true,
                 1,
-                &[RewardItem {
-                    item_id: 3,
-                    count: 20,
-                }],
+                &[],
                 None,
             )
             .map_err(|e| e.to_string())?;
+            claimed.push(rid);
         }
     }
-    state.dirty_saves.mark_progress_dirty();
+    if !claimed.is_empty() {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(MulFishingIllustratedRewardResponse {
-        RewardId: req.RewardId,
+        RewardId: claimed,
         ErrorCode: Some(ErrorCode::Success),
     })
 }
@@ -8178,7 +8193,17 @@ pub fn handle_online_motor_activity_level_request(
     req: OnlineMotorActivityLevelRequest,
 ) -> Result<OnlineMotorActivityLevelResponse, String> {
     let rtype = req.RewardType.map(|t| t.to_i32()).unwrap_or(0);
+    let mut claimed_any = false;
     for &rid in &req.RewardIds {
+        if rid <= 0
+            || state
+                .assets
+                .reward_index
+                .get_row("OnlineMotorGlobalTask", i64::from(rid))
+                .is_none()
+        {
+            continue;
+        }
         if state
             .player_components
             .progress
@@ -8188,21 +8213,21 @@ pub fn handle_online_motor_activity_level_request(
             let mut rctx = state.reward_context();
             reward::grant_table_reward(
                 &mut rctx,
-                "OnlineMotorActivity",
+                "OnlineMotorGlobalTask",
                 i64::from(rid),
                 false,
                 true,
                 1,
-                &[RewardItem {
-                    item_id: 3,
-                    count: 40,
-                }],
+                &[],
                 None,
             )
             .map_err(|e| e.to_string())?;
+            claimed_any = true;
         }
     }
-    state.dirty_saves.mark_progress_dirty();
+    if claimed_any {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(OnlineMotorActivityLevelResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -9573,6 +9598,7 @@ pub fn handle_part_component_init_request(
     state: &mut State,
     req: PartComponentInitRequest,
 ) -> Result<PartComponentInitResponse, String> {
+    let coop_notify_pb = req.PartComponent.clone();
     if let (Some(scene), Some(pb_comp)) = (state.scene.as_mut(), req.PartComponent)
         && let Some(storage) = scene.entity_mut(req.EntityId)
     {
@@ -9599,6 +9625,30 @@ pub fn handle_part_component_init_request(
         }
         comp.sync_active_tags(storage.tag.as_mut());
     }
+    if let Some(coop) = state.coop_service.as_ref()
+        && coop.has_room_peers(state.player_id)
+        && let Some(pb_comp) = coop_notify_pb
+    {
+        let mut pack = Vec::new();
+        super::combat::push_combat_notify(
+            &mut pack,
+            Some(sonoro_proto::pb::CombatCommon {
+                EntityId: req.EntityId,
+                ..Default::default()
+            }),
+            sonoro_proto::pb::CombatNotifyDataMessageOneof::PartComponentInitNotify(
+                sonoro_proto::pb::PartComponentInitNotify {
+                    EntityId: req.EntityId,
+                    PartComponent: Some(pb_comp),
+                },
+            ),
+        );
+        coop.broadcast_room_except(
+            state.player_id,
+            sonoro_proto::pb::CombatReceivePackNotify::MSG_ID,
+            &sonoro_proto::pb::CombatReceivePackNotify { Data: pack },
+        );
+    }
     Ok(PartComponentInitResponse {})
 }
 
@@ -9606,22 +9656,29 @@ pub fn handle_attribute_init_request(
     state: &mut State,
     req: AttributeInitRequest,
 ) -> Result<AttributeInitResponse, String> {
+    let mut updated = false;
     if let Some(scene) = state.scene.as_mut()
         && let Some(storage) = scene.entity_mut(req.Id)
-        && let Some(attr_comp) = storage.attribute.as_mut()
+        && !matches!(
+            storage.config.entity_type,
+            EntityType::Monster | EntityType::Player | EntityType::PlayerEntity | EntityType::Npc
+        )
     {
-        for entry in req.Attributes {
-            let idx = entry.AttributeType.unwrap_or_default().to_i32();
-            if idx >= 0
-                && let Some(slot) = attr_comp.attributes.get_mut(idx as usize)
-            {
-                slot.base = entry.BaseValue;
-                slot.current = entry.CurrentValue;
+        if let Some(attr_comp) = storage.attribute.as_mut() {
+            for entry in req.Attributes {
+                let idx = entry.AttributeType.unwrap_or_default().to_i32();
+                if idx >= 0
+                    && let Some(slot) = attr_comp.attributes.get_mut(idx as usize)
+                {
+                    slot.base = entry.BaseValue;
+                    slot.current = entry.CurrentValue;
+                }
             }
         }
+        updated = true;
     }
     Ok(AttributeInitResponse {
-        Success: true,
+        Success: updated,
         Id: req.Id,
     })
 }
@@ -9798,6 +9855,7 @@ mod tests {
     #[test]
     fn material_replace_resolves_exchange_param_ratio() {
         let assets = shared_assets();
-        assert_eq!(material_replace_exchange_ratio(&assets, 41100011), 2);
+        assert_eq!(material_replace_entry(&assets, 41100011).map(|(_, r)| r), Some(2));
+        assert_eq!(material_replace_entry(&assets, 999_999_999), None);
     }
 }

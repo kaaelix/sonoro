@@ -27,8 +27,9 @@ use sonoro_proto::pb::{
     CombatReceiveData, CombatReceiveDataMessageOneof, CombatReceivePackNotify,
     EntityLivingStatusNotify, EquipTakeOnNotify, FavorItem, LogoutNotify, NormalItem,
     NormalItemUpdateNotify, PbGetRoleListRequest, PbGetRoleListResponse, PbOverRoleRequest,
-    PbOverRoleResponse, PbUpLevelRoleRequest, PbUpLevelRoleResponse, PbUpLevelSkillRequest,
-    PbUpLevelSkillResponse, PhantomPutOnNotify, PlayerAttr, PlayerAttrNotify,
+    PbOverRoleResponse, PbRoleExpNotify, PbRoleSkillLevelNotify, PbUpLevelRoleRequest,
+    PbUpLevelRoleResponse, PbUpLevelSkillRequest, PbUpLevelSkillResponse, PhantomPutOnNotify,
+    PlayerAttr, PlayerAttrNotify,
     PlayerAttrValueOneof, ResonantChainUnlockRequest, ResonantChainUnlockResponse,
     RoleActivateSkillRequest, RoleActivateSkillResponse, RoleBreakThroughViewRequest,
     RoleBreakThroughViewResponse, RoleChangeNotify, RoleChangeUnlockNotify,
@@ -879,6 +880,12 @@ pub fn handle_pb_up_level_skill_request(
     events: &mut EventQueue,
     req: PbUpLevelSkillRequest,
 ) -> Result<PbUpLevelSkillResponse, String> {
+    if state.player_components.role.is_trial_role(req.RoleId) {
+        return Ok(PbUpLevelSkillResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
     let Some(role_snap) = state
         .player_components
         .role
@@ -996,13 +1003,22 @@ pub fn handle_pb_up_level_skill_request(
     }
     super::achievement::sync_and_notify_achievements(state)?;
 
+    let skill_info = ArrayIntInt {
+        Key: req.SkillId,
+        Value: next_level,
+    };
+    let _ = state.conn.push_msg(
+        PbRoleSkillLevelNotify::MSG_ID,
+        &PbRoleSkillLevelNotify {
+            RoleId: req.RoleId,
+            SkillInfo: Some(skill_info.clone()),
+        },
+    );
+
     Ok(PbUpLevelSkillResponse {
         ErrorCode: Some(ErrorCode::Success),
         RoleId: req.RoleId,
-        SkillInfo: Some(ArrayIntInt {
-            Key: req.SkillId,
-            Value: next_level,
-        }),
+        SkillInfo: Some(skill_info),
     })
 }
 
@@ -1011,6 +1027,12 @@ pub fn handle_role_activate_skill_request(
     events: &mut EventQueue,
     req: RoleActivateSkillRequest,
 ) -> Result<RoleActivateSkillResponse, String> {
+    if state.player_components.role.is_trial_role(req.RoleId) {
+        return Ok(RoleActivateSkillResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
     let Some(role_snap) = state
         .player_components
         .role
@@ -1275,6 +1297,12 @@ pub fn handle_role_skill_quick_level_up_request(
     events: &mut EventQueue,
     req: RoleSkillQuickLevelUpRequest,
 ) -> Result<RoleSkillQuickLevelUpResponse, String> {
+    if state.player_components.role.is_trial_role(req.RoleId) {
+        return Ok(RoleSkillQuickLevelUpResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
     let Some(role_snap) = state
         .player_components
         .role
@@ -1407,6 +1435,16 @@ pub fn handle_role_skill_quick_level_up_request(
         &state.player_components.echo,
     )
     .map_err(|e| e.to_string())?;
+    let _ = state.conn.push_msg(
+        PbRoleSkillLevelNotify::MSG_ID,
+        &PbRoleSkillLevelNotify {
+            RoleId: req.RoleId,
+            SkillInfo: Some(ArrayIntInt {
+                Key: req.SkillId,
+                Value: next_level,
+            }),
+        },
+    );
     Ok(RoleSkillQuickLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
         RoleInfo: Some(client_role),
@@ -1477,6 +1515,12 @@ pub fn handle_resonant_chain_unlock_request(
     events: &mut EventQueue,
     req: ResonantChainUnlockRequest,
 ) -> Result<ResonantChainUnlockResponse, String> {
+    if state.player_components.role.is_trial_role(req.RoleId) {
+        return Ok(ResonantChainUnlockResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
     let Some(role_snap) = state
         .player_components
         .role
@@ -1605,6 +1649,11 @@ pub fn handle_role_skill_branch_modify_request(
     events: &mut EventQueue,
     req: RoleSkillBranchModifyRequest,
 ) -> Result<RoleSkillBranchModifyResponse, String> {
+    if state.player_components.role.is_trial_role(req.RoleId) {
+        return Ok(RoleSkillBranchModifyResponse {
+            ErrorCode: Some(ErrorCode::ErrSkillBranchRoleValid),
+        });
+    }
     let Some(role_snap) = state
         .player_components
         .role
@@ -1858,18 +1907,37 @@ pub fn handle_role_level_up_view_request(
     let add_exp = add_exp_i64.min(i64::from(i32::MAX)) as i32;
 
     let mut sim_level = role.level;
-    let mut sim_exp = role.exp + add_exp;
+    let mut sim_exp = i64::from(role.exp).saturating_add(add_exp_i64);
     while sim_level < max_level {
-        let next_req = role_level_exp(&state.assets, role_config.LevelConsumeId, sim_level + 1);
+        let next_req =
+            i64::from(role_level_exp(&state.assets, role_config.LevelConsumeId, sim_level + 1));
         if next_req <= 0 || sim_exp < next_req {
             break;
         }
         sim_exp -= next_req;
         sim_level += 1;
     }
-    if sim_level >= max_level {
+    let mut overflow_list = Vec::new();
+    if sim_level >= max_level && sim_exp > 0 {
+        let mut rem = sim_exp;
+        for (exp_id, exp_val) in [
+            (43_010_004, 20_000i64),
+            (43_010_003, 8_000i64),
+            (43_010_002, 3_000i64),
+            (43_010_001, 1_000i64),
+        ] {
+            let cnt = rem / exp_val;
+            if cnt > 0 {
+                overflow_list.push(ArrayIntInt {
+                    Key: exp_id,
+                    Value: cnt.min(i64::from(i32::MAX)) as i32,
+                });
+                rem %= exp_val;
+            }
+        }
         sim_exp = 0;
     }
+    let final_exp = sim_exp.clamp(0, i64::from(i32::MAX)) as i32;
 
     let final_prop = build_preview_final_props(
         &state.assets,
@@ -1894,11 +1962,11 @@ pub fn handle_role_level_up_view_request(
         ErrorCode: Some(ErrorCode::Success),
         Level: sim_level,
         LevelExpInfo: level_exp_info,
-        Exp: sim_exp,
+        Exp: final_exp,
         AddExp: add_exp,
         FinalProp: final_prop,
         CostList: cost_list,
-        OverflowList: Vec::new(),
+        OverflowList: overflow_list,
         ItemList: selected_items,
     })
 }
@@ -1908,6 +1976,12 @@ pub fn handle_pb_up_level_role_request(
     events: &mut EventQueue,
     req: PbUpLevelRoleRequest,
 ) -> Result<PbUpLevelRoleResponse, String> {
+    if state.player_components.role.is_trial_role(req.RoleId) {
+        return Ok(PbUpLevelRoleResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
     let Some(role_snap) = state
         .player_components
         .role
@@ -2127,6 +2201,14 @@ pub fn handle_pb_up_level_role_request(
 
     let mut qctx = state.quest_context(events);
     quest_engine::on_condition_state_changed(&mut qctx).map_err(|e| e.to_string())?;
+    let _ = state.conn.push_msg(
+        PbRoleExpNotify::MSG_ID,
+        &PbRoleExpNotify {
+            RoleId: req.RoleId,
+            Exp: new_exp,
+            Level: new_level,
+        },
+    );
     Ok(PbUpLevelRoleResponse {
         ErrorCode: Some(ErrorCode::Success),
         RoleId: req.RoleId,
@@ -2213,6 +2295,12 @@ pub fn handle_pb_over_role_request(
     events: &mut EventQueue,
     req: PbOverRoleRequest,
 ) -> Result<PbOverRoleResponse, String> {
+    if state.player_components.role.is_trial_role(req.RoleId) {
+        return Ok(PbOverRoleResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
     let Some(role_snap) = state
         .player_components
         .role

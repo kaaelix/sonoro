@@ -280,24 +280,31 @@ pub fn handle_short_message_received_request(
     events: &mut EventQueue,
     req: ShortMessageReceivedRequest,
 ) -> Result<ShortMessageReceivedResponse, String> {
+    let sm_drop = state
+        .assets
+        .raw_json_cached("ShortMessage")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| o.get("Id").and_then(|v| v.as_i64()) == Some(i64::from(req.ConfigId)))
+        .map(|o| {
+            o.get("DropId")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0)
+        });
+    let Some(drop_id) = sm_drop else {
+        return Ok(ShortMessageReceivedResponse {
+            ErrCode: Some(ErrorCode::RequestParamError),
+        });
+    };
     let k = format!("sm:recv:{}", req.ConfigId);
     if state.player_components.progress.info.mark_claim(&k) {
         state.dirty_saves.mark_progress_dirty();
-        let mut rctx = state.reward_context();
-        reward::grant_table_reward(
-            &mut rctx,
-            "ShortMessage",
-            i64::from(req.ConfigId),
-            false,
-            true,
-            19500,
-            &[reward::RewardItem {
-                item_id: 3,
-                count: 20,
-            }],
-            None,
-        )
-        .map_err(|e| e.to_string())?;
+        if drop_id > 0 {
+            let mut rctx = state.reward_context();
+            let _ = reward::grant_drop_package_popup(&mut rctx, drop_id, 19500)
+                .map_err(|e| e.to_string())?;
+        }
     }
     if req.ConfigId > 0 {
         let mut qctx = state.quest_context(events);
@@ -642,12 +649,24 @@ pub fn handle_battle_pass_level_up_request(
         .info
         .set_key_int("bp:level", i64::from(next));
     state.dirty_saves.mark_progress_dirty();
+    let cur_exp = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("bp:exp")
+        .max(0) as i32;
+    let cur_weekly = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("bp:weekly_exp")
+        .max(0) as i32;
     state.conn.push(
         BattlePassExpUpdateNotify::MSG_ID,
         &BattlePassExpUpdateNotify {
             Level: next,
-            Exp: 0,
-            WeeklyTotalExp: next * 1000,
+            Exp: cur_exp,
+            WeeklyTotalExp: cur_weekly,
             RecurringRewards: Vec::new(),
         },
     );

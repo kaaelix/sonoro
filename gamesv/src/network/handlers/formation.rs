@@ -10,9 +10,10 @@ use sonoro_gamesv_logic::templates::role_entity_templates;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
     CombatReceiveData, CombatReceivePackNotify, EntityAddNotify, EntityPb, EntityRemoveInfo,
-    EntityRemoveNotify, FightFormation, FightRoleInfo, FightRoleInfos, GetFormationDataRequest,
-    GetFormationDataResponse, GroupFormation, RenameFormationRequest, RenameFormationResponse,
-    UpdateFormationRequest, UpdateFormationResponse, UpdateGroupFormationNotify,
+    EntityRemoveNotify, FightFormation, FightRoleInfo, FightRoleInfos, Formation as PbFormation,
+    FormationRequest, FormationResponse, GetFormationDataRequest, GetFormationDataResponse,
+    GroupFormation, RenameFormationRequest, RenameFormationResponse, UpdateFormationRequest,
+    UpdateFormationResponse, UpdateGroupFormationNotify,
 };
 
 use super::State;
@@ -570,5 +571,58 @@ pub fn handle_rename_formation_request(
     });
     Ok(RenameFormationResponse {
         ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_formation_request(
+    state: &mut State,
+    _req: FormationRequest,
+) -> Result<FormationResponse, String> {
+    let formations = if let Some(scene) = state.scene.as_ref() {
+        scene
+            .formation_info
+            .formations
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                let role: Vec<i32> = f.roles.iter().flatten().map(|r| r.role_id).collect();
+                if role.is_empty() && i > 0 {
+                    return None;
+                }
+                let role_index = role
+                    .iter()
+                    .position(|&rid| rid == f.cur_role)
+                    .map_or(0, |idx| idx as i32);
+                Some(PbFormation {
+                    Id: (i + 1) as i32,
+                    RoleIndex: role_index,
+                    Role: role,
+                    IsCurrent: i as i32 == scene.formation_info.cur_formation,
+                })
+            })
+            .collect()
+    } else {
+        let role: Vec<i32> = state
+            .player_components
+            .role
+            .role_map
+            .keys()
+            .copied()
+            .take(3)
+            .collect();
+        if role.is_empty() {
+            Vec::new()
+        } else {
+            vec![PbFormation {
+                Id: 1,
+                RoleIndex: 0,
+                Role: role,
+                IsCurrent: true,
+            }]
+        }
+    };
+    Ok(FormationResponse {
+        ErrorCode: Some(ErrorCode::Success),
+        Formation: formations,
     })
 }

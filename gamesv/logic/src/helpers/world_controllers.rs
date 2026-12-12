@@ -501,6 +501,7 @@ fn tick_refresh_groups<S: crate::sink::PushSink + ?Sized>(
             if let Ok(cid) = i32::try_from(eid) {
                 clear_destroyed_entity(qctx, cid);
                 let _ = try_spawn_level_entity_near_player(qctx, eid, None);
+                changed = true;
             }
         }
     }
@@ -613,6 +614,7 @@ fn tick_entity_batch_refreshes<S: crate::sink::PushSink + ?Sized>(
                 if let Ok(cid) = i32::try_from(eid) {
                     clear_destroyed_entity(qctx, cid);
                     let _ = try_spawn_level_entity_near_player(qctx, eid, None);
+                    changed = true;
                 }
             }
             if let Some(prog) = qctx.progress_comp.as_deref_mut() {
@@ -1263,8 +1265,11 @@ pub fn tick_world_controllers<S: crate::sink::PushSink + ?Sized>(
         sc.world_controller_next_due_ms = next_due_ms;
     }
 
-    if changed && qctx.progress_comp.is_some() {
-        qctx.save_progress_dirty()?;
+    if changed {
+        if qctx.progress_comp.is_some() {
+            qctx.save_progress_dirty()?;
+        }
+        qctx.save_quest_dirty()?;
     }
     Ok(())
 }

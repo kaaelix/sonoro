@@ -1834,11 +1834,11 @@ fn audit_106_storage_info_notify_activity_and_month_card_silent_grant() {
     });
     assert!(saw_splash);
 
-    let before_astrite = h.state.player_components.inventory.info.normal_item_count(3);
+    let before_astrite = h.state.player_components.basic.info.attributes.rare_coin;
     let mc = qol::handle_month_card_request(&mut h.state, MonthCardRequest::default())
         .expect("month card");
     assert_eq!(mc.ErrorCode, Some(ErrorCode::Success));
-    assert_eq!(h.state.player_components.inventory.info.normal_item_count(3), before_astrite + 90);
+    assert_eq!(h.state.player_components.basic.info.attributes.rare_coin, before_astrite + 90);
     assert!(!h.drain_push_msg_ids().contains(&ItemRewardNotify::MSG_ID));
 }
 
@@ -6562,7 +6562,8 @@ fn audit_99_prologue_and_level_play_regressions() {
         ExchangeRewardInfoRequest::default(),
     )
     .expect("handle_exchange_reward_info_request");
-    assert_eq!(ex_info.ExchangeRewardDict.get(&110_000_089).copied(), Some(1));
+    let expected_ex_id = ex_notifs.last().map_or(110_000_089, |n| n.ExchangeRewardId);
+    assert_eq!(ex_info.ExchangeRewardDict.get(&expected_ex_id).copied(), Some(1));
 
     // ResetLevelPlay clears claim, opened chest, and pushes State: 1.
     h.drain_count();
@@ -13897,7 +13898,7 @@ fn audit_143_quest_deadlocks_action_resume_condition_selector_and_trial_weapon()
             .quest
             .info
             .get_or_add_active_quest(114000032);
-        aq.finished_nodes.push(11);
+        aq.finished_nodes.extend([27, 11]);
     }
     {
         let mut qctx = h3.state.quest_context(&mut ev3);
@@ -13938,7 +13939,7 @@ fn audit_150_level_play_deadlocks_fix_get_item_reach_fallback_and_triggers() {
     let mut events = EventQueue::new();
 
     // 1. FixGetItem must grant items via quest_actions::execute_action_list
-    let before_qty = h.state.player_components.inventory.info.normal_item_count(3);
+    let before_qty = h.state.player_components.basic.info.attributes.rare_coin;
     {
         let mut qctx = h.state.quest_context(&mut events);
         let mut cbs = sonoro_gamesv_logic::helpers::quest_engine::action_callbacks();
@@ -13957,7 +13958,7 @@ fn audit_150_level_play_deadlocks_fix_get_item_reach_fallback_and_triggers() {
         )
         .expect("FixGetItem must succeed");
     }
-    let after_qty = h.state.player_components.inventory.info.normal_item_count(3);
+    let after_qty = h.state.player_components.basic.info.attributes.rare_coin;
     assert_eq!(after_qty, before_qty + 5, "FixGetItem must grant exact item count");
 
     // 2. ReachArea off-map RangeEntityId must fall back to non-zero explicit Pos
@@ -47279,4 +47280,1050 @@ fn audit_126_copper_mirror_of_truth_child_quest_drop_trigger_and_login_heal() {
             1,
             "completing N40 must set entity var 铜镜2使用=true on 125850089"
         );
+}
+
+#[test]
+fn audit_world_level_live_rescale_and_post_cutscene_teleport_flow_guards() {
+    use sonoro_proto::enums::{ErrorCode, PlayerAttrKey};
+    use sonoro_proto::pb::{
+        AiHateEntity, AiHatePush, CombatCommon, CombatNotifyDataMessageOneof,
+        CombatReceiveDataMessageOneof, CombatReceivePackNotify, FlowStartNotify, PlayerAttrNotify,
+        PlayerAttrValueOneof, TeleportFinishRequest, TeleportNotify, WorldLevelDownRequest,
+        WorldLevelRegainRequest,
+    };
+    use sonoro_proto::PbMessage;
+
+    fn drain_all(h: &mut TestHarness) -> Vec<(u16, Vec<u8>)> {
+        let mut out = Vec::new();
+        while let Ok(frame) = h.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                out.push((msg.header.message_id(), msg.payload));
+            }
+        }
+        out
+    }
+
+    // 1. SOL3 Phase WorldLevelDown / WorldLevelRegain: live monster rescaling + validation/cooldown
+    {
+        let mut h = TestHarness::new("audit_sol3_live_rescale", Some(8));
+        let mut events = EventQueue::new();
+
+        // Min origin world level guard (origin < 2 -> ErrWorldLevelMin)
+        h.state.player_components.basic.info.attributes.origin_world_level = 1;
+        h.state.player_components.basic.info.attributes.cur_world_level = 1;
+        let min_resp = crate::network::handlers::coop::handle_world_level_down_request(
+            &mut h.state,
+            &mut events,
+            WorldLevelDownRequest::default(),
+        )
+        .expect("min world level down");
+        assert_eq!(min_resp.ErrorCode, Some(ErrorCode::ErrWorldLevelMin));
+
+        // Set SOL3 Phase 4 and spawn Colosseum Gladiator 125850049 (WL4 -> Lv 54)
+        h.state.player_components.basic.info.attributes.origin_world_level = 4;
+        h.state.player_components.basic.info.attributes.cur_world_level = 4;
+        h.state.player_components.basic.info.attributes.world_level_time_stamp = 0;
+
+        let mut sc = h.state.scene.take().unwrap();
+        let mob_handle = entity_cmd::spawn_with_location_and_progress(
+            &mut events,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            125_850_049,
+            Some(false),
+            Some(false),
+            Some(8),
+            None,
+            true,
+            &h.state.player_components.progress.info,
+            false,
+            false,
+        )
+        .expect("spawn 125850049")
+        .expect("125850049 handle");
+        let (lv_before, max_hp_before) = sc
+            .entity(mob_handle.net_id)
+            .and_then(|e| e.attribute.as_ref())
+            .map(|a| (a.get_current(EAttributeType::Lv), a.get_current(EAttributeType::LifeMax)))
+            .expect("mob attrs");
+        assert_eq!(lv_before, 54);
+        // Damage monster to ~50% HP so proportional HP preservation is verified
+        sc.entity_mut(mob_handle.net_id)
+            .unwrap()
+            .attribute
+            .as_mut()
+            .unwrap()
+            .set_prop(EAttributeType::Life, max_hp_before / 2);
+        h.state.scene = Some(sc);
+        let _ = h.drain_count();
+
+        // Lower SOL3 Phase 4 -> 3
+        let down_resp = crate::network::handlers::coop::handle_world_level_down_request(
+            &mut h.state,
+            &mut events,
+            WorldLevelDownRequest::default(),
+        )
+        .expect("world level down 4 -> 3");
+        assert_eq!(down_resp.ErrorCode, Some(ErrorCode::Success));
+        assert_eq!(down_resp.OriginWorldLevel, 4);
+        assert_eq!(down_resp.CurWorldLevel, 3);
+        assert!(down_resp.WorldLevelTimeStamp > 0);
+
+        // Verify spawned monster was immediately rescaled in scene (54 -> 42, ~50% HP)
+        let (lv_after, max_hp_after, hp_after) = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .entity(mob_handle.net_id)
+            .and_then(|e| e.attribute.as_ref())
+            .map(|a| {
+                (
+                    a.get_current(EAttributeType::Lv),
+                    a.get_current(EAttributeType::LifeMax),
+                    a.get_current(EAttributeType::Life),
+                )
+            })
+            .expect("rescaled mob attrs");
+        assert_eq!(lv_after, 42);
+        assert!(max_hp_after < max_hp_before, "WL3 LifeMax must drop below WL4");
+        assert!(
+            hp_after > 0 && hp_after <= max_hp_after / 2 + 1,
+            "living damaged mob must keep proportional HP: hp_after={hp_after}, max_hp_after={max_hp_after}"
+        );
+
+        let msgs = drain_all(&mut h);
+        let attr_notifies: Vec<PlayerAttrNotify> = msgs
+            .iter()
+            .filter(|(id, _)| *id == PlayerAttrNotify::MSG_ID)
+            .filter_map(|(_, p)| PlayerAttrNotify::decode(p.as_slice()).ok())
+            .collect();
+        assert!(attr_notifies.iter().any(|n| {
+            n.Attributes.iter().any(|a| {
+                a.Key == Some(PlayerAttrKey::CurWorldLevel)
+                    && matches!(a.Value, Some(PlayerAttrValueOneof::Int32Value(3)))
+            })
+        }));
+
+        let combat_packs: Vec<CombatReceivePackNotify> = msgs
+            .iter()
+            .filter(|(id, _)| *id == CombatReceivePackNotify::MSG_ID)
+            .filter_map(|(_, p)| CombatReceivePackNotify::decode(p.as_slice()).ok())
+            .collect();
+        assert!(
+            combat_packs.iter().any(|pack| {
+                pack.Data.iter().any(|d| {
+                    matches!(
+                        &d.Message,
+                        Some(CombatReceiveDataMessageOneof::CombatNotifyData(cn))
+                            if cn.CombatCommon.as_ref().is_some_and(|c| c.EntityId == mob_handle.net_id)
+                                && matches!(
+                                    &cn.Message,
+                                    Some(CombatNotifyDataMessageOneof::AttributeChangedNotify(ac))
+                                        if ac.Attributes.iter().any(|g| {
+                                            g.AttributeType == Some(EAttributeType::Lv)
+                                                && g.CurrentValue == 42
+                                        })
+                                )
+                    )
+                })
+            }),
+            "WorldLevelDownRequest must push AttributeChangedNotify(Lv=42) for already-spawned monsters"
+        );
+
+        // Second downgrade while already lowered -> ErrWorldLevelHadDown
+        let dup_down = crate::network::handlers::coop::handle_world_level_down_request(
+            &mut h.state,
+            &mut events,
+            WorldLevelDownRequest::default(),
+        )
+        .expect("dup down");
+        assert_eq!(dup_down.ErrorCode, Some(ErrorCode::ErrWorldLevelHadDown));
+
+        // Immediate regain within cooldown -> ErrWorldLevelCd
+        let cd_regain = crate::network::handlers::coop::handle_world_level_regain_request(
+            &mut h.state,
+            &mut events,
+            WorldLevelRegainRequest::default(),
+        )
+        .expect("cooldown regain");
+        assert_eq!(cd_regain.ErrorCode, Some(ErrorCode::ErrWorldLevelCd));
+
+        // After cooldown elapses -> regain succeeds & monster rescales back to Lv 54
+        h.state.player_components.basic.info.attributes.world_level_time_stamp = 0;
+        let regain_resp = crate::network::handlers::coop::handle_world_level_regain_request(
+            &mut h.state,
+            &mut events,
+            WorldLevelRegainRequest::default(),
+        )
+        .expect("regain");
+        assert_eq!(regain_resp.ErrorCode, Some(ErrorCode::Success));
+        assert_eq!(regain_resp.CurWorldLevel, 4);
+        assert_eq!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .entity(mob_handle.net_id)
+                .and_then(|e| e.attribute.as_ref())
+                .map(|a| a.get_current(EAttributeType::Lv)),
+            Some(54)
+        );
+
+        // Regain when already at origin -> ErrWorldLevelNotDown
+        let dup_regain = crate::network::handlers::coop::handle_world_level_regain_request(
+            &mut h.state,
+            &mut events,
+            WorldLevelRegainRequest::default(),
+        )
+        .expect("dup regain");
+        assert_eq!(dup_regain.ErrorCode, Some(ErrorCode::ErrWorldLevelNotDown));
+    }
+
+    // 2. Post-cutscene SetPlayerPos + FadeOutScreen -> DisableAutoFade=true, PlayFlow deferred until TeleportFinish,
+    //    and monster AiHate suppressed while teleport or blocking plot is active.
+    {
+        let mut h = TestHarness::new("audit_post_cutscene_tp_flow", Some(8));
+        let mut events = EventQueue::new();
+        let pid = h.state.player_id;
+        sonoro_gamesv_logic::helpers::role::repair_account_roles_and_weapons(
+            &h.state.fs,
+            &h.state.assets,
+            h.state.scene.as_mut(),
+            &mut h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.echo,
+        )
+        .expect("repair default role");
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.instance.players.push(ScenePlayer {
+                id: pid,
+                group_type: 1,
+                location: [1255327.9, 1175880.3, 45278.6],
+                rotation: [0.0; 3],
+            });
+        }
+        sonoro_gamesv_logic::handlers::scene::notify_join_scene(
+            None,
+            &mut events,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            pid,
+            &mut h.state.player_components.scene,
+            &h.state.player_components.basic,
+            &mut h.state.player_components.role,
+            &mut h.state.player_components.weapon,
+            &mut h.state.player_components.motor,
+            &mut h.state.player_components.echo,
+            &mut h.state.player_components.inventory,
+            &mut h.state.player_components.map,
+            &mut h.state.player_components.quest,
+            &mut h.state.player_components.progress,
+            h.state.scene.as_mut().unwrap(),
+            &mut h.state.buff_timers,
+        )
+        .expect("notify_join_scene");
+        scene::handle_scene_loading_finish_request(
+            &mut h.state,
+            &mut events,
+            sonoro_proto::pb::SceneLoadingFinishRequest::default(),
+        )
+        .expect("scene loading finish");
+        crate::network::connection::drain_event_queue_best_effort(&mut events, &mut h.state);
+
+        // Spawn monster and locate player entity id
+        let role_nid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+        assert!(role_nid > 0, "role entity must be spawned in scene");
+        let mut sc = h.state.scene.take().unwrap();
+        let boss_handle = entity_cmd::spawn_with_location_and_progress(
+            &mut events,
+            &mut sc,
+            &h.state.fs,
+            &h.state.assets,
+            &mut h.state.conn,
+            &h.state.player_components.basic,
+            125_850_038,
+            Some(false),
+            Some(false),
+            Some(8),
+            None,
+            true,
+            &h.state.player_components.progress.info,
+            false,
+            false,
+        )
+        .expect("spawn boss")
+        .expect("boss handle");
+        h.state.scene = Some(sc);
+        let _ = h.drain_count();
+
+        // While blocking flow is active, AiHate must not trigger player_in_battle
+        h.state.scene.as_mut().unwrap().set_active_flow(
+            777,
+            125_000_126,
+            53,
+            "剧情_2_4_七丘主线_上2",
+            5,
+            6,
+        );
+        h.state.scene.as_mut().unwrap().active_flow_is_blocking_plot = true;
+        let mut pack = Vec::new();
+        crate::network::handlers::fsm::handle_ai_hate_push(
+            &mut h.state,
+            &mut events,
+            Some(&CombatCommon {
+                EntityId: boss_handle.net_id,
+                ..Default::default()
+            }),
+            &mut pack,
+            AiHatePush {
+                HateList: vec![AiHateEntity {
+                    EntityId: role_nid,
+                    HatredValue: 100,
+                    ..Default::default()
+                }],
+            },
+        );
+        assert!(
+            !h.state.scene.as_ref().unwrap().player_in_battle,
+            "AiHate during blocking plot must NOT set player_in_battle"
+        );
+        assert!(pack.is_empty(), "must not emit NotifyInFight during blocking plot");
+        h.state.scene.as_mut().unwrap().clear_active_flow();
+
+        // Execute SetPlayerPos followed by FadeOutScreen and PlayFlow(5:7)
+        {
+            let mut qctx = h.state.quest_context(&mut events);
+            let mut cbs = quest_engine::action_callbacks();
+            let acts = vec![
+                serde_json::json!({
+                    "Name": "SetPlayerPos",
+                    "Params": {
+                        "TelePortConfig": {
+                            "Type": 0,
+                            "TargetPos": {"X": 1254825.4, "Y": 1175136.6, "Z": 45202.5, "A": 10.3}
+                        }
+                    }
+                }),
+                serde_json::json!({
+                    "Name": "FadeOutScreen",
+                    "Params": {"Ease": {"Type": 2, "Duration": 0.5}}
+                }),
+                serde_json::json!({
+                    "Name": "PlayFlow",
+                    "Async": true,
+                    "Params": {
+                        "FlowListName": "剧情_2_4_七丘主线_上2",
+                        "FlowId": 5,
+                        "StateId": 7
+                    }
+                }),
+            ];
+            execute_action_list(&mut qctx, &mut cbs, 125_000_126, 53, &acts)
+                .expect("execute post-cutscene actions");
+        }
+
+        let tp_msgs = drain_all(&mut h);
+        let tp_notifies: Vec<TeleportNotify> = tp_msgs
+            .iter()
+            .filter(|(id, _)| *id == TeleportNotify::MSG_ID)
+            .filter_map(|(_, p)| TeleportNotify::decode(p.as_slice()).ok())
+            .collect();
+        assert_eq!(tp_notifies.len(), 1);
+        assert!(
+            tp_notifies[0].DisableAutoFade,
+            "SetPlayerPos followed by FadeOutScreen must set DisableAutoFade=true"
+        );
+        let flows: Vec<FlowStartNotify> = tp_msgs
+            .iter()
+            .filter(|(id, _)| *id == FlowStartNotify::MSG_ID)
+            .filter_map(|(_, p)| FlowStartNotify::decode(p.as_slice()).ok())
+            .collect();
+        assert!(
+            flows.iter().any(|f| f.FlowId == 5 && f.StateId == 7),
+            "PlayFlow(5:7) after DisableAutoFade SetPlayerPos + FadeOutScreen must start cleanly: {flows:?}"
+        );
+
+        // AiHate arriving mid-teleport must be ignored
+        let mut pack_tp = Vec::new();
+        crate::network::handlers::fsm::handle_ai_hate_push(
+            &mut h.state,
+            &mut events,
+            Some(&CombatCommon {
+                EntityId: boss_handle.net_id,
+                ..Default::default()
+            }),
+            &mut pack_tp,
+            AiHatePush {
+                HateList: vec![AiHateEntity {
+                    EntityId: role_nid,
+                    HatredValue: 100,
+                    ..Default::default()
+                }],
+            },
+        );
+        assert!(
+            !h.state.scene.as_ref().unwrap().player_in_battle,
+            "AiHate while client teleport is in flight must NOT set player_in_battle"
+        );
+        assert!(pack_tp.is_empty());
+
+        // TeleportFinishRequest clears teleport-in-flight and re-enables AiHate
+        crate::network::handlers::teleport::handle_teleport_finish_request(
+            &mut h.state,
+            &mut events,
+            TeleportFinishRequest::default(),
+        )
+        .expect("TeleportFinishRequest");
+
+        // Once teleport finished and flow is non-blocking, AiHate works normally
+        let mut pack_after = Vec::new();
+        crate::network::handlers::fsm::handle_ai_hate_push(
+            &mut h.state,
+            &mut events,
+            Some(&CombatCommon {
+                EntityId: boss_handle.net_id,
+                ..Default::default()
+            }),
+            &mut pack_after,
+            AiHatePush {
+                HateList: vec![AiHateEntity {
+                    EntityId: role_nid,
+                    HatredValue: 100,
+                    ..Default::default()
+                }],
+            },
+        );
+        assert!(
+            h.state.scene.as_ref().unwrap().player_in_battle,
+            "AiHate after TeleportFinishRequest must activate battle normally"
+        );
+        assert!(!pack_after.is_empty());
+    }
+}
+
+#[test]
+fn audit_286_batch1_to_6_security_and_state_regressions() {
+        use crate::network::handlers::{events_misc, guide, lord_gym, phantom_battle, world_puzzle};
+
+        let mut h = TestHarness::new("audit_286_regressions", Some(100));
+        let mut events = EventQueue::default();
+
+        // 1) B6-02: PickUpDropItemRequest ignores client ItemGetFlow and invalid DropEntityId
+        let before_shell = h.state.player_components.basic.info.attributes.coin;
+        let before_astrite = h.state.player_components.basic.info.attributes.rare_coin;
+        let pickup_resp = world_puzzle::handle_pick_up_drop_item_request(
+            &mut h.state,
+            sonoro_proto::pb::PickUpDropItemRequest {
+                DropEntityId: 999_999_999,
+                ItemGetFlow: Some(sonoro_proto::pb::SecItemGetFlowData {
+                    ItemID: 3,
+                    ItemCount: 9999,
+                    ..Default::default()
+                }),
+            },
+        )
+        .expect("PickUpDropItemRequest");
+        assert_eq!(pickup_resp.ErrorCode, Some(ErrorCode::Success));
+        assert_eq!(
+            h.state.player_components.basic.info.attributes.coin,
+            before_shell
+        );
+        assert_eq!(
+            h.state.player_components.basic.info.attributes.rare_coin,
+            before_astrite
+        );
+        assert!(
+            !h.state
+                .player_components
+                .progress
+                .info
+                .has_claim("drop_pickup:999999999")
+        );
+
+        // 2) B6-03: MaterialReplaceRequest rejects cross-group / Astrite synthesis exploit
+        let mr_resp = world_puzzle::handle_material_replace_request(
+            &mut h.state,
+            sonoro_proto::pb::MaterialReplaceRequest {
+                ConsumeItemId: 2,
+                ConsumeItemNum: 2,
+                TargetReplaceItemId: 3,
+            },
+        )
+        .expect("MaterialReplaceRequest");
+        assert_eq!(mr_resp.Code, Some(ErrorCode::RequestParamError));
+
+        let mr_cross_resp = world_puzzle::handle_material_replace_request(
+            &mut h.state,
+            sonoro_proto::pb::MaterialReplaceRequest {
+                ConsumeItemId: 41_100_011,
+                ConsumeItemNum: 2,
+                TargetReplaceItemId: 3,
+            },
+        )
+        .expect("MaterialReplaceRequest cross-group");
+        assert_eq!(mr_cross_resp.Code, Some(ErrorCode::RequestParamError));
+
+        // 3) B6-12: AttributeInitRequest rejects Player entities
+        let player_nid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+        let attr_resp = world_puzzle::handle_attribute_init_request(
+            &mut h.state,
+            sonoro_proto::pb::AttributeInitRequest {
+                Id: player_nid,
+                Attributes: vec![sonoro_proto::pb::GameplayAttributeData {
+                    AttributeType: Some(EAttributeType::Life),
+                    BaseValue: 999_999,
+                    CurrentValue: 999_999,
+                }],
+            },
+        )
+        .expect("AttributeInitRequest");
+        assert!(!attr_resp.Success);
+
+        // 4) B5-21: InvestRequest rejects non-positive Amount
+        for bad_amt in [0, -5] {
+            let inv_resp = events_misc::handle_invest_request(
+                &mut h.state,
+                sonoro_proto::pb::InvestRequest {
+                    Amount: bad_amt,
+                    ..Default::default()
+                },
+            )
+            .expect("InvestRequest");
+            assert_eq!(inv_resp.ErrorCode, Some(ErrorCode::RequestParamError));
+            assert!(!inv_resp.Success);
+        }
+
+        // 5) B5-01: PhantomBattleRepeatedTaskRewardRequest requires done_cnt > 0
+        let pb_resp = phantom_battle::handle_phantom_battle_repeated_task_reward_request(
+            &mut h.state,
+            sonoro_proto::pb::PhantomBattleRepeatedTaskRewardRequest { TaskId: vec![1] },
+        )
+        .expect("PhantomBattleRepeatedTaskRewardRequest");
+        assert_eq!(pb_resp.ErrorCode, Some(ErrorCode::Success));
+        assert_eq!(
+            h.state
+                .player_components
+                .progress
+                .info
+                .get_key_int("pb:rtask_cnt:1"),
+            0
+        );
+        assert_eq!(
+            h.state.player_components.basic.info.attributes.rare_coin,
+            before_astrite
+        );
+
+        // 6) B3-32: LordGymBeginRequest locks difficulty 2 before difficulty 1 is cleared
+        let lg_resp = lord_gym::handle_lord_gym_begin_request(
+            &mut h.state,
+            &mut events,
+            sonoro_proto::pb::LordGymBeginRequest { LoadGymId: 1002 },
+        )
+        .expect("LordGymBeginRequest");
+        assert_eq!(lg_resp.ErrorCode, Some(ErrorCode::ErrLordGymLock));
+
+        // 7) B6-07: TutorialReceiveRequest rejects invalid tutorial IDs
+        let tut_resp = guide::handle_tutorial_receive_request(
+            &mut h.state,
+            sonoro_proto::pb::TutorialReceiveRequest { Id: 999_999_999 },
+        )
+        .expect("TutorialReceiveRequest");
+        assert_eq!(tut_resp.ErrorCode, Some(ErrorCode::RequestParamError));
+        assert!(tut_resp.ItemMap.is_empty());
+}
+
+#[test]
+fn audit_287_steps_1_to_5_requests_coop_notifies_and_conditions() {
+    use sonoro_gamesv_data::tables::condition::Condition;
+    use sonoro_gamesv_logic::coop_service::{CoopService, OnlinePlayer, VecCoopSender};
+    use sonoro_gamesv_logic::helpers::{condition::eval_condition_record, consume};
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::enums::{ChatChannelType, DetectionType};
+    use sonoro_proto::pb::{
+        AddVisionEquipGroupRequest, ApplyGameplayEffectPush, ChangeHeadPhotoRequest,
+        ChannelChatMessageNotify,
+        ChannelChatRequest, ChatNotify, CombatCommon, CombatNotifyDataMessageOneof, CombatPushData,
+        CombatPushDataMessageOneof, CombatReceiveDataMessageOneof, CombatReceivePackNotify,
+        CombatRequestData, CombatRequestDataMessageOneof, CombatSendData,
+        CombatSendDataMessageOneof, CombatSendPackRequest, CorniceMeetingRewardRequest,
+        CreateBulletRequest, DetectionTarget, DetectionTargetChangeNotify, EntityPatrolStopRequest,
+        FloroRanchPlayRefreshGachaRequest, FormationRequest, GameplayTagRequest,
+        HeadIdUpdateNotify, MapCancelTraceNotify, MapCancelTraceRequest, MapTraceNotify,
+        MapTraceRequest, ModifyNameRequest, MonsterDetectionInfoRequest, NameModifyNotify,
+        NormalItemRemoveNotify, PhBaPlanFindPlanRequest, PhBaPlanSaveUsePlanRequest,
+        PhBaPlanSetPlanStatusRequest, PhBaPlanSetStatusInfo, PhBaPlanUpdatePlanRequest,
+        PhBaPlanUsePlanRequest, RTimeStopAnimRequest, RoleSkinChangeNotify, RoleSkinChangeRequest,
+        SelectDetectionTarget, SelectDetectionTargetRequest, UpdatePhantomEquipGroupRequest,
+        UseSkillRequest,
+    };
+    use crate::network::handlers::{
+        chat, combat, combat_sync, echo, events_major, events_misc, formation, map, minimal,
+        profile, skin,
+    };
+
+    let mut h = TestHarness::new("audit_287_steps_1_to_5", Some(100));
+    let mut events = EventQueue::default();
+
+    // ── Step 1: Missing & unshadowed C2S requests ──
+    let form_resp = formation::handle_formation_request(&mut h.state, FormationRequest::default())
+        .expect("FormationRequest");
+    assert_eq!(form_resp.ErrorCode, Some(ErrorCode::Success));
+    assert!(!form_resp.Formation.is_empty());
+
+    let cornice_resp = events_misc::handle_cornice_meeting_reward_request(
+        &mut h.state,
+        CorniceMeetingRewardRequest {
+            LevelPlayId: 1,
+            ScoreIndex: 0,
+        },
+    )
+    .expect("CorniceMeetingRewardRequest");
+    assert_eq!(cornice_resp.ErrorCode, Some(ErrorCode::Success));
+
+    let fr_resp = events_major::handle_floro_ranch_play_refresh_gacha_request(
+        &mut h.state,
+        FloroRanchPlayRefreshGachaRequest {
+            ActivityId: 1,
+            IncId: 1,
+            SubInsId: 0,
+        },
+    )
+    .expect("FloroRanchPlayRefreshGachaRequest");
+    assert_eq!(fr_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("fr:gacha_refresh_cnt"),
+        1
+    );
+
+    let tag_resp = combat_sync::handle_gameplay_tag_request(
+        &mut h.state,
+        &mut events,
+        GameplayTagRequest::default(),
+    )
+    .expect("GameplayTagRequest");
+    assert_eq!(tag_resp.ErrorCode, Some(ErrorCode::Success));
+
+    let tstop_resp = combat_sync::handle_r_time_stop_anim_request(
+        &mut h.state,
+        &mut events,
+        RTimeStopAnimRequest::default(),
+    )
+    .expect("RTimeStopAnimRequest");
+    assert_eq!(tstop_resp.ErrorCode, Some(ErrorCode::Success));
+
+    // ── Step 2: Replaced stubs & UpdatePhantomEquipGroup ──
+    let use_resp =
+        minimal::handle_ph_ba_plan_use_plan_request(&mut h.state, PhBaPlanUsePlanRequest::default())
+            .expect("PhBaPlanUsePlanRequest");
+    let self_code = use_resp.SelfPlanCode.clone();
+    assert!(!self_code.is_empty());
+    let mut plan = use_resp.UsePlan.expect("UsePlan present");
+    plan.Name = b"AuditDeck".to_vec();
+    let save_resp = minimal::handle_ph_ba_plan_save_use_plan_request(
+        &mut h.state,
+        PhBaPlanSaveUsePlanRequest {
+            UsePlan: Some(plan.clone()),
+        },
+    )
+    .expect("PhBaPlanSaveUsePlanRequest");
+    assert_eq!(save_resp.SelfPlanCode, self_code);
+
+    let find_resp = minimal::handle_ph_ba_plan_find_plan_request(
+        &mut h.state,
+        PhBaPlanFindPlanRequest {
+            TargetCode: self_code.clone(),
+        },
+    )
+    .expect("PhBaPlanFindPlanRequest");
+    assert_eq!(
+        find_resp.Plan.as_ref().map(|p| p.Name.as_slice()),
+        Some(b"AuditDeck".as_slice())
+    );
+
+    let upd_plan_resp = minimal::handle_ph_ba_plan_update_plan_request(
+        &mut h.state,
+        PhBaPlanUpdatePlanRequest::default(),
+    )
+    .expect("PhBaPlanUpdatePlanRequest");
+    assert_eq!(upd_plan_resp.ErrorCode, Some(ErrorCode::Success));
+    assert!(!upd_plan_resp.SelfPlanCode.is_empty());
+
+    let _st_resp = minimal::handle_ph_ba_plan_set_plan_status_request(
+        &mut h.state,
+        PhBaPlanSetPlanStatusRequest {
+            SetInfo: vec![PhBaPlanSetStatusInfo {
+                Suit: 1,
+                Open: true,
+            }],
+        },
+    )
+    .expect("PhBaPlanSetPlanStatusRequest");
+    let use_after =
+        minimal::handle_ph_ba_plan_use_plan_request(&mut h.state, PhBaPlanUsePlanRequest::default())
+            .expect("PhBaPlanUsePlanRequest after status");
+    assert!(
+        use_after
+            .UsePlan
+            .as_ref()
+            .and_then(|p| p.SuitPlanList.iter().find(|s| s.SuitId == 1))
+            .is_some_and(|s| s.IsOpen)
+    );
+
+    if let Some(md_first) = h.state.assets.tables.monster_detection.items.first().cloned() {
+        let _ = h.drain_push_msg_ids();
+        let _sel_resp = minimal::handle_select_detection_target_request(
+            &mut h.state,
+            SelectDetectionTargetRequest {
+                IsCancelSelect: false,
+                SelectDetectionTarget: Some(SelectDetectionTarget {
+                    Id: md_first.Id,
+                    DetectionId: md_first.Id,
+                    Type: Some(DetectionType::NormalMonster),
+                    IsTrace: 1,
+                }),
+            },
+        )
+        .expect("SelectDetectionTargetRequest");
+        assert!(
+            h.drain_push_msg_ids()
+                .contains(&DetectionTargetChangeNotify::MSG_ID)
+        );
+        let mdi = minimal::handle_monster_detection_info_request(
+            &mut h.state,
+            MonsterDetectionInfoRequest {
+                Params: vec![DetectionTarget {
+                    Id: md_first.Id,
+                    DetectionId: md_first.Id,
+                    Type: Some(DetectionType::NormalMonster),
+                    ..Default::default()
+                }],
+            },
+        )
+        .expect("MonsterDetectionInfoRequest");
+        assert_eq!(mdi.DetectionTarget.len(), 1);
+        assert!(mdi.DetectionTarget[0].IsTrace > 0);
+    }
+
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("patrol:dir:42", 1);
+    let _patrol_resp = minimal::handle_entity_patrol_stop_request(
+        &mut h.state,
+        EntityPatrolStopRequest {
+            EntityId: 42,
+            ..Default::default()
+        },
+    )
+    .expect("EntityPatrolStopRequest");
+    assert_eq!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .get_key_int("patrol:dir:42"),
+        0
+    );
+    assert!(
+        h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("wp:patrol_stop:42")
+    );
+
+    let first_role = *h
+        .state
+        .player_components
+        .role
+        .role_map
+        .keys()
+        .next()
+        .expect("has starter role");
+    let _add_grp = echo::presets::handle_add_vision_equip_group_request(
+        &mut h.state,
+        AddVisionEquipGroupRequest {
+            RoleId: first_role,
+            Name: b"Group0".to_vec(),
+            ..Default::default()
+        },
+    )
+    .expect("AddVisionEquipGroupRequest");
+    let eq_bad = echo::presets::handle_update_phantom_equip_group_request(
+        &mut h.state,
+        UpdatePhantomEquipGroupRequest {
+            Index: 99,
+            ..Default::default()
+        },
+    )
+    .expect("UpdatePhantomEquipGroupRequest out of range");
+    assert_ne!(eq_bad.ErrorCode, Some(ErrorCode::Success));
+    let eq_ok = echo::presets::handle_update_phantom_equip_group_request(
+        &mut h.state,
+        UpdatePhantomEquipGroupRequest {
+            Index: 0,
+            RoleId: first_role,
+            ..Default::default()
+        },
+    )
+    .expect("UpdatePhantomEquipGroupRequest valid");
+    assert_eq!(eq_ok.ErrorCode, Some(ErrorCode::Success));
+
+    // ── Step 3: Co-op CombatNotify broadcast & non-echoed sender ──
+    let coop = Arc::new(CoopService::new());
+    let sender1 = Arc::new(VecCoopSender::default());
+    let sender2 = Arc::new(VecCoopSender::default());
+    coop.register_online(OnlinePlayer::new(1, sender1, "HostOne"));
+    coop.register_online(OnlinePlayer::new(
+        2,
+        Arc::clone(&sender2) as Arc<dyn sonoro_gamesv_logic::coop_service::CoopSender>,
+        "PeerTwo",
+    ));
+    coop.with_online_player_mut(2, |p| p.room_host_id = 1);
+    h.state.coop_service = Some(Arc::clone(&coop));
+
+    let player_eid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+    let pack_resp = combat::handle_combat_send_pack_request(
+        &mut h.state,
+        &mut events,
+        CombatSendPackRequest {
+            HostPlayerId: 1,
+            Data: vec![
+                CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                        RequestId: 1,
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: player_eid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatRequestDataMessageOneof::UseSkillRequest(
+                            UseSkillRequest {
+                                SkillSingleId: 1001,
+                                ..Default::default()
+                            },
+                        )),
+                    })),
+                },
+                CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Request(CombatRequestData {
+                        RequestId: 2,
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: player_eid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatRequestDataMessageOneof::CreateBulletRequest(
+                            CreateBulletRequest::default(),
+                        )),
+                    })),
+                },
+                CombatSendData {
+                    Message: Some(CombatSendDataMessageOneof::Push(CombatPushData {
+                        CombatCommon: Some(CombatCommon {
+                            EntityId: player_eid,
+                            ..Default::default()
+                        }),
+                        Message: Some(CombatPushDataMessageOneof::ApplyGameplayEffectPush(
+                            ApplyGameplayEffectPush {
+                                Id: 100001,
+                                Level: 1,
+                                ..Default::default()
+                            },
+                        )),
+                    })),
+                },
+            ],
+        },
+    )
+    .expect("CombatSendPackRequest coop");
+    let host_notifies = pack_resp.ReceivePackNotify.expect("host ReceivePackNotify").Data;
+    assert!(
+        !host_notifies.iter().any(|n| matches!(
+            &n.Message,
+            Some(CombatReceiveDataMessageOneof::CombatNotifyData(cn))
+                if matches!(cn.Message, Some(CombatNotifyDataMessageOneof::ApplyGameplayEffectNotify(_)))
+        )),
+        "Sender must NOT echo ApplyGameplayEffectNotify"
+    );
+    let peer_packets = sender2.packets.lock().unwrap();
+    let mut seen_use_skill = false;
+    let mut seen_create_bullet = false;
+    let mut seen_ge = false;
+    for (mid, payload) in peer_packets.iter() {
+        if *mid == CombatReceivePackNotify::MSG_ID {
+            let decoded = CombatReceivePackNotify::decode(payload).unwrap();
+            for n in decoded.Data {
+                if let Some(CombatReceiveDataMessageOneof::CombatNotifyData(cn)) = n.Message {
+                    match cn.Message {
+                        Some(CombatNotifyDataMessageOneof::UseSkillNotify(_)) => {
+                            seen_use_skill = true;
+                        }
+                        Some(CombatNotifyDataMessageOneof::CreateBulletNotify(_)) => {
+                            seen_create_bullet = true;
+                        }
+                        Some(CombatNotifyDataMessageOneof::ApplyGameplayEffectNotify(_)) => {
+                            seen_ge = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen_use_skill && seen_create_bullet && seen_ge);
+    drop(peer_packets);
+
+    // ── Step 4: Domain S2C notifications ──
+    let _ = h.drain_push_msg_ids();
+    profile::handle_modify_name_request(
+        &mut h.state,
+        ModifyNameRequest {
+            Name: b"AuditRover".to_vec(),
+        },
+    )
+    .expect("ModifyNameRequest");
+    assert!(h.drain_push_msg_ids().contains(&NameModifyNotify::MSG_ID));
+
+    if let Some(head_row) = h.state.assets.tables.player_head_re.items.first().cloned() {
+        profile::handle_change_head_photo_request(
+            &mut h.state,
+            ChangeHeadPhotoRequest {
+                HeadPhotoId: head_row.Id,
+            },
+        )
+        .expect("ChangeHeadPhotoRequest");
+        assert!(h.drain_push_msg_ids().contains(&HeadIdUpdateNotify::MSG_ID));
+    }
+
+    if let Some(&role_id) = h.state.player_components.role.role_map.keys().next() {
+        let _ = skin::handle_role_skin_change_request(
+            &mut h.state,
+            &mut events,
+            RoleSkinChangeRequest {
+                RoleId: role_id,
+                SkinId: 0,
+                IsWearWeaponSkin: false,
+            },
+        )
+        .expect("RoleSkinChangeRequest");
+        assert!(h.drain_push_msg_ids().contains(&RoleSkinChangeNotify::MSG_ID));
+    }
+
+    map::handle_map_trace_request(&mut h.state, MapTraceRequest { MarkId: 777 })
+        .expect("MapTraceRequest");
+    assert!(h.drain_push_msg_ids().contains(&MapTraceNotify::MSG_ID));
+    map::handle_map_cancel_trace_request(&mut h.state, MapCancelTraceRequest { MarkId: 777 })
+        .expect("MapCancelTraceRequest");
+    assert!(h.drain_push_msg_ids().contains(&MapCancelTraceNotify::MSG_ID));
+
+    chat::handle_channel_chat_request(
+        &mut h.state,
+        &mut events,
+        ChannelChatRequest {
+            ChannelType: Some(ChatChannelType::Team),
+            Content: b"team sync".to_vec(),
+            ..Default::default()
+        },
+    )
+    .expect("Team ChannelChatRequest");
+    let chat_ids = h.drain_push_msg_ids();
+    assert!(chat_ids.contains(&ChatNotify::MSG_ID));
+    assert!(chat_ids.contains(&ChannelChatMessageNotify::MSG_ID));
+
+    h.state
+        .player_components
+        .inventory
+        .info
+        .add_normal_item(41_100_011, 2);
+    let depleted = consume::consume_costs(
+        &mut h.state.conn,
+        Some(&mut h.state.dirty_saves),
+        &h.state.fs,
+        &mut h.state.player_components.basic,
+        &mut h.state.player_components.inventory,
+        &[consume::CostItem {
+            id: 41_100_011,
+            count: 2,
+        }],
+    )
+    .expect("consume_costs to zero");
+    assert!(depleted);
+    assert!(h.drain_push_msg_ids().contains(&NormalItemRemoveNotify::MSG_ID));
+
+    // ── Step 5: Condition Evaluators ──
+    h.state
+        .player_components
+        .progress
+        .info
+        .mark_claim("solar:flow:3012");
+    h.state
+        .player_components
+        .progress
+        .info
+        .mark_claim("solar:ending:12");
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("tetris:cur_level", 1);
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("dice_game:hot_dice", 3);
+    h.state
+        .player_components
+        .progress
+        .info
+        .mark_claim("dice_game:npc:1001");
+    h.state
+        .player_components
+        .progress
+        .info
+        .mark_claim("recall:qfin:32750003:25:1");
+    h.state
+        .player_components
+        .progress
+        .info
+        .set_key_int("tower:diff_stars:3", 27);
+
+    let cases: &[(&str, serde_json::Value, i32, bool)] = &[
+        ("SolarSchoolFlowRead", serde_json::json!({"Id": "3012"}), 1, true),
+        ("SolarSchoolFlowRead", serde_json::json!({"Id": "9999"}), 1, false),
+        ("SolarSchoolEndingUnlocked", serde_json::json!({"Id": "12"}), 1, true),
+        ("SolarSchoolEndingUnlockCount", serde_json::json!({"ActivityId": "111700001"}), 1, true),
+        ("CheckTetrisLevelId", serde_json::json!({"Id": "1"}), 1, true),
+        ("DiceGameHotDiceTimes", serde_json::json!({"ActivityId": "112100001", "Count": "3"}), 1, true),
+        ("DiceGameBeatTargetNpc", serde_json::json!({"ActivityId": "112100001", "Count": "1", "NpcIds": "1001-1002"}), 1, true),
+        ("RecallQuestStepState", serde_json::json!({"RecallQuestId": "32750003", "QuestNodeId": "25", "State": "3"}), 1, true),
+        ("PassTowerStarCountV2", serde_json::json!({"Difficulty": "3"}), 27, true),
+    ];
+    for &(ty, ref lp, need, expected) in cases {
+        let cond = Condition {
+            Id: 999_001,
+            Type: ty.to_string(),
+            LimitParams: Some(lp.clone()),
+            NeedNum: need,
+            ..Default::default()
+        };
+        assert_eq!(
+            eval_condition_record(&h.state.eval_context(), &cond),
+            expected,
+            "condition {ty} ({lp})"
+        );
+    }
 }

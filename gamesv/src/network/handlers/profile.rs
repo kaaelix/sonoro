@@ -7,12 +7,12 @@ use sonoro_proto::pb::{
     BirthdayInfoUpdateNotify, BirthdayInitRequest, BirthdayInitResponse, BirthdayShowSetRequest,
     BirthdayShowSetResponse, ChangeCardRequest, ChangeCardResponse, ChangeHeadPhotoRequest,
     ChangeHeadPhotoResponse, ChangePlayerTitleRequest, ChangePlayerTitleResponse,
-    DressPlayerTitleUpdateNotify, ModifyNameRequest, ModifyNameResponse, ModifySignatureRequest,
-    ModifySignatureResponse, PlayerAttr, PlayerAttrNotify, PlayerAttrValueOneof,
-    PlayerHeadDataRequest, PlayerHeadDataResponse,
-    PlayerNameUpdateNotify,
-    PlayerTitleInfo, PlayerTitleRequest, PlayerTitleResponse, ReadCardRequest, ReadCardResponse,
-    RoleShowListUpdateRequest, RoleShowListUpdateResponse,
+    DressPlayerTitleUpdateNotify, HeadIdUpdateNotify, ModifyNameRequest, ModifyNameResponse,
+    ModifySignatureRequest, ModifySignatureResponse, NameModifyNotify, PlayerAttr,
+    PlayerAttrNotify, PlayerAttrValueOneof, PlayerHeadDataRequest, PlayerHeadDataResponse,
+    PlayerNameUpdateNotify, PlayerTitleInfo, PlayerTitleRequest, PlayerTitleResponse,
+    ReadCardRequest, ReadCardResponse, RoleShowListUpdateRequest, RoleShowListUpdateResponse,
+    SignatureUpdateNotify,
 };
 
 use super::State;
@@ -291,6 +291,13 @@ pub fn handle_modify_name_request(
             LastModifyNameTime: last_modify,
         },
     );
+    let _ = state.conn.push_msg(
+        NameModifyNotify::MSG_ID,
+        &NameModifyNotify {
+            LastModifyNameTime: last_modify,
+            Name: name_bytes.clone(),
+        },
+    );
     if let Some(coop) = state.coop_service.as_ref() {
         coop.notify_player_info_change(
             state.player_id,
@@ -322,6 +329,12 @@ pub fn handle_change_head_photo_request(
         state.player_components.basic.info.attributes.head_photo = req.HeadPhotoId;
         save_basic_info(state)?;
         sync_coop_profile(state);
+        let _ = state.conn.push_msg(
+            HeadIdUpdateNotify::MSG_ID,
+            &HeadIdUpdateNotify {
+                HeadId: req.HeadPhotoId,
+            },
+        );
         if let Some(coop) = state.coop_service.as_ref() {
             coop.notify_player_info_change(
                 state.player_id,
@@ -377,6 +390,12 @@ pub fn handle_modify_signature_request(
                 ValueType: Some(PlayerAttrType::String),
                 Value: Some(PlayerAttrValueOneof::StringValue(sig_bytes.clone())),
             }],
+        },
+    );
+    let _ = state.conn.push_msg(
+        SignatureUpdateNotify::MSG_ID,
+        &SignatureUpdateNotify {
+            Signature: sig_bytes.clone(),
         },
     );
     if let Some(coop) = state.coop_service.as_ref() {

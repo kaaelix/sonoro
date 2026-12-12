@@ -13,6 +13,8 @@ pub struct EntityStateComponentLockConfig {
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct EntityStateComponent {
+    #[serde(default, deserialize_with = "super::super::de_present_bool")]
+    pub Disabled: Option<bool>,
     #[serde(default)]
     pub Type: Option<String>,
     #[serde(default)]

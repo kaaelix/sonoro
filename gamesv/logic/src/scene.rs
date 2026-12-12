@@ -379,6 +379,7 @@ pub struct Scene {
     pub lp_save_node_keys: Vec<u64>,
     pub trial_role_ids: Vec<i32>,
     pub pending_killed_removals: Vec<KilledRemovalEntry>,
+    pub killed_removal_retry_after_ms: i64,
     pub pending_buff_kills: Vec<i64>,
     pub dynamic_interact_options: Vec<DynamicInteractOption>,
     pub play_bubbles: Vec<PlayBubbleRecord>,
@@ -555,6 +556,7 @@ impl Scene {
             lp_save_node_keys: Vec::new(),
             trial_role_ids: Vec::new(),
             pending_killed_removals: Vec::new(),
+            killed_removal_retry_after_ms: 0,
             pending_buff_kills: Vec::new(),
             dynamic_interact_options: Vec::new(),
             play_bubbles: Vec::new(),
@@ -2026,6 +2028,9 @@ impl Scene {
             if hate.HatredValue < 1 {
                 continue;
             }
+            if self.phantom_role_entity_ids.contains(&hate.EntityId) {
+                return true;
+            }
             for maybe_role in &formation.roles {
                 let Some(role) = maybe_role else {
                     continue;
@@ -2168,10 +2173,16 @@ impl Scene {
     }
 
     pub fn next_killed_removal_wake_delay_ms(&self, now_ms: i64) -> Option<i64> {
-        self.pending_killed_removals
+        let min_delay = self
+            .pending_killed_removals
             .iter()
             .map(|e| if e.due_ms <= now_ms { 0 } else { e.due_ms - now_ms })
-            .min()
+            .min()?;
+        if self.killed_removal_retry_after_ms > now_ms {
+            Some(min_delay.max(self.killed_removal_retry_after_ms - now_ms))
+        } else {
+            Some(min_delay)
+        }
     }
 
     pub fn flush_due_killed_removals(
@@ -2181,9 +2192,11 @@ impl Scene {
         remove_infos: &mut Vec<EntityRemoveInfo>,
     ) {
         if self.pending_killed_removals.is_empty() {
+            self.killed_removal_retry_after_ms = 0;
             return;
         }
         let entries = std::mem::take(&mut self.pending_killed_removals);
+        let mut had_retry_err = false;
         for entry in entries {
             if entry.due_ms > now_ms {
                 self.pending_killed_removals.push(entry);
@@ -2194,6 +2207,7 @@ impl Scene {
             }
             if self.remove(fs, entry.entity_id).is_err() {
                 self.pending_killed_removals.push(entry);
+                had_retry_err = true;
                 continue;
             }
             remove_infos.push(EntityRemoveInfo {
@@ -2201,6 +2215,11 @@ impl Scene {
                 Type: Some(entry.remove_type),
             });
         }
+        self.killed_removal_retry_after_ms = if had_retry_err {
+            now_ms.saturating_add(1_000)
+        } else {
+            0
+        };
     }
 
     pub fn schedule_deferred_spatial_spawns(&mut self, due_ms: i64) {
@@ -2678,15 +2697,13 @@ impl Scene {
     }
 
     pub fn remove_bt_timer(&mut self, owner_id: i32, inc_id: i64, timer_type: &str) -> bool {
-        let Some(pos) = self.bt_timers.iter().position(|t| {
-            t.owner_id == owner_id
+        let before = self.bt_timers.len();
+        self.bt_timers.retain(|t| {
+            !(t.owner_id == owner_id
                 && t.inc_id == inc_id
-                && (timer_type.is_empty() || t.timer_type == timer_type)
-        }) else {
-            return false;
-        };
-        self.bt_timers.swap_remove(pos);
-        true
+                && (timer_type.is_empty() || t.timer_type == timer_type))
+        });
+        self.bt_timers.len() != before
     }
 
     pub fn clear_bt_timers(&mut self) {
@@ -3170,6 +3187,23 @@ impl Scene {
         self.take_dynamic_interact_options_for_bt_node(BtType::BtTypeQuest, quest_id, node_id)
     }
 
+    pub fn take_dynamic_interact_options_for_bt(
+        &mut self,
+        bt_type: BtType,
+        owner_id: i32,
+    ) -> Vec<DynamicInteractOption> {
+        let mut removed = Vec::new();
+        let mut i = self.dynamic_interact_options.len();
+        while i > 0 {
+            i -= 1;
+            let opt = &self.dynamic_interact_options[i];
+            if opt.bt_type == bt_type && opt.quest_id == owner_id {
+                removed.push(self.dynamic_interact_options.swap_remove(i));
+            }
+        }
+        removed
+    }
+
     pub fn take_dynamic_interact_options_for_bt_node(
         &mut self,
         bt_type: BtType,
@@ -3366,6 +3400,7 @@ impl Scene {
     }
 
     fn remove_entity_state(&mut self, index: usize, net_id: i64) {
+        self.movement.cancel(net_id);
         self.clear_fsm_encounter_target_references(net_id);
         self.remove_combine_relations_for_entity(net_id);
         self.dynamic_interact_options

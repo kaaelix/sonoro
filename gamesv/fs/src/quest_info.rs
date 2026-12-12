@@ -862,7 +862,7 @@ impl QuestInfo {
 
     pub fn alloc_flow_inc_id(&mut self) -> i64 {
         let id = self.next_flow_inc_id;
-        self.next_flow_inc_id += 1;
+        self.next_flow_inc_id = self.next_flow_inc_id.saturating_add(1);
         id
     }
 }

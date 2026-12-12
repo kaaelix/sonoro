@@ -519,6 +519,17 @@ pub fn handle_level_play_reward_request(
         .info
         .add_key_int(&key, i64::from(cnt))
         .clamp(0, i64::from(i32::MAX)) as i32;
+    let ex_key = if reward_id > 0 {
+        format!("lp:ex_reward_cnt:{reward_id}")
+    } else {
+        format!("lp:ex_reward_cnt:{resolved_cfg_id}")
+    };
+    let ex_reward_cnt = state
+        .player_components
+        .progress
+        .info
+        .add_key_int(&ex_key, i64::from(cnt))
+        .clamp(0, i64::from(i32::MAX)) as i32;
     if matched_lp_id > 0 {
         state
             .player_components
@@ -682,7 +693,7 @@ pub fn handle_level_play_reward_request(
             ExchangeRewardInfoNotify::MSG_ID,
             &ExchangeRewardInfoNotify {
                 ExchangeRewardId: reward_id,
-                Count: total_reward_cnt,
+                Count: ex_reward_cnt,
             },
         );
     }
@@ -715,7 +726,7 @@ pub fn handle_exchange_reward_info_request(
         }
     }
     for entry in &state.player_components.progress.info.dynamic.ints {
-        if let Some(id_str) = entry.key.strip_prefix("lp:reward_cnt:")
+        if let Some(id_str) = entry.key.strip_prefix("lp:ex_reward_cnt:")
             && let Ok(eid) = id_str.parse::<i32>()
             && entry.val > 0
         {
@@ -981,7 +992,7 @@ pub fn handle_inst_teleport_to_reset_point_request(
         let _ = state.conn.push_msg(
             TeleportNotify::MSG_ID,
             &TeleportNotify {
-                MapId: inst_id,
+                MapId: inst.MapConfigId,
                 Pos: Some(Vector {
                     X: pos[0],
                     Y: pos[1],

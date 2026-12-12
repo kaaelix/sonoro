@@ -92,9 +92,12 @@ impl JsonObjectScanner {
                                 return extract_state_key(slice);
                             }
                             let f = file.as_deref_mut()?;
+                            let saved_pos = f.stream_position().ok()?;
                             f.seek(SeekFrom::Start(self.obj_start)).ok()?;
                             let mut buf = vec![0u8; obj_len as usize];
-                            f.read_exact(&mut buf).ok()?;
+                            let read_res = f.read_exact(&mut buf);
+                            let _ = f.seek(SeekFrom::Start(saved_pos));
+                            read_res.ok()?;
                             extract_state_key(&buf)
                         });
                         if let Some(key) = key_opt

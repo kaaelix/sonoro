@@ -31,7 +31,7 @@ pub struct Components {
     pub RangeComponent: Option<super::range::RangeComponent>,
     pub InteractComponent: Option<super::interact::InteractComponent>,
     pub TeleportComponent: Option<super::teleport::TeleportComponent>,
-    pub DynamicTeleportComponent: Option<super::teleport::TeleportComponent>,
+    pub DynamicTeleportComponent: Option<super::teleport::DynamicTeleportComponent>,
     pub SceneItemMovementComponent: Option<super::scene_item_movement::SceneItemMovementComponent>,
     pub SplineComponent: Option<super::spline::SplineComponent>,
     pub VarComponent: Option<super::var::VarComponent>,
@@ -244,7 +244,8 @@ impl MergeFields for super::base_info::BaseInfoComponent {
 
 impl MergeFields for super::ai::AiComponent {
     fn merge_fields_from(&mut self, template: &Self) {
-        if self.AiId.is_none() { self.AiId = template.AiId.clone(); }
+        if self.Disabled.is_none() { self.Disabled = template.Disabled; }
+        if self.AiId.is_none() { self.AiId = template.AiId; }
         if self.AiTeamLevelId.is_none() { self.AiTeamLevelId = template.AiTeamLevelId; }
         if self.WeaponId.is_none() { self.WeaponId = template.WeaponId.clone(); }
         if self.InitState.is_none() { self.InitState = template.InitState.clone(); }
@@ -269,18 +270,26 @@ impl MergeFields for super::attribute::AttributeComponent {
 
 impl MergeFields for super::model::ModelComponent {
     fn merge_fields_from(&mut self, template: &Self) {
-        let _ = template;
+        if self.Disabled.is_none() { self.Disabled = template.Disabled; }
+        if self.ModelType.Type.is_empty() && !template.ModelType.Type.is_empty() {
+            self.ModelType.Type = template.ModelType.Type.clone();
+        }
+        if self.ModelType.ModelId == 0 && template.ModelType.ModelId != 0 {
+            self.ModelType.ModelId = template.ModelType.ModelId;
+        }
     }
 }
 
 impl MergeFields for super::monster::MonsterComponent {
     fn merge_fields_from(&mut self, template: &Self) {
+        if self.Disabled.is_none() { self.Disabled = template.Disabled; }
         if self.InitGasTag.is_none() { self.InitGasTag = template.InitGasTag.clone(); }
     }
 }
 
 impl MergeFields for super::entity_state::EntityStateComponent {
     fn merge_fields_from(&mut self, template: &Self) {
+        if self.Disabled.is_none() { self.Disabled = template.Disabled; }
         if self.Type.is_none() { self.Type = template.Type.clone(); }
         if self.State.is_none() { self.State = template.State.clone(); }
         if self.LockConfig.is_none() { self.LockConfig = template.LockConfig.clone(); }
@@ -295,6 +304,9 @@ impl MergeFields for super::reward::RewardComponent {
         if self.RewardId.is_none() { self.RewardId = template.RewardId.clone(); }
         if self.RewardType.is_none() { self.RewardType = template.RewardType.clone(); }
         if self.Disabled.is_none() { self.Disabled = template.Disabled.clone(); }
+        if self.DropOnEvent.is_none() { self.DropOnEvent = template.DropOnEvent; }
+        if self.RefreshConfig.is_none() { self.RefreshConfig = template.RefreshConfig.clone(); }
+        if self.RewardIdList.is_none() { self.RewardIdList = template.RewardIdList.clone(); }
     }
 }
 
@@ -344,10 +356,13 @@ fn merge_shape_config(dst: &mut super::range::ShapeConfig, src: &super::range::S
     }
     merge_opt_vec3(&mut dst.Center, &src.Center);
     merge_opt_vec3(&mut dst.Rotator, &src.Rotator);
+    if dst.VolumeKey.is_none() { dst.VolumeKey = src.VolumeKey.clone(); }
+    if dst.ActorRef.is_none() { dst.ActorRef = src.ActorRef.clone(); }
 }
 
 impl MergeFields for super::range::RangeComponent {
     fn merge_fields_from(&mut self, template: &Self) {
+        if self.Disabled.is_none() { self.Disabled = template.Disabled; }
         if self.ExtraRange.is_none() {
             self.ExtraRange = template.ExtraRange;
         }
@@ -363,7 +378,33 @@ impl MergeFields for super::interact::InteractComponent {
     fn merge_fields_from(&mut self, template: &Self) {
         if self.Disabled.is_none() { self.Disabled = template.Disabled.clone(); }
         if self.DoIntactType.is_none() { self.DoIntactType = template.DoIntactType.clone(); }
+        if self.InteractPoint.is_none() { self.InteractPoint = template.InteractPoint.clone(); }
+        if self.InteractDefaultCount.is_none() { self.InteractDefaultCount = template.InteractDefaultCount; }
+        if self.InteractIcon.is_none() { self.InteractIcon = template.InteractIcon.clone(); }
+        if self.TidContent.is_none() { self.TidContent = template.TidContent.clone(); }
+        if self.Options.is_empty() && !template.Options.is_empty() { self.Options = template.Options.clone(); }
         if self.RandomInteract.is_none() { self.RandomInteract = template.RandomInteract.clone(); }
+        if self.Range.is_none() { self.Range = template.Range; }
+        if self.InteractiveRange.is_none() { self.InteractiveRange = template.InteractiveRange; }
+        if self.InteractiveRangeAngle.is_none() { self.InteractiveRangeAngle = template.InteractiveRangeAngle; }
+        if self.MatchRoleOption.is_none() { self.MatchRoleOption = template.MatchRoleOption.clone(); }
+        if self.InteractAdditionalRange.is_none() { self.InteractAdditionalRange = template.InteractAdditionalRange; }
+        if self.InterruptActions.is_none() { self.InterruptActions = template.InterruptActions.clone(); }
+        if self.InterruptBehavior.is_none() { self.InterruptBehavior = template.InterruptBehavior.clone(); }
+        if self.AutoTriggerOptions.is_none() { self.AutoTriggerOptions = template.AutoTriggerOptions.clone(); }
+        if self.ExitRange.is_none() { self.ExitRange = template.ExitRange; }
+        if self.InteractAdditionalInfo.is_none() { self.InteractAdditionalInfo = template.InteractAdditionalInfo.clone(); }
+        if self.InteractDefaultIcon.is_none() { self.InteractDefaultIcon = template.InteractDefaultIcon.clone(); }
+        if self.InteractPointOffset.is_none() { self.InteractPointOffset = template.InteractPointOffset.clone(); }
+        if self.InteractStyleType.is_none() { self.InteractStyleType = template.InteractStyleType.clone(); }
+        if self.IsWaitForTurnAroundComplete.is_none() { self.IsWaitForTurnAroundComplete = template.IsWaitForTurnAroundComplete; }
+        if self.NotInterruptPlotModeLevelD.is_none() { self.NotInterruptPlotModeLevelD = template.NotInterruptPlotModeLevelD; }
+        if self.PointIconConfig.is_none() { self.PointIconConfig = template.PointIconConfig.clone(); }
+        if self.PreFlow.is_none() { self.PreFlow = template.PreFlow.clone(); }
+        if self.RangesByTags.is_none() { self.RangesByTags = template.RangesByTags.clone(); }
+        if self.SectorRange.is_none() { self.SectorRange = template.SectorRange.clone(); }
+        if self.SectorRangeFromPlayerToEntity.is_none() { self.SectorRangeFromPlayerToEntity = template.SectorRangeFromPlayerToEntity.clone(); }
+        if self.TurnAroundType.is_none() { self.TurnAroundType = template.TurnAroundType.clone(); }
     }
 }
 
@@ -372,6 +413,14 @@ impl MergeFields for super::teleport::TeleportComponent {
         if self.Disabled.is_none() { self.Disabled = template.Disabled.clone(); }
         if self.TeleporterId.is_none() { self.TeleporterId = template.TeleporterId.clone(); }
         if self.TeleportPos.is_none() { self.TeleportPos = template.TeleportPos.clone(); }
+    }
+}
+
+impl MergeFields for super::teleport::DynamicTeleportComponent {
+    fn merge_fields_from(&mut self, template: &Self) {
+        if self.Disabled.is_none() { self.Disabled = template.Disabled; }
+        if self.Offset.is_none() { self.Offset = template.Offset.clone(); }
+        if self.PhantomSkillId.is_none() { self.PhantomSkillId = template.PhantomSkillId; }
     }
 }
 
@@ -435,6 +484,11 @@ impl MergeFields for super::refresh::RefreshComponent {
     fn merge_fields_from(&mut self, template: &Self) {
         if self.Disabled.is_none() { self.Disabled = template.Disabled.clone(); }
         if self.IsDisableRefreshAfterDroppingReward.is_none() { self.IsDisableRefreshAfterDroppingReward = template.IsDisableRefreshAfterDroppingReward.clone(); }
+        if self.RefreshRule.is_null() { self.RefreshRule = template.RefreshRule.clone(); }
+        if self.RefreshContent.is_null() { self.RefreshContent = template.RefreshContent.clone(); }
+        if self.EntityIds.is_empty() && !template.EntityIds.is_empty() {
+            self.EntityIds = template.EntityIds.clone();
+        }
     }
 }
 

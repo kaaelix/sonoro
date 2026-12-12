@@ -763,8 +763,10 @@ pub fn handle_role_go_down_push_with_defer(
     else {
         return;
     };
-    let _ = state
-        .conn
-        .push_msg(RoleGoDownNotify::MSG_ID, &RoleGoDownNotify { EntityId: eid });
+    let notify = RoleGoDownNotify { EntityId: eid };
+    let _ = state.conn.push_msg(RoleGoDownNotify::MSG_ID, &notify);
+    if let Some(coop) = state.coop_service.as_ref() {
+        coop.broadcast_room_except(state.player_id, RoleGoDownNotify::MSG_ID, &notify);
+    }
     state.trigger_or_defer_quest_condition_changed(events, defer_quest_hooks, "role_go_down");
 }

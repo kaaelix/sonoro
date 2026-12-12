@@ -71,7 +71,7 @@ impl MailEntry {
     }
 
     pub fn wire_state(&self) -> i32 {
-        if self.is_favorite {
+        if self.is_favorite() {
             self.state | state::FAVORITE
         } else {
             self.state & !state::FAVORITE

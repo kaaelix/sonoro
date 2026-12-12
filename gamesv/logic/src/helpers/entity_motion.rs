@@ -573,23 +573,29 @@ fn step_due_motions_inner<S: PushSink + ?Sized>(
         let mut new_pos = cur_pt.pos;
         let mut new_rot = cur_pt.rot;
 
-        while advance > 0.0 {
-            if motion.seg_idx + 1 >= motion.points.len() {
-                if motion.is_loop {
-                    motion.seg_idx = 0;
-                    motion.seg_dist = 0.0;
-                } else {
-                    finished = true;
-                    break;
-                }
+        let max_steps = motion.points.len().saturating_mul(2).max(4);
+        let mut step_guard = 0usize;
+        while advance > 0.0 && step_guard < max_steps {
+            step_guard += 1;
+            if motion.points.len() < 2 {
+                finished = !motion.is_loop;
+                break;
             }
+            let next_idx = if motion.seg_idx + 1 < motion.points.len() {
+                motion.seg_idx + 1
+            } else if motion.is_loop {
+                0
+            } else {
+                finished = true;
+                break;
+            };
             let p0 = motion.points[motion.seg_idx].pos;
-            let p1 = motion.points[motion.seg_idx + 1].pos;
+            let p1 = motion.points[next_idx].pos;
             let seg_len = dist3(p0, p1);
             let remaining = (seg_len - motion.seg_dist).max(0.0);
             if advance >= remaining {
                 advance -= remaining;
-                motion.seg_idx += 1;
+                motion.seg_idx = next_idx;
                 motion.seg_dist = 0.0;
                 let wp = &motion.points[motion.seg_idx];
                 new_pos = wp.pos;
@@ -599,6 +605,9 @@ fn step_due_motions_inner<S: PushSink + ?Sized>(
                 }
                 if motion.seg_idx + 1 >= motion.points.len() && !motion.is_loop {
                     finished = true;
+                    break;
+                }
+                if seg_len <= 1e-4 && motion.is_loop && step_guard >= motion.points.len() {
                     break;
                 }
             } else {

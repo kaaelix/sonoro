@@ -103,14 +103,16 @@ pub fn handle_character_attach_request(
         Ok(CombineRegisterResult::Added | CombineRegisterResult::Existing) => {
             if let Some(attach_comp) = scene.entities[combine_idx].character_attach.as_mut() {
                 attach_comp.pb_combine_target_server_id = req.TargetEntity;
-                if let Some(existing) = attach_comp
+            }
+            if let Some(target_attach) = scene.entities[target_idx].character_attach.as_mut() {
+                if let Some(existing) = target_attach
                     .pb_combine_part_info_list
                     .iter_mut()
                     .find(|p| p.EntityId == info.EntityId)
                 {
                     *existing = info.clone();
                 } else {
-                    attach_comp.pb_combine_part_info_list.push(info.clone());
+                    target_attach.pb_combine_part_info_list.push(info.clone());
                 }
             }
             let notify_common = Some(CombatCommon {
@@ -190,7 +192,9 @@ pub fn handle_character_detach_request(
 
     if let Some(attach_comp) = scene.entities[combine_idx].character_attach.as_mut() {
         attach_comp.pb_combine_target_server_id = 0;
-        attach_comp
+    }
+    if let Some(target_attach) = scene.entities[target_idx].character_attach.as_mut() {
+        target_attach
             .pb_combine_part_info_list
             .retain(|p| p.EntityId != combine_entity_id);
     }

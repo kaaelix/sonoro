@@ -21,8 +21,6 @@ use sonoro_proto::wire::PbEnum;
 use super::State;
 
 const FINISHED_BY_DEFAULT: &[i32] = &[10116, 10193, 10194, 10120, 10175, 10270, 10285];
-const DEFAULT_TUTORIAL_REWARD_ASTRITE: i32 = 1;
-const TUTORIAL_DROP_PACKAGE_ID: i32 = 100001;
 
 fn save_guide_info(state: &mut State) -> Result<(), String> {
     state.dirty_saves.mark_guide_dirty();
@@ -325,11 +323,36 @@ pub fn handle_tutorial_receive_request(
     let mut item_map = BTreeMap::new();
     if tutorial_id <= 0 {
         return Ok(TutorialReceiveResponse {
-            ErrorCode: Some(ErrorCode::Success),
+            ErrorCode: Some(ErrorCode::RequestParamError),
             ItemMap: item_map,
             ..Default::default()
         });
     }
+    let tut_cfg = state
+        .assets
+        .raw_json_cached("GuideTutorial")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| o.get("Id").and_then(|v| v.as_i64()) == Some(i64::from(tutorial_id)))
+        .map(|o| {
+            let disabled = o
+                .get("DisableDropReward")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let drop_id = o
+                .get("DropId")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            (disabled, drop_id)
+        });
+    let Some((disable_reward, drop_id)) = tut_cfg else {
+        return Ok(TutorialReceiveResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ItemMap: item_map,
+            ..Default::default()
+        });
+    };
 
     let create_time = energy::now_seconds().clamp(1, i64::from(u32::MAX)) as u32;
     if state
@@ -369,19 +392,14 @@ pub fn handle_tutorial_receive_request(
 
     if should_grant {
         save_guide_info(state)?;
-        let mut rctx = state.reward_context();
-        let _ = reward::grant_items(
-            &mut rctx,
-            TUTORIAL_DROP_PACKAGE_ID,
-            false,
-            &[reward::RewardItem {
-                item_id: 3,
-                count: DEFAULT_TUTORIAL_REWARD_ASTRITE,
-            }],
-            1,
-        )
-        .map_err(|e| e.to_string())?;
-        item_map.insert(3, DEFAULT_TUTORIAL_REWARD_ASTRITE);
+        if !disable_reward && drop_id > 0 {
+            let mut rctx = state.reward_context();
+            let _ = reward::grant_drop_package_popup(&mut rctx, drop_id, 1)
+                .map_err(|e| e.to_string())?;
+            for it in reward::preview_drop_items(&state.assets, drop_id) {
+                *item_map.entry(it.item_id).or_insert(0) += it.count;
+            }
+        }
     }
 
     Ok(TutorialReceiveResponse {

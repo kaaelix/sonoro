@@ -13,10 +13,11 @@ use sonoro_proto::pb::{
     DeleteVisionEquipGroupResponse, ItemFuncValueUpdateNotify, MainPhantomRecommendInfo,
     OnePhantomSetting,
     PhantomAttrRecommendInfo, PhantomAttrRecommendRequest, PhantomAttrRecommendResponse,
-    PhantomBatchOperRequest, PhantomBatchOperResponse, PhantomFetterGroupInfo,
-    PhantomFetterRecommendInfo, PhantomFetterRecommendRequest, PhantomFetterRecommendResponse,
-    PhantomSettingRequest, PhantomSettingResponse, PhantomSettingUpdateRequest,
-    PhantomSettingUpdateResponse, PutVisionGroupToTopRequest, PutVisionGroupToTopResponse,
+    PhantomBatchOperRequest, PhantomBatchOperResponse, PhantomEquipGroupInfo,
+    PhantomFetterGroupInfo, PhantomFetterRecommendInfo, PhantomFetterRecommendRequest,
+    PhantomFetterRecommendResponse, PhantomSettingRequest, PhantomSettingResponse,
+    PhantomSettingUpdateRequest, PhantomSettingUpdateResponse, PutVisionGroupToTopRequest,
+    PutVisionGroupToTopResponse, UpdatePhantomEquipGroupRequest, UpdatePhantomEquipGroupResponse,
     VisionEquipGroupInfoRequest, VisionEquipGroupInfoResponse,
 };
 
@@ -38,7 +39,7 @@ pub fn handle_add_vision_equip_group_request(
     state: &mut State,
     req: AddVisionEquipGroupRequest,
 ) -> Result<AddVisionEquipGroupResponse, String> {
-    if !state.player_components.role.role_map.contains_key(&req.RoleId) {
+    if !shared::role_exists_and_editable(&state.player_components.role, req.RoleId) {
         return Ok(AddVisionEquipGroupResponse {
             ErrorCode: Some(ErrorCode::RequestParamError),
             ..Default::default()
@@ -176,6 +177,61 @@ pub fn handle_delete_vision_equip_group_request(
     })
 }
 
+pub fn handle_update_phantom_equip_group_request(
+    state: &mut State,
+    req: UpdatePhantomEquipGroupRequest,
+) -> Result<UpdatePhantomEquipGroupResponse, String> {
+    if req.Index < 0
+        || (req.Index as usize) >= state.player_components.echo.preset_info.groups.len()
+    {
+        return Ok(UpdatePhantomEquipGroupResponse {
+            ErrorCode: Some(ErrorCode::ErrVisionSkillSlotNotFound),
+            ..Default::default()
+        });
+    }
+    let slots = if !req.PhantomIncrIds.is_empty() {
+        let mut next = [0i32; 5];
+        for (slot_idx, &inc_id) in req.PhantomIncrIds.iter().take(5).enumerate() {
+            if inc_id < 0
+                || (inc_id > 0 && !state.player_components.echo.echo_map.contains_key(&inc_id))
+            {
+                return Ok(UpdatePhantomEquipGroupResponse {
+                    ErrorCode: Some(ErrorCode::RequestParamError),
+                    ..Default::default()
+                });
+            }
+            next[slot_idx] = inc_id;
+        }
+        next
+    } else if shared::role_exists_and_editable(&state.player_components.role, req.RoleId) {
+        state.player_components.echo.role_equip(req.RoleId).slots
+    } else {
+        return Ok(UpdatePhantomEquipGroupResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    };
+
+    state.player_components.echo.preset_info.groups[req.Index as usize].slots = slots;
+    state.dirty_saves.mark_echo_presets_dirty();
+
+    let infos = state
+        .player_components
+        .echo
+        .preset_info
+        .groups
+        .iter()
+        .map(|g| PhantomEquipGroupInfo {
+            IncId: g.slots.to_vec(),
+            Name: g.name.as_bytes().to_vec(),
+        })
+        .collect();
+    Ok(UpdatePhantomEquipGroupResponse {
+        ErrorCode: Some(ErrorCode::Success),
+        PhantomEquipGroupInfos: infos,
+    })
+}
+
 #[allow(clippy::type_complexity)]
 fn apply_group_impl(
     state: &mut State,
@@ -279,14 +335,15 @@ pub fn handle_phantom_batch_oper_request(
     state: &mut State,
     req: PhantomBatchOperRequest,
 ) -> Result<PhantomBatchOperResponse, String> {
-    let new_func = match req.Oper.unwrap_or(PhantomBatchOper::Reset) {
-        PhantomBatchOper::Lock => 1,
-        PhantomBatchOper::Disuse => 2,
-        PhantomBatchOper::Reset => 0,
-    };
+    let oper = req.Oper.unwrap_or(PhantomBatchOper::Reset);
     let mut changed = false;
     for incr_id in req.IncrId {
         if let Some(item) = state.player_components.echo.echo_map.get_mut(&incr_id) {
+            let new_func = match oper {
+                PhantomBatchOper::Lock => (item.func_value | 1) & !2,
+                PhantomBatchOper::Disuse => (item.func_value | 2) & !1,
+                PhantomBatchOper::Reset => 0,
+            };
             item.func_value = new_func;
             changed = true;
             state.conn.push(

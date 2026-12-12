@@ -61,10 +61,10 @@ const TUNE_BROKEN_BUFFS: &[i64] = &[3161, 3162, 3163, 3164, 9000000000];
 const REPEAT_BOSS_TAG_ID: i32 = 1639442014;
 const STORY_BOSS_TAG_ID: i32 = -1276461747;
 
-struct SpawnConfig {
-    entity_config: LevelEntityConfig,
-    blueprint_config: BlueprintConfig,
-    template_config: TemplateConfig,
+pub(crate) struct SpawnConfig {
+    pub(crate) entity_config: LevelEntityConfig,
+    pub(crate) blueprint_config: BlueprintConfig,
+    pub(crate) template_config: TemplateConfig,
     score: i32,
 }
 
@@ -191,6 +191,7 @@ fn has_usable_fsm(assets: &Assets, components: &Components) -> bool {
     components
         .AiComponent
         .as_ref()
+        .filter(|ai| !ai.Disabled.unwrap_or(false))
         .and_then(|ai| ai.AiId)
         .is_some_and(|aid| crate::fsm::config_loader::has_usable_ai_base_id(assets, aid))
 }
@@ -363,6 +364,7 @@ fn initial_tag_component(
     let mut result = TagComponent::default();
     let has_combat_attrs = has_combat_attributes(components);
     if let Some(monster) = &components.MonsterComponent
+        && !monster.Disabled.unwrap_or(false)
         && let Some(startup_tags) = &monster.InitGasTag
     {
         for tag_name in startup_tags {
@@ -373,14 +375,19 @@ fn initial_tag_component(
         }
     }
 
-    if (components.MonsterComponent.is_some() || has_combat_attrs)
+    let monster_enabled = components
+        .MonsterComponent
+        .as_ref()
+        .is_some_and(|m| !m.Disabled.unwrap_or(false));
+    if (monster_enabled || has_combat_attrs)
         && let Some(ai) = &components.AiComponent
+        && !ai.Disabled.unwrap_or(false)
     {
         // Match CharacterBirthTagComponent.OnStart so server FSMs see standby/birth/barrier tags on spawn.
         apply_ai_startup_tags(&mut result, ai, tag_remaps, repeat_boss_startup);
     }
 
-    if components.MonsterComponent.is_some() && has_combat_attrs {
+    if monster_enabled && has_combat_attrs {
         if let Some(fight_tag_id) =
             gameplay_tags::id_from_name(tag_remaps, "行为状态.逻辑状态.进入战斗")
             && fight_tag_id != 0
@@ -427,7 +434,7 @@ fn spawn_candidate_score(
     score
 }
 
-fn select_spawn_config(
+pub(crate) fn select_spawn_config(
     assets: &Assets,
     entity_id: i64,
     scene_map_id: i32,
@@ -877,6 +884,7 @@ pub fn spawn_synthetic_template_entity<S: PushSink + ?Sized>(
     let model_id = components_data
         .ModelComponent
         .as_ref()
+        .filter(|m| !m.Disabled.unwrap_or(false))
         .map_or(0, |m| m.ModelType.ModelId);
     let ai_runtime = use_ai_runtime(spawn_base.entity_type);
     let mut storage = EntityComponentStorage::new(
@@ -892,7 +900,11 @@ pub fn spawn_synthetic_template_entity<S: PushSink + ?Sized>(
     storage.position = Some(PositionComponent { location, rotation });
     storage.buffs = Some(FightBuffComponent::default());
     if ai_runtime {
-        let ai_id = components_data.AiComponent.as_ref().and_then(|c| c.AiId);
+        let ai_id = components_data
+            .AiComponent
+            .as_ref()
+            .filter(|c| !c.Disabled.unwrap_or(false))
+            .and_then(|c| c.AiId);
         storage.fsm =
             ai_id.and_then(|aid| FsmComponent::from_ai_base_id(assets, aid, now_millis()).ok().flatten());
         let trial_max_level = scene.active_trial_max_level(assets);
@@ -1328,7 +1340,10 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
         .map(Cow::Borrowed)
         .unwrap_or_else(|| Cow::Owned(BaseInfoComponent::default()));
 
-    let ai_comp = components_data.AiComponent.as_ref();
+    let ai_comp = components_data
+        .AiComponent
+        .as_ref()
+        .filter(|c| !c.Disabled.unwrap_or(false));
     let ai_id = ai_comp.and_then(|c| c.AiId);
     let repeat_boss_startup = allow_repeat_boss && use_repeat_boss_startup(ai_id, assets);
     if let Some(route) = scene.debug_spawn_route(entity_id)
@@ -1352,6 +1367,7 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     let model_id = components_data
         .ModelComponent
         .as_ref()
+        .filter(|m| !m.Disabled.unwrap_or(false))
         .map_or(0, |m| m.ModelType.ModelId);
 
     let ai_runtime = use_ai_runtime(spawn_base.entity_type);
@@ -1392,9 +1408,13 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
         }
     }
 
-    if spawn_base.entity_type == EntityType::SceneItem || components_data.EntityStateComponent.is_some()
+    let enabled_entity_state = components_data
+        .EntityStateComponent
+        .as_ref()
+        .filter(|es| !es.Disabled.unwrap_or(false));
+    if spawn_base.entity_type == EntityType::SceneItem || enabled_entity_state.is_some()
     {
-        let default_state: Option<&str> = if let Some(es) = &components_data.EntityStateComponent {
+        let default_state: Option<&str> = if let Some(es) = enabled_entity_state {
             es.State.as_deref().or(if spawn_base.entity_type == EntityType::SceneItem {
                 Some("关卡.Common.状态.常态")
             } else {
@@ -1623,7 +1643,11 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
             &entity_config.BlueprintType,
         );
     }
-    if components_data.RangeComponent.is_some() {
+    if components_data
+        .RangeComponent
+        .as_ref()
+        .is_some_and(|rc| !rc.Disabled.unwrap_or(false))
+    {
         storage.world_item.range_present = true;
     }
     if components_data.TriggerComponent.is_some() {
@@ -1685,7 +1709,9 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
             location: saved_floor.unwrap_or_else(|| lc.InitialFloor.unwrap_or(1)),
         });
     }
-    if let Some(aic) = &components_data.AiComponent {
+    if let Some(aic) = &components_data.AiComponent
+        && !aic.Disabled.unwrap_or(false)
+    {
         storage.world_item.patrol_dir = Some(false);
         if let Some(Value::Number(wid)) = &aic.WeaponId
             && let Some(w) = wid.as_i64()

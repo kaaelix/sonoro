@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
-use sonoro_gamesv_fs::progress_info::ProgressInfo;
-use sonoro_gamesv_logic::component::player::PlayerEchoComponent;
+use serde::Deserialize;
 use sonoro_gamesv_logic::helpers::{calabash, reward};
 use sonoro_gamesv_logic::sink::PushSink;
 use sonoro_proto::PbEnum;
@@ -160,16 +159,97 @@ pub fn handle_mul_calabash_level_reward_request(
     })
 }
 
+#[derive(Debug, Deserialize)]
+#[allow(non_snake_case)]
+struct PhantomCollectActivityCfg {
+    Id: i32,
+    #[serde(default)]
+    Phantoms: Vec<i32>,
+    #[serde(default)]
+    PhantomReward: i32,
+    #[serde(default)]
+    DataDockLevel: i32,
+    #[serde(default)]
+    DataDockReward: i32,
+    #[serde(default)]
+    PhantomSideQuest: Vec<i32>,
+    #[serde(default)]
+    PhantomSideQuestReward: i32,
+}
+
 pub fn handle_phantom_collect_receive_request(
     state: &mut State,
     req: PhantomCollectReceiveRequest,
 ) -> Result<PhantomCollectReceiveResponse, String> {
     let reward_type = req.Type.map_or(0, |t| t.to_i32());
+    let activities: Vec<PhantomCollectActivityCfg> = state
+        .assets
+        .raw_json_cached("PhantomCollectActivity")
+        .iter()
+        .filter_map(|v| serde_json::from_value::<PhantomCollectActivityCfg>(v.clone()).ok())
+        .collect();
+    let Some(cfg) = activities.into_iter().find(|a| a.Id == req.ActivityId) else {
+        return Ok(PhantomCollectReceiveResponse {
+            ErrorCode: Some(ErrorCode::PhantomCollectActivitynNotConfig),
+            ItemMap: BTreeMap::new(),
+        });
+    };
+    let (drop_id, eligible) = match reward_type {
+        0 => {
+            let ok = !cfg.Phantoms.is_empty()
+                && cfg.Phantoms.iter().all(|&pid| {
+                    let monster_id = state
+                        .assets
+                        .tables
+                        .phantom_item
+                        .get_data_by_id(&pid)
+                        .map_or(pid, |pi| pi.MonsterId);
+                    calabash::discovered_max_quality(
+                        &state.assets,
+                        &state.player_components.echo,
+                        monster_id,
+                    ) > 0
+                });
+            (cfg.PhantomReward, ok)
+        }
+        1 => {
+            let cur_lv = calabash::current_level(
+                &state.assets,
+                &state.player_components.basic,
+                &state.player_components.echo,
+            );
+            (cfg.DataDockReward, cur_lv >= cfg.DataDockLevel)
+        }
+        2 => {
+            let ok = !cfg.PhantomSideQuest.is_empty()
+                && cfg
+                    .PhantomSideQuest
+                    .iter()
+                    .all(|qid| state.player_components.quest.info.finished_quests.contains(qid));
+            (cfg.PhantomSideQuestReward, ok)
+        }
+        _ => {
+            return Ok(PhantomCollectReceiveResponse {
+                ErrorCode: Some(ErrorCode::PhantomCollectActivitynNotConfig),
+                ItemMap: BTreeMap::new(),
+            });
+        }
+    };
+    if !eligible {
+        return Ok(PhantomCollectReceiveResponse {
+            ErrorCode: Some(ErrorCode::ErrorPhantomCollectLock),
+            ItemMap: BTreeMap::new(),
+        });
+    }
     let key = format!("phantom_collect:{}:{reward_type}", req.ActivityId);
+    if state.player_components.progress.info.has_claim(&key) {
+        return Ok(PhantomCollectReceiveResponse {
+            ErrorCode: Some(ErrorCode::PhantomCollectActivityReceived),
+            ItemMap: BTreeMap::new(),
+        });
+    }
     let mut item_map = BTreeMap::new();
-
     if state.player_components.progress.info.mark_claim(&key) {
-        let _ = &ProgressInfo::append_unique_id;
         state.dirty_saves.mark_progress_dirty();
 
         let mut granted = Vec::new();
@@ -180,24 +260,23 @@ pub fn handle_phantom_collect_receive_request(
                 "PhantomCollect",
                 i64::from(reward_type + 1),
                 false,
-                true,
+                false,
                 19500,
-                &[
-                    reward::RewardItem {
-                        item_id: 3,
-                        count: 60,
-                    },
-                    reward::RewardItem {
-                        item_id: 2,
-                        count: 20000,
-                    },
-                ],
+                &[],
                 Some(&mut granted),
             )
             .map_err(|e| e.to_string())?;
         }
-        for it in granted {
-            *item_map.entry(it.item_id).or_insert(0) += it.count;
+        if granted.is_empty() && drop_id > 0 {
+            let mut rctx = state.reward_context();
+            reward::grant_drop_package(&mut rctx, drop_id, 1).map_err(|e| e.to_string())?;
+            for ri in reward::preview_drop_items(&state.assets, drop_id) {
+                *item_map.entry(ri.item_id).or_insert(0) += ri.count;
+            }
+        } else {
+            for it in granted {
+                *item_map.entry(it.item_id).or_insert(0) += it.count;
+            }
         }
     }
 

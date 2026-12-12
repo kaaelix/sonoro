@@ -188,10 +188,14 @@ fn writer_loop(db: Arc<Mutex<Db>>, rx: mpsc::Receiver<SyncCommand>) {
                 .execute_batch("BEGIN IMMEDIATE;")
                 .is_ok();
             let now = unix_now_secs();
+            let mut tx_ok = true;
             for cmd in batch.drain(..) {
                 match cmd {
                     SyncCommand::Write { rel_path, content } => {
-                        let _ = mirror_write_locked(&guard, &rel_path, &content, now);
+                        if let Err(err) = mirror_write_locked(&guard, &rel_path, &content, now) {
+                            eprintln!("[sqlite_store] mirror write failed for {rel_path}: {err}");
+                            tx_ok = false;
+                        }
                     }
                     SyncCommand::DeleteFile { rel_path } => {
                         delete_file_locked(&guard, &rel_path);
@@ -203,7 +207,12 @@ fn writer_loop(db: Arc<Mutex<Db>>, rx: mpsc::Receiver<SyncCommand>) {
                 }
             }
             if in_tx {
-                let _ = guard.connection().execute_batch("COMMIT;");
+                if !tx_ok {
+                    let _ = guard.connection().execute_batch("ROLLBACK;");
+                } else if let Err(err) = guard.connection().execute_batch("COMMIT;") {
+                    eprintln!("[sqlite_store] COMMIT failed in writer_loop: {err}");
+                    let _ = guard.connection().execute_batch("ROLLBACK;");
+                }
             }
         } else {
             for cmd in batch.drain(..) {
@@ -238,11 +247,21 @@ fn delete_tree_locked(db: &Db, rel_prefix: &str) {
     }
     if let Some(uid_str) = rel_prefix.strip_prefix("player/")
         && let Ok(uid) = uid_str.parse::<i64>()
-        && let Ok(mut stmt) = db
-            .connection()
-            .prepare_cached("DELETE FROM players WHERE player_id = ?1")
     {
-        let _ = stmt.execute(params![uid]);
+        for table in [
+            "players",
+            "player_battlepass",
+            "player_activity_claims",
+            "player_liveness",
+            "player_achievements",
+            "player_shop_bought",
+            "player_kv",
+        ] {
+            let sql = format!("DELETE FROM {table} WHERE player_id = ?1");
+            if let Ok(mut stmt) = db.connection().prepare_cached(&sql) {
+                let _ = stmt.execute(params![uid]);
+            }
+        }
     }
 }
 

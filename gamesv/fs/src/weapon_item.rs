@@ -53,8 +53,8 @@ impl WeaponItem {
 
     pub fn add_defaults(assets: &Assets, map: &mut BTreeMap<i32, WeaponItem>) {
         const STARTER_WEAPONS: [i32; 3] = [21020011, 21010011, 21050011];
+        let mut next_id = map.keys().copied().max().unwrap_or(0) + 1;
         for weapon_id in STARTER_WEAPONS {
-            let next_id = (map.len() + 1) as i32;
             map.insert(
                 next_id,
                 WeaponItem {
@@ -63,6 +63,7 @@ impl WeaponItem {
                     ..Default::default()
                 },
             );
+            next_id += 1;
         }
     }
 }

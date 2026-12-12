@@ -531,37 +531,36 @@ fn listen_be_hit_matches(
     if !hit_active {
         return false;
     }
-    if be_hit.Parry && custom_bb_int(comp, "be_hit:parry") <= 0 {
-        return false;
-    }
-    if be_hit.BreakWeakness && custom_bb_int(comp, "be_hit:break_weakness") <= 0 {
-        return false;
-    }
     if be_hit.VisionCounterAttackId != 0 {
         let vc = custom_bb_int(comp, "be_hit:vision_counter");
-        if vc <= 0 || (vc != 1 && vc != be_hit.VisionCounterAttackId) {
-            return false;
-        }
-    }
-    let any_anim_filter = be_hit.NoHitAnimation
-        || be_hit.SoftKnock
-        || be_hit.HeavyKnock
-        || be_hit.KnockUp
-        || be_hit.KnockDown;
-    if any_anim_filter {
-        let anim = custom_bb_int(comp, "be_hit:anim");
-        if anim >= 0 && comp.custom_blackboards.iter().any(|(k, _)| k == "be_hit:anim") {
-            let matches_anim = (be_hit.NoHitAnimation && anim == 0)
-                || (be_hit.SoftKnock && anim == 1)
-                || (be_hit.HeavyKnock && anim == 2)
-                || (be_hit.KnockUp && anim == 3)
-                || (be_hit.KnockDown && anim == 4);
-            if !matches_anim {
+        if vc > 0 {
+            if vc != 1 && vc != be_hit.VisionCounterAttackId {
                 return false;
             }
+            return true;
         }
     }
-    true
+    let has_anim_bb = comp
+        .custom_blackboards
+        .iter()
+        .any(|(k, _)| k == "be_hit:anim");
+    let anim = custom_bb_int(comp, "be_hit:anim");
+    let has_hit_anim = has_anim_bb && anim > 0;
+    if has_hit_anim {
+        let matches_anim = (be_hit.SoftKnock && anim == 1)
+            || (be_hit.HeavyKnock && anim == 2)
+            || (be_hit.KnockUp && anim == 3)
+            || (be_hit.KnockDown && anim == 4);
+        let matches_parry = be_hit.Parry && custom_bb_int(comp, "be_hit:parry") > 0;
+        let matches_break = be_hit.BreakWeakness && custom_bb_int(comp, "be_hit:break_weakness") > 0;
+        matches_anim || matches_parry || matches_break
+    } else if be_hit.Parry && custom_bb_int(comp, "be_hit:parry") > 0 {
+        true
+    } else if be_hit.BreakWeakness && custom_bb_int(comp, "be_hit:break_weakness") > 0 {
+        true
+    } else {
+        be_hit.NoHitAnimation
+    }
 }
 
 fn hp_less_than(attributes: &[i32], hp_ratio: f32) -> bool {

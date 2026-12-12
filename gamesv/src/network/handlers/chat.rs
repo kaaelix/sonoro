@@ -5,10 +5,10 @@ use sonoro_gamesv_logic::helpers::pb_kv;
 use sonoro_gamesv_logic::scene::now_millis;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
-    ChannelChatRequest, ChannelChatResponse, ChatContentProto, ChatNotify, ChatRequest,
-    ChatResponse, PrivateChatDataRequest, PrivateChatDataResponse, PrivateChatHistoryContentProto,
-    PrivateChatHistoryNotify, PrivateChatHistoryRequest, PrivateChatHistoryResponse,
-    PrivateChatRequest, PrivateChatResponse,
+    ChannelChatMessageInfo, ChannelChatMessageNotify, ChannelChatRequest, ChannelChatResponse,
+    ChatContentProto, ChatNotify, ChatRequest, ChatResponse, PrivateChatDataRequest,
+    PrivateChatDataResponse, PrivateChatHistoryContentProto, PrivateChatHistoryNotify,
+    PrivateChatHistoryRequest, PrivateChatHistoryResponse, PrivateChatRequest, PrivateChatResponse,
 };
 
 use super::State;
@@ -30,10 +30,46 @@ fn load_private_chat_history(state: &State, target_uid: i32) -> PrivateChatHisto
     })
 }
 
+pub fn flush_pending_private_chats(state: &mut State) {
+    let Some(coop) = state.coop_service.as_ref() else {
+        return;
+    };
+    let pending = coop.take_pending_private_chats(state.player_id);
+    if pending.is_empty() {
+        return;
+    }
+    let mut dirty = false;
+    for (sender_uid, chat_msg) in pending {
+        let mut history = load_private_chat_history(state, sender_uid);
+        history.TargetUid = sender_uid;
+        history.Chats.push(chat_msg);
+        if history.Chats.len() > 50 {
+            let drain = history.Chats.len() - 50;
+            history.Chats.drain(..drain);
+        }
+        history.HistoryIsEnd = true;
+        history.TotalNums = history.Chats.len() as i32;
+        if pb_kv::save_msg(
+            &mut state.dirty_saves,
+            &mut state.player_components.progress,
+            &private_chat_key(sender_uid),
+            &history,
+        )
+        .is_ok()
+        {
+            dirty = true;
+        }
+    }
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
+}
+
 pub fn handle_private_chat_data_request(
     state: &mut State,
     _req: PrivateChatDataRequest,
 ) -> Result<PrivateChatDataResponse, String> {
+    flush_pending_private_chats(state);
     let mut all_chats = Vec::new();
     let pc = &state.player_components.progress;
     for entry in &pc.info.dynamic.strs {
@@ -62,6 +98,7 @@ pub fn handle_private_chat_history_request(
     state: &mut State,
     req: PrivateChatHistoryRequest,
 ) -> Result<PrivateChatHistoryResponse, String> {
+    flush_pending_private_chats(state);
     let mut history = load_private_chat_history(state, req.TargetUid);
     let total = history.Chats.len() as i32;
     if req.StartIndex > 0 {
@@ -166,18 +203,47 @@ pub fn handle_channel_chat_request(
     }
 
     let sender_uid = state.player_components.basic.player_id;
+    let msg_content = req.Content.clone();
+    let utc_now = (now_millis() / 1000) as i64;
     let content = ChatContentProto {
         SenderUid: sender_uid,
         Content: req.Content,
         ChatContentType: req.ChatContentType,
-        UtcTime: (now_millis() / 1000) as i64,
+        UtcTime: utc_now,
         ..Default::default()
     };
     use sonoro_proto::PbMessage;
     let notify = ChatNotify {
         Content: content.encode_to_vec(),
     };
+    let channel_notify = ChannelChatMessageNotify {
+        SubChannelType: None,
+        ChannelType: req.ChannelType,
+        MessageInfo: Some(ChannelChatMessageInfo {
+            SenderId: sender_uid,
+            SenderIcon: state.player_components.basic.info.attributes.head_photo,
+            SenderName: state
+                .player_components
+                .basic
+                .info
+                .attributes
+                .name
+                .as_bytes()
+                .to_vec(),
+            ChatContentType: req.ChatContentType,
+            Content: msg_content,
+            NoticeType: None,
+            SendTime: utc_now,
+            SenderPsnOnlineId: Vec::new(),
+            ..Default::default()
+        }),
+    };
     let _ = state.conn.push_msg(ChatNotify::MSG_ID, &notify);
+    if req.ChannelType.is_some() {
+        let _ = state
+            .conn
+            .push_msg(ChannelChatMessageNotify::MSG_ID, &channel_notify);
+    }
     if let Some(coop) = state.coop_service.as_ref() {
         let is_team = req.ChannelType == Some(sonoro_proto::enums::ChatChannelType::Team);
         let room_host = coop
@@ -185,8 +251,21 @@ pub fn handle_channel_chat_request(
             .unwrap_or(0);
         if is_team && room_host > 0 {
             coop.broadcast_room(room_host, sender_uid, ChatNotify::MSG_ID, &notify);
+            coop.broadcast_room(
+                room_host,
+                sender_uid,
+                ChannelChatMessageNotify::MSG_ID,
+                &channel_notify,
+            );
         } else {
             let _ = coop.broadcast_all(sender_uid, ChatNotify::MSG_ID, &notify);
+            if req.ChannelType.is_some() {
+                let _ = coop.broadcast_all(
+                    sender_uid,
+                    ChannelChatMessageNotify::MSG_ID,
+                    &channel_notify,
+                );
+            }
         }
     }
     Ok(ChannelChatResponse {

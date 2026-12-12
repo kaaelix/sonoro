@@ -30,7 +30,8 @@ use sonoro_proto::pb::{
     RogueWeeklyGotoNextRoomResponse, RogueWeeklyLastInfo, RogueWeeklyLastInfoRequest,
     RogueWeeklyLastInfoResponse, RogueWeeklyOptionSelectRequest,
     RogueWeeklyOptionSelectResponse, RogueWeeklyResultRequest, RogueWeeklyResultResponse,
-    RogueWeeklyStartRequest, RogueWeeklyStartResponse, RogueWhiteCatLimitedRewardRequest,
+    RogueWeeklyRewardRequest, RogueWeeklyRewardResponse, RogueWeeklyStartRequest,
+    RogueWeeklyStartResponse, RogueWhiteCatLimitedRewardRequest,
     RogueWhiteCatLimitedRewardResponse, RogueWhiteCatRecordRequest, RogueWhiteCatRecordResponse,
     RoguelikeChooseData, RoguelikeChooseDataNotify, RoguelikeChooseDataRequest,
     RoguelikeChooseDataResponse, RoguelikeChooseDataResultRequest,
@@ -49,6 +50,7 @@ use sonoro_proto::pb::{
     RoguelikeTrialRoleInfoRequest, RoguelikeTrialRoleInfoResponse,
     RoguelikeWriteCatBossRewardRequest, RoguelikeWriteCatBossRewardResponse,
     RoguelikeWriteCatLevelPlayRewardRequest, RoguelikeWriteCatLevelPlayRewardResponse,
+    RoguelikeWriteCatRewardRequest, RoguelikeWriteCatRewardResponse,
     RoverRogueBlessGroupSelectRequest, RoverRogueBlessGroupSelectResponse,
     RoverRogueChooseDataResultRequest, RoverRogueChooseDataResultResponse,
     RoverRogueEventSelectRequest, RoverRogueEventSelectResponse, RoverRogueGainEntry,
@@ -88,7 +90,7 @@ fn reward_to_map(
     .map_err(|e| e.to_string())?;
     let mut map = BTreeMap::new();
     for it in granted {
-        map.insert(it.item_id, it.count);
+        *map.entry(it.item_id).or_insert(0) += it.count;
     }
     Ok(map)
 }
@@ -228,15 +230,26 @@ pub fn handle_roguelike_give_up_gain_request(
     state: &mut State,
     req: RoguelikeGiveUpGainRequest,
 ) -> Result<RoguelikeGiveUpGainResponse, String> {
-    let item_map = reward_to_map(
-        state,
-        "RogueSeasonReward",
-        i64::from(req.BindId),
-        &[RewardItem {
-            item_id: 2,
-            count: 5000,
-        }],
-    )?;
+    let active_inst = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("rogue:inst") as i32;
+    if active_inst <= 0 {
+        return Ok(RoguelikeGiveUpGainResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            BindId: req.BindId,
+            ItemMap: BTreeMap::new(),
+        });
+    }
+    pb_kv::persist_int(
+        &mut state.dirty_saves,
+        &mut state.player_components.progress,
+        "rogue:inst",
+        0,
+    )
+    .map_err(|e| e.to_string())?;
+    let item_map = reward_to_map(state, "RogueSeasonReward", i64::from(req.BindId), &[])?;
     Ok(RoguelikeGiveUpGainResponse {
         ErrorCode: Some(ErrorCode::Success),
         BindId: req.BindId,
@@ -279,33 +292,28 @@ pub fn handle_roguelike_result_request(
     req: RoguelikeResultRequest,
 ) -> Result<RoguelikeResultResponse, String> {
     let pc = &state.player_components.progress.info;
+    let active_inst = pc.get_key_int("rogue:inst") as i32;
+    if active_inst <= 0 {
+        return Ok(RoguelikeResultResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
+    let inst_id = if req.InstId > 0 { req.InstId } else { active_inst };
     let cur_layer = pc.get_key_int("rogue:layer").max(1) as i32;
     let gain_count = pc.get_key_int("rogue:gain_count").max(0) as i32;
-    let rewards = reward_to_map(
-        state,
-        "RogueSeasonReward",
-        i64::from(req.InstId),
-        &[
-            RewardItem {
-                item_id: 3,
-                count: 60,
-            },
-            RewardItem {
-                item_id: 2,
-                count: 20000,
-            },
-        ],
-    )?;
-    pb_kv::persist_int(&mut state.dirty_saves,
+    pb_kv::persist_int(
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "rogue:inst",
         0,
     )
     .map_err(|e| e.to_string())?;
+    let rewards = reward_to_map(state, "RogueSeasonReward", i64::from(inst_id), &[])?;
     Ok(RoguelikeResultResponse {
         ErrorCode: Some(ErrorCode::Success),
         RoguelikeResultInfo: Some(RoguelikeResultInfo {
-            InstId: req.InstId,
+            InstId: inst_id,
             CurLayer: cur_layer,
             MaxLayer: 10,
             GetGainCount: gain_count,
@@ -556,12 +564,16 @@ pub fn handle_rogue_black_flower_request(
     state: &mut State,
     req: RogueBlackFlowerRequest,
 ) -> Result<RogueBlackFlowerResponse, String> {
-    state
-        .player_components
-        .progress
-        .info
-        .mark_claim(&format!("rogue:bf:{}", req.EntityConfigId));
-    if req.Ret {
+    let claim_key = format!("rogue:bf:{}", req.EntityConfigId);
+    if req.Ret
+        && req.EntityConfigId > 0
+        && state
+            .player_components
+            .progress
+            .info
+            .mark_claim(&claim_key)
+    {
+        state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_table_reward(
             &mut rctx,
@@ -575,7 +587,6 @@ pub fn handle_rogue_black_flower_request(
         )
         .map_err(|e| e.to_string())?;
     }
-    state.dirty_saves.mark_progress_dirty();
     Ok(RogueBlackFlowerResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -766,21 +777,28 @@ pub fn handle_rogue_res_ending_reward_request(
     state: &mut State,
     req: RogueResEndingRewardRequest,
 ) -> Result<RogueResEndingRewardResponse, String> {
-    let key = format!("rogue_res:end:{}:{}", req.SeasonId, req.Index);
-    if state.player_components.progress.info.mark_claim(&key) {
-        let mut rctx = state.reward_context();
-        reward::grant_table_reward(
-            &mut rctx,
-            "RogueResEnding",
-            i64::from(req.Index),
-            false,
-            true,
-            1,
-            &[],
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-        state.dirty_saves.mark_progress_dirty();
+    if state
+        .assets
+        .reward_index
+        .get_row("RogueResEnding", i64::from(req.Index))
+        .is_some()
+    {
+        let key = format!("rogue_res:end:{}:{}", req.SeasonId, req.Index);
+        if state.player_components.progress.info.mark_claim(&key) {
+            let mut rctx = state.reward_context();
+            reward::grant_table_reward(
+                &mut rctx,
+                "RogueResEnding",
+                i64::from(req.Index),
+                false,
+                true,
+                1,
+                &[],
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            state.dirty_saves.mark_progress_dirty();
+        }
     }
     Ok(RogueResEndingRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -791,13 +809,21 @@ pub fn handle_rogue_res_illustration_award_request(
     state: &mut State,
     req: RogueResIllustrationAwardRequest,
 ) -> Result<RogueResIllustrationAwardResponse, String> {
+    let mut dirty = false;
     for cid in req.ConfigIds {
-        if state
-            .player_components
-            .progress
-            .info
-            .mark_claim(&format!("rogue_res:ill:{cid}"))
+        if cid > 0
+            && state
+                .assets
+                .reward_index
+                .get_row("RogueResIllustration", i64::from(cid))
+                .is_some()
+            && state
+                .player_components
+                .progress
+                .info
+                .mark_claim(&format!("rogue_res:ill:{cid}"))
         {
+            dirty = true;
             let mut rctx = state.reward_context();
             reward::grant_table_reward(
                 &mut rctx,
@@ -812,7 +838,9 @@ pub fn handle_rogue_res_illustration_award_request(
             .map_err(|e| e.to_string())?;
         }
     }
-    state.dirty_saves.mark_progress_dirty();
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(RogueResIllustrationAwardResponse {
         ErrorCode: Some(ErrorCode::Success),
         IsFull: false,
@@ -1023,13 +1051,38 @@ pub fn handle_rogue_weekly_black_flower_request(
             UseFreeCount: 3,
         });
     }
+    let prev_used = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("rogue_weekly:bf_used")
+        .max(0);
+    if prev_used >= 3 {
+        let wp_ok = {
+            let State {
+                conn,
+                dirty_saves,
+                player_components,
+                ..
+            } = state;
+            energy::consume_waveplate(conn, dirty_saves, &mut player_components.basic, 60)
+                .map_err(|e| e.to_string())?
+        };
+        if !wp_ok {
+            return Ok(RogueWeeklyBlackFlowerResponse {
+                ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+                MaxFreeCount: 3,
+                UseFreeCount: 3,
+            });
+        }
+    }
     let used = state
         .player_components
         .progress
         .info
         .add_key_int("rogue_weekly:bf_used", 1)
         .clamp(0, 3) as i32;
-    let exchange_drop_id = state
+    let matched_bf = state
         .assets
         .raw_json_cached("RogueWeeklyBF")
         .iter()
@@ -1039,15 +1092,27 @@ pub fn handle_rogue_weekly_black_flower_request(
                 == Some(i64::from(req.SilentAreaId))
                 || o.get("Id").and_then(|v| v.as_i64()) == Some(i64::from(req.SilentAreaId))
         })
-        .and_then(|o| o.get("ExchangeRewardId").and_then(|v| v.as_i64()))
-        .and_then(|id| i32::try_from(id).ok())
-        .unwrap_or(0);
+        .map(|o| {
+            let rid = o
+                .get("Id")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(req.SilentAreaId);
+            let ex_id = o
+                .get("ExchangeRewardId")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            (rid, ex_id)
+        });
     let mut rctx = state.reward_context();
-    if exchange_drop_id > 0 {
+    if let Some((row_id, exchange_drop_id)) = matched_bf
+        && exchange_drop_id > 0
+    {
         reward::grant_table_reward(
             &mut rctx,
             "RogueWeeklyBF",
-            i64::from(req.SilentAreaId),
+            i64::from(row_id),
             false,
             true,
             1,
@@ -1099,13 +1164,53 @@ pub fn handle_rogue_weekly_result_request(
     })
 }
 
+pub fn handle_rogue_weekly_reward_request(
+    state: &mut State,
+    req: RogueWeeklyRewardRequest,
+) -> Result<RogueWeeklyRewardResponse, String> {
+    if req.ConfigId <= 0
+        || state
+            .assets
+            .reward_index
+            .get_row("RogueWeeklyReward", i64::from(req.ConfigId))
+            .is_none()
+    {
+        return Ok(RogueWeeklyRewardResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
+    let _ = handle_mul_rogue_weekly_reward_request(
+        state,
+        MulRogueWeeklyRewardRequest {
+            ActivityId: req.ActivityId,
+            ConfigId: vec![req.ConfigId],
+        },
+    )?;
+    Ok(RogueWeeklyRewardResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
 pub fn handle_mul_rogue_weekly_reward_request(
     state: &mut State,
     req: MulRogueWeeklyRewardRequest,
 ) -> Result<MulRogueWeeklyRewardResponse, String> {
+    let mut dirty = false;
+    let mut claimed = Vec::new();
     for &cid in &req.ConfigId {
+        if cid <= 0
+            || state
+                .assets
+                .reward_index
+                .get_row("RogueWeeklyReward", i64::from(cid))
+                .is_none()
+        {
+            continue;
+        }
         let key = format!("rogue_weekly:rw:{}:{cid}", req.ActivityId);
         if state.player_components.progress.info.mark_claim(&key) {
+            dirty = true;
+            claimed.push(cid);
             let mut rctx = state.reward_context();
             reward::grant_table_reward(
                 &mut rctx,
@@ -1120,9 +1225,11 @@ pub fn handle_mul_rogue_weekly_reward_request(
             .map_err(|e| e.to_string())?;
         }
     }
-    state.dirty_saves.mark_progress_dirty();
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(MulRogueWeeklyRewardResponse {
-        ConfigId: req.ConfigId,
+        ConfigId: claimed,
         ErrorCode: Some(ErrorCode::Success),
     })
 }
@@ -1171,13 +1278,53 @@ pub fn handle_rogue_white_cat_record_request(
     })
 }
 
+pub fn handle_roguelike_write_cat_reward_request(
+    state: &mut State,
+    req: RoguelikeWriteCatRewardRequest,
+) -> Result<RoguelikeWriteCatRewardResponse, String> {
+    if req.Index <= 0
+        || state
+            .assets
+            .reward_index
+            .get_row("RogueWhiteCatReward", i64::from(req.Index))
+            .is_none()
+    {
+        return Ok(RoguelikeWriteCatRewardResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
+    let _ = handle_mul_roguelike_write_cat_reward_request(
+        state,
+        MulRoguelikeWriteCatRewardRequest {
+            ActivityId: req.ActivityId,
+            Index: vec![req.Index],
+        },
+    )?;
+    Ok(RoguelikeWriteCatRewardResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
 pub fn handle_mul_roguelike_write_cat_reward_request(
     state: &mut State,
     req: MulRoguelikeWriteCatRewardRequest,
 ) -> Result<MulRoguelikeWriteCatRewardResponse, String> {
+    let mut dirty = false;
+    let mut claimed = Vec::new();
     for &idx in &req.Index {
+        if idx <= 0
+            || state
+                .assets
+                .reward_index
+                .get_row("RogueWhiteCatReward", i64::from(idx))
+                .is_none()
+        {
+            continue;
+        }
         let key = format!("rogue_cat:rw:{}:{idx}", req.ActivityId);
         if state.player_components.progress.info.mark_claim(&key) {
+            dirty = true;
+            claimed.push(idx);
             let mut rctx = state.reward_context();
             reward::grant_table_reward(
                 &mut rctx,
@@ -1192,9 +1339,11 @@ pub fn handle_mul_roguelike_write_cat_reward_request(
             .map_err(|e| e.to_string())?;
         }
     }
-    state.dirty_saves.mark_progress_dirty();
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(MulRoguelikeWriteCatRewardResponse {
-        Index: req.Index,
+        Index: claimed,
         ErrorCode: Some(ErrorCode::Success),
     })
 }
@@ -1421,6 +1570,17 @@ pub fn handle_rover_rogue_refresh_gain_request(
     state: &mut State,
     req: RoverRogueRefreshGainRequest,
 ) -> Result<RoverRogueRefreshGainResponse, String> {
+    let prev = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("rover_rogue:gain_refresh");
+    if prev >= 3 {
+        return Ok(RoverRogueRefreshGainResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
     let cnt = state
         .player_components
         .progress
@@ -1449,6 +1609,17 @@ pub fn handle_rover_rogue_shop_refresh_request(
     state: &mut State,
     _req: RoverRogueShopRefreshRequest,
 ) -> Result<RoverRogueShopRefreshResponse, String> {
+    let prev = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("rover_rogue:shop_refresh");
+    if prev >= 5 {
+        return Ok(RoverRogueShopRefreshResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
     let cnt = state
         .player_components
         .progress
@@ -1501,9 +1672,22 @@ pub fn handle_rover_rogue_task_reward_take_request(
     state: &mut State,
     req: RoverRogueTaskRewardTakeRequest,
 ) -> Result<RoverRogueTaskRewardTakeResponse, String> {
+    let mut dirty = false;
+    let mut claimed = Vec::new();
     for &rid in &req.RewardIds {
+        if rid <= 0
+            || state
+                .assets
+                .reward_index
+                .get_row("RoverRogueReward", i64::from(rid))
+                .is_none()
+        {
+            continue;
+        }
         let key = format!("rover_rogue:task:{}:{rid}", req.ActivityId);
         if state.player_components.progress.info.mark_claim(&key) {
+            dirty = true;
+            claimed.push(rid);
             let mut rctx = state.reward_context();
             reward::grant_table_reward(
                 &mut rctx,
@@ -1518,10 +1702,12 @@ pub fn handle_rover_rogue_task_reward_take_request(
             .map_err(|e| e.to_string())?;
         }
     }
-    state.dirty_saves.mark_progress_dirty();
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(RoverRogueTaskRewardTakeResponse {
         ErrorCode: Some(ErrorCode::Success),
-        SuccessRewardIds: req.RewardIds,
+        SuccessRewardIds: claimed,
     })
 }
 

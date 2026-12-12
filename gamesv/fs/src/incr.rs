@@ -22,10 +22,10 @@ pub fn next_starting_at(
             let id: i32 = id_str
                 .parse()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid counter int"))?;
-            let next_bytes = format!("{}\n", id + 1).into_bytes();
+            let next_bytes = format!("{}\n", id.saturating_add(1)).into_bytes();
             Ok((Some(next_bytes), id))
         } else {
-            let next_bytes = format!("{}\n", start_id + 1).into_bytes();
+            let next_bytes = format!("{}\n", start_id.saturating_add(1)).into_bytes();
             Ok((Some(next_bytes), start_id))
         }
     })

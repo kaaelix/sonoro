@@ -38,6 +38,17 @@ pub fn is_safe_identifier(id: &str) -> bool {
             .any(|b| b == b'/' || b == b'\\' || b == 0 || b.is_ascii_control())
 }
 
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn verify_login_token(fs: &FileSystem, name: &str, token: &str) -> io::Result<bool> {
     if !is_safe_identifier(name) {
         return Ok(false);
@@ -49,7 +60,10 @@ pub fn verify_login_token(fs: &FileSystem, name: &str, token: &str) -> io::Resul
     let Ok(login_account) = file_util::parse_zon::<LoginAccount>(&bytes) else {
         return Ok(false);
     };
-    Ok(login_account.token == token)
+    Ok(constant_time_eq_bytes(
+        login_account.token.as_bytes(),
+        token.as_bytes(),
+    ))
 }
 
 fn parse_account_link(name: &str, bytes: &[u8]) -> io::Result<Account> {

@@ -1,6 +1,6 @@
 use sonoro_gamesv_fs::progress_info::ProgressInfo;
 use sonoro_gamesv_logic::event_queue::EventQueue;
-use sonoro_gamesv_logic::helpers::{level_play, quest_engine};
+use sonoro_gamesv_logic::helpers::{condition, level_play, quest_engine};
 use sonoro_gamesv_logic::scene::Scene;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
@@ -40,6 +40,46 @@ fn parse_role_ids_csv(raw: &str) -> Vec<i32> {
         .collect()
 }
 
+fn is_lord_gym_unlocked(state: &State, gym: &sonoro_gamesv_data::tables::lord_gym::LordGym) -> bool {
+    if gym.LockCon > 0
+        && !condition::eval_condition_or_group(&state.eval_context(), gym.LockCon)
+    {
+        return false;
+    }
+    if gym.Difficulty <= 1 {
+        return true;
+    }
+    let entrance = state
+        .assets
+        .tables
+        .lord_gym_entrance
+        .items
+        .iter()
+        .find(|ent| ent.LordGymList.contains(&gym.Id));
+    let Some(ent) = entrance else {
+        return true;
+    };
+    let prev_gym_id = ent
+        .LordGymList
+        .iter()
+        .copied()
+        .find(|&other_id| {
+            state
+                .assets
+                .tables
+                .lord_gym
+                .get_data_by_id(&other_id)
+                .is_some_and(|other| other.Difficulty == gym.Difficulty - 1)
+        });
+    prev_gym_id.is_none_or(|pid| {
+        state
+            .player_components
+            .progress
+            .info
+            .has_passed_lord_gym(pid)
+    })
+}
+
 pub fn handle_lord_gym_info_request(
     state: &mut State,
     _req: LordGymInfoRequest,
@@ -50,6 +90,7 @@ pub fn handle_lord_gym_info_request(
         .lord_gym
         .items
         .iter()
+        .filter(|row| is_lord_gym_unlocked(state, row))
         .map(|row| row.Id)
         .collect();
 
@@ -128,7 +169,7 @@ pub fn handle_lord_gym_info_request(
     for ent in &state.assets.tables.lord_gym_entrance.items {
         let mut max_diff = 0i32;
         for cfg in &state.assets.tables.lord_gym.items {
-            if cfg.Id / 100 != ent.Id / 10 {
+            if !ent.LordGymList.contains(&cfg.Id) {
                 continue;
             }
             if state
@@ -198,6 +239,11 @@ pub fn handle_lord_gym_begin_request(
             ErrorCode: Some(ErrorCode::ErrLordGymConfigNotFound),
         });
     };
+    if !is_lord_gym_unlocked(state, &gym) {
+        return Ok(LordGymBeginResponse {
+            ErrorCode: Some(ErrorCode::ErrLordGymLock),
+        });
+    }
 
     let role_ids = current_formation_role_ids(state.scene.as_ref());
     if !role_ids.is_empty() {

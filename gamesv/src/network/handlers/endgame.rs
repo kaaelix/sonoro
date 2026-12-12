@@ -75,6 +75,15 @@ fn claim_reward_list(
     let mut claimed = Vec::new();
     let mut dirty = false;
     for &id in ids {
+        if id <= 0
+            || state
+                .assets
+                .reward_index
+                .get_row(table_name, i64::from(id))
+                .is_none()
+        {
+            continue;
+        }
         let k = format!("{prefix}:{id}");
         if !state.player_components.progress.info.mark_claim(&k) {
             continue;
@@ -732,6 +741,7 @@ pub fn handle_role_tower_attribute_query_request(
             "role_tower:cur_challenge",
             i64::from(req.ChallengeId),
         );
+        state.dirty_saves.mark_progress_dirty();
     }
 
     Ok(RoleTowerAttributeQueryResponse {
@@ -1043,6 +1053,12 @@ pub fn handle_role_tower_stage_settle_request(
     _req: RoleTowerStageSettleRequest,
 ) -> Result<RoleTowerStageSettleResponse, String> {
     let cur_inst = state.scene.as_ref().map_or(0, |s| s.instance_id);
+    if cur_inst <= 0 {
+        return Ok(RoleTowerStageSettleResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
     let cur_challenge = {
         let saved = state
             .player_components
@@ -1092,6 +1108,7 @@ pub fn handle_role_tower_stage_settle_request(
     let stage_score = info.get_key_int("role_tower:cur_stage_score").max(0);
     if stage_score > 0 || newly_cleared {
         let delta = if stage_score > 0 { stage_score } else { 500 };
+        info.set_key_int("role_tower:cur_stage_score", 0);
         if cur_challenge > 0 {
             info.add_key_int(&format!("role_tower:ch_score:{cur_challenge}"), delta);
         }
@@ -1215,6 +1232,7 @@ pub fn handle_abyss_little_role_level_up_request(
 ) -> Result<AbyssLittleRoleLevelUpResponse, String> {
     if req.Id <= 0
         || req.Level <= 0
+        || req.Level > 20
         || state
             .assets
             .tables
@@ -1438,6 +1456,17 @@ pub fn handle_abyss_revive_character_request(
     state: &mut State,
     _req: AbyssReviveCharacterRequest,
 ) -> Result<AbyssReviveCharacterResponse, String> {
+    let prev_rev = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("abyss:revive_cnt")
+        .max(0) as i32;
+    if prev_rev >= 3 {
+        return Ok(AbyssReviveCharacterResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
     let rev_cnt = state
         .player_components
         .progress
@@ -1656,19 +1685,16 @@ pub fn handle_boss_rush_settlement_request(
         .max(0);
     let new_score = if run_score > 0 {
         run_score
-    } else if let Some((_, reward_score)) = row_info.filter(|&(_, s)| s > 0) {
-        i64::from(reward_score).max(cur_score)
+    } else if state.scene.is_none() {
+        return Ok(BossRushSettlementResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    } else if cur_score == 0 {
+        row_info
+            .filter(|&(_, s)| s > 0)
+            .map_or(1500, |(_, s)| i64::from(s).max(1500))
     } else {
-        state
-            .assets
-            .tables
-            .boss_rush_score
-            .items
-            .iter()
-            .map(|cfg| i64::from(cfg.Score))
-            .filter(|&tier_score| tier_score > cur_score)
-            .min()
-            .unwrap_or_else(|| cur_score.max(1500))
+        cur_score
     };
 
     let info = &mut state.player_components.progress.info;
@@ -1925,10 +1951,11 @@ pub fn handle_babel_tower_settlement_request(
 
     let info = &mut state.player_components.progress.info;
     let cur_pass_flag = info.get_key_int("babel:cur_pass");
+    let has_scene = state.scene.is_some();
     let is_pass = if cur_pass_flag != 0 {
         cur_pass_flag > 0
     } else {
-        !has_living_boss
+        has_scene && !has_living_boss
     };
     let cur_star = info.get_key_int("babel:cur_star").max(0) as i32;
     let stars = if !is_pass {

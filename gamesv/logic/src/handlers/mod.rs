@@ -593,6 +593,19 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                     "on_entity_killed({entity_id}) after buff death failed: {err}"
                 );
             }
+            if let Some(mut lp_ctx) =
+                crate::helpers::level_play::LevelPlayContext::from_quest_ctx(&mut qctx)
+                && let Err(err) = crate::helpers::level_play::on_entity_killed_with_conditions(
+                    &mut lp_ctx,
+                    entity_id,
+                    None,
+                )
+            {
+                tracing::warn!(
+                    target: "level_play",
+                    "on_entity_killed_with_conditions({entity_id}) after buff death failed: {err}"
+                );
+            }
         }
         Event::CombatEntityKilled { entity_id } => {
             let mut qctx = rt.as_quest_ctx();

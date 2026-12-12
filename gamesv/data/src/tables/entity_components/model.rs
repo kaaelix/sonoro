@@ -13,6 +13,8 @@ pub struct ModelTypeInfo {
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct ModelComponent {
+    #[serde(default, deserialize_with = "super::super::de_present_bool")]
+    pub Disabled: Option<bool>,
     #[serde(default, deserialize_with = "super::super::de_null_default")]
     pub ModelType: ModelTypeInfo,
 }

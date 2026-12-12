@@ -23,19 +23,27 @@ use sonoro_proto::pb::{
 
 use super::State;
 
+fn tower_season_matches(cfg_season: i32, rec_season: i32, active_season: i32) -> bool {
+    rec_season == 0 || cfg_season == 0 || rec_season == active_season
+}
+
 fn build_difficulty_pb(state: &State, diff: i32) -> TowerDifficultyPb {
     let progress = &state.player_components.progress.info;
+    let season = progress.challenge.tower_season;
     let claimed: Vec<i32> = progress
         .challenge
         .tower_claimed_rewards
         .iter()
-        .filter(|rec| rec.difficulty == diff)
+        .filter(|rec| rec.difficulty == diff && (rec.season == 0 || rec.season == season))
         .map(|rec| rec.reward_index)
         .collect();
 
     let mut area_nums = Vec::new();
     for cfg in &state.assets.tables.tower_config.items {
-        if cfg.Difficulty == diff && !area_nums.contains(&cfg.AreaNum) {
+        if cfg.Difficulty == diff
+            && (cfg.Season == 0 || cfg.Season == season)
+            && !area_nums.contains(&cfg.AreaNum)
+        {
             area_nums.push(cfg.AreaNum);
         }
     }
@@ -45,7 +53,10 @@ fn build_difficulty_pb(state: &State, diff: i32) -> TowerDifficultyPb {
     for anum in area_nums {
         let mut floors = Vec::new();
         for fl in &progress.challenge.tower_floors {
-            if fl.difficulty != diff || fl.area_num != anum {
+            if fl.difficulty != diff
+                || fl.area_num != anum
+                || !tower_season_matches(0, fl.season, season)
+            {
                 continue;
             }
             let mut star_idx = Vec::new();
@@ -93,7 +104,11 @@ fn current_unlock_difficulty(state: &State) -> i32 {
                 if !challenge
                     .tower_floors
                     .iter()
-                    .any(|fl| fl.config_id == cfg.Id && fl.star > 0)
+                    .any(|fl| {
+                        fl.config_id == cfg.Id
+                            && fl.star > 0
+                            && (fl.season == 0 || fl.season == season)
+                    })
                 {
                     all_cleared = false;
                     break;
@@ -119,12 +134,21 @@ pub fn build_tower_info(state: &State, now_sec: i64) -> TowerInfo {
         .map(|d| build_difficulty_pb(state, d.Difficulty))
         .collect();
     let season = state.player_components.progress.info.challenge.tower_season;
+    const TOWER_EPOCH: i64 = 1_704_067_200;
+    const SEASON_SECS: i64 = 28 * 86_400;
+    let (begin_time, end_time) = if now_sec >= TOWER_EPOCH {
+        let idx = (now_sec - TOWER_EPOCH) / SEASON_SECS;
+        let begin = TOWER_EPOCH + idx * SEASON_SECS;
+        (begin, begin + SEASON_SECS)
+    } else {
+        (now_sec - 86_400, now_sec + SEASON_SECS)
+    };
     TowerInfo {
         CurrentSeason: season,
         DataSeason: season,
         TowerDifficulties: diffs,
-        BeginTime: now_sec - 86_400,
-        EndTime: now_sec + 2_592_000,
+        BeginTime: begin_time,
+        EndTime: end_time,
         MaxUnlockDifficulty: current_unlock_difficulty(state),
         QuickPassId: 0,
     }
@@ -184,6 +208,20 @@ pub fn handle_tower_start_request(
             NeedUpdateSeason: false,
         });
     };
+    let unlock_diff = current_unlock_difficulty(state);
+    if unlock_diff <= 0 {
+        return Ok(TowerStartResponse {
+            ErrorCode: Some(ErrorCode::ErrTowerChallengeNotOpen),
+            NeedUpdateSeason: false,
+        });
+    }
+    let season = state.player_components.progress.info.challenge.tower_season;
+    if (cfg.Season != 0 && cfg.Season != season) || cfg.Difficulty > unlock_diff {
+        return Ok(TowerStartResponse {
+            ErrorCode: Some(ErrorCode::ErrTowerDifficultyNotClear),
+            NeedUpdateSeason: false,
+        });
+    }
     let pc = &mut state.player_components.progress;
     pc.info
         .set_key_int("tower:start_ms", energy::now_seconds().saturating_mul(1000));
@@ -276,6 +314,7 @@ pub fn handle_tower_reward_request(
         Vec::new()
     };
 
+    let season = state.player_components.progress.info.challenge.tower_season;
     let stars: i32 = state
         .player_components
         .progress
@@ -283,7 +322,7 @@ pub fn handle_tower_reward_request(
         .challenge
         .tower_floors
         .iter()
-        .filter(|fl| fl.difficulty == diff)
+        .filter(|fl| fl.difficulty == diff && (fl.season == 0 || fl.season == season))
         .map(|fl| fl.star)
         .sum();
 
@@ -303,12 +342,12 @@ pub fn handle_tower_reward_request(
             .player_components
             .progress
             .info
-            .claim_tower_reward(diff, ridx)
+            .claim_tower_reward_season(diff, ridx, season)
         {
             continue;
         }
         let mut cctx = state.craft_context();
-        craft::grant_drop_and_collect_items(&mut cctx, entry.Item2, 3, 50, 19500, &mut item_map)
+        craft::grant_drop_and_collect_items(&mut cctx, entry.Item2, 0, 0, 19500, &mut item_map)
             .map_err(|e| e.to_string())?;
         claimed.push(ridx);
         changed = true;
@@ -420,7 +459,11 @@ fn is_tower_difficulty_completed(state: &State, difficulty: i32) -> bool {
             if !challenge
                 .tower_floors
                 .iter()
-                .any(|fl| fl.config_id == cfg.Id && fl.star > 0)
+                .any(|fl| {
+                    fl.config_id == cfg.Id
+                        && fl.star > 0
+                        && (fl.season == 0 || fl.season == season)
+                })
             {
                 return false;
             }
@@ -469,10 +512,10 @@ fn grant_tower_guide_rewards(
                     .role_map
                     .contains_key(&entry.item_id)
                 {
-                    let wb = guide_role_waveband_id(&state.assets, entry.item_id).unwrap_or(50003);
+                    let wb = guide_role_waveband_id(&state.assets, entry.item_id).unwrap_or(50004);
                     normal_items.push(reward::RewardItem {
                         item_id: wb,
-                        count: if wb == 50003 { 3 } else { 1 },
+                        count: if wb == 50004 { 3 } else { 1 },
                     });
                 } else {
                     let new_role = RoleInfo::create_default(&state.assets, entry.item_id)

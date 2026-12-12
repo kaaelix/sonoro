@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::tables::gacha_view_info::GachaViewInfo;
 use sonoro_gamesv_data::zon_config::GameConfig;
-use sonoro_gamesv_fs::gacha_info::{Banner, Bucket, GachaInfo};
+use sonoro_gamesv_fs::gacha_info::{Banner, Bucket, GachaHistoryEntry, GachaInfo};
 use sonoro_gamesv_fs::inventory_info::InventoryInfo;
 use sonoro_gamesv_fs::role_info::RoleInfo;
 use sonoro_gamesv_fs::special_item_incr;
@@ -44,8 +44,8 @@ mod view_type {
     pub const RERUN_WEAPON: i32 = 14;
 }
 
-const ITEM_ID_AFTERGLOW_CORAL: i32 = 50003;
-const ITEM_ID_OSCILLATED_CORAL: i32 = 50004;
+const ITEM_ID_OSCILLATED_CORAL: i32 = 50003;
+const ITEM_ID_AFTERGLOW_CORAL: i32 = 50004;
 
 fn role_waveband_item(assets: &Assets, role_id: i32) -> Option<i32> {
     let role = assets.tables.role_info.get_data_by_id(&role_id)?;
@@ -441,12 +441,22 @@ pub fn handle_gacha_info_request(
         }
     }
     infos.sort_by(|a, b| cmp_gacha_info(&state.assets, a, b, pre_4_0));
+    if state.player_components.gacha.info.record_id.is_empty() {
+        state.player_components.gacha.info.record_id = format!("gacha_{}", state.player_id);
+    }
+    let record_id_bytes = state
+        .player_components
+        .gacha
+        .info
+        .record_id
+        .as_bytes()
+        .to_vec();
     state.dirty_saves.mark_gacha_dirty();
     Ok(GachaInfoResponse {
         ErrorCode: Some(ErrorCode::Success),
         GachaInfos: infos,
         DailyTotalLeftTimes: -1,
-        RecordId: Vec::new(),
+        RecordId: record_id_bytes,
     })
 }
 
@@ -894,14 +904,29 @@ pub fn handle_gacha_pool_detail_request(
         list
     };
 
+    let mut four_all = build_up_detail_list(&state.assets, &view, 4, pre_4_0);
+    for item in build_regular_detail_list(&state.assets, &view, 4, pre_4_0) {
+        if !four_all.iter().any(|existing| existing.ItemId == item.ItemId) {
+            four_all.push(item);
+        }
+    }
+    let (four_roles, four_weapons): (Vec<_>, Vec<_>) = four_all.into_iter().partition(|it| {
+        state
+            .assets
+            .tables
+            .role_info
+            .get_data_by_id(&it.ItemId)
+            .is_some()
+    });
+
     Ok(GachaPoolDetailResponse {
         ErrorCode: Some(ErrorCode::Success),
         GachaPoolDetail: Some(GachaPoolDetail {
             Text: display_text(&view.SummaryDescribe, pool_description(view.Type)),
             FiveStarRoles: five_roles,
             FiveStarWeapons: five_weapons,
-            FourStarRoles: build_up_detail_list(&state.assets, &view, 4, pre_4_0),
-            FourStarWeapons: build_regular_detail_list(&state.assets, &view, 4, pre_4_0),
+            FourStarRoles: four_roles,
+            FourStarWeapons: four_weapons,
             ThreeStarRoles: three_roles,
             FiveStarTitle: b"5-Star Convene Items".to_vec(),
             FileStarDetail: b"Featured 5-Star".to_vec(),
@@ -1007,9 +1032,6 @@ fn determine_rarity(bucket: &Bucket, gacha_id: i32, vt: i32) -> Result<i32, Stri
     if pull_number >= five_star_hard_pity(vt) {
         return Ok(5);
     }
-    if bucket.pity_four + 1 >= 10 {
-        return Ok(4);
-    }
     let five_rate = if vt == view_type::NOVICE {
         novice_five_star_rate(pull_number)
     } else {
@@ -1019,6 +1041,9 @@ fn determine_rarity(bucket: &Bucket, gacha_id: i32, vt: i32) -> Result<i32, Stri
     let value = roll(rates.rate_denominator as i32)?;
     if value < five_rate {
         return Ok(5);
+    }
+    if bucket.pity_four + 1 >= 10 {
+        return Ok(4);
     }
     if value < five_rate + rates.four_star_base_rate as i32 {
         return Ok(4);
@@ -1278,25 +1303,43 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
     let first_pool = first_pool_id(&state.assets, req.GachaId, pre_4_0);
     let rule_group = gacha_rule_group_id(&state.assets, req.GachaId);
     let (mut next_banner, view) = {
-        let banner = state
+        let mut banner = state
             .player_components
             .gacha
             .info
-            .ensure_banner(req.GachaId, first_pool);
-        let Some(view) = selected_pool_view(&state.assets, banner, pre_4_0) else {
+            .banners
+            .iter()
+            .find(|b| b.id == req.GachaId)
+            .cloned()
+            .unwrap_or_else(|| Banner {
+                id: req.GachaId,
+                selected_pool_id: first_pool,
+                daily_pulls: 0,
+                total_pulls: 0,
+            });
+        if banner.selected_pool_id == 0 {
+            banner.selected_pool_id = first_pool;
+        }
+        let Some(view) = selected_pool_view(&state.assets, &mut banner, pre_4_0) else {
             return Ok(GachaResponse {
                 ErrorCode: Some(ErrorCode::ErrGachaConfigNotFound),
                 GachaResults: Vec::new(),
             });
         };
-        (banner.clone(), view)
+        (banner, view)
     };
     let mut next_bucket = state
         .player_components
         .gacha
         .info
-        .ensure_bucket(rule_group)
-        .clone();
+        .buckets
+        .iter()
+        .find(|b| b.id == rule_group)
+        .cloned()
+        .unwrap_or_else(|| Bucket {
+            id: rule_group,
+            ..Default::default()
+        });
 
     let Some(consume_count) =
         consume_count_for_pull(&state.assets, req.GachaId, view.Type, req.GachaTimes)
@@ -1372,6 +1415,36 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
             ErrorCode: Some(ErrorCode::ErrItemNotEnough),
             GachaResults: Vec::new(),
         });
+    }
+
+    let selected_pool_id = next_banner.selected_pool_id;
+    let history_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    for &reward_id in &rolled {
+        state
+            .player_components
+            .gacha
+            .info
+            .history
+            .push(GachaHistoryEntry {
+                gacha_id: req.GachaId,
+                pool_id: selected_pool_id,
+                item_id: reward_id,
+                quality_id: item_quality(&state.assets, reward_id),
+                count: 1,
+                timestamp_ms: history_ts,
+            });
+    }
+    const MAX_GACHA_HISTORY: usize = 500;
+    let hist_len = state.player_components.gacha.info.history.len();
+    if hist_len > MAX_GACHA_HISTORY {
+        state
+            .player_components
+            .gacha
+            .info
+            .history
+            .drain(..hist_len - MAX_GACHA_HISTORY);
     }
 
     *state
@@ -1479,7 +1552,7 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
                         dup_coral,
                     );
                 } else {
-                    let overflow_coral = if is_five_star { 45 } else { 8 };
+                    let overflow_coral = if is_five_star { 40 } else { 8 };
                     grant_bonus_item(
                         &mut state.player_components.inventory,
                         &mut gacha_result.TransformRewards,
@@ -1566,6 +1639,14 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
         );
     }
     if has_inventory_updates {
+        updated_items.retain(|u| !added_items.iter().any(|a| a.Id == u.Id));
+        for entry in &mut added_items {
+            entry.Count = state
+                .player_components
+                .inventory
+                .info
+                .normal_item_count(entry.Id);
+        }
         state.dirty_saves.mark_inventory_dirty();
         if !added_items.is_empty() {
             let _ = state.conn.push_msg(

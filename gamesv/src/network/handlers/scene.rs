@@ -140,7 +140,6 @@ pub fn handle_entity_active_request(
     } else {
         state.player_id
     };
-    scene.mark_entity_client_activated(req.EntityId);
     if scene.net_id_map.contains_key(&req.EntityId)
         && let Ok(entity_pb) = entity_proto::build(
             &state.assets,
@@ -150,6 +149,7 @@ pub fn handle_entity_active_request(
             now_millis(),
         )
     {
+        scene.mark_entity_client_activated(req.EntityId);
         return Ok(EntityActiveResponse {
             IsVisible: entity_pb.IsVisible,
             Rot: entity_pb.Rot,
@@ -331,11 +331,13 @@ pub fn complete_scene_loading_finish(
                 );
                 let _ = state.conn.push_msg(
                     sonoro_proto::pb::MapMarkInfoNotify::MSG_ID,
-                    &sonoro_gamesv_logic::handlers::misc::build_map_mark_info_notify(
+                    &sonoro_gamesv_logic::handlers::misc::build_map_mark_info_notify_with_ctx(
                         &state.assets,
                         &state.player_components.map,
                         &state.player_components.basic,
                         &state.player_components.quest,
+                        Some(&state.player_components.inventory),
+                        Some(&state.player_components.progress),
                     ),
                 );
                 sonoro_gamesv_logic::handlers::misc::push_map_and_explore_sync(
@@ -581,6 +583,23 @@ fn apply_vehicle_transition(
         if is_entering { i64::from(seat) } else { -1 },
     );
     if !is_entering {
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int("vehicle:passenger_role", 0);
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int("vehicle:passenger_seat", -1);
+        state
+            .player_components
+            .progress
+            .info
+            .dynamic
+            .ints
+            .retain(|e| !e.key.starts_with("vehicle:seat_role:"));
         let motor_cfg = state.assets.get_motorcycle_config_id();
         let tracked_motor = state
             .player_components

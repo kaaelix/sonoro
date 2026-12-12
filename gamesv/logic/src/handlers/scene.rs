@@ -3207,7 +3207,11 @@ fn is_destructible_already_destroyed(
     let Some(zero_state) = zero_state else {
         return false;
     };
-    comps.EntityStateComponent.as_ref().is_some_and(|esc| {
+    comps
+        .EntityStateComponent
+        .as_ref()
+        .filter(|esc| !esc.Disabled.unwrap_or(false))
+        .is_some_and(|esc| {
         esc.StateChangeBehaviors.iter().any(|beh| {
             beh.get("State").and_then(|s| s.as_str()) == Some(zero_state)
                 && beh

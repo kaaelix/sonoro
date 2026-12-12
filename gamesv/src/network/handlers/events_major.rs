@@ -2,7 +2,9 @@ use sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry;
 use sonoro_gamesv_logic::coop_service::CoopService;
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::helpers::level_play::LevelPlayEventKind;
-use sonoro_gamesv_logic::helpers::{energy, level_play, pb_kv, reward};
+use sonoro_gamesv_fs::echo_info::ZigDefaultPrng;
+use sonoro_gamesv_logic::helpers::consume::CostItem;
+use sonoro_gamesv_logic::helpers::{consume, energy, level_play, pb_kv, reward};
 use sonoro_proto::enums::{
     ErrorCode, FloroRanchPlayTaskType, JokerActionType, JokerGuessActor, JokerGuessSkillOp,
     RacingBetsRankStatus,
@@ -35,6 +37,7 @@ use sonoro_proto::pb::{
     FloroRanchOutResponse, FloroRanchGacha, FloroRanchPlayGachaRefreshRequest, FloroRanchPlayGachaRefreshResponse,
     FloroRanchPlayGachaRequest, FloroRanchPlayGachaResponse, FloroRanchPlayInfo,
     FloroRanchPlayNextDayRequest, FloroRanchPlayNextDayResponse,
+    FloroRanchPlayRefreshGachaRequest, FloroRanchPlayRefreshGachaResponse,
     FloroRanchPlayRefreshShopRequest, FloroRanchPlayRefreshShopResponse,
     FloroRanchPlayRemoveUnitRequest, FloroRanchPlayRemoveUnitResponse,
     FloroRanchPlaySelectCardGroupRequest, FloroRanchPlaySelectCardGroupResponse,
@@ -169,9 +172,20 @@ fn claim_id_list(
     table: &str,
     ids: &[i32],
 ) -> Result<(), String> {
+    let mut dirty = false;
     for &id in ids {
+        if id <= 0
+            || state
+                .assets
+                .reward_index
+                .get_row(table, i64::from(id))
+                .is_none()
+        {
+            continue;
+        }
         let key = format!("{prefix}:{id}");
         if state.player_components.progress.info.mark_claim(&key) {
+            dirty = true;
             let mut rctx = state.reward_context();
             reward::grant_table_reward(
                 &mut rctx,
@@ -186,7 +200,9 @@ fn claim_id_list(
             .map_err(|e| e.to_string())?;
         }
     }
-    state.dirty_saves.mark_progress_dirty();
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(())
 }
 
@@ -1105,6 +1121,48 @@ pub fn handle_floro_ranch_play_gacha_request(
     })
 }
 
+pub fn handle_floro_ranch_play_refresh_gacha_request(
+    state: &mut State,
+    req: FloroRanchPlayRefreshGachaRequest,
+) -> Result<FloroRanchPlayRefreshGachaResponse, String> {
+    let cnt = state
+        .player_components
+        .progress
+        .info
+        .add_key_int("fr:gacha_refresh_cnt", 1);
+    state.dirty_saves.mark_progress_dirty();
+    let pool: Vec<i32> = state
+        .assets
+        .raw_json_cached("FloroRanchCard")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .filter(|o| o.get("EnableGacha").and_then(|b| b.as_bool()).unwrap_or(false))
+        .filter_map(|o| o.get("Id").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok()))
+        .collect();
+    let mut card_ids = Vec::new();
+    if !pool.is_empty() {
+        let mut prng = ZigDefaultPrng::init(
+            (state.player_id as u64).wrapping_mul(6364136223846793005)
+                ^ (cnt as u64).wrapping_mul(1442695040888963407)
+                ^ (req.IncId as u64),
+        );
+        for _ in 0..3 {
+            let idx = (prng.next_u64() as usize) % pool.len();
+            card_ids.push(pool[idx]);
+        }
+    }
+    Ok(FloroRanchPlayRefreshGachaResponse {
+        ErrorCode: Some(ErrorCode::Success),
+        Gacha: Some(FloroRanchGacha {
+            CardIds: card_ids,
+            AllowedRefresh: true,
+            Cost: Vec::new(),
+            IncId: req.IncId,
+            FreeTimes: 1,
+        }),
+    })
+}
+
 pub fn handle_floro_ranch_play_gacha_refresh_request(
     state: &mut State,
     req: FloroRanchPlayGachaRefreshRequest,
@@ -1897,6 +1955,11 @@ pub fn handle_kurotato_gold_add_request(
     state: &mut State,
     req: KurotatoGoldAddRequest,
 ) -> Result<KurotatoGoldAddResponse, String> {
+    if req.GoldCount <= 0 || req.GoldCount > 10_000 {
+        return Ok(KurotatoGoldAddResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
     state
         .player_components
         .progress
@@ -2421,14 +2484,20 @@ pub fn handle_racing_bet_match_round_action_request(
     );
     let settle_claim = format!("rb:settled:{}:{}", req.ActivityId, req.LegMatchId);
     if is_final && info.mark_claim(&settle_claim) {
-        let winner = ((req.LegMatchId.abs() % 6) + 1) as i32;
+        let mut seed_bytes = [0u8; 8];
+        getrandom::fill(&mut seed_bytes).map_err(|e| format!("rng failed: {e}"))?;
+        let mut rng = ZigDefaultPrng::init(u64::from_le_bytes(seed_bytes));
+        let winner = (rng.less_than_usize(6) + 1) as i32;
         info.set_key_int(&format!("rb:winner:{}", req.LegMatchId), i64::from(winner));
         let bet = info.get_key_int(&format!("rb:bet:{}:{}", req.LegMatchId, winner)).max(0);
         if bet > 0 {
             let odds = i64::from(200 + winner * 20);
             let payout = (bet * odds) / 100;
-            info.set_key_int("rb:cash", i64::from(cash) + payout);
+            info.set_key_int("rb:cash", i64::from(cash).saturating_add(payout));
             info.add_key_int("rb:hits", 1);
+        }
+        for d in 1..=6 {
+            info.set_key_int(&format!("rb:bet:{}:{d}", req.LegMatchId), 0);
         }
     }
     state.dirty_saves.mark_progress_dirty();
@@ -2476,11 +2545,16 @@ pub fn handle_racing_bets_gear_request(
     state: &mut State,
     req: RacingBetsGearRequest,
 ) -> Result<RacingBetsGearResponse, String> {
+    let settled = state
+        .player_components
+        .progress
+        .info
+        .has_claim(&format!("rb:settled:{}:{}", req.ActivityId, req.LegMatchId));
     let info = &mut state.player_components.progress.info;
     let mut cash = racing_bet_ensure_cash(info);
-    if req.Cash <= 0 || req.Cash > cash {
+    if settled || req.Cash <= 0 || req.Cash > cash {
         return Ok(RacingBetsGearResponse {
-            ErrorCode: Some(if req.Cash <= 0 {
+            ErrorCode: Some(if settled || req.Cash <= 0 {
                 ErrorCode::RequestParamError
             } else {
                 ErrorCode::ErrItemNotEnough
@@ -2513,6 +2587,16 @@ pub fn handle_racing_bets_gear_refund_request(
 ) -> Result<RacingBetsGearRefundResponse, String> {
     let info = &mut state.player_components.progress.info;
     let mut cash = racing_bet_ensure_cash(info);
+    if info.has_claim(&format!("rb:settled:{}:{}", req.ActivityId, req.LegMatchId)) {
+        return Ok(RacingBetsGearRefundResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            PlayerInfo: Some(RacingBetPlayerInfo {
+                CurCash: cash,
+                TotalCash: cash,
+                ..Default::default()
+            }),
+        });
+    }
     let bet_key = format!("rb:bet:{}:{}", req.LegMatchId, req.DangoId);
     let prev_bet = info.get_key_int(&bet_key).max(0) as i32;
     if prev_bet > 0 {
@@ -2536,6 +2620,7 @@ pub fn handle_racing_bets_match_info_request(
     req: RacingBetsMatchInfoRequest,
 ) -> Result<RacingBetsMatchInfoResponse, String> {
     let _cash = racing_bet_ensure_cash(&mut state.player_components.progress.info);
+    state.dirty_saves.mark_progress_dirty();
     Ok(RacingBetsMatchInfoResponse {
         MatchInfos: vec![RacingBetsGroupMatchesInfo {
             GroupMatchId: 1,
@@ -2668,6 +2753,43 @@ pub fn handle_regress_buy_bonus_lv_request(
     state: &mut State,
     req: RegressBuyBonusLvRequest,
 ) -> Result<RegressBuyBonusLvResponse, String> {
+    let cur_lv = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("regress:bonus_lv")
+        .max(0) as i32;
+    if req.BuyLv <= 0 || cur_lv.saturating_add(req.BuyLv) > 50 {
+        return Ok(RegressBuyBonusLvResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            BonusNum: cur_lv,
+        });
+    }
+    let Some(cost_cnt) = req.BuyLv.checked_mul(150) else {
+        return Ok(RegressBuyBonusLvResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            BonusNum: cur_lv,
+        });
+    };
+    let costs = [CostItem {
+        id: 3,
+        count: cost_cnt,
+    }];
+    let paid = consume::consume_costs(
+        &mut state.conn,
+        Some(&mut state.dirty_saves),
+        &state.fs,
+        &mut state.player_components.basic,
+        &mut state.player_components.inventory,
+        &costs,
+    )
+    .map_err(|e| e.to_string())?;
+    if !paid {
+        return Ok(RegressBuyBonusLvResponse {
+            ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+            BonusNum: cur_lv,
+        });
+    }
     let lv = state
         .player_components
         .progress
@@ -2752,12 +2874,24 @@ pub fn handle_regress_trial_role_lv_up_request(
     state: &mut State,
     req: RegressTrialRoleLvUpRequest,
 ) -> Result<RegressTrialRoleLvUpResponse, String> {
-    let lv = state
-        .player_components
-        .progress
-        .info
-        .add_key_int(&format!("reg_role_lv:{}", req.TrialRoleId), 1) as i32;
-    state.dirty_saves.mark_progress_dirty();
+    if req.TrialRoleId <= 0 {
+        return Ok(RegressTrialRoleLvUpResponse {
+            RoleId: req.TrialRoleId,
+            Code: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
+    let key = format!("reg_role_lv:{}", req.TrialRoleId);
+    let prev = state.player_components.progress.info.get_key_int(&key).max(1);
+    let lv = (prev + 10).min(90) as i32;
+    if i64::from(lv) > prev {
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int(&key, i64::from(lv));
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(RegressTrialRoleLvUpResponse {
         RoleId: req.TrialRoleId,
         CurUseRoleInfo: Some(roleInfo {
@@ -3271,11 +3405,19 @@ pub fn handle_survivors_talent_level_up_request(
     state: &mut State,
     req: SurvivorsTalentLevelUpRequest,
 ) -> Result<SurvivorsTalentLevelUpResponse, String> {
+    let key = format!("surv:talent:{}", req.SkillId);
+    let prev = state.player_components.progress.info.get_key_int(&key);
+    if req.SkillId <= 0 || prev >= 10 {
+        return Ok(SurvivorsTalentLevelUpResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            Level: prev as i32,
+        });
+    }
     let lv = state
         .player_components
         .progress
         .info
-        .add_key_int(&format!("surv:talent:{}", req.SkillId), 1) as i32;
+        .add_key_int(&key, 1) as i32;
     state.dirty_saves.mark_progress_dirty();
     Ok(SurvivorsTalentLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),

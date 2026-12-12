@@ -340,7 +340,11 @@ pub fn handle_pay_shop_buy_request(
         &state.player_components.progress.info.shop.payshop_bought,
         item.id,
     );
-    if item.buy_limit > 0 && bought + count > item.buy_limit {
+    if item.buy_limit > 0
+        && bought
+            .checked_add(count)
+            .is_none_or(|total| total > item.buy_limit)
+    {
         return Ok(PayShopBuyResponse {
             Id: item.id,
             Count: bought,
@@ -515,7 +519,7 @@ pub fn handle_shop_buy_request(
             ErrorCode: Some(ErrorCode::RequestParamError),
         });
     }
-    if row.CondId > 0 && !condition::eval_condition_id(&state.eval_context(), row.CondId) {
+    if row.CondId > 0 && !condition::eval_condition_or_group(&state.eval_context(), row.CondId) {
         return Ok(ShopBuyResponse {
             Id: req.Id,
             ShopId: row.ShopId,
@@ -654,28 +658,57 @@ pub fn handle_item_exchange_request(
             ErrorCode: Some(ErrorCode::RequestParamError),
         });
     };
-    let Some((&price_id, &unit_price)) = ex_cfg.Consume.iter().next() else {
+    if ex_cfg.Times > 0 {
+        let prev_times = ProgressInfo::get_id_count(
+            &state
+                .player_components
+                .progress
+                .info
+                .shop
+                .item_exchange_counts,
+            item_id,
+        );
+        if prev_times
+            .checked_add(times)
+            .is_none_or(|total| total > ex_cfg.Times)
+        {
+            return Ok(ItemExchangeResponse {
+                ItemId: item_id,
+                ItemCount: 0,
+                ErrorCode: Some(ErrorCode::ErrItemCount),
+            });
+        }
+    }
+    if ex_cfg.Consume.is_empty() {
+        return Ok(ItemExchangeResponse {
+            ItemId: item_id,
+            ItemCount: 0,
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
+    let Some(gain_count) = ex_cfg.GainCount.max(1).checked_mul(times) else {
         return Ok(ItemExchangeResponse {
             ItemId: item_id,
             ItemCount: 0,
             ErrorCode: Some(ErrorCode::RequestParamError),
         });
     };
-    let (Some(total_cost), Some(gain_count)) = (
-        unit_price.checked_mul(times),
-        ex_cfg.GainCount.max(1).checked_mul(times),
-    ) else {
-        return Ok(ItemExchangeResponse {
-            ItemId: item_id,
-            ItemCount: 0,
-            ErrorCode: Some(ErrorCode::RequestParamError),
-        });
-    };
-
-    let costs = [sonoro_gamesv_logic::helpers::consume::CostItem {
-        id: price_id,
-        count: total_cost,
-    }];
+    let mut costs = Vec::with_capacity(ex_cfg.Consume.len());
+    for (&price_id, &unit_price) in ex_cfg.Consume.iter() {
+        let Some(total_cost) = unit_price.checked_mul(times) else {
+            return Ok(ItemExchangeResponse {
+                ItemId: item_id,
+                ItemCount: 0,
+                ErrorCode: Some(ErrorCode::RequestParamError),
+            });
+        };
+        if total_cost > 0 {
+            costs.push(sonoro_gamesv_logic::helpers::consume::CostItem {
+                id: price_id,
+                count: total_cost,
+            });
+        }
+    }
     let outcome = {
         let mut ctx = state.craft_context();
         craft::consume_and_grant(&mut ctx, &costs, item_id, gain_count, 2)

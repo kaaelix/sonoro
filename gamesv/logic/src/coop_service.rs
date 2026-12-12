@@ -254,11 +254,60 @@ pub struct CoopService {
     social_mutex: Mutex<()>,
     advices_mutex: Mutex<()>,
     online: Mutex<HashMap<i32, OnlinePlayer>>,
+    live_sessions: Mutex<std::collections::HashSet<i32>>,
+    pending_private_chats: Mutex<HashMap<i32, Vec<(i32, ChatContentProto)>>>,
 }
 
 impl CoopService {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn mark_live_session(&self, player_id: i32) {
+        self.live_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(player_id);
+    }
+
+    pub fn clear_live_session(&self, player_id: i32) {
+        self.live_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&player_id);
+    }
+
+    pub fn is_live_session(&self, player_id: i32) -> bool {
+        self.live_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&player_id)
+    }
+
+    pub fn enqueue_pending_private_chat(
+        &self,
+        target_id: i32,
+        sender_id: i32,
+        msg: ChatContentProto,
+    ) {
+        let mut guard = self
+            .pending_private_chats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let list = guard.entry(target_id).or_default();
+        list.push((sender_id, msg));
+        if list.len() > 200 {
+            let drain = list.len() - 200;
+            list.drain(..drain);
+        }
+    }
+
+    pub fn take_pending_private_chats(&self, target_id: i32) -> Vec<(i32, ChatContentProto)> {
+        self.pending_private_chats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&target_id)
+            .unwrap_or_default()
     }
 
     pub fn advices_lock(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -299,35 +348,25 @@ impl CoopService {
     }
 
     pub fn unregister_online(&self, player_id: i32) {
-        let (in_match, room_host, guest_ids) = {
+        self.live_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&player_id);
+        let (in_match, room_host) = {
             let online = self.online.lock().unwrap_or_else(|p| p.into_inner());
             let Some(me) = online.get(&player_id) else {
                 return;
             };
             let in_match = me.match_host_id != 0 || me.match_inst_id != 0;
             let room_host = me.room_host_id;
-            let guest_ids: Vec<i32> = if room_host == player_id {
-                online
-                    .values()
-                    .filter(|p| p.room_host_id == player_id && p.player_id != player_id)
-                    .map(|p| p.player_id)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            (in_match, room_host, guest_ids)
+            (in_match, room_host)
         };
 
         if in_match {
             self.cancel_match(player_id);
         }
-        if room_host > 0 && room_host != player_id {
+        if room_host > 0 {
             self.leave_or_kick_room(player_id, WorldTeamLeaveReason::Logout);
-        } else if !guest_ids.is_empty() {
-            self.leave_or_kick_room(player_id, WorldTeamLeaveReason::Logout);
-            for gid in guest_ids {
-                self.leave_or_kick_room(gid, WorldTeamLeaveReason::Dissolve);
-            }
         }
 
         let mut online = self.online.lock().unwrap_or_else(|p| p.into_inner());
@@ -411,6 +450,15 @@ impl CoopService {
         for s in senders {
             let _ = s.send_raw(msg_id, payload.clone());
         }
+    }
+
+    pub fn has_room_peers(&self, sender_id: i32) -> bool {
+        let online = self.online.lock().unwrap_or_else(|p| p.into_inner());
+        let host_id = online.get(&sender_id).map_or(0, |s| s.room_host_id);
+        host_id > 0
+            && online
+                .values()
+                .any(|p| p.room_host_id == host_id && p.player_id != sender_id)
     }
 
     pub fn notify_player_info_change(
@@ -639,25 +687,67 @@ impl CoopService {
         guest_id: i32,
         accept: bool,
     ) -> io::Result<ErrorCode> {
+        if host_id <= 0 || guest_id <= 0 || host_id == guest_id {
+            return Ok(ErrorCode::ErrorTeamOperaFail);
+        }
+        let need_leave_old_room = {
+            let online = self.online.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(host_snap) = online.get(&host_id) else {
+                return Ok(ErrorCode::PlayerLoggedOut);
+            };
+            if host_snap.room_host_id != host_id {
+                return Ok(ErrorCode::ErrorTeamOperaFail);
+            }
+            let Some(guest_snap) = online.get(&guest_id) else {
+                return Ok(ErrorCode::PlayerLoggedOut);
+            };
+            if accept {
+                (guest_snap.room_host_id != 0
+                    && guest_snap.room_host_id != guest_id
+                    && guest_snap.room_host_id != host_id)
+                    || online
+                        .values()
+                        .any(|p| p.room_host_id == guest_id && p.player_id != guest_id)
+            } else {
+                false
+            }
+        };
+        if !accept {
+            let host_name = self
+                .online
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&host_id)
+                .map_or_else(String::new, |h| h.name.clone());
+            let _ = self.push_to_player(
+                guest_id,
+                AgreeJoinResultNotify::MSG_ID,
+                &AgreeJoinResultNotify {
+                    ErrorCode: Some(ErrorCode::ErrHostRefuse),
+                    PlayerName: host_name.into(),
+                },
+            );
+            return Ok(ErrorCode::Success);
+        }
+        if need_leave_old_room {
+            self.leave_or_kick_room(guest_id, WorldTeamLeaveReason::Initiative);
+        }
         let (host_snap, room_members, guest_world_info) = {
             let mut online = self.online.lock().unwrap_or_else(|p| p.into_inner());
             let Some(host_snap) = online.get(&host_id).cloned() else {
                 return Ok(ErrorCode::PlayerLoggedOut);
             };
+            if host_snap.room_host_id != host_id {
+                return Ok(ErrorCode::ErrorTeamOperaFail);
+            }
             if !online.contains_key(&guest_id) {
                 return Ok(ErrorCode::PlayerLoggedOut);
             }
-            if !accept {
-                drop(online);
-                let _ = self.push_to_player(
-                    guest_id,
-                    AgreeJoinResultNotify::MSG_ID,
-                    &AgreeJoinResultNotify {
-                        ErrorCode: Some(ErrorCode::ErrHostRefuse),
-                        PlayerName: host_snap.name.into(),
-                    },
-                );
-                return Ok(ErrorCode::Success);
+            let already_in_room = online
+                .get(&guest_id)
+                .is_some_and(|g| g.room_host_id == host_id);
+            if !already_in_room && count_room_members_locked(&online, host_id) >= 3 {
+                return Ok(ErrorCode::ErrorTeamIsFull);
             }
             if let Some(g) = online.get_mut(&guest_id) {
                 g.room_host_id = host_id;
@@ -721,24 +811,86 @@ impl CoopService {
     }
 
     pub fn leave_or_kick_room(&self, target_id: i32, reason: WorldTeamLeaveReason) {
-        let old_host = {
+        let (old_host, dissolved_guests, recipients) = {
             let mut online = self.online.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(p) = online.get_mut(&target_id) {
+            let old_host = if let Some(p) = online.get_mut(&target_id) {
                 let h = p.room_host_id;
                 p.room_host_id = target_id;
                 h
             } else {
                 0
-            }
+            };
+            let dissolved_guests: Vec<i32> = if old_host == target_id {
+                let mut gids = Vec::new();
+                for p in online.values_mut() {
+                    if p.room_host_id == target_id && p.player_id != target_id {
+                        p.room_host_id = p.player_id;
+                        gids.push(p.player_id);
+                    }
+                }
+                gids
+            } else {
+                Vec::new()
+            };
+            let recipients: Vec<(i32, Arc<dyn CoopSender>)> = if old_host > 0 {
+                online
+                    .values()
+                    .filter(|p| {
+                        p.player_id == target_id
+                            || p.room_host_id == old_host
+                            || dissolved_guests.contains(&p.player_id)
+                    })
+                    .map(|p| (p.player_id, Arc::clone(&p.sender)))
+                    .collect()
+            } else {
+                online
+                    .get(&target_id)
+                    .map(|p| vec![(p.player_id, Arc::clone(&p.sender))])
+                    .unwrap_or_default()
+            };
+            (old_host, dissolved_guests, recipients)
         };
+        if !dissolved_guests.is_empty() {
+            let target_notify = PlayerLeaveWorldTeamNotify {
+                PlayerId: target_id,
+                Reason: Some(reason),
+            }
+            .encode_to_vec();
+            let guest_notifies: Vec<Vec<u8>> = dissolved_guests
+                .iter()
+                .map(|&gid| {
+                    PlayerLeaveWorldTeamNotify {
+                        PlayerId: gid,
+                        Reason: Some(WorldTeamLeaveReason::Dissolve),
+                    }
+                    .encode_to_vec()
+                })
+                .collect();
+            for (pid, sender) in &recipients {
+                if *pid == target_id {
+                    let _ = sender.send_raw(
+                        PlayerLeaveWorldTeamNotify::MSG_ID,
+                        target_notify.clone(),
+                    );
+                } else {
+                    for payload in &guest_notifies {
+                        if sender.send_raw(PlayerLeaveWorldTeamNotify::MSG_ID, payload.clone()) {
+                            // Sent dissolved guest notification
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let notify = PlayerLeaveWorldTeamNotify {
             PlayerId: target_id,
             Reason: Some(reason),
         };
-        if old_host > 0 {
-            self.broadcast_room(old_host, 0, PlayerLeaveWorldTeamNotify::MSG_ID, &notify);
+        let payload = notify.encode_to_vec();
+        for (_pid, sender) in recipients {
+            let _ = sender.send_raw(PlayerLeaveWorldTeamNotify::MSG_ID, payload.clone());
         }
-        let _ = self.push_to_player(target_id, PlayerLeaveWorldTeamNotify::MSG_ID, &notify);
+        let _ = old_host;
     }
 
     pub fn load_social(fs: &FileSystem, player_id: i32) -> io::Result<SocialRecord> {
@@ -1147,7 +1299,7 @@ impl CoopService {
         let online = self.online.lock().unwrap_or_else(|p| p.into_inner());
         online
             .get(&caller_id)
-            .is_some_and(|c| c.match_host_id == caller_id || c.match_host_id == 0)
+            .is_some_and(|c| c.match_host_id != 0 && c.match_host_id == caller_id)
     }
 
     pub fn broadcast_match<M: PbMessage>(
@@ -1254,24 +1406,35 @@ impl CoopService {
     pub fn start_match(&self, player_id: i32, inst_id: i32) {
         let (matched_ids, team_players) = {
             let mut online = self.online.lock().unwrap_or_else(|p| p.into_inner());
+            let mut waiter_ids: Vec<i32> = online
+                .values()
+                .filter(|p| p.player_id != player_id && p.match_inst_id == inst_id && p.match_host_id == 0)
+                .take(3)
+                .map(|p| p.player_id)
+                .collect();
+            waiter_ids.sort_unstable();
+            let paired = !waiter_ids.is_empty();
             if let Some(me) = online.get_mut(&player_id) {
                 me.match_inst_id = inst_id;
-                me.match_host_id = player_id;
-                me.match_ready = true;
+                me.match_host_id = if paired { player_id } else { 0 };
+                me.match_ready = paired;
                 me.match_confirm = false;
-                me.match_ui_state = EMatchPlayerUiState::Confirm;
+                me.match_ui_state = if paired {
+                    EMatchPlayerUiState::Confirm
+                } else {
+                    EMatchPlayerUiState::Wait
+                };
             }
             let mut matched_ids = vec![player_id];
-            for p in online.values_mut() {
-                if p.player_id == player_id {
-                    continue;
-                }
-                if p.match_inst_id == inst_id && p.match_host_id == 0 && matched_ids.len() < 4 {
-                    p.match_host_id = player_id;
-                    p.match_ready = true;
-                    p.match_confirm = false;
-                    p.match_ui_state = EMatchPlayerUiState::Confirm;
-                    matched_ids.push(p.player_id);
+            if paired {
+                for wid in waiter_ids {
+                    if let Some(p) = online.get_mut(&wid) {
+                        p.match_host_id = player_id;
+                        p.match_ready = true;
+                        p.match_confirm = false;
+                        p.match_ui_state = EMatchPlayerUiState::Confirm;
+                        matched_ids.push(wid);
+                    }
                 }
             }
             let team_players: Vec<MatchPlayerInfo> = matched_ids
@@ -1604,39 +1767,43 @@ impl CoopService {
         };
 
         if target_id > 0 && target_id != sender_id {
-            let _guard = SOCIAL_FILE_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
-            let rel_path = format!("player/{target_id}/progress_info");
-            if let Ok(Some(bytes)) = fs.read_file(&rel_path)
-                && let Ok(mut target_pc) = parse_zon::<ProgressInfo>(&bytes)
-            {
-                let priv_key = format!("chat:priv:{sender_id}");
-                let b64 = target_pc.get_key_str(&priv_key);
-                let mut hist = if b64.is_empty() {
-                    None
-                } else {
-                    BASE64_STANDARD
-                        .decode(b64)
-                        .ok()
-                        .and_then(|raw| PrivateChatHistoryContentProto::decode(&raw).ok())
-                }
-                .unwrap_or_else(|| PrivateChatHistoryContentProto {
-                    TargetUid: sender_id,
-                    Chats: Vec::new(),
-                    HistoryIsEnd: true,
-                    TotalNums: 0,
-                });
-                hist.TargetUid = sender_id;
-                hist.Chats.push(content.clone());
-                if hist.Chats.len() > 50 {
-                    let drain = hist.Chats.len() - 50;
-                    hist.Chats.drain(..drain);
-                }
-                hist.HistoryIsEnd = true;
-                hist.TotalNums = hist.Chats.len() as i32;
-                let encoded = BASE64_STANDARD.encode(hist.encode_to_vec());
-                target_pc.set_key_str(&priv_key, &encoded);
-                if let Ok(out) = serialize_zon(&target_pc) {
-                    let _ = fs.write_file(&rel_path, &out);
+            if self.is_live_session(target_id) {
+                self.enqueue_pending_private_chat(target_id, sender_id, content.clone());
+            } else {
+                let _guard = SOCIAL_FILE_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+                let rel_path = format!("player/{target_id}/progress_info");
+                if let Ok(Some(bytes)) = fs.read_file(&rel_path)
+                    && let Ok(mut target_pc) = parse_zon::<ProgressInfo>(&bytes)
+                {
+                    let priv_key = format!("chat:priv:{sender_id}");
+                    let b64 = target_pc.get_key_str(&priv_key);
+                    let mut hist = if b64.is_empty() {
+                        None
+                    } else {
+                        BASE64_STANDARD
+                            .decode(b64)
+                            .ok()
+                            .and_then(|raw| PrivateChatHistoryContentProto::decode(&raw).ok())
+                    }
+                    .unwrap_or_else(|| PrivateChatHistoryContentProto {
+                        TargetUid: sender_id,
+                        Chats: Vec::new(),
+                        HistoryIsEnd: true,
+                        TotalNums: 0,
+                    });
+                    hist.TargetUid = sender_id;
+                    hist.Chats.push(content.clone());
+                    if hist.Chats.len() > 50 {
+                        let drain = hist.Chats.len() - 50;
+                        hist.Chats.drain(..drain);
+                    }
+                    hist.HistoryIsEnd = true;
+                    hist.TotalNums = hist.Chats.len() as i32;
+                    let encoded = BASE64_STANDARD.encode(hist.encode_to_vec());
+                    target_pc.set_key_str(&priv_key, &encoded);
+                    if let Ok(out) = serialize_zon(&target_pc) {
+                        let _ = fs.write_file(&rel_path, &out);
+                    }
                 }
             }
         }
@@ -1694,7 +1861,11 @@ impl CoopService {
             } else if let Some(ref b) = basic_opt {
                 (
                     b.attributes.name.clone(),
-                    b.attributes.head_photo.max(82_001_209),
+                    if b.attributes.head_photo > 0 {
+                        b.attributes.head_photo
+                    } else {
+                        82_001_209
+                    },
                     false,
                 )
             } else {

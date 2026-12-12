@@ -111,7 +111,20 @@ pub fn handle_mail_get_attachment_request(
             continue;
         };
         if entry.is_claimed() {
-            success_map.insert(raw_id.clone(), 0);
+            continue;
+        }
+        let has_valid_att = entry
+            .attachments
+            .iter()
+            .any(|att| att.item_id > 0 && att.count > 0);
+        if !has_valid_att {
+            if !entry.is_read() {
+                entry.state |= mail_state::READ;
+                if entry.read_time == 0 {
+                    entry.read_time = now_s;
+                }
+                changed = true;
+            }
             continue;
         }
         entry.state |= mail_state::READ | mail_state::CLAIMED;
@@ -191,6 +204,10 @@ pub fn handle_mail_favorite_request(
     state: &mut State,
     req: MailFavoriteRequest,
 ) -> Result<MailFavoriteResponse, String> {
+    let now_s = energy::now_seconds();
+    if state.player_components.mail.info.prune_expired(now_s) {
+        state.dirty_saves.mark_mail_dirty();
+    }
     let req_id = String::from_utf8_lossy(&req.Id);
     let Some(entry) = state
         .player_components

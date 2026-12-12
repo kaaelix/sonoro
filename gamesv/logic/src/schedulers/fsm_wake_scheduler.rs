@@ -195,16 +195,10 @@ fn less_than(a: WakeEntry, b: WakeEntry) -> bool {
     if a.entity_id != b.entity_id {
         return a.entity_id < b.entity_id;
     }
-    if a.kind == WakeKind::DelayedSuicide && b.kind == WakeKind::DelayedDestroy {
-        return true;
+    if (a.kind as u8) != (b.kind as u8) {
+        return (a.kind as u8) < (b.kind as u8);
     }
-    if a.kind == WakeKind::DelayedDestroy && b.kind == WakeKind::DelayedSuicide {
-        return false;
-    }
-    if a.fsm_id != b.fsm_id {
-        return a.fsm_id < b.fsm_id;
-    }
-    (a.kind as u8) < (b.kind as u8)
+    a.fsm_id < b.fsm_id
 }
 
 fn key(entity_id: i64, fsm_id: i32, kind: WakeKind) -> u128 {

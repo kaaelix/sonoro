@@ -59,14 +59,21 @@ pub(crate) fn resolve_teleporter_spawn_with_assets(
     let mut oz = 0.0f32;
     let mut yaw = base_rot[2];
 
-    let tc_opt = entity_cfg
+    let tp_pos = entity_cfg
         .ComponentsData
         .TeleportComponent
         .as_ref()
-        .or(entity_cfg.ComponentsData.DynamicTeleportComponent.as_ref());
-    if let Some(tc) = tc_opt
-        && let Some(p) = tc.TeleportPos.as_ref()
-    {
+        .filter(|tc| !tc.Disabled.unwrap_or(false))
+        .and_then(|tc| tc.TeleportPos.as_ref())
+        .or_else(|| {
+            entity_cfg
+                .ComponentsData
+                .DynamicTeleportComponent
+                .as_ref()
+                .filter(|dt| !dt.Disabled.unwrap_or(false))
+                .and_then(|dt| dt.Offset.as_ref())
+        });
+    if let Some(p) = tp_pos {
         let px = p.X.unwrap_or(0.0);
         let py = p.Y.unwrap_or(0.0);
         if !is_pillar_tp || (px * px + py * py >= 1.0) {
@@ -105,6 +112,7 @@ pub(crate) fn enqueue_scene_transfer(
     target_inst_id: i32,
     location: [f32; 3],
     yaw: f32,
+    gravity: Option<[f32; 3]>,
 ) -> Result<(), String> {
     state
         .player_components
@@ -128,6 +136,9 @@ pub(crate) fn enqueue_scene_transfer(
             TransitionOption: Some(Default::default()),
         },
     );
+    if let Some(scene) = state.scene.as_mut() {
+        scene.pending_transition_gravity = gravity;
+    }
     state.dirty_saves.mark_last_scene_dirty();
     events.enqueue(Event::InitialSceneJoin {
         player_id: state.player_id,
@@ -304,7 +315,14 @@ pub(crate) fn teleport_player_to_spawn(
                 [0.0, 0.0, spawn.yaw],
             );
         }
-        enqueue_scene_transfer(state, events, target_inst_id, target_pos, spawn.yaw)?;
+        enqueue_scene_transfer(
+            state,
+            events,
+            target_inst_id,
+            target_pos,
+            spawn.yaw,
+            Some(spawn.gravity),
+        )?;
     }
     Ok(())
 }
@@ -508,9 +526,24 @@ pub fn handle_teleport_to_target_request(
     };
 
     if cur_inst_id == target_inst_id {
+        let mut need_gravity_notify = false;
         if let Some(scene) = state.scene.as_mut() {
             scene.player_reported_range_state.clear();
             scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
+            let default_grav = [0.0f32, 0.0, -1.0];
+            let prev_grav = scene
+                .entity(scene.current_role_entity_id())
+                .and_then(|e| e.world_item.gravity)
+                .map(|g| g.location)
+                .unwrap_or(default_grav);
+            if (prev_grav[0] - default_grav[0]).abs() > 0.01
+                || (prev_grav[1] - default_grav[1]).abs() > 0.01
+                || (prev_grav[2] - default_grav[2]).abs() > 0.01
+            {
+                scene.set_current_role_gravity(default_grav);
+                scene.login_rollback_gravity = None;
+                need_gravity_notify = true;
+            }
             scene.force_battle_state(false);
             let mut battle_data = Vec::new();
             if scene.append_battle_state_notify(&mut battle_data) {
@@ -536,6 +569,11 @@ pub fn handle_teleport_to_target_request(
                     X: 0.0,
                     Y: 0.0,
                     Z: yaw,
+                }),
+                Gravity: need_gravity_notify.then_some(Vector {
+                    X: 0.0,
+                    Y: 0.0,
+                    Z: -1.0,
                 }),
                 Reason: Some(TeleportReason::TemporaryTransfer),
                 ..Default::default()
@@ -564,7 +602,14 @@ pub fn handle_teleport_to_target_request(
                 [0.0, 0.0, yaw],
             );
         }
-        enqueue_scene_transfer(state, events, target_inst_id, target_pos, yaw)?;
+        enqueue_scene_transfer(
+            state,
+            events,
+            target_inst_id,
+            target_pos,
+            yaw,
+            Some([0.0, 0.0, -1.0]),
+        )?;
     }
 
     Ok(TeleportToTargetResponse {

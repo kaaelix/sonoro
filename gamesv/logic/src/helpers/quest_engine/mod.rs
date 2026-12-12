@@ -2534,10 +2534,9 @@ pub fn destroy_quest<S: PushSink + ?Sized>(
     if quest_id <= 0 {
         return Ok(());
     }
+    tree::cancel_and_notify_all_quest_timers(ctx, quest_id, true);
     if let Some(scene) = ctx.scene.as_deref_mut() {
         scene.session_destroyed_quests.insert(quest_id);
-        scene.quest_timers.cancel_quest(quest_id);
-        scene.fail_timers.cancel_quest(quest_id);
         scene.release_occupations_for_tree_bt(
             BtType::BtTypeQuest,
             quest_id,
@@ -2546,9 +2545,12 @@ pub fn destroy_quest<S: PushSink + ?Sized>(
         scene.clear_save_nodes_for_bt(BtType::BtTypeQuest, quest_id);
         scene.clear_action_node_progress_for_bt(BtType::BtTypeQuest, quest_id);
         scene.clear_deferred_actions_for_bt(BtType::BtTypeQuest, quest_id);
+        scene.clear_repeater_state_for_bt(BtType::BtTypeQuest, quest_id);
         scene.clear_fix_actions_for_bt(BtType::BtTypeQuest, quest_id);
+        scene.clear_stuck_checks_for_bt(BtType::BtTypeQuest, quest_id);
         interrupt_active_flow_for_quest(ctx, quest_id);
     }
+    triggers::remove_do_interact_options_for_bt(ctx, BtType::BtTypeQuest, quest_id);
     crate::helpers::alert::auto_disable_for_quest(ctx, quest_id)?;
     if !ctx.quest_comp.info.has_active_quest(quest_id) {
         return Ok(());
@@ -4372,7 +4374,11 @@ pub fn restart_flow<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>, flow_in
     let inc_id = if cur_inc_id != 0 {
         cur_inc_id
     } else {
-        ctx.quest_comp.info.alloc_flow_inc_id()
+        let alloc = ctx.quest_comp.info.alloc_flow_inc_id();
+        if !is_async && let Some(sc) = ctx.scene.as_deref_mut() {
+            sc.active_flow_inc_id = alloc;
+        }
+        alloc
     };
     let bt_inc_id = if qid > 0 {
         crate::helpers::quest_types::bt_tree_inc_id(bt_type, qid)

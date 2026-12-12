@@ -175,7 +175,14 @@ pub fn push_data<S: PushSink + ?Sized>(
     );
     sink.push(
         MapMarkInfoNotify::MSG_ID,
-        &build_map_mark_info_notify(assets, map_comp, basic_comp, quest_comp),
+        &build_map_mark_info_notify_with_ctx(
+            assets,
+            map_comp,
+            basic_comp,
+            quest_comp,
+            Some(inventory_comp),
+            Some(progress_comp),
+        ),
     );
     push_map_and_explore_sync(
         sink,
@@ -539,6 +546,17 @@ fn build_unlock_eval_context<'a>(
     quest_comp: &'a PlayerQuestComponent,
     map_comp: &'a PlayerMapComponent,
 ) -> condition::EvalContext<'a> {
+    build_unlock_eval_context_with_ctx(assets, basic_comp, quest_comp, map_comp, None, None)
+}
+
+fn build_unlock_eval_context_with_ctx<'a>(
+    assets: &'a Assets,
+    basic_comp: &'a PlayerBasicComponent,
+    quest_comp: &'a PlayerQuestComponent,
+    map_comp: &'a PlayerMapComponent,
+    inventory_comp: Option<&'a PlayerInventoryComponent>,
+    progress_comp: Option<&'a PlayerProgressComponent>,
+) -> condition::EvalContext<'a> {
     static EMPTY_ECHO: std::sync::OnceLock<PlayerEchoComponent> = std::sync::OnceLock::new();
     static EMPTY_INV: std::sync::OnceLock<PlayerInventoryComponent> = std::sync::OnceLock::new();
     let echo = EMPTY_ECHO.get_or_init(|| PlayerEchoComponent {
@@ -547,12 +565,15 @@ fn build_unlock_eval_context<'a>(
         preset_info: Default::default(),
         calabash_info: Default::default(),
     });
-    let inv = EMPTY_INV.get_or_init(|| PlayerInventoryComponent {
-        player_id: basic_comp.player_id,
-        info: Default::default(),
+    let inv = inventory_comp.unwrap_or_else(|| {
+        EMPTY_INV.get_or_init(|| PlayerInventoryComponent {
+            player_id: basic_comp.player_id,
+            info: Default::default(),
+        })
     });
     let mut eval_ctx = condition::EvalContext::new(basic_comp, echo, inv, map_comp, quest_comp);
     eval_ctx.assets = Some(assets);
+    eval_ctx.progress_comp = progress_comp;
     eval_ctx
 }
 
@@ -579,17 +600,24 @@ fn eval_non_spatial_provide_block(
     if non_spatial.is_empty() {
         return true;
     }
-    let is_or = obj.get("Type").and_then(|v| v.as_i64()) == Some(1);
-    for cond in non_spatial {
-        let passed = condition::eval_single_provide_condition(eval_ctx, cond);
-        if is_or && passed {
-            return true;
-        }
-        if !is_or && !passed {
+    let count_type = obj
+        .get("Type")
+        .and_then(|v| v.as_i64())
+        .map_or(0, |v| v as i32);
+    let req_count = condition::required_condition_count(count_type, conds.len())
+        .min(non_spatial.len());
+    let mut passed_count = 0usize;
+    for (idx, cond) in non_spatial.iter().enumerate() {
+        if condition::eval_single_provide_condition(eval_ctx, cond) {
+            passed_count += 1;
+            if passed_count >= req_count {
+                return true;
+            }
+        } else if passed_count + (non_spatial.len() - idx - 1) < req_count {
             return false;
         }
     }
-    !is_or
+    passed_count >= req_count
 }
 
 pub fn is_level_play_open_globally(
@@ -701,11 +729,13 @@ pub fn push_level_play_and_map_mark_sync<S: PushSink + ?Sized>(
         ctx.quest_comp,
         ctx.progress_comp.as_deref(),
     );
-    let mm_notify = build_map_mark_info_notify(
+    let mm_notify = build_map_mark_info_notify_with_ctx(
         ctx.assets,
         ctx.map_comp,
         ctx.basic_comp,
         ctx.quest_comp,
+        Some(ctx.inventory_comp),
+        ctx.progress_comp.as_deref(),
     );
     ctx.sink.push(LevelPlayInfoNotify::MSG_ID, &lp_notify);
     ctx.sink.push(MapMarkInfoNotify::MSG_ID, &mm_notify);
@@ -797,9 +827,11 @@ pub fn build_level_play_info_notify_with_progress(
         } else {
             1
         };
+        let first_reward_claimed = progress_comp
+            .is_some_and(|pc| pc.info.has_claim(&format!("lp:first_reward:{}", mark.RelativeId)));
         infos.push(LevelPlayInfo {
             Id: mark.RelativeId,
-            IsFirst: !done,
+            IsFirst: !done && !first_reward_claimed,
             State: state_val,
             UpdateTime: 0,
             GetRewardCount: reward_cnt,
@@ -816,7 +848,25 @@ pub fn build_map_mark_info_notify(
     basic_comp: &PlayerBasicComponent,
     quest_comp: &PlayerQuestComponent,
 ) -> MapMarkInfoNotify {
-    let eval_ctx = build_unlock_eval_context(assets, basic_comp, quest_comp, map_comp);
+    build_map_mark_info_notify_with_ctx(assets, map_comp, basic_comp, quest_comp, None, None)
+}
+
+pub fn build_map_mark_info_notify_with_ctx(
+    assets: &Assets,
+    map_comp: &PlayerMapComponent,
+    basic_comp: &PlayerBasicComponent,
+    quest_comp: &PlayerQuestComponent,
+    inventory_comp: Option<&PlayerInventoryComponent>,
+    progress_comp: Option<&PlayerProgressComponent>,
+) -> MapMarkInfoNotify {
+    let eval_ctx = build_unlock_eval_context_with_ctx(
+        assets,
+        basic_comp,
+        quest_comp,
+        map_comp,
+        inventory_comp,
+        progress_comp,
+    );
     let mut show_marks = Vec::new();
     let mut unlock_marks = Vec::new();
     let mut seen_show = HashSet::new();

@@ -47,7 +47,7 @@ impl InventoryInfo {
             return;
         }
         if let Some(existing) = self.normal_items.iter_mut().find(|i| i.id == id) {
-            existing.count += count;
+            existing.count = existing.count.saturating_add(count);
         } else {
             self.normal_items.push(NormalItem { id, count });
         }

@@ -812,6 +812,26 @@ pub fn execute_action_list<S: PushSink + ?Sized>(
             if let Some(inst_id) = apply_finish_dungeon_with_event(ctx, params, false)? {
                 deferred_finish_dungeon_inst = Some(inst_id);
             }
+        } else if matches!(
+            json_str(act.get("Name")),
+            Some("SetPlayerPos" | "ServerSetPlayerPos")
+        ) && actions[idx + 1..]
+            .iter()
+            .any(|next_act| !is_action_disabled(next_act) && json_str(next_act.get("Name")) == Some("FadeOutScreen"))
+        {
+            if let Some(obj) = act.as_object() {
+                let empty_map = Map::new();
+                let params = obj.get("Params").and_then(Value::as_object).unwrap_or(&empty_map);
+                let action_id = json_int(obj.get("ActionId")).unwrap_or(0);
+                teleport_player_from_action_with_fade_hint(
+                    ctx,
+                    params,
+                    action_id,
+                    callbacks.is_flow_action,
+                    callbacks.flow_action_ctx.as_ref(),
+                    true,
+                );
+            }
         } else {
             execute_action(ctx, callbacks, quest_id, node_id, act)?;
             collect_state_change_cfg_ids(
@@ -2049,6 +2069,12 @@ pub fn execute_action<S: PushSink + ?Sized>(
             let ch_state = json_int(params.get("ChapterState")).unwrap_or(1);
             record_progress_int(ctx, "quest:chapter_ui", i64::from(ch_state), false)?;
         }
+        "SetHeadIconVisible"
+        | "ShowCenterText"
+        | "FlowDefineNpcGroupPerform"
+        | "BeginFlowTemplate"
+        | "CloseFlowTemplate"
+        | "SetFlowTemplate" => {}
         _ => {
             tracing::debug!("unhandled quest action: {name}");
         }
@@ -4851,7 +4877,7 @@ fn execute_entity_state_change_behaviors<S: PushSink + ?Sized>(
             None => esc = Some(tpl_esc.clone()),
         }
     }
-    let Some(esc) = esc else {
+    let Some(esc) = esc.filter(|e| !e.Disabled.unwrap_or(false)) else {
         return Ok(());
     };
     if esc.StateChangeBehaviors.is_empty() {
@@ -5841,6 +5867,7 @@ fn collect_config_ids_in_range_entity<S: PushSink + ?Sized>(
     }
     let shape = comps
         .RangeComponent
+        .filter(|rc| !rc.Disabled.unwrap_or(false))
         .and_then(|rc| rc.Shape)
         .unwrap_or_else(|| ShapeConfig {
             Radius: Some(3000.0),
@@ -7216,6 +7243,24 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
     is_flow_action: bool,
     flow_action_ctx: Option<&(String, i32, i32)>,
 ) {
+    teleport_player_from_action_with_fade_hint(
+        ctx,
+        params,
+        action_id,
+        is_flow_action,
+        flow_action_ctx,
+        false,
+    );
+}
+
+fn teleport_player_from_action_with_fade_hint<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    params: &Map<String, Value>,
+    action_id: i32,
+    is_flow_action: bool,
+    flow_action_ctx: Option<&(String, i32, i32)>,
+    trailing_fade_out: bool,
+) {
     let Some(inst_id) = ctx.scene.as_deref().map(|s| s.instance_id) else {
         return;
     };
@@ -7366,7 +7411,7 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
         );
     }
 
-    let disable_auto_fade = params
+    let explicit_disable_auto_fade = params
         .get("DisableAutoFadeInScreen")
         .or_else(|| params.get("DisableAutoFade"))
         .or_else(|| {
@@ -7375,8 +7420,7 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
                     .or_else(|| tp.get("DisableAutoFade"))
             })
         })
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .and_then(Value::as_bool);
     let _online_precise_transport =
         json_bool(params.get("OnlinePreciseTransport")).unwrap_or(false);
     let has_teammate_tp_cfg = params
@@ -7389,6 +7433,19 @@ fn teleport_player_from_action<S: PushSink + ?Sized>(
                 .and_then(|tp| tp.get("TransitionOption"))
         }),
     );
+    let black_screen_or_fade_out = trailing_fade_out
+        || ctx.scene.as_deref().is_some_and(|s| {
+            s.client_black_screen_open
+                || s.has_any_active_blocking_flow()
+                || crate::helpers::quest_engine::has_upcoming_tree_fade_out(
+                    ctx.assets,
+                    ctx.quest_comp,
+                    ctx.progress_comp.as_deref(),
+                    s,
+                )
+        });
+    let disable_auto_fade = explicit_disable_auto_fade
+        .unwrap_or_else(|| transition_option.is_none() && black_screen_or_fade_out);
     if has_teammate_tp_cfg
         && let Some(scene) = ctx.scene.as_deref_mut()
     {
@@ -9223,6 +9280,7 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
     let is_dyn_reward = name == "ClaimDynamicEntityReward";
 
     let mut reward_id = 0i32;
+    let mut first_reward_id = 0i32;
     let mut tb_type = 0i32;
     let mut has_refresh = false;
     let mut completed_lp_id = None;
@@ -9261,11 +9319,13 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
                 {
                     continue;
                 }
-                if let Some(rc) = &lp.Data.LevelPlayRewardConfig
-                    && reward_id == 0
-                    && rc.RewardId > 0
-                {
-                    reward_id = rc.RewardId;
+                if let Some(rc) = &lp.Data.LevelPlayRewardConfig {
+                    if reward_id == 0 && rc.RewardId > 0 {
+                        reward_id = rc.RewardId;
+                    }
+                    if first_reward_id == 0 && rc.FirstRewardId > 0 {
+                        first_reward_id = rc.FirstRewardId;
+                    }
                 }
                 completed_lp_id = Some(lp.LevelPlayId);
                 break;
@@ -9292,6 +9352,25 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
                 reward_id,
                 crate::helpers::reward::CHEST_REWARD_REASON,
             )?;
+            if let Some(lp_id) = completed_lp_id {
+                let first_claim_key = format!("lp:first_reward:{lp_id}");
+                let is_first = ctx
+                    .progress_comp
+                    .as_deref_mut()
+                    .map_or(false, |pc| pc.info.mark_claim(&first_claim_key));
+                if is_first {
+                    if first_reward_id > 0 {
+                        let mut rctx = ctx.make_reward_context();
+                        let _ = reward::grant_treasure_box_reward(
+                            &mut rctx,
+                            tb_type,
+                            first_reward_id,
+                            crate::helpers::reward::CHEST_REWARD_REASON,
+                        )?;
+                    }
+                    let _ = ctx.save_progress_dirty();
+                }
+            }
         } else if reward_id > 0 {
             let mut rctx = ctx.make_reward_context();
             let res = reward::grant_drop_package(&mut rctx, reward_id, 1)?;
@@ -11129,38 +11208,78 @@ fn apply_random_var<S: PushSink + ?Sized>(
     let Some(base_name) = resolve_var_name(rv) else {
         return Ok(());
     };
-    let src = json_str(rv.get("Source")).unwrap_or("Self");
-    let is_global = src == "Global";
     let target_entity_cfg_id = resolve_target_entity_var_cfg_id(ctx, callbacks, owner_id, rv);
-    let store_key = if !is_global {
-        scoped_var_key_with_bt(ctx.scene.as_deref(), callbacks.bt_type, owner_id, rv, base_name)
-            .unwrap_or_else(|| base_name.to_string())
-    } else {
-        base_name.to_string()
-    };
-    let max_val = params
-        .get("RightVar")
-        .and_then(|rw| rw.as_object())
-        .and_then(|obj| json_int(obj.get("Value")))
-        .unwrap_or(1)
-        .max(1);
+    let (store_key, mirror_key, is_global) =
+        resolve_var_write_keys(ctx, callbacks, owner_id, rv, base_name);
+    let is_float = json_str(rv.get("Type")) == Some("Float");
     let now_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0u64, |d| d.as_nanos() as u64);
-    let chosen = (now_ns % (max_val as u64)) as i32;
-    ctx.quest_comp.info.set_var_int(&store_key, chosen);
-    if is_global {
-        persist_global_var_int(ctx, base_name, i64::from(chosen));
+
+    if is_float {
+        let eval_ctx = ctx.make_eval_context_for_bt(callbacks.bt_type, owner_id);
+        let lo = params.get("LeftVar").map_or(0.0, |v| {
+            crate::helpers::condition::resolve_var_float(&eval_ctx, Some(v))
+        });
+        let hi = params.get("RightVar").map_or(1.0, |v| {
+            crate::helpers::condition::resolve_var_float(&eval_ctx, Some(v))
+        });
+        let (min_f, max_f) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let unit = ((now_ns % 1_000_003) as f64) / 1_000_002.0;
+        let chosen = min_f + (max_f - min_f) * unit;
+        if let Some(mk) = &mirror_key {
+            let f = if chosen.is_finite() { chosen } else { 0.0 };
+            let iv = f.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+            ctx.quest_comp.info.set_var_int(mk, iv);
+            ctx.quest_comp.info.set_var_str(mk, &f.to_string());
+        }
+        return write_set_var_float_and_emit(
+            ctx,
+            callbacks,
+            owner_id,
+            base_name,
+            &store_key,
+            chosen,
+            is_global,
+            target_entity_cfg_id,
+        );
     }
-    emit_var_changed(
+
+    let has_left = params.get("LeftVar").is_some();
+    let chosen = if has_left {
+        let lo = resolve_var_int_for_bt(ctx, callbacks.bt_type, owner_id, params.get("LeftVar"));
+        let hi = resolve_var_int_for_bt(ctx, callbacks.bt_type, owner_id, params.get("RightVar"));
+        let (min_i, max_i) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+        let span = i64::from(max_i) - i64::from(min_i) + 1;
+        let offset = if span > 0 {
+            (now_ns % (span as u64)) as i64
+        } else {
+            0
+        };
+        (i64::from(min_i) + offset).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    } else {
+        let max_val = params
+            .get("RightVar")
+            .map(|rw| resolve_var_int_for_bt(ctx, callbacks.bt_type, owner_id, Some(rw)))
+            .unwrap_or(1)
+            .max(1);
+        (now_ns % (max_val as u64)) as i32
+    };
+
+    if let Some(mk) = &mirror_key {
+        ctx.quest_comp.info.set_var_int(mk, chosen);
+        if !ctx.quest_comp.info.get_var_str(mk).is_empty() {
+            ctx.quest_comp.info.set_var_str(mk, "");
+        }
+    }
+    write_set_var_int_and_emit(
         ctx,
         callbacks,
         owner_id,
         base_name,
-        VarDefinePb {
-            VarType: 1,
-            Value: Some(VarDefinePbValueOneof::Int(i64::from(chosen))),
-        },
+        &store_key,
+        chosen,
+        i64::from(chosen),
         is_global,
         target_entity_cfg_id,
     )

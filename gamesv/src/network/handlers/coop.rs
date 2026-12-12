@@ -5,20 +5,20 @@ use sonoro_gamesv_logic::coop_service::{
     self, AdviceContentEntry, AdviceRecord, CoopService,
 };
 use sonoro_gamesv_logic::event_queue::EventQueue;
-use sonoro_gamesv_logic::helpers::{energy, pb_kv, quest_engine, reward};
+use sonoro_gamesv_logic::helpers::{energy, entity_attributes, pb_kv, quest_engine, reward};
 use sonoro_proto::enums::{
     ActivityTaskState, EMatchAcceptInviteResult, EMatchPlayerUiState, EPlayerTeleportState,
-    ErrorCode, MatchPlayerLeaveReason, PbAdviceContentType, PbAdviceVoteType, WorldEnterPermission,
-    WorldTeamLeaveReason,
+    ErrorCode, MatchPlayerLeaveReason, PbAdviceContentType, PbAdviceVoteType, PlayerAttrKey,
+    PlayerAttrType, WorldEnterPermission, WorldTeamLeaveReason,
 };
 use sonoro_proto::pb::{
     ActivityTask, AdviceCreateRequest, AdviceCreateResponse, AdviceDeleteRequest,
     AdviceDeleteResponse, AdviceModifyRequest, AdviceModifyResponse, AdviceRequest, AdviceResponse,
     AdviceVoteRequest, AdviceVoteResponse, AdviceVoteUpdateNotify, AgreeJoinResultRequest,
     AgreeJoinResultResponse, ApplyJoinWorldRequest, ApplyJoinWorldResponse, BlackboardParam,
-    BlackboardParamValueOneof, CancelMatchRequest, CancelMatchResponse, CoopRoleInfo,
-    CoopRoleInfoUpdateNotify, CoopRoleRewardRequest, CoopRoleRewardResponse, CoopSpRewardRequest,
-    CoopSpRewardResponse, EnterMatchInstRequest, EnterMatchInstResponse,
+    BlackboardParamValueOneof, CancelMatchRequest, CancelMatchResponse, CombatReceivePackNotify,
+    CoopRoleInfo, CoopRoleInfoUpdateNotify, CoopRoleRewardRequest, CoopRoleRewardResponse,
+    CoopSpRewardRequest, CoopSpRewardResponse, EnterMatchInstRequest, EnterMatchInstResponse,
     KickMatchTeamPlayerRequest, KickMatchTeamPlayerResponse, KickWorldTeamRequest,
     KickWorldTeamResponse, LeaveMatchTeamNotify, LeaveMatchTeamRequest, LeaveMatchTeamResponse,
     LeaveWorldTeamRequest, LeaveWorldTeamResponse, LobbyListRequest, LobbyListResponse,
@@ -27,9 +27,10 @@ use sonoro_proto::pb::{
     MatchChangeReadyRequest, MatchChangeReadyResponse, MatchChangeRoleNotify,
     MatchChangeRoleRequest, MatchChangeRoleResponse, MatchConfirmRequest, MatchConfirmResponse,
     MatchRoleInfo, MutiplayerInfo, MutiplayerTeamRefreshNearListRequest,
-    MutiplayerTeamRefreshNearListResponse, PbAdvice, PbAdviceContent, PlayerDetails,
-    QueryOnlinePlayersAreaRequest, QueryOnlinePlayersAreaResponse, SetMatchTeamMatchFlagRequest,
-    SetMatchTeamMatchFlagResponse, StartMatchRequest, StartMatchResponse, TeamChallengeRequest, TeamChallengeResponse,
+    MutiplayerTeamRefreshNearListResponse, PbAdvice, PbAdviceContent, PlayerAttr, PlayerAttrNotify,
+    PlayerAttrValueOneof, PlayerDetails, QueryOnlinePlayersAreaRequest,
+    QueryOnlinePlayersAreaResponse, SetMatchTeamMatchFlagRequest, SetMatchTeamMatchFlagResponse,
+    StartMatchRequest, StartMatchResponse, TeamChallengeRequest, TeamChallengeResponse,
     TeamMatchAcceptInviteRequest, TeamMatchAcceptInviteResponse, TeamMatchInviteRequest,
     TeamMatchInviteResponse, TeamParkourRewardRequest, TeamParkourRewardResponse,
     TeamParkourTaskNotify, WorldBlackboardNotify, WorldBlackboardRequest,
@@ -191,6 +192,11 @@ pub fn handle_leave_world_team_request(
         state.player_id
     };
     if let Some(coop) = state.coop_service.as_ref() {
+        if target != state.player_id && !coop.is_room_host(state.player_id, target) {
+            return Ok(LeaveWorldTeamResponse {
+                ErrorCode: Some(ErrorCode::ErrNotHostCanNotKick),
+            });
+        }
         coop.leave_or_kick_room(target, req.Reason.unwrap_or(WorldTeamLeaveReason::Initiative));
         let mut qctx = state.quest_context(events);
         let _ = sonoro_gamesv_logic::helpers::quest_engine::on_switch_online_mode(&mut qctx);
@@ -403,6 +409,16 @@ pub fn handle_kick_match_team_player_request(
             ErrorCode: Some(ErrorCode::ErrMatchNotHostCanNotKick),
         });
     }
+    if req.PlayerId <= 0
+        || req.PlayerId == state.player_id
+        || !coop
+            .with_online_player(req.PlayerId, |p| p.match_host_id == state.player_id)
+            .unwrap_or(false)
+    {
+        return Ok(KickMatchTeamPlayerResponse {
+            ErrorCode: Some(ErrorCode::ErrBeKickNotInMatchTeam),
+        });
+    }
     coop.broadcast_match(
         req.PlayerId,
         0,
@@ -588,7 +604,7 @@ pub fn handle_coop_role_reward_request(
     let key = format!("coop:role:{}", req.CoopId);
     if state.player_components.progress.info.mark_claim(&key) {
         let role_id = row.CoopRoleId;
-        let role_lv = {
+        let (role_lv, reward_lv) = {
             let info = &mut state.player_components.progress.info;
             let lv_key = format!("coop:role_lv:{role_id}");
             let cur_lv = info.get_key_int(&lv_key).max(i64::from(row.CoopLevel)) as i32;
@@ -596,7 +612,7 @@ pub fn handle_coop_role_reward_request(
             let rw_key = format!("coop:role_rw:{role_id}");
             let cur_rw = info.get_key_int(&rw_key).max(i64::from(row.CoopLevel)) as i32;
             info.set_key_int(&rw_key, i64::from(cur_rw));
-            cur_lv
+            (cur_lv, cur_rw)
         };
         state.dirty_saves.mark_progress_dirty();
         if row.Reward > 0 {
@@ -611,7 +627,7 @@ pub fn handle_coop_role_reward_request(
                 CoopRoleInfo: Some(CoopRoleInfo {
                     CoopRoleId: role_id,
                     RoleLevel: role_lv,
-                    RewardLevel: role_lv,
+                    RewardLevel: reward_lv,
                     FinishTime: energy::now_seconds(),
                 }),
                 ..Default::default()
@@ -681,27 +697,127 @@ pub fn handle_coop_sp_reward_request(
     })
 }
 
+// Matches CommonParam.json: world_level_change_conditon_level=2, world_level_change_cd=43200s.
+const WORLD_LEVEL_CHANGE_MIN_ORIGIN: i32 = 2;
+const WORLD_LEVEL_CHANGE_CD_SECS: i32 = 43_200;
+
+fn apply_world_level_change(
+    state: &mut State,
+    events: &mut EventQueue,
+    down: bool,
+) -> (ErrorCode, i32, i32, i32) {
+    let now_sec = energy::now_seconds() as i32;
+    let err_opt = {
+        let attrs = &state.player_components.basic.info.attributes;
+        if down {
+            if attrs.origin_world_level < WORLD_LEVEL_CHANGE_MIN_ORIGIN
+                || attrs.cur_world_level <= 1
+            {
+                Some(ErrorCode::ErrWorldLevelMin)
+            } else if attrs.cur_world_level != attrs.origin_world_level {
+                Some(ErrorCode::ErrWorldLevelHadDown)
+            } else if attrs.world_level_time_stamp > 0
+                && now_sec.saturating_sub(attrs.world_level_time_stamp) < WORLD_LEVEL_CHANGE_CD_SECS
+            {
+                Some(ErrorCode::ErrWorldLevelCd)
+            } else {
+                None
+            }
+        } else if attrs.cur_world_level == attrs.origin_world_level {
+            Some(ErrorCode::ErrWorldLevelNotDown)
+        } else if attrs.world_level_time_stamp > 0
+            && now_sec.saturating_sub(attrs.world_level_time_stamp) < WORLD_LEVEL_CHANGE_CD_SECS
+        {
+            Some(ErrorCode::ErrWorldLevelCd)
+        } else {
+            None
+        }
+    };
+    if let Some(err) = err_opt {
+        let attrs = &state.player_components.basic.info.attributes;
+        return (
+            err,
+            attrs.origin_world_level,
+            attrs.cur_world_level,
+            attrs.world_level_time_stamp,
+        );
+    }
+
+    let (origin_wl, new_cur_wl, ts) = {
+        let attrs = &mut state.player_components.basic.info.attributes;
+        attrs.cur_world_level = if down {
+            attrs.origin_world_level - 1
+        } else {
+            attrs.origin_world_level
+        };
+        attrs.world_level_time_stamp = now_sec;
+        (
+            attrs.origin_world_level,
+            attrs.cur_world_level,
+            attrs.world_level_time_stamp,
+        )
+    };
+    state.dirty_saves.mark_basic_dirty();
+
+    let _ = state.conn.push_msg(
+        PlayerAttrNotify::MSG_ID,
+        &PlayerAttrNotify {
+            Attributes: vec![
+                PlayerAttr {
+                    Key: Some(PlayerAttrKey::OriginWorldLevel),
+                    ValueType: Some(PlayerAttrType::Int32),
+                    Value: Some(PlayerAttrValueOneof::Int32Value(origin_wl)),
+                },
+                PlayerAttr {
+                    Key: Some(PlayerAttrKey::CurWorldLevel),
+                    ValueType: Some(PlayerAttrType::Int32),
+                    Value: Some(PlayerAttrValueOneof::Int32Value(new_cur_wl)),
+                },
+                PlayerAttr {
+                    Key: Some(PlayerAttrKey::WorldLevelTimeStamp),
+                    ValueType: Some(PlayerAttrType::Int32),
+                    Value: Some(PlayerAttrValueOneof::Int32Value(ts)),
+                },
+            ],
+        },
+    );
+
+    {
+        let mut qctx = state.quest_context(events);
+        if let Err(err) = quest_engine::events::on_difficulty_changed(&mut qctx) {
+            tracing::warn!(
+                target: "coop",
+                "on_world_level_{} failed: {err}",
+                if down { "down" } else { "regain" }
+            );
+        }
+    }
+
+    if let Some(scene) = state.scene.as_mut() {
+        let combat_pack =
+            entity_attributes::rescale_scene_monsters_for_world_level(&state.assets, scene, new_cur_wl);
+        if !combat_pack.is_empty() {
+            let _ = state.conn.push_msg(
+                CombatReceivePackNotify::MSG_ID,
+                &CombatReceivePackNotify { Data: combat_pack },
+            );
+        }
+    }
+
+    (ErrorCode::Success, origin_wl, new_cur_wl, ts)
+}
+
 pub fn handle_world_level_down_request(
     state: &mut State,
     events: &mut EventQueue,
     _req: WorldLevelDownRequest,
 ) -> Result<WorldLevelDownResponse, String> {
-    let attrs = &mut state.player_components.basic.info.attributes;
-    if attrs.cur_world_level > 1 && attrs.cur_world_level == attrs.origin_world_level {
-        attrs.cur_world_level -= 1;
-        attrs.world_level_time_stamp = energy::now_seconds() as i32;
-        state.dirty_saves.mark_basic_dirty();
-        let mut qctx = state.quest_context(events);
-        if let Err(err) = quest_engine::events::on_difficulty_changed(&mut qctx) {
-            tracing::warn!(target: "coop", "on_world_level_down failed: {err}");
-        }
-    }
-    let attrs = &state.player_components.basic.info.attributes;
+    let (code, origin_wl, cur_wl, ts) = apply_world_level_change(state, events, true);
     Ok(WorldLevelDownResponse {
-        ErrorCode: Some(ErrorCode::Success),
-        OriginWorldLevel: attrs.origin_world_level,
-        CurWorldLevel: attrs.cur_world_level,
-        WorldLevelTimeStamp: attrs.world_level_time_stamp,
+        ErrorCode: Some(code),
+        OriginWorldLevel: origin_wl,
+        CurWorldLevel: cur_wl,
+        WorldLevelTimeStamp: ts,
     })
 }
 
@@ -710,23 +826,12 @@ pub fn handle_world_level_regain_request(
     events: &mut EventQueue,
     _req: WorldLevelRegainRequest,
 ) -> Result<WorldLevelRegainResponse, String> {
-    let attrs = &mut state.player_components.basic.info.attributes;
-    let changed = attrs.cur_world_level != attrs.origin_world_level;
-    attrs.cur_world_level = attrs.origin_world_level;
-    attrs.world_level_time_stamp = energy::now_seconds() as i32;
-    state.dirty_saves.mark_basic_dirty();
-    if changed {
-        let mut qctx = state.quest_context(events);
-        if let Err(err) = quest_engine::events::on_difficulty_changed(&mut qctx) {
-            tracing::warn!(target: "coop", "on_world_level_regain failed: {err}");
-        }
-    }
-    let attrs = &state.player_components.basic.info.attributes;
+    let (code, origin_wl, cur_wl, ts) = apply_world_level_change(state, events, false);
     Ok(WorldLevelRegainResponse {
-        ErrorCode: Some(ErrorCode::Success),
-        OriginWorldLevel: attrs.origin_world_level,
-        CurWorldLevel: attrs.cur_world_level,
-        WorldLevelTimeStamp: attrs.world_level_time_stamp,
+        ErrorCode: Some(code),
+        OriginWorldLevel: origin_wl,
+        CurWorldLevel: cur_wl,
+        WorldLevelTimeStamp: ts,
     })
 }
 

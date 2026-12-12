@@ -5439,13 +5439,21 @@ const MAIN_QUEST_SEQUENCE_OVERRIDES: &[(i32, i32, &[i32])] = &[
     (880000032, 58, &[59, 60]),
     (880000032, 61, &[20, 11]),
     (880000032, 62, &[25, 24, 26, 27, 22, 46]),
+    // Audited remaining edge cases (936000003 PHB inversion, 153750000 & 154000000 awake chains)
+    (936000003, 312, &[235, 153, 154]),
+    (153750000, 1, &[11, 2, 5, 10, 3]),
+    (154000000, 445, &[446, 474, 495, 496, 499, 479, 483, 484, 486]),
 ];
 
-fn apply_builtin_main_quest_overrides(kind: i32, owner_id: i32, nodes: &mut [NodeEntry]) -> bool {
+fn collect_builtin_main_quest_overrides(
+    kind: i32,
+    owner_id: i32,
+    nodes: &mut [NodeEntry],
+) -> HashSet<i32> {
+    let mut overridden = HashSet::new();
     if kind != 0 {
-        return false;
+        return overridden;
     }
-    let mut applied = false;
     for &(qid, parent_id, child_order) in MAIN_QUEST_SEQUENCE_OVERRIDES {
         if qid != owner_id || child_order.is_empty() {
             continue;
@@ -5456,21 +5464,18 @@ fn apply_builtin_main_quest_overrides(kind: i32, owner_id: i32, nodes: &mut [Nod
             .map(|(rank, &cid)| (cid, rank))
             .collect();
         reorder_parent_children_by_rank(nodes, parent_id, &rank_map);
-        applied = true;
+        overridden.insert(parent_id);
     }
-    if applied {
-        reflatten_preorder_dfs(nodes);
-    }
-    applied
+    overridden
 }
 
-fn apply_owner_sequence_override(nodes: &mut [NodeEntry], ov: &OwnerSequenceOverride) -> bool {
-    let applied = match ov {
+fn collect_owner_sequence_override(
+    nodes: &mut [NodeEntry],
+    ov: &OwnerSequenceOverride,
+) -> HashSet<i32> {
+    let mut overridden = HashSet::new();
+    match ov {
         OwnerSequenceOverride::ByParent(parent_map) => {
-            if parent_map.is_empty() {
-                return false;
-            }
-            let mut applied = false;
             for (pid_str, child_order) in parent_map {
                 let Ok(parent_id) = pid_str.parse::<i32>() else {
                     continue;
@@ -5483,13 +5488,12 @@ fn apply_owner_sequence_override(nodes: &mut [NodeEntry], ov: &OwnerSequenceOver
                     rank_map.entry(cid).or_insert(rank);
                 }
                 reorder_parent_children_by_rank(nodes, parent_id, &rank_map);
-                applied = true;
+                overridden.insert(parent_id);
             }
-            applied
         }
         OwnerSequenceOverride::FlatOrder(flat_ids) => {
             if flat_ids.is_empty() {
-                return false;
+                return overridden;
             }
             let mut rank_map = HashMap::with_capacity(flat_ids.len());
             for (rank, &nid) in flat_ids.iter().enumerate() {
@@ -5504,44 +5508,31 @@ fn apply_owner_sequence_override(nodes: &mut [NodeEntry], ov: &OwnerSequenceOver
             }
             for parent_id in parent_ids {
                 reorder_parent_children_by_rank(nodes, parent_id, &rank_map);
+                overridden.insert(parent_id);
             }
-            true
         }
-    };
-    if applied {
-        reflatten_preorder_dfs(nodes);
     }
-    applied
+    overridden
 }
 
-fn apply_sequence_overrides_from_file(
-    kind: i32,
-    owner_id: i32,
-    nodes: &mut [NodeEntry],
-    file: &QuestSequenceOverridesFile,
-) -> bool {
-    let owner_key = owner_id.to_string();
-    let map = if kind == 0 {
-        &file.quests
-    } else {
-        &file.level_plays
-    };
-    let Some(ov) = map.get(&owner_key) else {
-        return false;
-    };
-    apply_owner_sequence_override(nodes, ov)
-}
-
-fn try_apply_sequence_overrides(
+fn collect_sequence_overrides(
     kind: i32,
     owner_id: i32,
     nodes: &mut [NodeEntry],
     db: Option<&AssetsDb>,
-) -> bool {
-    let Some(file) = load_sequence_overrides(db) else {
-        return false;
-    };
-    apply_sequence_overrides_from_file(kind, owner_id, nodes, &file)
+) -> HashSet<i32> {
+    if let Some(file) = load_sequence_overrides(db) {
+        let owner_key = owner_id.to_string();
+        let map = if kind == 0 {
+            &file.quests
+        } else {
+            &file.level_plays
+        };
+        if let Some(ov) = map.get(&owner_key) {
+            return collect_owner_sequence_override(nodes, ov);
+        }
+    }
+    collect_builtin_main_quest_overrides(kind, owner_id, nodes)
 }
 
 pub fn normalize_sequence_child_order_with_kind_and_db(
@@ -5554,11 +5545,7 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
         return;
     }
 
-    if try_apply_sequence_overrides(kind, owner_id, nodes, db)
-        || apply_builtin_main_quest_overrides(kind, owner_id, nodes)
-    {
-        return;
-    }
+    let overridden_parents = collect_sequence_overrides(kind, owner_id, nodes, db);
 
     let owner_prefix = if owner_id >= 1_000_000 {
         (owner_id / 1_000_000) as u32
@@ -5633,11 +5620,14 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
         }
     }
 
-    if is_genuine_pure_dfs_tree(nodes, &nodes_by_id, &children_by_pid, &sub_tids, eff_prefix) {
+    if overridden_parents.is_empty()
+        && is_genuine_pure_dfs_tree(nodes, &nodes_by_id, &children_by_pid, &sub_tids, eff_prefix)
+    {
         return;
     }
 
-    if let Some(db) = db
+    if overridden_parents.is_empty()
+        && let Some(db) = db
         && try_apply_pure_twin_order(kind, owner_id, nodes, &nodes_by_id, db)
     {
         return;
@@ -5659,6 +5649,7 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
 
     let needs_semantic_order = seq_parents.iter().any(|&(pid, is_seq, _)| {
         is_seq
+            && !overridden_parents.contains(&pid)
             && children_by_pid.get(&pid).is_some_and(|cids| {
                 cids.iter()
                     .filter(|&&cid| {
@@ -5670,6 +5661,11 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                     > 1
             })
     });
+
+    if !overridden_parents.is_empty() && !needs_semantic_order {
+        reflatten_preorder_dfs(nodes);
+        return;
+    }
 
     let phb_ranks = if kind == 0 && needs_semantic_order {
         db.map(|d| build_plot_handbook_ranks(nodes, owner_id, d))
@@ -5762,6 +5758,15 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
             }
         }
         if positions.len() <= 1 {
+            continue;
+        }
+        if overridden_parents.contains(&parent_id) {
+            let exact_ids: Vec<i32> = nodes
+                .iter()
+                .filter(|n| n.parent_id == parent_id)
+                .map(|n| n.id)
+                .collect();
+            ordered_children.insert(parent_id, exact_ids);
             continue;
         }
 
@@ -6154,7 +6159,8 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                         })
                 });
 
-                if !has_phase_boundary
+                if !overridden_parents.contains(&parent_id)
+                    && !has_phase_boundary
                     && let Some(perm) = optimize_sequence_spatial_path(
                         &sems,
                         &causal_edges,

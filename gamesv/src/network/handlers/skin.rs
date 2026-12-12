@@ -29,10 +29,11 @@ use sonoro_proto::pb::{
     LoadEquipInfoRequest, LoadEquipInfoResponse, OrnamentDressInfoUpdateNotify,
     PhantomMusicSaveRequest, PhantomMusicSaveResponse, PhantomMusicSwitchRequest,
     PhantomMusicSwitchResponse, PhantomMusicUnlockRequest, PhantomMusicUnlockResponse,
-    RoleLoadEquipData, RoleSkinAddNotify, RoleSkinChangeRequest, RoleSkinChangeResponse,
-    RoleSkinEquipData, RoleSkinRequest, RoleSkinResponse, SkinRewardActivityRewardInfo,
-    SkinRewardInfoUpdateNotify, SkinRewardRequest, SkinRewardResponse,
-    SoarWingOrParaglidingSkinChangeNotify, WeaponSkinComponentPb, WeaponSkinUnLoadNotify,
+    RoleLoadEquipData, RoleSkinAddNotify, RoleSkinChangeNotify, RoleSkinChangeRequest,
+    RoleSkinChangeResponse, RoleSkinEquipData, RoleSkinRequest, RoleSkinResponse,
+    SkinRewardActivityRewardInfo, SkinRewardInfoUpdateNotify, SkinRewardRequest,
+    SkinRewardResponse, SoarWingOrParaglidingSkinChangeNotify, WeaponSkinComponentPb,
+    WeaponSkinUnLoadNotify,
 };
 
 use super::State;
@@ -720,6 +721,13 @@ pub fn handle_role_skin_change_request(
         role_ids: Vec::new(),
     });
     push_ornament_equip_map(state);
+    let _ = state.conn.push_msg(
+        RoleSkinChangeNotify::MSG_ID,
+        &RoleSkinChangeNotify {
+            RoleId: req.RoleId,
+            SkinId: skin_id,
+        },
+    );
 
     Ok(RoleSkinChangeResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -816,14 +824,17 @@ pub fn handle_fly_skin_unload_request(
     events: &mut EventQueue,
     req: FlySkinUnLoadRequest,
 ) -> Result<FlySkinUnLoadResponse, String> {
+    let mut cleared_types = Vec::new();
     if !state.player_components.role.is_trial_role(req.RoleId)
         && let Some(role) = state.player_components.role.role_map.get_mut(&req.RoleId)
     {
         if role.soar_skin_id == req.SkinId {
             role.soar_skin_id = 0;
+            cleared_types.push(0);
         }
         if role.paragliding_skin_id == req.SkinId {
             role.paragliding_skin_id = 0;
+            cleared_types.push(1);
         }
         state.dirty_saves.mark_role_dirty(req.RoleId);
         events.enqueue(Event::RoleInfoModified {
@@ -835,6 +846,44 @@ pub fn handle_fly_skin_unload_request(
             formation_id: 0,
             role_ids: Vec::new(),
         });
+    }
+    if !cleared_types.is_empty()
+        && let Some(scene) = state.scene.as_mut()
+    {
+        let mut net_id_opt = None;
+        for storage in &mut scene.entities {
+            if storage.config.config_id != req.RoleId {
+                continue;
+            }
+            let base_skin = storage.base_skin.get_or_insert_with(BaseSkinComponent::default);
+            for &skin_type in &cleared_types {
+                if skin_type == 0 {
+                    base_skin.soar_skin_id = 0;
+                } else {
+                    base_skin.paragliding_skin_id = 0;
+                }
+            }
+            net_id_opt = Some(storage.net_id);
+            break;
+        }
+        if let Some(net_id) = net_id_opt {
+            state.dirty_saves.mark_entity_dirty(net_id);
+            state.conn.push(
+                SoarWingOrParaglidingSkinChangeNotify::MSG_ID,
+                &SoarWingOrParaglidingSkinChangeNotify {
+                    FlySkinData: vec![EntityFlySkinChangeData {
+                        EntityId: net_id,
+                        FlySkinConfigData: cleared_types
+                            .into_iter()
+                            .map(|fly_type| FlySkinConfigData {
+                                SkinId: 0,
+                                FlySkinId: fly_type,
+                            })
+                            .collect(),
+                    }],
+                },
+            );
+        }
     }
     Ok(FlySkinUnLoadResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -873,6 +922,40 @@ pub fn handle_fly_skin_all_unload_request(
         }
     }
     if !unloaded.is_empty() {
+        if let Some(scene) = state.scene.as_mut() {
+            let mut notify_entries = Vec::new();
+            let mut dirty_nids = Vec::new();
+            for storage in &mut scene.entities {
+                if !unloaded.contains(&storage.config.config_id) {
+                    continue;
+                }
+                let base_skin = storage.base_skin.get_or_insert_with(BaseSkinComponent::default);
+                if req.SkinType == 0 {
+                    base_skin.soar_skin_id = 0;
+                } else {
+                    base_skin.paragliding_skin_id = 0;
+                }
+                dirty_nids.push(storage.net_id);
+                notify_entries.push(EntityFlySkinChangeData {
+                    EntityId: storage.net_id,
+                    FlySkinConfigData: vec![FlySkinConfigData {
+                        SkinId: 0,
+                        FlySkinId: req.SkinType,
+                    }],
+                });
+            }
+            for nid in dirty_nids {
+                state.dirty_saves.mark_entity_dirty(nid);
+            }
+            if !notify_entries.is_empty() {
+                state.conn.push(
+                    SoarWingOrParaglidingSkinChangeNotify::MSG_ID,
+                    &SoarWingOrParaglidingSkinChangeNotify {
+                        FlySkinData: notify_entries,
+                    },
+                );
+            }
+        }
         events.enqueue(Event::UpdateFormations {
             player_id: state.player_id,
             formation_id: 0,
@@ -903,6 +986,12 @@ pub fn handle_skin_reward_request(
         .find(|o| o.get("Id").and_then(|v| v.as_i64()) == Some(i64::from(req.RewardId)))
         .cloned()
     {
+        let claim_key = format!("skin_reward_act:{}", req.RewardId);
+        if state.player_components.progress.info.has_claim(&claim_key) {
+            return Ok(SkinRewardResponse {
+                ErrorCode: Some(ErrorCode::ErrSkinRewardNotFound),
+            });
+        }
         let mut added_skins = Vec::new();
         for key in ["MaleSkinId", "FemaleSkinId"] {
             if let Some(skin_id) = act_row
@@ -940,7 +1029,6 @@ pub fn handle_skin_reward_request(
                 },
             );
         }
-        let claim_key = format!("skin_reward_act:{}", req.RewardId);
         if state.player_components.progress.info.mark_claim(&claim_key) {
             state.dirty_saves.mark_progress_dirty();
         }

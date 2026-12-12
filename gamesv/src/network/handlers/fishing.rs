@@ -7,7 +7,7 @@ use sonoro_gamesv_fs::progress_info::{FishingCabinItem, ProgressInfo};
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::helpers::consume::CostItem;
 use sonoro_gamesv_logic::helpers::reward::RewardItem;
-use sonoro_gamesv_logic::helpers::{condition, consume, pb_kv, quest_engine, reward};
+use sonoro_gamesv_logic::helpers::{condition, consume, energy, pb_kv, quest_engine, reward};
 use sonoro_proto::enums::{CabinType, ErrorCode, FishCup, FishingItemRotate, TeleportReason};
 use sonoro_proto::pb::{
     CabinInfo, FishingActivityLimitRewardRequest,
@@ -315,28 +315,10 @@ fn upsert_cabin_items(
         {
             existing.cabin_type = cabin_type;
             existing.id = cabin_id;
-            existing.item_id = it.ItemId;
             existing.x = pos.X;
             existing.y = pos.Y;
             existing.rotate = rot;
-            existing.size = it.Size;
             existing.cup = cup;
-            existing.quality = it.Quality;
-            existing.price = it.Price;
-        } else {
-            progress.fishing.cabin_items.push(FishingCabinItem {
-                cabin_type,
-                id: cabin_id,
-                incr_id: it.IncrId,
-                item_id: it.ItemId,
-                x: pos.X,
-                y: pos.Y,
-                rotate: rot,
-                size: it.Size,
-                cup,
-                quality: it.Quality,
-                price: it.Price,
-            });
         }
     }
 }
@@ -366,15 +348,16 @@ pub fn handle_fishing_cabin_put_request(
 }
 
 fn sell_fish_value(assets: &Assets, rec: &FishingCabinItem) -> i32 {
-    if rec.price > 0 {
-        return rec.price;
+    if let Some(row) = assets.tables.fishing_item.get_data_by_id(&rec.item_id) {
+        if let Some(&p) = row
+            .Price
+            .get(rec.quality.max(0) as usize)
+            .or_else(|| row.Price.first())
+        {
+            return p.max(0);
+        }
     }
-    if let Some(row) = assets.tables.fishing_item.get_data_by_id(&rec.item_id)
-        && let Some(&p) = row.Price.first()
-    {
-        return p;
-    }
-    100
+    0
 }
 
 pub fn handle_fishing_sell_request(
@@ -385,14 +368,20 @@ pub fn handle_fishing_sell_request(
     let mut keep = Vec::new();
     for rec in state.player_components.progress.info.fishing.cabin_items.drain(..) {
         if req.IncrIds.contains(&rec.incr_id) {
-            total_coins += sell_fish_value(&state.assets, &rec);
+            total_coins = total_coins.saturating_add(sell_fish_value(&state.assets, &rec));
         } else {
             keep.push(rec);
         }
     }
     state.player_components.progress.info.fishing.cabin_items = keep;
     if total_coins > 0 {
-        state.player_components.progress.info.fishing.total_sold += total_coins;
+        state.player_components.progress.info.fishing.total_sold = state
+            .player_components
+            .progress
+            .info
+            .fishing
+            .total_sold
+            .saturating_add(total_coins);
         state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
         reward::grant_items(
@@ -416,31 +405,41 @@ pub fn handle_fishing_quick_sell_request(
     state: &mut State,
     _req: FishingQuickSellRequest,
 ) -> Result<FishingQuickSellResponse, String> {
-    let total_coins: i32 = state
+    let cage_type = CabinType::Cage.to_i32();
+    let mut total_coins = 0i32;
+    let mut keep = Vec::new();
+    for rec in state
         .player_components
         .progress
         .info
         .fishing
         .cabin_items
-        .iter()
-        .map(|rec| sell_fish_value(&state.assets, rec))
-        .sum();
-    if !state
-        .player_components
-        .progress
-        .info
-        .fishing
-        .cabin_items
-        .is_empty()
+        .drain(..)
     {
-        state
+        if rec.cabin_type != cage_type {
+            total_coins = total_coins.saturating_add(sell_fish_value(&state.assets, &rec));
+        } else {
+            keep.push(rec);
+        }
+    }
+    let sold_any = keep.len()
+        < state
             .player_components
             .progress
             .info
             .fishing
             .cabin_items
-            .clear();
-        state.player_components.progress.info.fishing.total_sold += total_coins;
+            .len()
+        || total_coins > 0;
+    state.player_components.progress.info.fishing.cabin_items = keep;
+    if sold_any {
+        state.player_components.progress.info.fishing.total_sold = state
+            .player_components
+            .progress
+            .info
+            .fishing
+            .total_sold
+            .saturating_add(total_coins);
         state.dirty_saves.mark_progress_dirty();
     }
     if total_coins > 0 {
@@ -640,11 +639,17 @@ pub fn handle_fishing_activity_limit_reward_request(
     state: &mut State,
     req: FishingActivityLimitRewardRequest,
 ) -> Result<FishingActivityLimitRewardResponse, String> {
-    if state
-        .player_components
-        .progress
-        .info
-        .mark_claim(&format!("fish:lim:{}", req.TaskId))
+    if req.TaskId > 0
+        && state
+            .assets
+            .reward_index
+            .get_row("FishingActivityLimitTask", i64::from(req.TaskId))
+            .is_some()
+        && state
+            .player_components
+            .progress
+            .info
+            .mark_claim(&format!("fish:lim:{}", req.TaskId))
     {
         state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
@@ -671,11 +676,17 @@ pub fn handle_fishing_activity_milestone_reward_request(
 ) -> Result<FishingActivityMilestoneRewardResponse, String> {
     let mut dirty = false;
     for mid in req.MilestoneId {
-        if state
-            .player_components
-            .progress
-            .info
-            .mark_claim(&format!("fish:ms:{mid}"))
+        if mid > 0
+            && state
+                .assets
+                .reward_index
+                .get_row("FishingActivityMilestone", i64::from(mid))
+                .is_some()
+            && state
+                .player_components
+                .progress
+                .info
+                .mark_claim(&format!("fish:ms:{mid}"))
         {
             dirty = true;
             let mut rctx = state.reward_context();
@@ -704,11 +715,17 @@ pub fn handle_fishing_illustrated_reward_request(
     state: &mut State,
     req: FishingIllustratedRewardRequest,
 ) -> Result<FishingIllustratedRewardResponse, String> {
-    if state
-        .player_components
-        .progress
-        .info
-        .mark_claim(&format!("fish:ill:{}", req.RewardId))
+    if req.RewardId > 0
+        && state
+            .assets
+            .reward_index
+            .get_row("FishingIllustratedReward", i64::from(req.RewardId))
+            .is_some()
+        && state
+            .player_components
+            .progress
+            .info
+            .mark_claim(&format!("fish:ill:{}", req.RewardId))
     {
         state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
@@ -881,6 +898,18 @@ pub fn handle_fishing_hand_in_request(
     state: &mut State,
     req: FishingHandInRequest,
 ) -> Result<FishingHandInResponse, String> {
+    if req.Id <= 0
+        || state
+            .assets
+            .reward_index
+            .get_row("FishingDelivery", i64::from(req.Id))
+            .is_none()
+    {
+        return Ok(FishingHandInResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            HandInComplete: false,
+        });
+    }
     let mut consume_ids: Vec<i32> = req
         .LeftFishingItems
         .iter()
@@ -891,25 +920,34 @@ pub fn handle_fishing_hand_in_request(
     if req.RemoveIncrId > 0 && !consume_ids.contains(&req.RemoveIncrId) {
         consume_ids.push(req.RemoveIncrId);
     }
-    if !consume_ids.is_empty() {
-        let cabin = &state.player_components.progress.info.fishing.cabin_items;
-        let all_owned = consume_ids
-            .iter()
-            .all(|&id| cabin.iter().any(|rec| rec.incr_id == id));
-        if !all_owned {
-            return Ok(FishingHandInResponse {
-                ErrorCode: Some(ErrorCode::ErrItemNotEnough),
-                HandInComplete: false,
-            });
-        }
+    if consume_ids.is_empty() {
+        return Ok(FishingHandInResponse {
+            ErrorCode: Some(ErrorCode::ErrFishingHandInNotMatch),
+            HandInComplete: false,
+        });
+    }
+    let cabin = &state.player_components.progress.info.fishing.cabin_items;
+    let all_owned = consume_ids
+        .iter()
+        .all(|&id| cabin.iter().any(|rec| rec.incr_id == id));
+    if !all_owned {
+        return Ok(FishingHandInResponse {
+            ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+            HandInComplete: false,
+        });
     }
 
     let info = &mut state.player_components.progress.info;
-    if !consume_ids.is_empty() {
-        info.fishing
-            .cabin_items
-            .retain(|rec| !consume_ids.contains(&rec.incr_id));
+    let clm_key = format!("fish:delivery_clm:{}", req.Id);
+    if !info.mark_claim(&clm_key) {
+        return Ok(FishingHandInResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            HandInComplete: false,
+        });
     }
+    info.fishing
+        .cabin_items
+        .retain(|rec| !consume_ids.contains(&rec.incr_id));
     info.add_key_int(&format!("fish:handin:{}", req.Id), 1);
     info.add_key_int("fish:sell_cnt", 1);
     state.dirty_saves.mark_progress_dirty();
@@ -941,6 +979,7 @@ pub fn handle_fishing_point_info_request(
             .progress
             .info
             .set_key_int("fish:cur_point", i64::from(req.Id));
+        state.dirty_saves.mark_progress_dirty();
     }
     let used = state
         .player_components
@@ -1007,7 +1046,13 @@ pub fn handle_fishing_cage_info_request(
         .filter(|r| r.cabin_type == cage_type && r.id == req.Id)
         .map(cabin_item_to_pb)
         .collect();
-    if items.is_empty() && !state.assets.tables.fishing_item.items.is_empty() {
+    let now_s = energy::now_seconds();
+    let cd_key = format!("fish:cage_next:{}", req.Id);
+    let next_ts = state.player_components.progress.info.get_key_int(&cd_key);
+    if items.is_empty()
+        && now_s >= next_ts
+        && !state.assets.tables.fishing_item.items.is_empty()
+    {
         let seed = state
             .player_components
             .progress
@@ -1032,6 +1077,11 @@ pub fn handle_fishing_cage_info_request(
             items.push(cabin_item_to_pb(&rec));
             info.fishing.cabin_items.push(rec);
         }
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int(&cd_key, now_s.saturating_add(i64::from(refresh_time)));
         state.dirty_saves.mark_progress_dirty();
     }
 
@@ -1100,6 +1150,29 @@ pub fn handle_fishing_skill_bait_request(
     state: &mut State,
     req: FishingSkillBaitRequest,
 ) -> Result<FishingSkillBaitResponse, String> {
+    if req.ItemId <= 0 {
+        return Ok(FishingSkillBaitResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
+    let costs = [CostItem {
+        id: req.ItemId,
+        count: 1,
+    }];
+    let ok = consume::consume_costs(
+        &mut state.conn,
+        Some(&mut state.dirty_saves),
+        &state.fs,
+        &mut state.player_components.basic,
+        &mut state.player_components.inventory,
+        &costs,
+    )
+    .map_err(|e| e.to_string())?;
+    if !ok {
+        return Ok(FishingSkillBaitResponse {
+            ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+        });
+    }
     let info = &mut state.player_components.progress.info;
     info.set_key_int("fish:active_bait", i64::from(req.ItemId));
     info.add_key_int("fish:skill_use", 1);
@@ -1113,26 +1186,30 @@ pub fn handle_fishing_skill_bomb_request(
     state: &mut State,
     req: FishingSkillBombRequest,
 ) -> Result<FishingSkillBombResponse, String> {
-    if req.ItemId > 0 {
-        let costs = [CostItem {
-            id: req.ItemId,
-            count: 1,
-        }];
-        let ok = consume::consume_costs(
-            &mut state.conn,
-            Some(&mut state.dirty_saves),
-            &state.fs,
-            &mut state.player_components.basic,
-            &mut state.player_components.inventory,
-            &costs,
-        )
-        .map_err(|e| e.to_string())?;
-        if !ok {
-            return Ok(FishingSkillBombResponse {
-                ErrorCode: Some(ErrorCode::ErrItemNotEnough),
-                Items: Vec::new(),
-            });
-        }
+    if req.ItemId <= 0 {
+        return Ok(FishingSkillBombResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            Items: Vec::new(),
+        });
+    }
+    let costs = [CostItem {
+        id: req.ItemId,
+        count: 1,
+    }];
+    let ok = consume::consume_costs(
+        &mut state.conn,
+        Some(&mut state.dirty_saves),
+        &state.fs,
+        &mut state.player_components.basic,
+        &mut state.player_components.inventory,
+        &costs,
+    )
+    .map_err(|e| e.to_string())?;
+    if !ok {
+        return Ok(FishingSkillBombResponse {
+            ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+            Items: Vec::new(),
+        });
     }
     let info = &mut state.player_components.progress.info;
     info.add_key_int("fish:skill_use", 1);

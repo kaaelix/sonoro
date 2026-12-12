@@ -549,7 +549,7 @@ pub fn handle_batch_synthesis_item_request(
                     .craft
                     .unlocked_synth
                     .contains(&row.Id);
-            if batch_entry.CostItems.is_empty() && !unlocked {
+            if !unlocked {
                 first_err.get_or_insert(ErrorCode::ErrSynthesisLocked);
                 continue;
             }
@@ -564,6 +564,19 @@ pub fn handle_batch_synthesis_item_request(
             }
             prev
         } else {
+            let Some(target_cfg) = state
+                .assets
+                .tables
+                .item_info
+                .get_data_by_id(&target_item_id)
+            else {
+                first_err.get_or_insert(ErrorCode::ErrSynthesisConfigNotFound);
+                continue;
+            };
+            if target_cfg.MainTypeId != 4 || !target_cfg.ShowTypes.contains(&22) {
+                first_err.get_or_insert(ErrorCode::ErrSynthesisConfigNotFound);
+                continue;
+            }
             0
         };
 
@@ -589,6 +602,86 @@ pub fn handle_batch_synthesis_item_request(
             if invalid_cost || merged.is_empty() {
                 first_err.get_or_insert(ErrorCode::RequestParamError);
                 continue;
+            }
+            if let Some(ref row) = row_opt {
+                let Ok(expected) = craft::build_scaled_costs(&row.ConsumeItems, batch_entry.Count)
+                else {
+                    first_err.get_or_insert(ErrorCode::ErrItemCount);
+                    continue;
+                };
+                let mut valid_for_formula = true;
+                let mut total_input = 0i32;
+                for &id in merged.keys() {
+                    if id == target_item_id {
+                        valid_for_formula = false;
+                        break;
+                    }
+                    let Some(ci_cfg) = state.assets.tables.item_info.get_data_by_id(&id) else {
+                        valid_for_formula = false;
+                        break;
+                    };
+                    let direct_expected = expected.iter().any(|e| e.id == id);
+                    let same_material_family = ci_cfg.MainTypeId == 4
+                        && expected.iter().any(|e| {
+                            state
+                                .assets
+                                .tables
+                                .item_info
+                                .get_data_by_id(&e.id)
+                                .is_some_and(|ec| ec.MainTypeId == 4 && ec.ShowTypes == ci_cfg.ShowTypes)
+                        });
+                    if !direct_expected && !same_material_family {
+                        valid_for_formula = false;
+                        break;
+                    }
+                }
+                if valid_for_formula {
+                    let all_direct_match = expected
+                        .iter()
+                        .all(|e| merged.get(&e.id).copied().unwrap_or(0) >= e.count)
+                        && merged.len() == expected.len();
+                    if !all_direct_match {
+                        for (&id, &num) in &merged {
+                            if id == 2 {
+                                continue;
+                            }
+                            let Some(next) = total_input.checked_add(num) else {
+                                valid_for_formula = false;
+                                break;
+                            };
+                            total_input = next;
+                        }
+                        if total_input < batch_entry.Count {
+                            valid_for_formula = false;
+                        }
+                    }
+                }
+                if !valid_for_formula {
+                    first_err.get_or_insert(ErrorCode::RequestParamError);
+                    continue;
+                }
+            } else {
+                let mut total_supply = 0i32;
+                let mut valid_supply = true;
+                for (&id, &num) in &merged {
+                    let Some(ci_cfg) = state.assets.tables.item_info.get_data_by_id(&id) else {
+                        valid_supply = false;
+                        break;
+                    };
+                    if ci_cfg.MainTypeId != 4 || !ci_cfg.ShowTypes.contains(&22) {
+                        valid_supply = false;
+                        break;
+                    }
+                    let Some(next) = total_supply.checked_add(num) else {
+                        valid_supply = false;
+                        break;
+                    };
+                    total_supply = next;
+                }
+                if !valid_supply || total_supply < batch_entry.Count {
+                    first_err.get_or_insert(ErrorCode::RequestParamError);
+                    continue;
+                }
             }
             merged
                 .into_iter()

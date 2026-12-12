@@ -34,7 +34,12 @@ pub fn handle_direct_train_get_player_id_request(
                 .player_components
                 .progress
                 .info
-                .has_claim(&format!("direct_train:fin:{}", entry.Id));
+                .has_claim(&format!("direct_train:fin:{}", entry.Id))
+            || state
+                .player_components
+                .progress
+                .info
+                .has_claim(&format!("through_train:{}", entry.Id));
         if is_finish {
             completed_ids.push(entry.Id);
         }

@@ -44,6 +44,21 @@ impl QuestTimerQueue {
         self.sift_up(index);
     }
 
+    /// Reschedules an existing timer entry by `delta_ms` without re-inserting if absent.
+    pub fn shift_due_ms_for(&mut self, quest_id: i32, node_id: i32, delta_ms: i64) -> Option<i64> {
+        let entry_key = key(quest_id, node_id);
+        let &index = self.positions.get(&entry_key)?;
+        let prev_due = self.heap[index].due_ms;
+        let next_due = prev_due.saturating_add(delta_ms);
+        self.heap[index].due_ms = next_due;
+        if next_due < prev_due {
+            self.sift_up(index);
+        } else if next_due > prev_due {
+            self.sift_down(index);
+        }
+        Some(next_due)
+    }
+
     pub fn contains(&self, quest_id: i32, node_id: i32) -> bool {
         self.positions
             .contains_key(&key(quest_id, node_id))

@@ -2,11 +2,18 @@ use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::scene::now_millis;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
-    BlackboardParamValueOneof, CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof,
+    ANStartNotify, AiHateNotify, AnimationStateChangedNotify, AnimationStateInitNotify,
+    ApplyGameplayEffectNotify, BoneVisibleChangeNotify, BulletPatternNotify, CaughtNotify,
+    ChangeStateConfirmNotify, CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof,
     CombatPushDataMessageOneof, CombatReceiveData, CombatReceiveDataMessageOneof,
     CombatReceivePackNotify, CombatRequestDataMessageOneof, CombatResponseData,
     CombatResponseDataMessageOneof, CombatSendDataMessageOneof, CombatSendPackRequest,
-    CombatSendPackResponse, EntityBlackboardNotify, EntityRemoveNotify,
+    CombatSendPackResponse, CreateBulletNotify, DamageShowNotify, DestroyBulletNotify,
+    EndSkillNotify, EntityRemoveNotify, EntityStaticHookMoveNotify,
+    EntityStaticHookMoveNotifyTargetOneof, EntityStaticHookMovePushTargetOneof,
+    EntityStaticHookMoveRequestTargetOneof, LogicStateInitNotify, MaterialNotify,
+    ModifyBulletParamsNotify, MontagePlayNotify, SwitchLogicStateNotify, UseSkillNotify,
+    VisionTriggerNotify,
 };
 
 use super::{State, attach, buff, combat_envelope_handlers, damage, fsm, skill};
@@ -48,6 +55,228 @@ fn push_combat_response(
             },
         )),
     });
+}
+
+pub(super) fn coop_notify_for_push(
+    push: &CombatPushDataMessageOneof,
+    common: Option<&CombatCommon>,
+) -> Option<CombatNotifyDataMessageOneof> {
+    use CombatNotifyDataMessageOneof as N;
+    use CombatPushDataMessageOneof as P;
+    Some(match push {
+        P::EndSkillPush(p) => N::EndSkillNotify(EndSkillNotify {
+            CombatCommon: p.CombatCommon.clone(),
+            UseSkillInfo: p.UseSkillInfo.clone(),
+            SkillSingleId: p.SkillSingleId,
+        }),
+        P::ModifyBulletParamsPush(p) => N::ModifyBulletParamsNotify(ModifyBulletParamsNotify {
+            ModifyBulletParams: p.ModifyBulletParams.clone(),
+        }),
+        P::BulletPatternPush(p) => N::BulletPatternNotify(BulletPatternNotify {
+            BulletPatternHandleId: p.BulletPatternHandleId,
+            BulletPatternId: p.BulletPatternId,
+        }),
+        P::ANStartPush(p) => N::ANStartNotify(ANStartNotify {
+            SkillId: p.SkillId,
+            MontageIndex: p.MontageIndex,
+            AnIndex: p.AnIndex,
+        }),
+        P::AnimationStateInitPush(p) => N::AnimationStateInitNotify(AnimationStateInitNotify {
+            CombatCommon: p.CombatCommon.clone(),
+            Id: p.Id,
+            States: p.States.clone(),
+            TimeStamp: 0.0,
+            SpecialStates: p.SpecialStates.clone(),
+            ModelId: p.ModelId,
+        }),
+        P::AnimationStateChangedPush(p) => {
+            N::AnimationStateChangedNotify(AnimationStateChangedNotify {
+                CombatCommon: p.CombatCommon.clone(),
+                Id: p.Id,
+                States: p.States.clone(),
+                TimeStamp: 0.0,
+                SpecialStates: p.SpecialStates.clone(),
+                ModelId: p.ModelId,
+            })
+        }
+        P::MontagePlayPush(p) => N::MontagePlayNotify(MontagePlayNotify {
+            SkillId: i64::from(p.Path),
+            MontageIndex: p.Path,
+        }),
+        P::BoneVisibleChangePush(p) => N::BoneVisibleChangeNotify(BoneVisibleChangeNotify {
+            BoneVisibleData: p.BoneVisibleData.clone(),
+        }),
+        P::MaterialPush(p) => N::MaterialNotify(MaterialNotify {
+            MaterialInfo: p.MaterialInfo.clone(),
+            CombatCommon: p.CombatCommon.clone(),
+        }),
+        P::CaughtPush(p) => N::CaughtNotify(CaughtNotify {
+            Info: p.Info.clone(),
+        }),
+        P::VisionTriggerPush(p) => N::VisionTriggerNotify(VisionTriggerNotify {
+            VisionId: p.VisionId,
+        }),
+        P::AiHatePush(p) => N::AiHateNotify(AiHateNotify {
+            HateList: p.HateList.clone(),
+        }),
+        P::ChangeStateConfirmPush(p) => N::ChangeStateConfirmNotify(ChangeStateConfirmNotify {
+            FsmId: p.FsmId,
+            State: p.State,
+        }),
+        P::LogicStateInitPush(p) => N::LogicStateInitNotify(LogicStateInitNotify {
+            CombatCommon: p.CombatCommon.clone(),
+            EntityId: p.EntityId,
+            InitData: p.InitData.clone(),
+        }),
+        P::SwitchLogicStatePush(p) => N::SwitchLogicStateNotify(SwitchLogicStateNotify {
+            States: p.States.clone(),
+        }),
+        P::EntityStaticHookMovePush(p) => {
+            N::EntityStaticHookMoveNotify(EntityStaticHookMoveNotify {
+                Target: p.Target.as_ref().map(|t| match t {
+                    EntityStaticHookMovePushTargetOneof::TargetEntityId(v) => {
+                        EntityStaticHookMoveNotifyTargetOneof::TargetEntityId(*v)
+                    }
+                    EntityStaticHookMovePushTargetOneof::TargetPos(v) => {
+                        EntityStaticHookMoveNotifyTargetOneof::TargetPos(v.clone())
+                    }
+                }),
+                EntityId: p.EntityId,
+                HookMoveType: p.HookMoveType,
+            })
+        }
+        P::ApplyGameplayEffectPush(p) => {
+            let entity_id = common.map_or(0, |c| c.EntityId);
+            N::ApplyGameplayEffectNotify(ApplyGameplayEffectNotify {
+                Handle: if p.Handle > 0 { p.Handle } else { -2 },
+                Id: p.Id,
+                EntityId: entity_id,
+                InstigatorId: p.InstigatorId,
+                IsActive: p.IsActive,
+                ..Default::default()
+            })
+        }
+        _ => return None,
+    })
+}
+
+pub(super) fn coop_notify_for_request(
+    req: &CombatRequestDataMessageOneof,
+    resp: Option<&CombatResponseDataMessageOneof>,
+) -> Option<CombatNotifyDataMessageOneof> {
+    use CombatNotifyDataMessageOneof as N;
+    use CombatRequestDataMessageOneof as Req;
+    Some(match req {
+        Req::UseSkillRequest(r) => N::UseSkillNotify(UseSkillNotify {
+            CombatCommon: r.CombatCommon.clone(),
+            UseSkillInfo: r.UseSkillInfo.clone(),
+            SkillSingleId: r.SkillSingleId,
+        }),
+        Req::EndSkillRequest(r) => N::EndSkillNotify(EndSkillNotify {
+            CombatCommon: r.CombatCommon.clone(),
+            UseSkillInfo: r.UseSkillInfo.clone(),
+            SkillSingleId: r.SkillSingleId,
+        }),
+        Req::CreateBulletRequest(r) => N::CreateBulletNotify(CreateBulletNotify {
+            CombatCommon: r.CombatCommon.clone(),
+            Handle: r.Handle.clone(),
+            OwnerEntityId: r.OwnerEntityId,
+            BulletId: r.BulletId,
+            SkillId: r.SkillId,
+            Location: r.Location.clone(),
+            Rotation: r.Rotation.clone(),
+            TargetId: r.TargetId,
+            SpawnEntityId: r.SpawnEntityId,
+            SpawnVelocityEntityId: r.SpawnVelocityEntityId,
+            DtType: r.DtType,
+            RandomPosOffset: r.RandomPosOffset.clone(),
+            RandomInitSpeedOffset: r.RandomInitSpeedOffset.clone(),
+            ..Default::default()
+        }),
+        Req::DestroyBulletRequest(r) => N::DestroyBulletNotify(DestroyBulletNotify {
+            CombatCommon: r.CombatCommon.clone(),
+            Handle: r.Handle.clone(),
+            IsCreateSubBullet: false,
+        }),
+        Req::ModifyBulletParamsRequest(r) => N::ModifyBulletParamsNotify(ModifyBulletParamsNotify {
+            ModifyBulletParams: r.ModifyBulletParams.clone(),
+        }),
+        Req::ANStartRequest(r) => N::ANStartNotify(ANStartNotify {
+            SkillId: r.SkillId,
+            MontageIndex: r.MontageIndex,
+            AnIndex: r.AnIndex,
+        }),
+        Req::AnimationStateInitRequest(r) => N::AnimationStateInitNotify(AnimationStateInitNotify {
+            CombatCommon: r.CombatCommon.clone(),
+            Id: r.Id,
+            States: r.States.clone(),
+            TimeStamp: 0.0,
+            SpecialStates: r.SpecialStates.clone(),
+            ModelId: r.ModelId,
+        }),
+        Req::AnimationStateChangedRequest(r) => {
+            N::AnimationStateChangedNotify(AnimationStateChangedNotify {
+                CombatCommon: r.CombatCommon.clone(),
+                Id: r.Id,
+                States: r.States.clone(),
+                TimeStamp: 0.0,
+                SpecialStates: r.SpecialStates.clone(),
+                ModelId: r.ModelId,
+            })
+        }
+        Req::BoneVisibleChangeRequest(r) => N::BoneVisibleChangeNotify(BoneVisibleChangeNotify {
+            BoneVisibleData: r.BoneVisibleData.clone(),
+        }),
+        Req::MaterialRequest(r) => N::MaterialNotify(MaterialNotify {
+            MaterialInfo: r.MaterialInfo.clone(),
+            CombatCommon: r.CombatCommon.clone(),
+        }),
+        Req::CaughtRequest(r) => N::CaughtNotify(CaughtNotify {
+            Info: r.Info.clone(),
+        }),
+        Req::AiHateRequest(r) => N::AiHateNotify(AiHateNotify {
+            HateList: r.HateList.clone(),
+        }),
+        Req::ChangeStateConfirmRequest(r) => N::ChangeStateConfirmNotify(ChangeStateConfirmNotify {
+            FsmId: r.FsmId,
+            State: r.State,
+        }),
+        Req::LogicStateInitRequest(r) => N::LogicStateInitNotify(LogicStateInitNotify {
+            CombatCommon: r.CombatCommon.clone(),
+            EntityId: r.EntityId,
+            InitData: r.InitData.clone(),
+        }),
+        Req::SwitchLogicStateRequest(r) => N::SwitchLogicStateNotify(SwitchLogicStateNotify {
+            States: r.States.clone(),
+        }),
+        Req::EntityStaticHookMoveRequest(r) => {
+            N::EntityStaticHookMoveNotify(EntityStaticHookMoveNotify {
+                Target: r.Target.as_ref().map(|t| match t {
+                    EntityStaticHookMoveRequestTargetOneof::TargetEntityId(v) => {
+                        EntityStaticHookMoveNotifyTargetOneof::TargetEntityId(*v)
+                    }
+                    EntityStaticHookMoveRequestTargetOneof::TargetPos(v) => {
+                        EntityStaticHookMoveNotifyTargetOneof::TargetPos(v.clone())
+                    }
+                }),
+                EntityId: r.EntityId,
+                HookMoveType: r.HookMoveType,
+            })
+        }
+        Req::DamageExecuteRequest(_) => {
+            if let Some(CombatResponseDataMessageOneof::DamageExecuteResponse(d)) = resp
+                && d.Damage > 0
+            {
+                N::DamageShowNotify(DamageShowNotify {
+                    Id: d.TargetEntityId as i32,
+                    Damage: d.Damage,
+                })
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    })
 }
 
 pub(super) fn dispatch_combat_push(
@@ -271,76 +500,7 @@ fn handle_combat_push(
         }
         CombatPushDataMessageOneof::AiBlackboardsPush(p) => {
             let eid = common.as_ref().map_or(0, |c| c.EntityId);
-            let cfg_id = if eid != 0 {
-                state
-                    .scene
-                    .as_ref()
-                    .and_then(|sc| sc.find_config_id_by_net_id(eid))
-                    .map_or(eid, i64::from)
-            } else {
-                0
-            };
-            let info = &mut state.player_components.progress.info;
-            let mut dirty = false;
-            for param in &p.AiBlackboards {
-                if param.Key.is_empty() {
-                    continue;
-                }
-                let pkey = String::from_utf8_lossy(&param.Key);
-                let full_k = format!("ent_bb:{cfg_id}:{pkey}");
-                match &param.Value {
-                    Some(BlackboardParamValueOneof::IntValue(v)) => {
-                        let next = i64::from(*v);
-                        if info.get_key_int(&full_k) != next {
-                            info.set_key_int(&full_k, next);
-                            dirty = true;
-                        }
-                    }
-                    Some(BlackboardParamValueOneof::LongValue(v)) => {
-                        if info.get_key_int(&full_k) != *v {
-                            info.set_key_int(&full_k, *v);
-                            dirty = true;
-                        }
-                    }
-                    Some(BlackboardParamValueOneof::BooleanValue(v)) => {
-                        let next = i64::from(*v);
-                        if info.get_key_int(&full_k) != next {
-                            info.set_key_int(&full_k, next);
-                            dirty = true;
-                        }
-                    }
-                    Some(BlackboardParamValueOneof::StringValue(s)) => {
-                        let next = String::from_utf8_lossy(s);
-                        if info.get_key_str(&full_k) != next.as_ref() {
-                            info.set_key_str(&full_k, &next);
-                            dirty = true;
-                        }
-                    }
-                    Some(BlackboardParamValueOneof::FloatValue(f)) if f.is_finite() => {
-                        let next = (*f * 1000.0) as i64;
-                        if info.get_key_int(&full_k) != next {
-                            info.set_key_int(&full_k, next);
-                            dirty = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if dirty {
-                state.dirty_saves.mark_progress(now_millis());
-            }
-            if let Some(coop) = state.coop_service.as_ref()
-                && !p.AiBlackboards.is_empty()
-            {
-                coop.broadcast_room_except(
-                    state.player_id,
-                    EntityBlackboardNotify::MSG_ID,
-                    &EntityBlackboardNotify {
-                        EntityId: eid,
-                        Params: p.AiBlackboards,
-                    },
-                );
-            }
+            combat_envelope_handlers::apply_ai_blackboard_params(state, eid, p.AiBlackboards);
         }
         CombatPushDataMessageOneof::TsAnimNotifyStateAbsoluteTimeStopPush(p) => {
             if let Some(scene) = state.scene.as_mut() {
@@ -376,6 +536,15 @@ fn handle_combat_push(
                 "RoleTrialSceneRollbackPush",
             );
         }
+        CombatPushDataMessageOneof::ApplyBuffS2cResponsePush(p) => {
+            buff::handle_apply_buff_s2c_response_push(state, common.as_ref(), pack, p);
+        }
+        CombatPushDataMessageOneof::RemoveBuffS2cResponsePush(p) => {
+            buff::handle_remove_buff_s2c_response_push(common.as_ref(), p);
+        }
+        CombatPushDataMessageOneof::RemoveBuffByIdS2cResponsePush(p) => {
+            buff::handle_remove_buff_by_id_s2c_response_push(common.as_ref(), p);
+        }
         other => {
             tracing::trace!(target: "combat", "combat push passthrough: {:?}", std::mem::discriminant(&other));
         }
@@ -391,8 +560,8 @@ fn handle_combat_request(
     pack: &mut Vec<CombatReceiveData>,
     defer_pass_transition: bool,
     defer_quest_hooks: bool,
-) {
-    if let Some(resp) = handle_combat_request_inner(
+) -> Option<CombatResponseDataMessageOneof> {
+    let resp = handle_combat_request_inner(
         state,
         events,
         common.clone(),
@@ -400,9 +569,11 @@ fn handle_combat_request(
         pack,
         defer_pass_transition,
         defer_quest_hooks,
-    ) {
-        push_combat_response(pack, request_id, common, resp);
+    );
+    if let Some(ref resp_msg) = resp {
+        push_combat_response(pack, request_id, common, resp_msg.clone());
     }
+    resp
 }
 
 fn handle_combat_request_inner(
@@ -477,7 +648,11 @@ fn handle_combat_request_inner(
             ),
         ),
         Req::AiBlackboardCdRequest(r) => Resp::AiBlackboardCdResponse(
-            combat_envelope_handlers::handle_ai_blackboard_cd_request(r),
+            combat_envelope_handlers::handle_ai_blackboard_cd_request_with_pack(
+                common.clone(),
+                pack,
+                r,
+            ),
         ),
         Req::ToughCalcExtraRatioChangeRequest(r) => Resp::ToughCalcExtraRatioChangeResponse(
             combat_envelope_handlers::handle_tough_calc_extra_ratio_change_request(r),
@@ -500,18 +675,21 @@ fn handle_combat_request_inner(
         Req::BuffEffectRequest(r) => {
             Resp::BuffEffectResponse(combat_envelope_handlers::handle_buff_effect_request(r))
         }
-        Req::DrownEndTeleportRequest(r) => Resp::DrownEndTeleportResponse(
-            combat_envelope_handlers::handle_drown_end_teleport_request(r),
-        ),
-        Req::RTimeStopRequest(r) => {
-            Resp::RTimeStopResponse(combat_envelope_handlers::handle_r_time_stop_request(r))
+        Req::DrownEndTeleportRequest(_r) => {
+            state.dismount_active_vehicle();
+            Resp::DrownEndTeleportResponse(
+                combat_envelope_handlers::handle_drown_end_teleport_request(_r),
+            )
         }
+        Req::RTimeStopRequest(r) => Resp::RTimeStopResponse(
+            combat_envelope_handlers::handle_r_time_stop_request_with_state(state, r),
+        ),
         Req::RTimeStopInstRequest(r) => Resp::RTimeStopInstResponse(
-            combat_envelope_handlers::handle_r_time_stop_inst_request(r),
+            combat_envelope_handlers::handle_r_time_stop_inst_request_with_state(state, r),
         ),
         Req::TsAnimNotifyStateAbsoluteTimeStopRequest(r) => {
             Resp::TsAnimNotifyStateAbsoluteTimeStopResponse(
-                combat_envelope_handlers::handle_ts_anim_stop_request(r),
+                combat_envelope_handlers::handle_ts_anim_stop_request_with_state(state, r),
             )
         }
         Req::RoleTagChangeRequest(r) => Resp::RoleTagChangeResponse(
@@ -834,12 +1012,22 @@ pub fn handle_combat_send_pack_request(
     req: CombatSendPackRequest,
 ) -> Result<CombatSendPackResponse, String> {
     let mut receive_data_pack = Vec::new();
+    let has_coop_peers = state
+        .coop_service
+        .as_ref()
+        .is_some_and(|c| c.has_room_peers(state.player_id));
+    let mut coop_extra_pack = Vec::new();
     let followup_changes = collect_followup_change_requests(&req.Data);
     let followup_passes = collect_followup_pass_updates(&req.Data);
     for (idx, send_data) in req.Data.into_iter().enumerate() {
         match send_data.Message {
             Some(CombatSendDataMessageOneof::Push(push)) => {
                 if let Some(msg) = push.Message {
+                    let coop_notify = if has_coop_peers {
+                        coop_notify_for_push(&msg, push.CombatCommon.as_ref())
+                    } else {
+                        None
+                    };
                     let defer = match &msg {
                         CombatPushDataMessageOneof::FsmConditionPassPush(p) => {
                             has_followup_change_for(
@@ -869,12 +1057,15 @@ pub fn handle_combat_send_pack_request(
                     handle_combat_push(
                         state,
                         events,
-                        push.CombatCommon,
+                        push.CombatCommon.clone(),
                         msg,
                         &mut receive_data_pack,
                         defer,
                         true,
                     );
+                    if let Some(n) = coop_notify {
+                        push_combat_notify(&mut coop_extra_pack, push.CombatCommon, n);
+                    }
                 }
             }
             Some(CombatSendDataMessageOneof::Request(sub_req)) => {
@@ -905,7 +1096,9 @@ pub fn handle_combat_send_pack_request(
                         }
                         _ => false,
                     };
-                    handle_combat_request(
+                    let common_for_coop = sub_req.CombatCommon.clone();
+                    let req_for_coop = has_coop_peers.then(|| msg.clone());
+                    let resp = handle_combat_request(
                         state,
                         events,
                         sub_req.RequestId,
@@ -915,21 +1108,26 @@ pub fn handle_combat_send_pack_request(
                         defer,
                         true,
                     );
+                    if let Some(ref req_ref) = req_for_coop
+                        && let Some(n) = coop_notify_for_request(req_ref, resp.as_ref())
+                    {
+                        push_combat_notify(&mut coop_extra_pack, common_for_coop, n);
+                    }
                 }
             }
             None => {}
         }
     }
 
-    if !receive_data_pack.is_empty()
+    if (!receive_data_pack.is_empty() || !coop_extra_pack.is_empty())
         && let Some(coop) = state.coop_service.as_ref()
     {
+        let mut coop_data = receive_data_pack.clone();
+        coop_data.extend(coop_extra_pack);
         coop.broadcast_room_except(
             state.player_id,
             CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify {
-                Data: receive_data_pack.clone(),
-            },
+            &CombatReceivePackNotify { Data: coop_data },
         );
     }
     let resp = Ok(CombatSendPackResponse {

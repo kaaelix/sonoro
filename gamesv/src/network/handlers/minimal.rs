@@ -13,8 +13,8 @@ use sonoro_gamesv_logic::helpers::{
     reward, role as role_helper,
 };
 use sonoro_proto::enums::{
-    DetectionType, EAttributeType, ErrorCode, LivingStatus, PhantomFuncValue, PhantomSettingType,
-    TeleportReason,
+    DetectionTargetChangeReason, DetectionType, EAttributeType, ErrorCode, LivingStatus,
+    PhBaCostType, PhantomFuncValue, PhantomSettingType, TeleportReason,
 };
 use sonoro_proto::wire::PbEnum;
 use sonoro_proto::pb::{
@@ -25,20 +25,21 @@ use sonoro_proto::pb::{
     CombatMessagePostInfoRequest, CombatMessagePostInfoResponse, CombatMessagePrefixInfoRequest,
     CombatMessagePrefixInfoResponse, CombatReceiveData, CombatReceiveDataMessageOneof,
     CombatReceivePackNotify, DErrorResult, DetectionRequest, DetectionResponse, DetectionTarget,
-    DollDeliveryInfo, DollSmallMapInfoRequest, DollSmallMapInfoResponse, DrownEndTeleportRequest,
-    DrownEndTeleportResponse, DrownRequest, DrownResponse, EnableDamageRecordRequest,
-    EnableDamageRecordResponse, EnterViewDirectionRequest, EnterViewDirectionResponse,
-    EntityFollowTrackRequest, EntityFollowTrackResponse, EntityLivingStatusNotify,
-    EntityOnLandedRequest, EntityOnLandedResponse, EntityPatrolStopRequest,
-    EntityPatrolStopResponse, ExitViewDirectionRequest, ExitViewDirectionResponse,
-    FlowServerSkipNotify, FormationAttrNotify, FormationAttrRequest, FormationAttrResponse,
-    FragmentMemoryItem, GetDetectionLabelInfoRequest, GetDetectionLabelInfoResponse,
-    GivebackInfoRequest, GivebackInfoResponse, ItemExchangeInfo, ItemExchangeInfoRequest,
-    ItemExchangeInfoResponse, ItemFuncValueUpdateNotify, LevelPlayStateMsg, LevelPlayStateRequest,
-    LevelPlayStateResponse, LevelPlayVarAsyncRequest, LevelPlayVarAsyncResponse,
-    MainPhantomRecommendInfo, MaxMessageIdPush, MonsterDetectionInfoRequest,
-    MonsterDetectionInfoResponse, NetTestDataPush, PayInfoRequest, PayInfoResponse, PayItemInfo,
-    PhBaOneAllSuitPlan, PhBaPlanBatchOperRequest, PhBaPlanBatchOperResponse,
+    DetectionTargetChangeNotify, DollDeliveryInfo, DollSmallMapInfoRequest,
+    DollSmallMapInfoResponse, DrownEndTeleportRequest, DrownEndTeleportResponse, DrownRequest,
+    DrownResponse, EnableDamageRecordRequest, EnableDamageRecordResponse,
+    EnterViewDirectionRequest, EnterViewDirectionResponse, EntityFollowTrackRequest,
+    EntityFollowTrackResponse, EntityLivingStatusNotify, EntityOnLandedRequest,
+    EntityOnLandedResponse, EntityPatrolStopRequest, EntityPatrolStopResponse,
+    ExitViewDirectionRequest, ExitViewDirectionResponse, FlowServerSkipNotify,
+    FormationAttrNotify, FormationAttrRequest, FormationAttrResponse, FragmentMemoryItem,
+    GetDetectionLabelInfoRequest, GetDetectionLabelInfoResponse, GivebackInfoRequest,
+    GivebackInfoResponse, ItemExchangeInfo, ItemExchangeInfoRequest, ItemExchangeInfoResponse,
+    ItemFuncValueUpdateNotify, LevelPlayStateMsg, LevelPlayStateRequest, LevelPlayStateResponse,
+    LevelPlayVarAsyncRequest, LevelPlayVarAsyncResponse, MainPhantomRecommendInfo,
+    MaxMessageIdPush, MonsterDetectionInfoRequest, MonsterDetectionInfoResponse, NetTestDataPush,
+    PayInfoRequest, PayInfoResponse, PayItemInfo, PhBaOneAllSuitPlan, PhBaOneCostPlan,
+    PhBaOneSuitPlan, PhBaPlanBatchOperRequest, PhBaPlanBatchOperResponse,
     PhBaPlanFindPlanRequest, PhBaPlanFindPlanResponse, PhBaPlanSaveUsePlanRequest,
     PhBaPlanSaveUsePlanResponse, PhBaPlanSetFiveStarSwitchRequest,
     PhBaPlanSetFiveStarSwitchResponse, PhBaPlanSetPlanStatusRequest,
@@ -194,24 +195,78 @@ pub fn handle_role_vision_main_phantom_request(
     })
 }
 
+fn player_phba_code(state: &State) -> Vec<u8> {
+    let code_gen = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("phba_plan:code_gen")
+        .max(1);
+    format!("local-{}-{code_gen}", state.player_id).into_bytes()
+}
+
+fn default_phba_plan_from_assets(assets: &sonoro_gamesv_data::Assets) -> PhBaOneAllSuitPlan {
+    let mut by_fetter: BTreeMap<i32, Vec<PhBaOneCostPlan>> = BTreeMap::new();
+    for entry in assets.raw_json_cached("PhantomManagePlanV2").iter() {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(fetter_id) = obj
+            .get("FetterId")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&v| v > 0)
+        else {
+            continue;
+        };
+        let cost = obj
+            .get("Cost")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(0);
+        by_fetter
+            .entry(fetter_id)
+            .or_default()
+            .push(PhBaOneCostPlan {
+                CostType: Some(<PhBaCostType as PbEnum>::from_i32_or_default(cost)),
+                AttrList: Vec::new(),
+            });
+    }
+    let suit_plans = by_fetter
+        .into_iter()
+        .map(|(suit_id, costs)| PhBaOneSuitPlan {
+            SuitId: suit_id,
+            OneCostList: costs,
+            IsOpen: false,
+        })
+        .collect();
+    PhBaOneAllSuitPlan {
+        SuitPlanList: suit_plans,
+        Name: b"Default".to_vec(),
+    }
+}
+
+fn load_or_default_phba_plan(state: &State) -> PhBaOneAllSuitPlan {
+    pb_kv::load_msg::<PhBaOneAllSuitPlan>(&state.player_components.progress, "phba:use_plan")
+        .filter(|p| !p.SuitPlanList.is_empty() || !p.Name.is_empty())
+        .unwrap_or_else(|| default_phba_plan_from_assets(&state.assets))
+}
+
 pub fn handle_ph_ba_plan_use_plan_request(
     state: &mut State,
     _req: PhBaPlanUsePlanRequest,
 ) -> Result<PhBaPlanUsePlanResponse, String> {
-    let plan = pb_kv::load_msg::<PhBaOneAllSuitPlan>(
-        &state.player_components.progress,
-        "phba:use_plan",
-    )
-    .unwrap_or_default();
+    let plan = load_or_default_phba_plan(state);
     let five_star = state
         .player_components
         .progress
         .info
         .get_key_int("phba_plan:5star")
         != 0;
+    let code = player_phba_code(state);
     Ok(PhBaPlanUsePlanResponse {
         ErrorCode: Some(PH_BA_SUCCESS_CODE),
-        SelfPlanCode: b"local-plan".to_vec(),
+        SelfPlanCode: code,
         UsePlan: Some(plan),
         FiveStarSwitch: five_star,
         TowPlanSame: true,
@@ -222,9 +277,19 @@ pub fn handle_ph_ba_plan_save_use_plan_request(
     state: &mut State,
     req: PhBaPlanSaveUsePlanRequest,
 ) -> Result<PhBaPlanSaveUsePlanResponse, String> {
-    pb_kv::persist_opt_msg(&mut state.dirty_saves,
+    let code = player_phba_code(state);
+    let code_str = String::from_utf8_lossy(&code).into_owned();
+    pb_kv::persist_opt_msg(
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "phba:use_plan",
+        req.UsePlan.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
+    pb_kv::persist_opt_msg(
+        &mut state.dirty_saves,
+        &mut state.player_components.progress,
+        &format!("phba:plan_by_code:{code_str}"),
         req.UsePlan.as_ref(),
     )
     .map_err(|e| e.to_string())?;
@@ -236,24 +301,31 @@ pub fn handle_ph_ba_plan_save_use_plan_request(
     state.dirty_saves.mark_progress_dirty();
     Ok(PhBaPlanSaveUsePlanResponse {
         ErrorCode: Some(PH_BA_SUCCESS_CODE),
-        SelfPlanCode: b"local-plan".to_vec(),
+        SelfPlanCode: code,
         TowPlanSame: true,
     })
 }
 
 pub fn handle_ph_ba_plan_find_plan_request(
     state: &mut State,
-    _req: PhBaPlanFindPlanRequest,
+    req: PhBaPlanFindPlanRequest,
 ) -> Result<PhBaPlanFindPlanResponse, String> {
-    let plan = pb_kv::load_msg::<PhBaOneAllSuitPlan>(
-        &state.player_components.progress,
-        "phba:use_plan",
-    )
-    .unwrap_or_default();
+    let own_code = player_phba_code(state);
+    let same_plan = req.TargetCode.is_empty() || req.TargetCode == own_code;
+    let target_str = String::from_utf8_lossy(&req.TargetCode);
+    let plan = if same_plan {
+        load_or_default_phba_plan(state)
+    } else {
+        pb_kv::load_msg::<PhBaOneAllSuitPlan>(
+            &state.player_components.progress,
+            &format!("phba:plan_by_code:{target_str}"),
+        )
+        .unwrap_or_else(|| default_phba_plan_from_assets(&state.assets))
+    };
     Ok(PhBaPlanFindPlanResponse {
         ErrorCode: Some(PH_BA_SUCCESS_CODE),
         Plan: Some(plan),
-        TowPlanSame: true,
+        TowPlanSame: same_plan,
     })
 }
 
@@ -261,14 +333,37 @@ pub fn handle_ph_ba_plan_update_plan_request(
     state: &mut State,
     _req: PhBaPlanUpdatePlanRequest,
 ) -> Result<PhBaPlanUpdatePlanResponse, String> {
-    pb_kv::persist_claim(&mut state.dirty_saves,
+    let next_gen = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("phba_plan:code_gen")
+        .max(1)
+        + 1;
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int("phba_plan:code_gen", next_gen);
+    let plan = load_or_default_phba_plan(state);
+    let code = player_phba_code(state);
+    let code_str = String::from_utf8_lossy(&code).into_owned();
+    pb_kv::persist_opt_msg(
+        &mut state.dirty_saves,
+        &mut state.player_components.progress,
+        &format!("phba:plan_by_code:{code_str}"),
+        Some(&plan),
+    )
+    .map_err(|e| e.to_string())?;
+    pb_kv::persist_claim(
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         "phba_plan:updated",
     )
     .map_err(|e| e.to_string())?;
     Ok(PhBaPlanUpdatePlanResponse {
         ErrorCode: Some(PH_BA_SUCCESS_CODE),
-        SelfPlanCode: b"local-plan".to_vec(),
+        SelfPlanCode: code,
     })
 }
 
@@ -289,11 +384,40 @@ pub fn handle_ph_ba_plan_set_plan_status_request(
     state: &mut State,
     req: PhBaPlanSetPlanStatusRequest,
 ) -> Result<PhBaPlanSetPlanStatusResponse, String> {
-    let info = &mut state.player_components.progress.info;
+    let mut plan = load_or_default_phba_plan(state);
     for si in &req.SetInfo {
-        info.set_key_int(&format!("phba_plan:suit:{}", si.Suit), i64::from(si.Open));
+        let open = si.Open;
+        if let Some(existing) = plan
+            .SuitPlanList
+            .iter_mut()
+            .find(|s| s.SuitId == si.Suit)
+        {
+            existing.IsOpen = open;
+        } else {
+            plan.SuitPlanList.push(PhBaOneSuitPlan {
+                SuitId: si.Suit,
+                OneCostList: Vec::new(),
+                IsOpen: open,
+            });
+        }
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int(&format!("phba_plan:suit:{}", si.Suit), i64::from(si.Open));
     }
-    info.add_key_int("phba_plan:status", 1);
+    pb_kv::persist_opt_msg(
+        &mut state.dirty_saves,
+        &mut state.player_components.progress,
+        "phba:use_plan",
+        Some(&plan),
+    )
+    .map_err(|e| e.to_string())?;
+    state
+        .player_components
+        .progress
+        .info
+        .add_key_int("phba_plan:status", 1);
     state.dirty_saves.mark_progress_dirty();
     Ok(PhBaPlanSetPlanStatusResponse {
         ErrorCode: Some(PH_BA_SUCCESS_CODE),
@@ -428,79 +552,118 @@ pub fn handle_get_detection_label_info_request(
             guide_ids.push(sd.GuideId);
         }
     }
+    let text_ids: Vec<i32> = state
+        .assets
+        .tables
+        .monster_detection
+        .items
+        .iter()
+        .filter(|md| {
+            md.MonsterInfoId > 0
+                && (!pre_4_0 || !client_compat::is_v4_only_monster_detection(md.Id))
+                && state
+                    .player_components
+                    .progress
+                    .info
+                    .has_claim(&format!("det_unlock:{}", md.Id))
+        })
+        .map(|md| md.MonsterInfoId)
+        .collect();
     Ok(GetDetectionLabelInfoResponse {
         UnlockLabelInfo: Some(UnlockDetectionLabelInfo {
             UnlockedGuideIds: guide_ids,
-            ..Default::default()
+            UnlockedDetectionTextIds: text_ids,
         }),
     })
 }
 
 pub fn handle_detection_request(
-    _state: &mut State,
+    state: &mut State,
     req: DetectionRequest,
 ) -> Result<DetectionResponse, String> {
+    let mut targets = super::adventure::collect_detection_targets_filtered(state, &req.DetectionId);
+    if let Some(dt) = req.DetectionType {
+        targets.retain(|t| t.Type == Some(dt));
+    }
+    if req.DetectionConfId > 0 {
+        pb_kv::persist_int(
+            &mut state.dirty_saves,
+            &mut state.player_components.progress,
+            "det:active_conf",
+            i64::from(req.DetectionConfId),
+        )
+        .map_err(|e| e.to_string())?;
+    }
     Ok(DetectionResponse {
+        DetectionTarget: targets,
         DetectionConfId: req.DetectionConfId,
-        ..Default::default()
+        Code: Some(ErrorCode::Success),
     })
 }
 
 pub fn handle_select_detection_target_request(
-    _state: &mut State,
+    state: &mut State,
     req: SelectDetectionTargetRequest,
 ) -> Result<SelectDetectionTargetResponse, String> {
+    let info = &mut state.player_components.progress.info;
+    let map_id = state
+        .scene
+        .as_ref()
+        .map(|s| state.assets.resolve_map_config_id(s.instance_id))
+        .filter(|&id| id > 0)
+        .unwrap_or(8);
+    let mut notify_eid = 0i32;
+    if req.IsCancelSelect {
+        info.set_key_int("det:selected_type", 0);
+        info.set_key_int("det:selected_id", 0);
+        info.set_key_int("det:selected_det_id", 0);
+    } else if let Some(sel) = &req.SelectDetectionTarget {
+        let dtype = sel.Type.map(|t| t.to_i32()).unwrap_or(0);
+        info.set_key_int("det:selected_type", i64::from(dtype));
+        info.set_key_int("det:selected_id", i64::from(sel.Id));
+        info.set_key_int("det:selected_det_id", i64::from(sel.DetectionId));
+        if sel.DetectionId > 0
+            && let Some(md) = state
+                .assets
+                .tables
+                .monster_detection
+                .get_data_by_id(&sel.DetectionId)
+        {
+            notify_eid = md.EntityConfigId as i32;
+        }
+    }
+    state.dirty_saves.mark_progress_dirty();
+    if notify_eid > 0 || req.IsCancelSelect || req.SelectDetectionTarget.is_some() {
+        let _ = state.conn.push_msg(
+            DetectionTargetChangeNotify::MSG_ID,
+            &DetectionTargetChangeNotify {
+                Reason: Some(if req.IsCancelSelect {
+                    DetectionTargetChangeReason::Kill
+                } else {
+                    DetectionTargetChangeReason::Visible
+                }),
+                MapId: map_id,
+                EntityId: notify_eid,
+            },
+        );
+    }
     Ok(SelectDetectionTargetResponse {
         SelectDetectionTarget: req.SelectDetectionTarget,
-        ..Default::default()
+        Code: Some(ErrorCode::Success),
     })
 }
 
 pub fn handle_monster_detection_info_request(
     state: &mut State,
-    _req: MonsterDetectionInfoRequest,
+    req: MonsterDetectionInfoRequest,
 ) -> Result<MonsterDetectionInfoResponse, String> {
-    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
-    let mut targets = Vec::new();
-    for m in &state.assets.tables.monster_detection.items {
-        if pre_4_0 && client_compat::is_v4_only_monster_detection(m.Id) {
-            continue;
-        }
-        targets.push(DetectionTarget {
-            Id: m.Id,
-            Type: Some(DetectionType::NormalMonster),
-            UnlockState: true,
-            RefresherTime: 0,
-            DetectionId: m.Id,
-            IsTrace: 0,
-        });
-    }
-    for d in &state.assets.tables.dungeon_detection.items {
-        if pre_4_0 && client_compat::is_v4_only_dungeon_detection(d.Id) {
-            continue;
-        }
-        targets.push(DetectionTarget {
-            Id: d.Id,
-            Type: Some(DetectionType::Dungeon),
-            UnlockState: true,
-            RefresherTime: 0,
-            DetectionId: d.Id,
-            IsTrace: 0,
-        });
-    }
-    for s in &state.assets.tables.silent_area_detection.items {
-        if pre_4_0 && client_compat::is_v4_only_silent_area_detection(s.Id) {
-            continue;
-        }
-        targets.push(DetectionTarget {
-            Id: s.Id,
-            Type: Some(DetectionType::SilentArea),
-            UnlockState: true,
-            RefresherTime: 0,
-            DetectionId: s.Id,
-            IsTrace: 0,
-        });
-    }
+    let filter_ids: Vec<i32> = req
+        .Params
+        .iter()
+        .map(|p| if p.DetectionId != 0 { p.DetectionId } else { p.Id })
+        .filter(|&id| id > 0)
+        .collect();
+    let targets = super::adventure::collect_detection_targets_filtered(state, &filter_ids);
     Ok(MonsterDetectionInfoResponse {
         DetectionTarget: targets,
     })
@@ -522,13 +685,20 @@ pub fn handle_level_play_var_async_request(
 }
 
 pub fn handle_role_develop_config_request(
-    _state: &mut State,
+    state: &mut State,
     _req: RoleDevelopConfigRequest,
 ) -> Result<RoleDevelopConfigResponse, String> {
+    let info = &state.player_components.progress.info;
+    let target_role = info.get_key_int("dev:target_role") as i32;
+    let target_plan = info.get_key_int("dev:target_plan") as i32;
+    let target_phantom = info.get_key_int("dev:target_phantom") as i32;
     Ok(RoleDevelopConfigResponse {
         ErrorCode: Some(ErrorCode::Success),
         Configs: Some(sonoro_proto::pb::RoleDevelopConfigs {
-            Version: vec![1],
+            Version: b"1".to_vec(),
+            DevTargetRole: target_role,
+            DevTargetPlanId: target_plan,
+            DevTargetFirstPhantomId: target_phantom,
             ..Default::default()
         }),
     })
@@ -765,7 +935,30 @@ pub fn handle_entity_patrol_stop_request(
     state: &mut State,
     req: EntityPatrolStopRequest,
 ) -> Result<EntityPatrolStopResponse, String> {
-    pb_kv::persist_claim(&mut state.dirty_saves,
+    let map_id = state.scene.as_ref().map_or(0, |s| s.instance_id);
+    if let Some(scene) = state.scene.as_mut() {
+        if let Some(cfg_id) = scene.find_config_id_by_net_id(req.EntityId) {
+            sonoro_gamesv_logic::helpers::entity_motion::set_scoped_progress_int(
+                &mut state.player_components.progress.info,
+                Some(&state.assets),
+                map_id,
+                "patrol:dir",
+                i64::from(cfg_id),
+                "",
+                0,
+            );
+        }
+        if let Some(storage) = scene.entity_mut(req.EntityId) {
+            storage.world_item.patrol_dir = None;
+        }
+    }
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int(&format!("patrol:dir:{}", req.EntityId), 0);
+    pb_kv::persist_claim(
+        &mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("wp:patrol_stop:{}", req.EntityId),
     )

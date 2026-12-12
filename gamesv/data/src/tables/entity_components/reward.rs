@@ -10,4 +10,10 @@ pub struct RewardComponent {
     pub RewardType: Option<i32>,
     #[serde(default, deserialize_with = "super::super::de_present_bool")]
     pub Disabled: Option<bool>,
+    #[serde(default)]
+    pub DropOnEvent: Option<i32>,
+    #[serde(default)]
+    pub RefreshConfig: Option<serde_json::Value>,
+    #[serde(default)]
+    pub RewardIdList: Option<Vec<i32>>,
 }

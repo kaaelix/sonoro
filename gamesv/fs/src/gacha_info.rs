@@ -21,9 +21,22 @@ pub struct Bucket {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
+pub struct GachaHistoryEntry {
+    pub gacha_id: i32,
+    pub pool_id: i32,
+    pub item_id: i32,
+    pub quality_id: i32,
+    pub count: i32,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct GachaInfo {
     pub banners: Vec<Banner>,
     pub buckets: Vec<Bucket>,
+    pub record_id: String,
+    pub history: Vec<GachaHistoryEntry>,
 }
 
 impl GachaInfo {

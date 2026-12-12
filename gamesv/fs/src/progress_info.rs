@@ -69,6 +69,7 @@ pub struct TowerFloor {
     pub area_num: i32,
     pub star: i32,
     pub star_mask: i32,
+    pub season: i32,
 }
 
 impl Default for TowerFloor {
@@ -79,6 +80,7 @@ impl Default for TowerFloor {
             area_num: 1,
             star: 3,
             star_mask: 7,
+            season: 0,
         }
     }
 }
@@ -88,6 +90,7 @@ impl Default for TowerFloor {
 pub struct DifficultyReward {
     pub difficulty: i32,
     pub reward_index: i32,
+    pub season: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -397,7 +400,7 @@ impl ProgressInfo {
             return Self::get_id_count(slice, id);
         }
         if let Some(e) = slice.iter_mut().find(|e| e.id == id) {
-            e.count += delta;
+            e.count = e.count.saturating_add(delta);
             return e.count;
         }
         slice.push(IdCount { id, count: delta });
@@ -418,7 +421,7 @@ impl ProgressInfo {
             return;
         }
         if let Some(e) = slice.iter_mut().find(|e| e.id == id) {
-            e.count += delta;
+            e.count = e.count.saturating_add(delta);
             if role_id > 0 {
                 e.last_role_id = role_id;
             }
@@ -446,7 +449,7 @@ impl ProgressInfo {
             .iter_mut()
             .find(|r| r.shop_id == shop_id && r.goods_id == goods_id)
         {
-            r.count += delta;
+            r.count = r.count.saturating_add(delta);
             return r.count;
         }
         self.shop.fixed_shop_bought.push(ShopGoodCount {
@@ -511,19 +514,40 @@ impl ProgressInfo {
     }
 
     pub fn has_claimed_tower_reward(&self, difficulty: i32, reward_index: i32) -> bool {
-        self.challenge
-            .tower_claimed_rewards
-            .iter()
-            .any(|r| r.difficulty == difficulty && r.reward_index == reward_index)
+        self.has_claimed_tower_reward_season(difficulty, reward_index, self.challenge.tower_season)
+    }
+
+    pub fn has_claimed_tower_reward_season(
+        &self,
+        difficulty: i32,
+        reward_index: i32,
+        season: i32,
+    ) -> bool {
+        self.challenge.tower_claimed_rewards.iter().any(|r| {
+            r.difficulty == difficulty
+                && r.reward_index == reward_index
+                && (r.season == 0 || season == 0 || r.season == season)
+        })
     }
 
     pub fn claim_tower_reward(&mut self, difficulty: i32, reward_index: i32) -> bool {
-        if self.has_claimed_tower_reward(difficulty, reward_index) {
+        let season = self.challenge.tower_season;
+        self.claim_tower_reward_season(difficulty, reward_index, season)
+    }
+
+    pub fn claim_tower_reward_season(
+        &mut self,
+        difficulty: i32,
+        reward_index: i32,
+        season: i32,
+    ) -> bool {
+        if self.has_claimed_tower_reward_season(difficulty, reward_index, season) {
             return false;
         }
         self.challenge.tower_claimed_rewards.push(DifficultyReward {
             difficulty,
             reward_index,
+            season,
         });
         true
     }
@@ -536,16 +560,32 @@ impl ProgressInfo {
         star: i32,
         star_mask: i32,
     ) {
+        let season = self.challenge.tower_season;
+        self.record_tower_floor_season(config_id, difficulty, area_num, star, star_mask, season);
+    }
+
+    pub fn record_tower_floor_season(
+        &mut self,
+        config_id: i32,
+        difficulty: i32,
+        area_num: i32,
+        star: i32,
+        star_mask: i32,
+        season: i32,
+    ) {
         if let Some(rec) = self
             .challenge
             .tower_floors
             .iter_mut()
-            .find(|r| r.config_id == config_id)
+            .find(|r| r.config_id == config_id && (r.season == 0 || season == 0 || r.season == season))
         {
             if star > rec.star {
                 rec.star = star;
             }
             rec.star_mask |= star_mask;
+            if rec.season == 0 {
+                rec.season = season;
+            }
             return;
         }
         self.challenge.tower_floors.push(TowerFloor {
@@ -554,6 +594,7 @@ impl ProgressInfo {
             area_num,
             star,
             star_mask,
+            season,
         });
     }
 
@@ -575,7 +616,7 @@ impl ProgressInfo {
             .iter_mut()
             .find(|c| c.counter_type == counter_type && c.extra_param == extra_param)
         {
-            c.count += delta;
+            c.count = c.count.saturating_add(delta);
             return;
         }
         self.counters.daily_counters.push(DailyCounter {

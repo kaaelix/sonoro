@@ -11,6 +11,8 @@ pub struct AiStateRepPerfItem {
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct AiComponent {
+    #[serde(default, deserialize_with = "super::super::de_present_bool")]
+    pub Disabled: Option<bool>,
     #[serde(default)]
     pub AiId: Option<i32>,
     #[serde(default)]

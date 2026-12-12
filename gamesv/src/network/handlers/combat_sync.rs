@@ -42,7 +42,7 @@ use sonoro_proto::pb::{
     ExitViewDirectionPush, ExploreSkillActionRequest, ExploreSkillActionResponse,
     FragileChangeRequest, FragileChangeResponse, FsmConditionPassPush, FsmStateBehaviorRequest,
     FsmStateBehaviorResponse, GameplayCueNotify, GameplayCuePush, GameplayTagPush,
-    GmEntityFsmGroupInfoRequest,
+    GameplayTagRequest, GameplayTagResponse, GmEntityFsmGroupInfoRequest,
     GmEntityFsmGroupInfoResponse, GmEntityFsmMachineInfo, GmEntityFsmStateInfo, HitEndPush,
     HitInformation, HitRequest, HitResponse, InterruptSkillInDelayPush, LogicStateInitPush,
     MaterialPush,
@@ -50,10 +50,11 @@ use sonoro_proto::pb::{
     OrderApplyBuffRequest, OrderApplyBuffResponse, OrderRemoveBuffByTagsRequest,
     OrderRemoveBuffByTagsResponse, OrderRemoveBuffRequest, OrderRemoveBuffResponse,
     PassiveSkillAddPush, PassiveSkillRemovePush, QuickHackOpenPush, QuickHackRamVerifyPush,
-    QuickHackSkillRequest, QuickHackSkillResponse, RTimeStopAnimPush, RTimeStopInstPush,
-    RTimeStopPush, RefreshBuffDurationPush, RemoveBuffByIdS2cResponsePush,
-    RemoveBuffS2cResponsePush, RemoveGameplayEffectPush, RoleGoDownPush, RoleSkinTrialUiEndPush,
-    RoleTagChangePush, RoleTrialSceneRollbackPush, RoleTrialUiEndPush,
+    QuickHackSkillRequest, QuickHackSkillResponse, RTimeStopAnimPush, RTimeStopAnimRequest,
+    RTimeStopAnimResponse, RTimeStopInstPush, RTimeStopPush, RefreshBuffDurationPush,
+    RemoveBuffByIdS2cResponsePush, RemoveBuffS2cResponsePush, RemoveGameplayEffectPush,
+    RoleGoDownPush, RoleSkinTrialUiEndPush, RoleTagChangePush, RoleTagChangeRequest,
+    RoleTagChangeResponse, RoleTrialSceneRollbackPush, RoleTrialUiEndPush,
     SecFBRoundEndFlowReportRequest,
     SecFBRoundEndFlowReportResponse, SecFBRoundStartFlowRequest, SecFBRoundStartFlowResponse,
     SecRoleFightFlowRequest, SecRoleFightFlowResponse, SecWorldInfoFlowRequest,
@@ -64,7 +65,9 @@ use sonoro_proto::pb::{
     SimpleTrackReportResponse, SkillRequest, SkillResponse, SlowTimePush, SwitchLogicStatePush,
     SwitchRoleRequest, SwitchRoleResponse, TargetGearHitRequest, TargetGearHitResponse,
     ThrowDamageNotify, ThrowDamageRequest, ThrowDamageResponse, ToughCalcExtraRatioChangePush,
-    TriggerExitSkillPush, TsAnimNotifyStateAbsoluteTimeStopPush, UseSkillFailPush,
+    TriggerExitSkillPush, TsAnimNotifyStateAbsoluteTimeStopPush,
+    TsAnimNotifyStateAbsoluteTimeStopRequest, TsAnimNotifyStateAbsoluteTimeStopResponse,
+    UseSkillFailPush,
     UseSkillRequest, UseSkillResponse, UseSoundBoxSkillRequest, UseSoundBoxSkillResponse,
     VarDefinePbValueOneof, VisionTriggerPush,
 };
@@ -111,6 +114,8 @@ impl_combat_success_error_code!(
     UseSkillResponse,
     SwitchRoleResponse,
     FragileChangeResponse,
+    RoleTagChangeResponse,
+    TsAnimNotifyStateAbsoluteTimeStopResponse,
 );
 
 fn broadcast_combat_pack(state: &State, receive_pack: &[CombatReceiveData]) {
@@ -140,10 +145,29 @@ where
     F: FnOnce(CombatResponseDataMessageOneof) -> Option<T>,
 {
     let mut receive_pack = Vec::new();
-    let resp_msg =
-        super::combat::dispatch_combat_request(state, events, common, req, &mut receive_pack);
+    let has_coop = state
+        .coop_service
+        .as_ref()
+        .is_some_and(|c| c.has_room_peers(state.player_id));
+    let req_for_coop = has_coop.then(|| req.clone());
+    let resp_msg = super::combat::dispatch_combat_request(
+        state,
+        events,
+        common.clone(),
+        req,
+        &mut receive_pack,
+    );
+    let coop_extra = req_for_coop
+        .as_ref()
+        .and_then(|r| super::combat::coop_notify_for_request(r, resp_msg.as_ref()));
+    if !receive_pack.is_empty() || coop_extra.is_some() {
+        let mut coop_pack = receive_pack.clone();
+        if let Some(n) = coop_extra {
+            super::combat::push_combat_notify(&mut coop_pack, common, n);
+        }
+        broadcast_combat_pack(state, &coop_pack);
+    }
     if !receive_pack.is_empty() {
-        broadcast_combat_pack(state, &receive_pack);
         let _ = state.conn.push_msg(
             CombatReceivePackNotify::MSG_ID,
             &CombatReceivePackNotify { Data: receive_pack },
@@ -161,9 +185,24 @@ fn forward_combat_push(
     push: CombatPushDataMessageOneof,
 ) {
     let mut receive_pack = Vec::new();
-    super::combat::dispatch_combat_push(state, events, common, push, &mut receive_pack);
+    let has_coop = state
+        .coop_service
+        .as_ref()
+        .is_some_and(|c| c.has_room_peers(state.player_id));
+    let coop_notify = if has_coop {
+        super::combat::coop_notify_for_push(&push, common.as_ref())
+    } else {
+        None
+    };
+    super::combat::dispatch_combat_push(state, events, common.clone(), push, &mut receive_pack);
+    if !receive_pack.is_empty() || coop_notify.is_some() {
+        let mut coop_pack = receive_pack.clone();
+        if let Some(n) = coop_notify {
+            super::combat::push_combat_notify(&mut coop_pack, common, n);
+        }
+        broadcast_combat_pack(state, &coop_pack);
+    }
     if !receive_pack.is_empty() {
-        broadcast_combat_pack(state, &receive_pack);
         let _ = state.conn.push_msg(
             CombatReceivePackNotify::MSG_ID,
             &CombatReceivePackNotify { Data: receive_pack },
@@ -273,10 +312,11 @@ pub fn handle_fsm_state_behavior_request(
     events: &mut EventQueue,
     req: FsmStateBehaviorRequest,
 ) -> Result<FsmStateBehaviorResponse, String> {
+    let common = resolve_fsm_owner_common(state, req.FsmId);
     Ok(forward_combat_req(
         state,
         events,
-        None,
+        common,
         CombatRequestDataMessageOneof::FsmStateBehaviorRequest(req),
         |r| match r {
             CombatResponseDataMessageOneof::FsmStateBehaviorResponse(v) => Some(v),
@@ -751,8 +791,34 @@ pub fn handle_logic_state_init_push(
     Ok(())
 }
 fwd_push!(handle_modify_bullet_params_push, ModifyBulletParamsPush, ModifyBulletParamsPush);
-fwd_push!(handle_passive_skill_add_push, PassiveSkillAddPush, PassiveSkillAddPush);
-fwd_push!(handle_passive_skill_remove_push, PassiveSkillRemovePush, PassiveSkillRemovePush);
+pub fn handle_passive_skill_add_push(
+    state: &mut State,
+    events: &mut EventQueue,
+    msg: PassiveSkillAddPush,
+) -> Result<(), String> {
+    let common = resolve_active_or_entity_common(state, msg.TargetEntityId);
+    forward_combat_push(
+        state,
+        events,
+        common,
+        CombatPushDataMessageOneof::PassiveSkillAddPush(msg),
+    );
+    Ok(())
+}
+pub fn handle_passive_skill_remove_push(
+    state: &mut State,
+    events: &mut EventQueue,
+    msg: PassiveSkillRemovePush,
+) -> Result<(), String> {
+    let common = resolve_active_or_entity_common(state, msg.TargetEntityId);
+    forward_combat_push(
+        state,
+        events,
+        common,
+        CombatPushDataMessageOneof::PassiveSkillRemovePush(msg),
+    );
+    Ok(())
+}
 fwd_push!(handle_quick_hack_open_push, QuickHackOpenPush, QuickHackOpenPush);
 fwd_push!(handle_quick_hack_ram_verify_push, QuickHackRamVerifyPush, QuickHackRamVerifyPush);
 fwd_push!(handle_r_time_stop_push, RTimeStopPush, RTimeStopPush);
@@ -789,8 +855,34 @@ pub fn handle_remove_gameplay_effect_push(
     );
     Ok(())
 }
-fwd_push!(handle_role_go_down_push, RoleGoDownPush, RoleGoDownPush);
-fwd_push!(handle_switch_logic_state_push, SwitchLogicStatePush, SwitchLogicStatePush);
+pub fn handle_role_go_down_push(
+    state: &mut State,
+    events: &mut EventQueue,
+    msg: RoleGoDownPush,
+) -> Result<(), String> {
+    let common = resolve_active_role_common(state);
+    forward_combat_push(
+        state,
+        events,
+        common,
+        CombatPushDataMessageOneof::RoleGoDownPush(msg),
+    );
+    Ok(())
+}
+pub fn handle_switch_logic_state_push(
+    state: &mut State,
+    events: &mut EventQueue,
+    msg: SwitchLogicStatePush,
+) -> Result<(), String> {
+    let common = resolve_active_or_entity_common(state, msg.ClientEntityId);
+    forward_combat_push(
+        state,
+        events,
+        common,
+        CombatPushDataMessageOneof::SwitchLogicStatePush(msg),
+    );
+    Ok(())
+}
 fwd_push!(handle_tough_calc_extra_ratio_change_push, ToughCalcExtraRatioChangePush, ToughCalcExtraRatioChangePush);
 fwd_push!(handle_use_skill_fail_push, UseSkillFailPush, UseSkillFailPush);
 pub fn handle_change_state_confirm_push(
@@ -841,7 +933,20 @@ pub fn handle_entity_is_visible_push(
 fwd_push!(handle_bone_visible_change_push, BoneVisibleChangePush, BoneVisibleChangePush);
 fwd_push!(handle_caught_push, CaughtPush, CaughtPush);
 fwd_push!(handle_drown_end_teleport_push, DrownEndTeleportPush, DrownEndTeleportPush);
-fwd_push!(handle_drown_push, DrownPush, DrownPush);
+pub fn handle_drown_push(
+    state: &mut State,
+    events: &mut EventQueue,
+    msg: DrownPush,
+) -> Result<(), String> {
+    let common = resolve_active_role_common(state);
+    forward_combat_push(
+        state,
+        events,
+        common,
+        CombatPushDataMessageOneof::DrownPush(msg),
+    );
+    Ok(())
+}
 fwd_push!(handle_enter_view_direction_push, EnterViewDirectionPush, EnterViewDirectionPush);
 fwd_push!(handle_exit_view_direction_push, ExitViewDirectionPush, ExitViewDirectionPush);
 pub fn handle_entity_static_hook_move_push(
@@ -896,6 +1001,34 @@ pub fn handle_create_bullet_push(
             scene.mark_fsm_dirty(cc.EntityId, wake_reason::EVENT);
         }
     }
+    if state
+        .coop_service
+        .as_ref()
+        .is_some_and(|c| c.has_room_peers(state.player_id))
+    {
+        let common = msg.CombatCommon.clone();
+        let notify = CombatNotifyDataMessageOneof::CreateBulletNotify(
+            sonoro_proto::pb::CreateBulletNotify {
+                CombatCommon: msg.CombatCommon,
+                Handle: msg.Handle,
+                OwnerEntityId: msg.OwnerEntityId,
+                BulletId: msg.BulletId,
+                SkillId: msg.SkillId,
+                Location: msg.Location,
+                Rotation: msg.Rotation,
+                TargetId: msg.TargetId,
+                SpawnEntityId: msg.SpawnEntityId,
+                SpawnVelocityEntityId: msg.SpawnVelocityEntityId,
+                DtType: msg.DtType,
+                RandomPosOffset: msg.RandomInitPosOffset,
+                RandomInitSpeedOffset: msg.RandomInitSpeed,
+                ..Default::default()
+            },
+        );
+        let mut pack = Vec::new();
+        super::combat::push_combat_notify(&mut pack, common, notify);
+        broadcast_combat_pack(state, &pack);
+    }
     Ok(())
 }
 
@@ -909,6 +1042,23 @@ pub fn handle_destroy_bullet_push(
         && cc.EntityId > 0
     {
         scene.mark_fsm_dirty(cc.EntityId, wake_reason::SKILL_END);
+    }
+    if state
+        .coop_service
+        .as_ref()
+        .is_some_and(|c| c.has_room_peers(state.player_id))
+    {
+        let common = msg.CombatCommon.clone();
+        let notify = CombatNotifyDataMessageOneof::DestroyBulletNotify(
+            sonoro_proto::pb::DestroyBulletNotify {
+                CombatCommon: msg.CombatCommon,
+                Handle: msg.Handle,
+                IsCreateSubBullet: false,
+            },
+        );
+        let mut pack = Vec::new();
+        super::combat::push_combat_notify(&mut pack, common, notify);
+        broadcast_combat_pack(state, &pack);
     }
     Ok(())
 }
@@ -948,6 +1098,55 @@ pub fn handle_r_time_stop_anim_push(
         ),
     );
     Ok(())
+}
+
+pub fn handle_gameplay_tag_request(
+    state: &mut State,
+    events: &mut EventQueue,
+    req: GameplayTagRequest,
+) -> Result<GameplayTagResponse, String> {
+    let common = resolve_active_role_common(state);
+    let resp: RoleTagChangeResponse = forward_combat_req(
+        state,
+        events,
+        common,
+        CombatRequestDataMessageOneof::RoleTagChangeRequest(RoleTagChangeRequest {
+            TagId: req.TagId,
+            TagCount: req.TagCount,
+        }),
+        |r| match r {
+            CombatResponseDataMessageOneof::RoleTagChangeResponse(v) => Some(v),
+            _ => None,
+        },
+    );
+    Ok(GameplayTagResponse {
+        ErrorCode: resp.ErrorCode,
+    })
+}
+
+pub fn handle_r_time_stop_anim_request(
+    state: &mut State,
+    events: &mut EventQueue,
+    req: RTimeStopAnimRequest,
+) -> Result<RTimeStopAnimResponse, String> {
+    let resp: TsAnimNotifyStateAbsoluteTimeStopResponse = forward_combat_req(
+        state,
+        events,
+        None,
+        CombatRequestDataMessageOneof::TsAnimNotifyStateAbsoluteTimeStopRequest(
+            TsAnimNotifyStateAbsoluteTimeStopRequest {
+                Duration: req.Duration,
+                Dilation: req.Dilation,
+            },
+        ),
+        |r| match r {
+            CombatResponseDataMessageOneof::TsAnimNotifyStateAbsoluteTimeStopResponse(v) => Some(v),
+            _ => None,
+        },
+    );
+    Ok(RTimeStopAnimResponse {
+        ErrorCode: resp.ErrorCode,
+    })
 }
 
 pub fn handle_ai_blackboards_push(
@@ -1205,9 +1404,19 @@ pub fn handle_buff_item_request(
                                 .unwrap_or(500);
                             let pct_hp =
                                 ((i64::from(life_max) * i64::from(pct_permyriad)) / 10_000) as i32;
-                            let heal_amt = (flat_hp + pct_hp).max(1);
+                            let heal_once = (flat_hp + pct_hp).max(1);
+                            let total_heal = heal_once.saturating_mul(count);
                             if cur_life <= 0 {
-                                let _ = attributes::revive_entity(attr, Some(heal_amt));
+                                let _ = attributes::revive_entity(attr, Some(heal_once));
+                                if count > 1 {
+                                    let _ = attributes::change_attr(
+                                        attr,
+                                        EAttributeType::Life,
+                                        AttributeChangeType::Delta,
+                                        AttributeValueType::Current,
+                                        heal_once.saturating_mul(count - 1),
+                                    );
+                                }
                                 any_revived = true;
                                 revived_ent = true;
                                 pack_data.push(CombatReceiveData {
@@ -1241,7 +1450,7 @@ pub fn handle_buff_item_request(
                                     EAttributeType::Life,
                                     AttributeChangeType::Delta,
                                     AttributeValueType::Current,
-                                    heal_amt,
+                                    total_heal,
                                 );
                                 attributes::generate_attr_messages(
                                     &mut pack_data,
@@ -1265,7 +1474,8 @@ pub fn handle_buff_item_request(
                                 .ExtraEffectParameters
                                 .first()
                                 .and_then(|s| s.trim().parse::<f32>().ok())
-                                .map_or(4000, |v| (v.round() as i32 * 100).max(1));
+                                .map_or(4000, |v| (v.round() as i32 * 100).max(1))
+                                .saturating_mul(count);
                             let ch = attributes::change_attr(
                                 attr,
                                 EAttributeType::Strength,
@@ -1312,7 +1522,7 @@ pub fn handle_buff_item_request(
                 .iter()
                 .map(|&bid| BuffAdditionEntry {
                     id: bid,
-                    stack_count: 1,
+                    stack_count: count,
                     is_active: true,
                     ..Default::default()
                 })

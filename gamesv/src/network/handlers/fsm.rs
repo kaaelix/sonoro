@@ -1510,9 +1510,15 @@ fn apply_ai_hate(
         if !scene.net_id_map.contains_key(&target_id) {
             return;
         }
+        let has_target = hate_list.iter().any(|entry| entry.HatredValue >= 1);
+        if has_target
+            && (scene.is_client_teleport_in_flight(now_ms)
+                || scene.has_any_active_blocking_flow())
+        {
+            return;
+        }
         scene.update_battle_entity_from_hate(target_id, hate_list);
         let _ = scene.append_battle_state_notify(pack);
-        let has_target = hate_list.iter().any(|entry| entry.HatredValue >= 1);
         let hate_changed = scene.update_fsm_hate_target(target_id, has_target);
 
         if let Some(handle) = scene.entity_handle(target_id)
@@ -1874,6 +1880,12 @@ fn apply_battle_state_change(
         return;
     }
     if let Some(scene) = state.scene.as_mut() {
+        if in_battle
+            && (scene.is_client_teleport_in_flight(now_millis())
+                || scene.has_any_active_blocking_flow())
+        {
+            return;
+        }
         scene.set_battle_entity_active(target_id, in_battle);
         push_combat_notify(
             pack,

@@ -3071,7 +3071,7 @@ fn notify_quest_node_timer_stopped<S: PushSink + ?Sized>(
     }
 }
 
-fn cancel_and_notify_all_quest_timers<S: PushSink + ?Sized>(
+pub(super) fn cancel_and_notify_all_quest_timers<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     quest_id: i32,
     push_updates: bool,
@@ -3603,7 +3603,7 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
                     if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
                         tpl.ComponentsData.merge_into(&mut comps);
                     }
-                    let Some(rc) = comps.RangeComponent.as_ref() else {
+                    let Some(rc) = comps.RangeComponent.as_ref().filter(|rc| !rc.Disabled.unwrap_or(false)) else {
                         continue;
                     };
                     let Some(shape) = rc.Shape.as_ref() else {
@@ -5017,12 +5017,17 @@ pub fn succeed_quest<S: PushSink + ?Sized>(
         scene.clear_deferred_actions_for_bt(BtType::BtTypeQuest, quest_id);
         scene.clear_repeater_state_for_bt(BtType::BtTypeQuest, quest_id);
         scene.clear_fix_actions_for_bt(BtType::BtTypeQuest, quest_id);
+        scene.clear_stuck_checks_for_bt(BtType::BtTypeQuest, quest_id);
     }
+    super::triggers::remove_do_interact_options_for_bt(ctx, BtType::BtTypeQuest, quest_id);
 
     let was_tracked = ctx.quest_comp.info.tracked_quest_id == quest_id;
     let quest_opt = ctx.assets.tables.quest_data.get_data_by_id(&quest_id);
+    let is_daily_quest = quest_opt.as_ref().is_some_and(|q| q.Data.Type == 4)
+        || ctx.quest_comp.info.daily.daily_quests.contains(&quest_id);
     if let Some(ref q) = quest_opt
         && q.Data.RewardId > 0
+        && !is_daily_quest
     {
         let _ = reward::grant_drop_package(&mut ctx.make_reward_context(), q.Data.RewardId, 6003)?;
     }

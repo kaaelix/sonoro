@@ -5,7 +5,7 @@ use sonoro_gamesv_logic::helpers::condition::EvalContext as CondEvalContext;
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::helpers::reward::RewardItem;
 use sonoro_gamesv_logic::helpers::{condition as cond_helper, pb_kv, reward};
-use sonoro_proto::enums::{ErrorCode, TeleportReason};
+use sonoro_proto::enums::{ErrorCode, RecallQuestStatus, TeleportReason};
 use sonoro_proto::pb::{
     ArrayIntInt, BuildingInfo, EntrustInfo, EntrustRoleInfo, InfrArchiveReadRequest,
     InfrArchiveReadResponse, InfrArchiveTaskRewardRequest, InfrArchiveTaskRewardResponse,
@@ -37,12 +37,14 @@ use sonoro_proto::pb::{
     RealmBetweenMotorRewardResponse, RealmBetweenTaskRewardRequest, RealmBetweenTaskRewardResponse,
     RecallExploreSkillRouletteSetRequest, RecallExploreSkillRouletteSetResponse,
     RecallItemBagItem, RecallItemUseRequest, RecallItemUseResponse, RecallQuestActionRequest,
-    RecallQuestActionResponse, RecallQuestFinishActionEndRequest,
+    RecallQuestActionResponse, RecallQuestChangeTraceNotify, RecallQuestFinishActionEndRequest,
     RecallQuestFinishActionEndResponse, RecallQuestFinishActionRequest,
-    RecallQuestFinishActionResponse, RecallQuestNpcMoveOverRequest,
+    RecallQuestFinishActionResponse, RecallQuestFinishListNotify, RecallQuestGiveUpNotify,
+    RecallQuestInfo, RecallQuestListNotify, RecallQuestNpcMoveOverRequest,
     RecallQuestNpcMoveOverResponse, RecallQuestReadyForGiveUpRequest,
-    RecallQuestReadyForGiveUpResponse, RecallTeleportToMarkIdRequest,
-    RecallTeleportToMarkIdResponse, RoadBookFullRewardRequest, RoadBookFullRewardResponse,
+    RecallQuestReadyForGiveUpResponse, RecallQuestStatusUpdateNotify,
+    RecallTeleportToMarkIdRequest, RecallTeleportToMarkIdResponse, RoadBookFullRewardRequest,
+    RoadBookFullRewardResponse,
     RoadBookLevelUpRequest, RoadBookLevelUpResponse, RoadBookMotorRewardRequest,
     RoadBookMotorRewardResponse, RoadBookTaskRewardRequest, RoadBookTaskRewardResponse,
     RoleProperSettle, SettleInfo, SolarSchoolActivityPb, SolarSchoolBatchSyncRequest,
@@ -75,17 +77,16 @@ fn claim_ids(
 ) -> Result<Vec<i32>, String> {
     let mut claimed = Vec::new();
     let mut dirty = false;
-    let fallback = [
-        RewardItem {
-            item_id: 3,
-            count: 40,
-        },
-        RewardItem {
-            item_id: 2,
-            count: 10000,
-        },
-    ];
     for &id in ids {
+        if id <= 0
+            || state
+                .assets
+                .reward_index
+                .get_row(table_name, i64::from(id))
+                .is_none()
+        {
+            continue;
+        }
         let key = format!("{prefix}:{id}");
         if !state.player_components.progress.info.mark_claim(&key) {
             continue;
@@ -100,7 +101,7 @@ fn claim_ids(
             false,
             true,
             1,
-            &fallback,
+            &[],
             None,
         )
         .map_err(|e| e.to_string())?;
@@ -159,11 +160,17 @@ pub fn handle_infr_level_up_request(
     state: &mut State,
     _req: InfrLevelUpRequest,
 ) -> Result<InfrLevelUpResponse, String> {
+    let cur = state.player_components.progress.info.get_key_int("infr:lvl");
+    if cur >= 50 {
+        return Ok(InfrLevelUpResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
     state
         .player_components
         .progress
         .info
-        .add_key_int("infr:lvl", 1);
+        .set_key_int("infr:lvl", cur + 1);
     state
         .player_components
         .progress
@@ -249,11 +256,17 @@ pub fn handle_infr_v2_level_up_request(
     state: &mut State,
     _req: InfrV2LevelUpRequest,
 ) -> Result<InfrV2LevelUpResponse, String> {
+    let cur = state.player_components.progress.info.get_key_int("infr2:lvl");
+    if cur >= 50 {
+        return Ok(InfrV2LevelUpResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
     state
         .player_components
         .progress
         .info
-        .add_key_int("infr2:lvl", 1);
+        .set_key_int("infr2:lvl", cur + 1);
     state.dirty_saves.mark_progress_dirty();
     Ok(InfrV2LevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -520,7 +533,7 @@ pub fn handle_solar_school_set_flow_request(
     });
     flow_pb.SolarSchoolFlowId = req.SolarSchoolFlowId;
     for pid in req.ReadPlot {
-        if pid < 0 {
+        if !(0..=4096).contains(&pid) {
             continue;
         }
         let word_idx = (pid / 64) as usize;
@@ -562,7 +575,7 @@ pub fn handle_track_moon_activity_reward_request(
 ) -> Result<TrackMoonActivityRewardResponse, String> {
     claim_ids(
         state,
-        "trackmoon:task",
+        "trackmoon:act_rw",
         "TrackMoonActivityReward",
         &[req.Id],
     )?;
@@ -702,9 +715,9 @@ pub fn handle_track_moon_settle_request(
     pc.info.add_key_int("trackmoon:popular", 10);
     dirty_saves.mark_progress_dirty();
     let entrust_do = pc.info.get_key_int("trackmoon:entrust_done").max(i64::from(cnt)) as i32;
-    let wish_total = pc.info.get_key_int("trackmoon:wish").max(i64::from(cnt * 100)) as i32;
-    let gold_total = pc.info.get_key_int("trackmoon:gold").max(i64::from(cnt * 1000)) as i32;
-    let pop_total = pc.info.get_key_int("trackmoon:popular").max(i64::from(cnt * 500)) as i32;
+    let wish_total = pc.info.get_key_int("trackmoon:wish").max(i64::from(cnt.saturating_mul(100))) as i32;
+    let gold_total = pc.info.get_key_int("trackmoon:gold").max(i64::from(cnt.saturating_mul(1000))) as i32;
+    let pop_total = pc.info.get_key_int("trackmoon:popular").max(i64::from(cnt.saturating_mul(500))) as i32;
     let fav_id = pc.info.get_key_int("trackmoon:fav_role").max(1) as i32;
     Ok(TrackMoonSettleResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -731,7 +744,7 @@ pub fn handle_track_moon_target_reward_request(
     state: &mut State,
     req: TrackMoonTargetRewardRequest,
 ) -> Result<TrackMoonTargetRewardResponse, String> {
-    claim_ids(state, "trackmoon:task", "TrackMoonTarget", &[req.Id])?;
+    claim_ids(state, "trackmoon:target_rw", "TrackMoonTarget", &[req.Id])?;
     Ok(TrackMoonTargetRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -766,6 +779,22 @@ pub fn handle_start_recall_request(
     } else {
         default_inst
     };
+    let _ = state.conn.push_msg(
+        RecallQuestStatusUpdateNotify::MSG_ID,
+        &RecallQuestStatusUpdateNotify {
+            Status: Some(RecallQuestStatus::Progress),
+            RecallQuestId: req.RecallId,
+        },
+    );
+    let _ = state.conn.push_msg(
+        RecallQuestListNotify::MSG_ID,
+        &RecallQuestListNotify {
+            RecallQuestInfos: vec![RecallQuestInfo {
+                RecallQuestId: req.RecallId,
+                Status: Some(RecallQuestStatus::Progress),
+            }],
+        },
+    );
     Ok(StartRecallResponse {
         ErrorCode: Some(ErrorCode::Success),
         CanContinue: req.Continue,
@@ -817,6 +846,16 @@ pub fn handle_trace_recall_quest_request(
         traced,
     )
     .map_err(|e| e.to_string())?;
+    let _ = state.conn.push_msg(
+        RecallQuestChangeTraceNotify::MSG_ID,
+        &RecallQuestChangeTraceNotify {
+            RecallQuestIds: if traced != 0 {
+                vec![req.RecallQuestId]
+            } else {
+                Vec::new()
+            },
+        },
+    );
     Ok(TraceRecallQuestResponse {
         ErrorId: Some(ErrorCode::Success),
     })
@@ -890,6 +929,7 @@ pub fn handle_recall_quest_finish_action_end_request(
     req: RecallQuestFinishActionEndRequest,
 ) -> Result<RecallQuestFinishActionEndResponse, String> {
     let mut dirty = false;
+    let mut finished_ids = Vec::new();
     for qid in req.RecallQuestId {
         if state
             .player_components
@@ -898,10 +938,26 @@ pub fn handle_recall_quest_finish_action_end_request(
             .mark_claim(&format!("recall:qend:{qid}"))
         {
             dirty = true;
+            finished_ids.push(qid);
         }
     }
     if dirty {
         state.dirty_saves.mark_progress_dirty();
+        let _ = state.conn.push_msg(
+            RecallQuestFinishListNotify::MSG_ID,
+            &RecallQuestFinishListNotify {
+                RecallQuestIds: finished_ids.clone(),
+            },
+        );
+        for qid in finished_ids {
+            let _ = state.conn.push_msg(
+                RecallQuestStatusUpdateNotify::MSG_ID,
+                &RecallQuestStatusUpdateNotify {
+                    Status: Some(RecallQuestStatus::Finish),
+                    RecallQuestId: qid,
+                },
+            );
+        }
     }
     Ok(RecallQuestFinishActionEndResponse {
         ErrorId: Some(ErrorCode::Success),
@@ -931,6 +987,20 @@ pub fn handle_recall_quest_ready_for_give_up_request(
         &format!("recall:giveup:{}", req.RecallQuestId),
     )
     .map_err(|e| e.to_string())?;
+    let _ = state.conn.push_msg(
+        RecallQuestGiveUpNotify::MSG_ID,
+        &RecallQuestGiveUpNotify {
+            RecallQuestId: req.RecallQuestId,
+            ..Default::default()
+        },
+    );
+    let _ = state.conn.push_msg(
+        RecallQuestStatusUpdateNotify::MSG_ID,
+        &RecallQuestStatusUpdateNotify {
+            Status: Some(RecallQuestStatus::Delete),
+            RecallQuestId: req.RecallQuestId,
+        },
+    );
     Ok(RecallQuestReadyForGiveUpResponse {
         ErrorId: Some(ErrorCode::Success),
     })
@@ -1047,11 +1117,17 @@ pub fn handle_road_book_level_up_request(
     state: &mut State,
     _req: RoadBookLevelUpRequest,
 ) -> Result<RoadBookLevelUpResponse, String> {
+    let cur = state.player_components.progress.info.get_key_int("roadbook:lvl");
+    if cur >= 50 {
+        return Ok(RoadBookLevelUpResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
     state
         .player_components
         .progress
         .info
-        .add_key_int("roadbook:lvl", 1);
+        .set_key_int("roadbook:lvl", cur + 1);
     state.dirty_saves.mark_progress_dirty();
     Ok(RoadBookLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1113,11 +1189,21 @@ pub fn handle_realm_between_level_up_request(
     state: &mut State,
     _req: RealmBetweenLevelUpRequest,
 ) -> Result<RealmBetweenLevelUpResponse, String> {
+    let cur = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("realmbetween:lvl");
+    if cur >= 50 {
+        return Ok(RealmBetweenLevelUpResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
     state
         .player_components
         .progress
         .info
-        .add_key_int("realmbetween:lvl", 1);
+        .set_key_int("realmbetween:lvl", cur + 1);
     state.dirty_saves.mark_progress_dirty();
     Ok(RealmBetweenLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1357,11 +1443,27 @@ pub fn handle_new_player_support_trial_role_lv_up_request(
     state: &mut State,
     req: NewPlayerSupportTrialRoleLvUpRequest,
 ) -> Result<NewPlayerSupportTrialRoleLvUpResponse, String> {
+    if req.TrialRoleId <= 0
+        || state
+            .assets
+            .tables
+            .trial_role_info
+            .get_data_by_id(&req.TrialRoleId)
+            .is_none()
+    {
+        return Ok(NewPlayerSupportTrialRoleLvUpResponse {
+            Code: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
     let key = format!("newbie:support_role_lv:{}", req.TrialRoleId);
     let prev = state.player_components.progress.info.get_key_int(&key);
-    let next_lv = (prev.max(1) + 10).min(90);
-    pb_kv::persist_int(&mut state.dirty_saves, &mut state.player_components.progress, &key, next_lv)
-        .map_err(|e| e.to_string())?;
+    let max_cap = i64::from((state.player_components.basic.info.attributes.cur_world_level * 10 + 30).clamp(40, 90));
+    let next_lv = (prev.max(1) + 10).min(max_cap);
+    if next_lv > prev {
+        pb_kv::persist_int(&mut state.dirty_saves, &mut state.player_components.progress, &key, next_lv)
+            .map_err(|e| e.to_string())?;
+    }
     let info = build_support_trial_role_info(
         &state.assets,
         &state.player_components.progress,
@@ -1379,11 +1481,28 @@ pub fn handle_new_player_support_trial_role_lv_up_v2_request(
     state: &mut State,
     req: NewPlayerSupportTrialRoleLvUpV2Request,
 ) -> Result<NewPlayerSupportTrialRoleLvUpV2Response, String> {
+    if req.TrialRoleId <= 0
+        || state
+            .assets
+            .tables
+            .trial_role_info
+            .get_data_by_id(&req.TrialRoleId)
+            .is_none()
+    {
+        return Ok(NewPlayerSupportTrialRoleLvUpV2Response {
+            RoleId: req.TrialRoleId,
+            Code: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
     let key = format!("newbie:support_role_v2_lv:{}", req.TrialRoleId);
     let prev = state.player_components.progress.info.get_key_int(&key);
-    let next_lv = (prev.max(1) + 10).min(90);
-    pb_kv::persist_int(&mut state.dirty_saves, &mut state.player_components.progress, &key, next_lv)
-        .map_err(|e| e.to_string())?;
+    let max_cap = i64::from((state.player_components.basic.info.attributes.cur_world_level * 10 + 30).clamp(40, 90));
+    let next_lv = (prev.max(1) + 10).min(max_cap);
+    if next_lv > prev {
+        pb_kv::persist_int(&mut state.dirty_saves, &mut state.player_components.progress, &key, next_lv)
+            .map_err(|e| e.to_string())?;
+    }
     let info = build_support_trial_role_info(
         &state.assets,
         &state.player_components.progress,
@@ -1525,7 +1644,7 @@ pub fn handle_through_train_finish_view_request(
 ) -> Result<ThroughTrainFinishViewResponse, String> {
     pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
-        &format!("through_train:{}", req.ActivityId),
+        &format!("direct_train:fin:{}", req.ActivityId),
     )
     .map_err(|e| e.to_string())?;
     Ok(ThroughTrainFinishViewResponse {

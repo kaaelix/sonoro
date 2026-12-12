@@ -1,5 +1,5 @@
 use sonoro_gamesv_data::Assets;
-use sonoro_gamesv_data::tables::buff::{DurationPolicy, StackingType};
+use sonoro_gamesv_data::tables::buff::{DurationPolicy, StackPeriodResetPolicy, StackingType};
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::events::{BuffAdditionEntry, Event};
 use sonoro_gamesv_logic::fsm::types::wake_reason;
@@ -12,21 +12,26 @@ use sonoro_gamesv_logic::schedulers::BuffTimerScheduler;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
     ActivateBuffNotify, ActivateBuffRequest, ActivateBuffResponse, ActiveBuffPush,
-    ApplyGameplayEffectNotify, ApplyGameplayEffectPush, ApplyGameplayEffectPushTimeOneof,
-    ApplyGameplayEffectRequest, ApplyGameplayEffectRequestTimeOneof,
-    ApplyGameplayEffectResponse, AttributeChangedRequest,
-    AttributeChangedResponse, BuffDurationNotify, BuffDurationNotifyGFsOneof,
-    BuffDurationNotifyTimeOneof, BuffStackCountNotify, BuffStackCountNotifyGFsOneof,
-    BuffStackCountNotifyTimeOneof, BuffStackCountPush, BuffStackCountRequest,
-    BuffStackCountResponse, CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof,
-    CombatReceiveData, CombatReceiveDataMessageOneof, CombatReceivePackNotify,
-    OrderApplyBuffRequest, OrderApplyBuffRequestTimeOneof, OrderApplyBuffResponse,
-    OrderRemoveBuffByTagsRequest, OrderRemoveBuffByTagsResponse, OrderRemoveBuffRequest,
-    OrderRemoveBuffResponse, PassiveSkillAddNotify, PassiveSkillAddPush, PassiveSkillAddRequest,
-    PassiveSkillAddResponse, PassiveSkillItemPb, PassiveSkillRemoveNotify, PassiveSkillRemovePush,
-    PassiveSkillRemoveRequest, PassiveSkillRemoveResponse, RefreshBuffDurationPush,
-    RemoveGameplayEffectNotify, RemoveGameplayEffectPush, RemoveGameplayEffectRequest,
-    RemoveGameplayEffectResponse,
+    ApplyBuffS2cRequestNotify, ApplyBuffS2cRequestNotifyTimeOneof,
+    ApplyBuffS2cResponsePush, ApplyGameplayEffectNotify, ApplyGameplayEffectPush,
+    ApplyGameplayEffectPushTimeOneof, ApplyGameplayEffectRequest,
+    ApplyGameplayEffectRequestTimeOneof, ApplyGameplayEffectResponse, AttributeChangedRequest,
+    AttributeChangedResponse, BroadcastAddBuffFailedNotify, BuffDurationNotify,
+    BuffDurationNotifyGFsOneof, BuffDurationNotifyTimeOneof, BuffStackCountNotify,
+    BuffStackCountNotifyGFsOneof, BuffStackCountNotifyTimeOneof, BuffStackCountPush,
+    BuffStackCountRequest, BuffStackCountResponse, CombatCommon, CombatNotifyData,
+    CombatNotifyDataMessageOneof, CombatReceiveData, CombatReceiveDataMessageOneof,
+    CombatReceivePackNotify, OrderApplyBuffNotify, OrderApplyBuffRequest,
+    OrderApplyBuffRequestTimeOneof, OrderApplyBuffResponse, OrderRemoveBuffByTagsNotify,
+    OrderRemoveBuffByTagsRequest, OrderRemoveBuffByTagsResponse, OrderRemoveBuffNotify,
+    OrderRemoveBuffRequest, OrderRemoveBuffResponse, PassiveSkillAddNotify, PassiveSkillAddPush,
+    PassiveSkillAddRequest, PassiveSkillAddResponse, PassiveSkillItemPb,
+    PassiveSkillRemoveNotify, PassiveSkillRemovePush, PassiveSkillRemoveRequest,
+    PassiveSkillRemoveResponse, RefreshBuffDurationPush, RemoveBuffByIdS2cRequestNotify,
+    RemoveBuffByIdS2cResponsePush, RemoveBuffByServerIdS2cRequestNotify,
+    RemoveBuffS2cRequestNotify, RemoveBuffS2cResponsePush, RemoveGameplayEffectNotify,
+    RemoveGameplayEffectPush, RemoveGameplayEffectRequest, RemoveGameplayEffectResponse,
+    TransformBuffStackNotify,
 };
 
 use super::State;
@@ -59,6 +64,16 @@ pub fn handle_attribute_changed_request(
         let Some(attr_type) = attr_pb.AttributeType else {
             continue;
         };
+        if attr_pb.BaseValue != 0 {
+            let ch_base = attributes::change_attr(
+                attr,
+                attr_type,
+                AttributeChangeType::Override,
+                AttributeValueType::Base,
+                attr_pb.BaseValue,
+            );
+            changed.extend(ch_base);
+        }
         let ch = attributes::change_attr(
             attr,
             attr_type,
@@ -366,6 +381,7 @@ fn buff_has_any_tag(assets: &Assets, granted_tags: &[String], target_tag_ids: &[
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_stack_count_notify_in_pack(
     receive_data_pack: &mut Vec<CombatReceiveData>,
     entity_id: i64,
@@ -373,6 +389,7 @@ fn append_stack_count_notify_in_pack(
     new_stack_count: i32,
     instigator_id: i64,
     duration: f32,
+    not_refresh_period: bool,
 ) {
     receive_data_pack.push(CombatReceiveData {
         Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
@@ -387,7 +404,7 @@ fn append_stack_count_notify_in_pack(
                         NewStackCount: new_stack_count,
                         InstigatorId: instigator_id,
                         NotRefreshDuration: duration <= 0.0,
-                        NotRefreshPeriod: duration <= 0.0,
+                        NotRefreshPeriod: not_refresh_period,
                         Time: (duration > 0.0).then_some(BuffStackCountNotifyTimeOneof::Duration(duration)),
                         gFs: (duration > 0.0).then_some(BuffStackCountNotifyGFsOneof::LeftDuration(duration)),
                     },
@@ -482,13 +499,18 @@ fn remove_buff_handle_in_pack(
     if scene.entities[entity.index].attribute.is_some() {
         buff_helper::sync_continuous_buff_modifiers(receive_data_pack, scene, entity.net_id, assets);
     }
+    let inst_entity = if instigator_id != 0 {
+        scene.entity_handle(instigator_id).unwrap_or(entity)
+    } else {
+        entity
+    };
     events.enqueue(Event::BuffChange {
         player_id: scene.player_id,
         entity,
-        buff_id: 0,
+        buff_id,
         stack_count: 0,
         is_add: false,
-        instigator: entity,
+        instigator: inst_entity,
     });
 }
 
@@ -573,10 +595,12 @@ pub fn handle_order_remove_buff_request(
             );
         } else {
             let new_stack = cur_stack - remove_count;
+            let mut rm_buff_id = 0i64;
             let buff_snap = if let Some(buffs) = scene.entities[entity.index].buffs.as_mut()
                 && let Some(buff) = buffs.find_by_handle_mut(handle_id)
             {
                 buff.StackCount = new_stack;
+                rm_buff_id = buff.BuffId;
                 Some(buff.clone())
             } else {
                 None
@@ -588,6 +612,7 @@ pub fn handle_order_remove_buff_request(
                 new_stack,
                 req.InstigatorId,
                 -1.0,
+                true,
             );
             if let Some(buff_snap) = buff_snap
                 && let Some(buff_data) = state.assets.tables.buff.get_data_by_id(&buff_snap.BuffId)
@@ -609,13 +634,18 @@ pub fn handle_order_remove_buff_request(
                     &state.assets,
                 );
             }
+            let inst_entity = if req.InstigatorId != 0 {
+                scene.entity_handle(req.InstigatorId).unwrap_or(entity)
+            } else {
+                entity
+            };
             events.enqueue(Event::BuffChange {
                 player_id: scene.player_id,
                 entity,
-                buff_id: 0,
-                stack_count: 0,
+                buff_id: rm_buff_id,
+                stack_count: new_stack,
                 is_add: false,
-                instigator: entity,
+                instigator: inst_entity,
             });
         }
     }
@@ -830,13 +860,18 @@ fn set_buff_active_impl(
             &state.assets,
         );
     }
+    let inst_entity = if buff_snap.InstigatorId != 0 {
+        scene.entity_handle(buff_snap.InstigatorId).unwrap_or(entity)
+    } else {
+        entity
+    };
     events.enqueue(Event::BuffChange {
         player_id: scene.player_id,
         entity,
-        buff_id: 0,
-        stack_count: 0,
-        is_add: false,
-        instigator: entity,
+        buff_id: buff_snap.BuffId,
+        stack_count: buff_snap.StackCount,
+        is_add: on,
+        instigator: inst_entity,
     });
 }
 
@@ -877,6 +912,7 @@ fn set_buff_stack_count_impl(
     instigator_id: i64,
     is_premature: bool,
     not_refresh_duration: bool,
+    not_refresh_period: bool,
     duration: f32,
     receive_data_pack: &mut Vec<CombatReceiveData>,
 ) {
@@ -988,21 +1024,24 @@ fn set_buff_stack_count_impl(
         return;
     };
 
-    if !not_refresh_duration
-        && duration > 0.0
-        && let Some(ref buff_data) = maybe_cfg
-    {
-        state.buff_timers.refresh_buff(
-            &buff_snap,
-            buff_data,
-            entity.net_id,
-            now_millis(),
-            sonoro_gamesv_logic::schedulers::buff_timer_scheduler::ApplicationDisposition {
-                refresh_duration: true,
-                reset_period: false,
-                execute_periodic_now: false,
-            },
-        );
+    let refresh_duration = !not_refresh_duration && duration > 0.0;
+    if let Some(ref buff_data) = maybe_cfg {
+        let reset_period = !not_refresh_period
+            && buff_data.Period > 0.0
+            && buff_data.StackPeriodResetPolicy == StackPeriodResetPolicy::Refresh;
+        if refresh_duration || reset_period {
+            state.buff_timers.refresh_buff(
+                &buff_snap,
+                buff_data,
+                entity.net_id,
+                now_millis(),
+                sonoro_gamesv_logic::schedulers::buff_timer_scheduler::ApplicationDisposition {
+                    refresh_duration,
+                    reset_period,
+                    execute_periodic_now: false,
+                },
+            );
+        }
     }
 
     append_stack_count_notify_in_pack(
@@ -1011,11 +1050,12 @@ fn set_buff_stack_count_impl(
         handle_id,
         final_count,
         instigator_id,
-        if !not_refresh_duration && duration > 0.0 {
+        if refresh_duration {
             duration
         } else {
             -1.0
         },
+        not_refresh_period,
     );
 
     if let Some(ref buff_data) = maybe_cfg {
@@ -1036,13 +1076,18 @@ fn set_buff_stack_count_impl(
             &state.assets,
         );
     }
+    let inst_entity = if instigator_id != 0 {
+        scene.entity_handle(instigator_id).unwrap_or(entity)
+    } else {
+        entity
+    };
     events.enqueue(Event::BuffChange {
         player_id: scene.player_id,
         entity,
-        buff_id: 0,
-        stack_count: 0,
-        is_add: false,
-        instigator: entity,
+        buff_id,
+        stack_count: final_count,
+        is_add: final_count > cur_stack,
+        instigator: inst_entity,
     });
 }
 
@@ -1062,6 +1107,7 @@ pub fn handle_buff_stack_count_request(
             req.NewStackCount,
             req.InstigatorId,
             req.IsPrematureRemoval,
+            true,
             true,
             -1.0,
             receive_data_pack,
@@ -1091,6 +1137,7 @@ pub fn handle_buff_stack_count_push(
         push.InstigatorId,
         push.IsPrematureRemoval,
         push.NotRefreshDuration,
+        push.NotRefreshPeriod,
         push.Duration,
         receive_data_pack,
     );
@@ -1120,7 +1167,7 @@ pub fn handle_refresh_buff_duration_push(
     }
 
     let now_ms = now_millis();
-    let mut any_changed = false;
+    let mut last_changed: Option<(i64, i32)> = None;
 
     for buff in &mut buffs.buffs {
         if !push.BuffIds.contains(&buff.BuffId) {
@@ -1170,16 +1217,16 @@ pub fn handle_refresh_buff_duration_push(
                 },
             )),
         });
-        any_changed = true;
+        last_changed = Some((buff.BuffId, buff.StackCount));
     }
 
-    if any_changed {
+    if let Some((buff_id, stack_count)) = last_changed {
         events.enqueue(Event::BuffChange {
             player_id: scene.player_id,
             entity,
-            buff_id: 0,
-            stack_count: 0,
-            is_add: false,
+            buff_id,
+            stack_count,
+            is_add: true,
             instigator: entity,
         });
     }
@@ -1341,6 +1388,273 @@ pub fn handle_passive_skill_remove_push(
         common_entity_id(common).unwrap_or(0)
     };
     handle_passive_skill_remove(state, tid, push.PassiveSkillId, receive_data_pack);
+}
+
+pub fn handle_apply_buff_s2c_response_push(
+    state: &mut State,
+    common: Option<&CombatCommon>,
+    receive_data_pack: &mut Vec<CombatReceiveData>,
+    push: ApplyBuffS2cResponsePush,
+) {
+    let entity_id = common_entity_id(common).unwrap_or(0);
+    if push.ErrorCode != Some(ErrorCode::Success) && push.Handle != 0 {
+        tracing::debug!(
+            target: "buff",
+            "ApplyBuffS2cResponsePush failed entity={entity_id} handle={} err={:?}",
+            push.Handle,
+            push.ErrorCode
+        );
+        if entity_id > 0
+            && let Some(scene) = state.scene.as_mut()
+            && let Some(storage) = scene.entity_mut(entity_id)
+            && let Some(bc) = storage.buffs.as_mut()
+            && let Some(pos) = bc.buffs.iter().position(|b| b.HandleId == push.Handle)
+        {
+            let removed = bc.buffs.swap_remove(pos);
+            super::combat::push_combat_notify(
+                receive_data_pack,
+                common.cloned(),
+                CombatNotifyDataMessageOneof::BroadcastAddBuffFailedNotify(
+                    BroadcastAddBuffFailedNotify {
+                        BuffId: removed.BuffId,
+                        StackCount: removed.StackCount,
+                        InstigatorId: removed.InstigatorId,
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
+    } else if entity_id > 0
+        && push.Handle != 0
+        && let Some(scene) = state.scene.as_mut()
+        && let Some(storage) = scene.entity_mut(entity_id)
+        && let Some(bc) = storage.buffs.as_mut()
+        && let Some(buff) = bc.buffs.iter_mut().find(|b| b.HandleId == push.Handle)
+    {
+        buff.IsActive = push.IsActive;
+    }
+}
+
+pub fn handle_remove_buff_s2c_response_push(
+    common: Option<&CombatCommon>,
+    push: RemoveBuffS2cResponsePush,
+) {
+    if push.ErrorCode != Some(ErrorCode::Success) {
+        tracing::debug!(
+            target: "buff",
+            "RemoveBuffS2cResponsePush entity={:?} err={:?}",
+            common_entity_id(common),
+            push.ErrorCode
+        );
+    }
+}
+
+pub fn handle_remove_buff_by_id_s2c_response_push(
+    common: Option<&CombatCommon>,
+    push: RemoveBuffByIdS2cResponsePush,
+) {
+    if push.ErrorCode != Some(ErrorCode::Success) {
+        tracing::debug!(
+            target: "buff",
+            "RemoveBuffByIdS2cResponsePush entity={:?} err={:?}",
+            common_entity_id(common),
+            push.ErrorCode
+        );
+    }
+}
+
+#[allow(dead_code)]
+pub fn push_apply_buff_s2c_request_notify(
+    pack: &mut Vec<CombatReceiveData>,
+    entity_id: i64,
+    buff_id: i64,
+    level: i32,
+    instigator_id: i64,
+    server_id: i32,
+    stack_count: i32,
+    duration_sec: Option<f32>,
+) {
+    let time = duration_sec.map(ApplyBuffS2cRequestNotifyTimeOneof::Duration);
+    super::combat::push_combat_notify(
+        pack,
+        Some(CombatCommon {
+            EntityId: entity_id,
+            ..Default::default()
+        }),
+        CombatNotifyDataMessageOneof::ApplyBuffS2cRequestNotify(ApplyBuffS2cRequestNotify {
+            Time: time,
+            Id: buff_id,
+            Level: level,
+            InstigatorId: instigator_id,
+            ServerId: server_id,
+            StackCount: stack_count,
+            IsIterable: true,
+            ..Default::default()
+        }),
+    );
+}
+
+#[allow(dead_code)]
+pub fn push_remove_buff_s2c_request_notify(
+    pack: &mut Vec<CombatReceiveData>,
+    entity_id: i64,
+    handle: i32,
+    stack_count: i32,
+    instigator_id: i64,
+) {
+    super::combat::push_combat_notify(
+        pack,
+        Some(CombatCommon {
+            EntityId: entity_id,
+            ..Default::default()
+        }),
+        CombatNotifyDataMessageOneof::RemoveBuffS2cRequestNotify(RemoveBuffS2cRequestNotify {
+            Handle: handle,
+            StackCount: stack_count,
+            InstigatorId: instigator_id,
+            ..Default::default()
+        }),
+    );
+}
+
+#[allow(dead_code)]
+pub fn push_remove_buff_by_id_s2c_request_notify(
+    pack: &mut Vec<CombatReceiveData>,
+    entity_id: i64,
+    buff_id: i64,
+    stack_count: i32,
+    instigator_id: i64,
+) {
+    super::combat::push_combat_notify(
+        pack,
+        Some(CombatCommon {
+            EntityId: entity_id,
+            ..Default::default()
+        }),
+        CombatNotifyDataMessageOneof::RemoveBuffByIdS2cRequestNotify(
+            RemoveBuffByIdS2cRequestNotify {
+                BuffId: buff_id,
+                StackCount: stack_count,
+                InstigatorId: instigator_id,
+                ..Default::default()
+            },
+        ),
+    );
+}
+
+#[allow(dead_code)]
+pub fn push_remove_buff_by_server_id_s2c_request_notify(
+    pack: &mut Vec<CombatReceiveData>,
+    entity_id: i64,
+    server_id: i32,
+    stack_count: i32,
+    instigator_id: i64,
+) {
+    super::combat::push_combat_notify(
+        pack,
+        Some(CombatCommon {
+            EntityId: entity_id,
+            ..Default::default()
+        }),
+        CombatNotifyDataMessageOneof::RemoveBuffByServerIdS2cRequestNotify(
+            RemoveBuffByServerIdS2cRequestNotify {
+                ServerId: server_id,
+                StackCount: stack_count,
+                InstigatorId: instigator_id,
+                ..Default::default()
+            },
+        ),
+    );
+}
+
+#[allow(dead_code)]
+pub fn push_order_apply_buff_notify(
+    pack: &mut Vec<CombatReceiveData>,
+    entity_id: i64,
+    id: i64,
+    level: i32,
+    instigator_id: i64,
+    stack_count: i32,
+) {
+    super::combat::push_combat_notify(
+        pack,
+        Some(CombatCommon {
+            EntityId: entity_id,
+            ..Default::default()
+        }),
+        CombatNotifyDataMessageOneof::OrderApplyBuffNotify(OrderApplyBuffNotify {
+            Id: id,
+            Level: level,
+            InstigatorId: instigator_id,
+            StackCount: stack_count,
+            IsIterable: true,
+            ..Default::default()
+        }),
+    );
+}
+
+#[allow(dead_code)]
+pub fn push_order_remove_buff_notify(
+    pack: &mut Vec<CombatReceiveData>,
+    entity_id: i64,
+    id: i64,
+    stack_count: i32,
+) {
+    super::combat::push_combat_notify(
+        pack,
+        Some(CombatCommon {
+            EntityId: entity_id,
+            ..Default::default()
+        }),
+        CombatNotifyDataMessageOneof::OrderRemoveBuffNotify(OrderRemoveBuffNotify {
+            Id: id,
+            StackCount: stack_count,
+        }),
+    );
+}
+
+#[allow(dead_code)]
+pub fn push_order_remove_buff_by_tags_notify(
+    pack: &mut Vec<CombatReceiveData>,
+    entity_id: i64,
+    tag_ids: Vec<i32>,
+    instigator_id: i64,
+) {
+    super::combat::push_combat_notify(
+        pack,
+        Some(CombatCommon {
+            EntityId: entity_id,
+            ..Default::default()
+        }),
+        CombatNotifyDataMessageOneof::OrderRemoveBuffByTagsNotify(
+            OrderRemoveBuffByTagsNotify {
+                TagIds: tag_ids,
+                InstigatorId: instigator_id,
+            },
+        ),
+    );
+}
+
+#[allow(dead_code)]
+pub fn push_transform_buff_stack_notify(
+    pack: &mut Vec<CombatReceiveData>,
+    entity_id: i64,
+    buff_handle: i64,
+    buff_id: i64,
+    stack_modifier: i32,
+) {
+    super::combat::push_combat_notify(
+        pack,
+        Some(CombatCommon {
+            EntityId: entity_id,
+            ..Default::default()
+        }),
+        CombatNotifyDataMessageOneof::TransformBuffStackNotify(TransformBuffStackNotify {
+            BuffHandle: buff_handle,
+            BuffId: buff_id,
+            BuffStackModifier: stack_modifier,
+        }),
+    );
 }
 
 #[cfg(test)]

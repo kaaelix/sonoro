@@ -4733,12 +4733,16 @@ fn complete_level_play_inner<S: PushSink + ?Sized>(
         ensure_entity_spawned(ctx, rc.RewardEntityId);
     }
 
+    let is_first_clear = !ctx
+        .progress_comp
+        .as_deref()
+        .is_some_and(|pc| pc.info.has_claim(&format!("lp:first_reward:{level_play_id}")));
     ctx.sink.push(
         LevelPlayInfoNotify::MSG_ID,
         &LevelPlayInfoNotify {
             LevelPlayInfo: vec![LevelPlayInfo {
                 Id: level_play_id,
-                IsFirst: true,
+                IsFirst: is_first_clear,
                 State: 3,
                 UpdateTime: 0,
                 GetRewardCount: 0,
@@ -5350,8 +5354,15 @@ pub fn on_get_reward_treasure_box<S: PushSink + ?Sized>(
         }
     }
 
-    let is_first_lp_clear = completed_lp_id
-        .is_some_and(|lp_id| !ctx.quest_comp.info.completed_level_plays.contains(&lp_id));
+    let is_first_lp_clear = completed_lp_id.is_some_and(|lp_id| {
+        let key = format!("lp:first_reward:{lp_id}");
+        ctx.progress_comp
+            .as_deref_mut()
+            .map_or_else(
+                || !ctx.quest_comp.info.completed_level_plays.contains(&lp_id),
+                |pc| pc.info.mark_claim(&key),
+            )
+    });
 
     let _ = reward::grant_treasure_box_reward(
         &mut ctx.as_reward_ctx(),
@@ -5359,13 +5370,18 @@ pub fn on_get_reward_treasure_box<S: PushSink + ?Sized>(
         reward_id,
         crate::helpers::reward::CHEST_REWARD_REASON,
     )?;
-    if is_first_lp_clear && first_reward_id > 0 {
-        let _ = reward::grant_treasure_box_reward(
-            &mut ctx.as_reward_ctx(),
-            chest_type_id,
-            first_reward_id,
-            crate::helpers::reward::CHEST_REWARD_REASON,
-        )?;
+    if is_first_lp_clear {
+        if first_reward_id > 0 {
+            let _ = reward::grant_treasure_box_reward(
+                &mut ctx.as_reward_ctx(),
+                chest_type_id,
+                first_reward_id,
+                crate::helpers::reward::CHEST_REWARD_REASON,
+            )?;
+        }
+        if ctx.progress_comp.is_some() {
+            ctx.save_progress_dirty()?;
+        }
     }
 
     if cfg_id > 0 {

@@ -32,7 +32,8 @@ use sonoro_proto::pb::{
     ConsumptiveActivityInfo, ConsumptiveActivityInfoRequest, ConsumptiveActivityInfoResponse,
     ConsumptiveActivityScoreRequest, ConsumptiveActivityScoreResponse, ConsumptiveRewardRequest,
     ConsumptiveRewardResponse, ConsumptiveTaskInfo, ConsumptiveTaskProcess, ConsumptiveTaskReward,
-    CorniceChallengeTransRequest, CorniceChallengeTransResponse, DailyAdventurePtRewardRequest,
+    CorniceChallengeTransRequest, CorniceChallengeTransResponse, CorniceMeetingRewardRequest,
+    CorniceMeetingRewardResponse, DailyAdventurePtRewardRequest,
     DailyAdventurePtRewardResponse, DailyAdventureTaskRewardRequest,
     DailyAdventureTaskRewardResponse, DarkCoastInfoRequest, DarkCoastInfoResponse,
     DeconstructTrapRequest, DeconstructTrapResponse, DragonPoolConf, DragonPoolConfRequest,
@@ -120,9 +121,20 @@ fn claim_id_list(
     ids: &[i32],
 ) -> Result<BTreeMap<i32, i32>, String> {
     let mut granted_map = BTreeMap::new();
+    let mut dirty = false;
     for &id in ids {
+        if id <= 0
+            || state
+                .assets
+                .reward_index
+                .get_row(table, i64::from(id))
+                .is_none()
+        {
+            continue;
+        }
         let key = format!("{prefix}:{id}");
         if state.player_components.progress.info.mark_claim(&key) {
+            dirty = true;
             let mut tmp = Vec::new();
             let mut rctx = state.reward_context();
             reward::grant_table_reward(
@@ -141,7 +153,9 @@ fn claim_id_list(
             }
         }
     }
-    state.dirty_saves.mark_progress_dirty();
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(granted_map)
 }
 
@@ -331,9 +345,40 @@ pub fn handle_sign_activity_request(
     state: &mut State,
     req: SignActivityRequest,
 ) -> Result<SignActivityResponse, String> {
+    if req.Index < 0 || req.Index >= 7 {
+        return Ok(SignActivityResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ItemMap: BTreeMap::new(),
+        });
+    }
+    let today = (energy::now_seconds() - 4 * 3_600).div_euclid(86_400);
+    let day_key = format!("sign_day:{}", req.ActivityId);
+    if state.player_components.progress.info.get_key_int(&day_key) == today {
+        return Ok(SignActivityResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ItemMap: BTreeMap::new(),
+        });
+    }
+    if req.Index > 0
+        && !state
+            .player_components
+            .progress
+            .info
+            .has_claim(&format!("sign_act:{}:{}", req.ActivityId, req.Index - 1))
+    {
+        return Ok(SignActivityResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ItemMap: BTreeMap::new(),
+        });
+    }
     let key = format!("sign_act:{}:{}", req.ActivityId, req.Index);
     let mut item_map = BTreeMap::new();
     if state.player_components.progress.info.mark_claim(&key) {
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int(&day_key, today);
         let slot_item = if req.Index >= 0 {
             state
                 .assets
@@ -414,19 +459,93 @@ pub fn handle_run_turntable_activity_request(
     state: &mut State,
     req: RunTurntableActivityRequest,
 ) -> Result<RunTurntableActivityResponse, String> {
+    let (cost_id, cost_cnt) = state
+        .assets
+        .raw_json_cached("TurntableInfo")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| o.get("Id").and_then(|v| v.as_i64()) == Some(i64::from(req.ActivityId)))
+        .map(|o| {
+            let cid = o.get("CostItemId").and_then(|v| v.as_i64()).unwrap_or(19) as i32;
+            let ccnt = o.get("CostItemCount").and_then(|v| v.as_i64()).unwrap_or(1).max(1) as i32;
+            (cid, ccnt)
+        })
+        .unwrap_or((19, 1));
+    let pool_ids: Vec<i32> = {
+        let mut ids: Vec<i32> = state
+            .assets
+            .raw_json_cached("TurntableAwards")
+            .iter()
+            .filter_map(|v| v.as_object())
+            .filter(|o| {
+                o.get("ActivityId").and_then(|v| v.as_i64()) == Some(i64::from(req.ActivityId))
+            })
+            .filter_map(|o| o.get("Id").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok()))
+            .collect();
+        if ids.is_empty() {
+            ids = (1..=8).collect();
+        }
+        ids
+    };
+    let mut remaining: Vec<i32> = pool_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            !state
+                .player_components
+                .progress
+                .info
+                .has_claim(&format!("turntable:rw:{}:{id}", req.ActivityId))
+        })
+        .collect();
+    if remaining.is_empty() {
+        return Ok(RunTurntableActivityResponse {
+            ErrorCode: Some(ErrorCode::ErrItemCount),
+            IsFinishCurRound: true,
+            RewardId: 0,
+            ItemMap: BTreeMap::new(),
+        });
+    }
+    if cost_id > 0 && cost_cnt > 0 {
+        let costs = [CostItem {
+            id: cost_id,
+            count: cost_cnt,
+        }];
+        let paid = consume::consume_costs(
+            &mut state.conn,
+            Some(&mut state.dirty_saves),
+            &state.fs,
+            &mut state.player_components.basic,
+            &mut state.player_components.inventory,
+            &costs,
+        )
+        .map_err(|e| e.to_string())?;
+        if !paid {
+            return Ok(RunTurntableActivityResponse {
+                ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+                IsFinishCurRound: false,
+                RewardId: 0,
+                ItemMap: BTreeMap::new(),
+            });
+        }
+    }
+    let mut seed_bytes = [0u8; 8];
+    getrandom::fill(&mut seed_bytes).map_err(|e| format!("rng failed: {e}"))?;
+    let mut rng = sonoro_gamesv_fs::echo_info::ZigDefaultPrng::init(u64::from_le_bytes(seed_bytes));
+    let pick_idx = rng.less_than_usize(remaining.len());
+    let rw_id = remaining.swap_remove(pick_idx);
     let spin_key = format!("turntable:spin:{}", req.ActivityId);
-    let roll = state
+    let _roll = state
         .player_components
         .progress
         .info
         .add_key_int(&spin_key, 1);
-    let round = (roll - 1).div_euclid(8) + 1;
-    let rw_id = ((roll - 1).rem_euclid(8) + 1) as i32;
-    let rw_prefix = format!("turntable:rw:{}:{round}", req.ActivityId);
+    let rw_prefix = format!("turntable:rw:{}", req.ActivityId);
     let item_map = claim_one(state, &rw_prefix, "TurntableAwards", rw_id)?;
+    let is_finish_cur = remaining.is_empty();
     Ok(RunTurntableActivityResponse {
         ErrorCode: Some(ErrorCode::Success),
-        IsFinishCurRound: roll.rem_euclid(8) == 0,
+        IsFinishCurRound: is_finish_cur,
         RewardId: rw_id,
         ItemMap: item_map,
     })
@@ -836,68 +955,80 @@ pub fn handle_cornice_challenge_trans_request(
     })
 }
 
+fn claim_cornice_meeting_scores(
+    state: &mut State,
+    cid: i32,
+    score_indexes: &[i32],
+) -> Result<(), String> {
+    let row_rewards: Vec<i32> = state
+        .assets
+        .raw_json_cached("CorniceChallenge")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| o.get("Id").and_then(|v| v.as_i64()) == Some(i64::from(cid)))
+        .and_then(|o| o.get("RewardList").and_then(|v| v.as_array()))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.as_object()
+                        .and_then(|m| m.get("Item2").and_then(|v| v.as_i64()))
+                        .map(|v| v as i32)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let rw_prefix = format!("cornice:{cid}");
+    let mut new_indices = Vec::new();
+    for &idx in score_indexes {
+        if idx < 0 || row_rewards.get(idx as usize).is_none() {
+            continue;
+        }
+        let key = format!("{rw_prefix}:{idx}");
+        if state.player_components.progress.info.mark_claim(&key) {
+            new_indices.push(idx);
+        }
+    }
+    if !new_indices.is_empty() {
+        let mut rctx = state.reward_context();
+        let mut granted = Vec::new();
+        for idx in new_indices {
+            if let Some(&drop_or_id) = usize::try_from(idx)
+                .ok()
+                .and_then(|i| row_rewards.get(i))
+            {
+                let _ = reward::grant_table_reward(
+                    &mut rctx,
+                    "CorniceMeeting",
+                    i64::from(drop_or_id),
+                    true,
+                    true,
+                    19500,
+                    &[],
+                    Some(&mut granted),
+                );
+            }
+        }
+        state.dirty_saves.mark_progress_dirty();
+    }
+    Ok(())
+}
+
+pub fn handle_cornice_meeting_reward_request(
+    state: &mut State,
+    req: CorniceMeetingRewardRequest,
+) -> Result<CorniceMeetingRewardResponse, String> {
+    claim_cornice_meeting_scores(state, req.LevelPlayId, &[req.ScoreIndex])?;
+    Ok(CorniceMeetingRewardResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
 pub fn handle_mul_cornice_meeting_reward_request(
     state: &mut State,
     req: MulCorniceMeetingRewardRequest,
 ) -> Result<MulCorniceMeetingRewardResponse, String> {
-    let challenges = state.assets.raw_json_cached("CorniceChallenge");
     for (&cid, entry) in &req.CorniceMeetingRewardScoreLists {
-        let rw_prefix = format!("cornice:{cid}");
-        let row_rewards: Vec<i32> = challenges
-            .iter()
-            .filter_map(|v| v.as_object())
-            .find(|o| o.get("Id").and_then(|v| v.as_i64()) == Some(i64::from(cid)))
-            .and_then(|o| o.get("RewardList").and_then(|v| v.as_array()))
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        item.as_object()
-                            .and_then(|m| m.get("Item2").and_then(|v| v.as_i64()))
-                            .map(|v| v as i32)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut new_indices = Vec::new();
-        for &idx in &entry.ScoreIndexes {
-            let key = format!("{rw_prefix}:{idx}");
-            if state.player_components.progress.info.mark_claim(&key) {
-                new_indices.push(idx);
-            }
-        }
-        if !new_indices.is_empty() {
-            let mut rctx = state.reward_context();
-            let mut granted = Vec::new();
-            for idx in new_indices {
-                if let Some(&drop_or_id) = usize::try_from(idx)
-                    .ok()
-                    .and_then(|i| row_rewards.get(i))
-                {
-                    let _ = reward::grant_table_reward(
-                        &mut rctx,
-                        "CorniceMeeting",
-                        i64::from(drop_or_id),
-                        true,
-                        true,
-                        19500,
-                        &[],
-                        Some(&mut granted),
-                    );
-                } else {
-                    let _ = reward::grant_table_reward(
-                        &mut rctx,
-                        "CorniceMeeting",
-                        i64::from(cid),
-                        true,
-                        true,
-                        19500,
-                        &[],
-                        Some(&mut granted),
-                    );
-                }
-            }
-            state.dirty_saves.mark_progress_dirty();
-        }
+        claim_cornice_meeting_scores(state, cid, &entry.ScoreIndexes)?;
     }
     Ok(MulCorniceMeetingRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1863,10 +1994,16 @@ pub fn handle_drop_catch_level_finish_request(
     req: DropCatchLevelFinishRequest,
 ) -> Result<DropCatchLevelFinishResponse, String> {
     let key = format!("dc:score:{}", req.DropCatchId);
+    let canonical_key = format!("dropcatch:score:{}", req.DropCatchId);
     if i64::from(req.Score) > state.player_components.progress.info.get_key_int(&key) {
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int(&key, i64::from(req.Score));
         pb_kv::persist_int(&mut state.dirty_saves,
             &mut state.player_components.progress,
-            &key,
+            &canonical_key,
             i64::from(req.Score),
         )
         .map_err(|e| e.to_string())?;
@@ -1965,6 +2102,11 @@ pub fn handle_farm_gold_level_diff_request(
     state: &mut State,
     req: FarmGoldLevelDiffRequest,
 ) -> Result<FarmGoldLevelDiffResponse, String> {
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int("fg:cur_inst", i64::from(req.InstId));
     pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("fg:diff:{}", req.InstId),
@@ -2000,11 +2142,12 @@ pub fn handle_farm_gold_result_request(
     state: &mut State,
     _req: FarmGoldResultRequest,
 ) -> Result<FarmGoldResultResponse, String> {
-    state
-        .player_components
-        .progress
-        .info
-        .add_key_int("fg:runs", 1);
+    let info = &mut state.player_components.progress.info;
+    info.add_key_int("fg:runs", 1);
+    let iid = info.get_key_int("fg:cur_inst");
+    if iid > 0 {
+        info.add_key_int(&format!("farmgold:score:{iid}"), 100);
+    }
     state.dirty_saves.mark_progress_dirty();
     Ok(FarmGoldResultResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -2945,6 +3088,11 @@ pub fn handle_harvest_activity_level_diff_request(
     state: &mut State,
     req: HarvestActivityLevelDiffRequest,
 ) -> Result<HarvestActivityLevelDiffResponse, String> {
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int("harv:cur_inst", i64::from(req.InstId));
     pb_kv::persist_int(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("harv:diff:{}", req.InstId),
@@ -2982,11 +3130,12 @@ pub fn handle_harvest_activity_result_request(
     state: &mut State,
     _req: HarvestActivityResultRequest,
 ) -> Result<HarvestActivityResultResponse, String> {
-    state
-        .player_components
-        .progress
-        .info
-        .add_key_int("harv:runs", 1);
+    let info = &mut state.player_components.progress.info;
+    info.add_key_int("harv:runs", 1);
+    let iid = info.get_key_int("harv:cur_inst");
+    if iid > 0 {
+        info.add_key_int(&format!("harvest:score:{iid}"), 100);
+    }
     state.dirty_saves.mark_progress_dirty();
     Ok(HarvestActivityResultResponse::default())
 }
@@ -3009,29 +3158,40 @@ pub fn handle_invest_request(
     state: &mut State,
     req: InvestRequest,
 ) -> Result<InvestResponse, String> {
-    if req.Amount > 0 {
-        let costs = [CostItem {
-            id: 15,
-            count: req.Amount,
-        }];
-        let ok = consume::consume_costs(
+    if req.Amount <= 0 {
+        return Ok(InvestResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            Success: false,
+            ..Default::default()
+        });
+    }
+    let Some(gain) = req.Amount.checked_mul(2) else {
+        return Ok(InvestResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            Success: false,
+            ..Default::default()
+        });
+    };
+    let costs = [CostItem {
+        id: 15,
+        count: req.Amount,
+    }];
+    let ok = consume::consume_costs(
         &mut state.conn,
         Some(&mut state.dirty_saves),
         &state.fs,
-            &mut state.player_components.basic,
-            &mut state.player_components.inventory,
-            &costs,
-        )
-        .map_err(|e| e.to_string())?;
-        if !ok {
-            return Ok(InvestResponse {
-                ErrorCode: Some(ErrorCode::ErrItemNotEnough),
-                Success: false,
-                ..Default::default()
-            });
-        }
+        &mut state.player_components.basic,
+        &mut state.player_components.inventory,
+        &costs,
+    )
+    .map_err(|e| e.to_string())?;
+    if !ok {
+        return Ok(InvestResponse {
+            ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+            Success: false,
+            ..Default::default()
+        });
     }
-    let gain = req.Amount * 2;
     let delta = (req.Amount / 10).max(10);
     let mut role_settle = Vec::with_capacity(3);
     let mut total_lvl = 0i32;
@@ -3047,9 +3207,9 @@ pub fn handle_invest_request(
             let a_prev = info.get_key_int(&format!("trackmoon:role_a:{rid}")).max(0) as i32;
             let b_prev = info.get_key_int(&format!("trackmoon:role_b:{rid}")).max(0) as i32;
             let c_prev = info.get_key_int(&format!("trackmoon:role_c:{rid}")).max(0) as i32;
-            info.set_key_int(&format!("trackmoon:role_a:{rid}"), i64::from(a_prev + delta));
-            info.set_key_int(&format!("trackmoon:role_b:{rid}"), i64::from(b_prev + delta));
-            info.set_key_int(&format!("trackmoon:role_c:{rid}"), i64::from(c_prev + delta));
+            info.set_key_int(&format!("trackmoon:role_a:{rid}"), i64::from(a_prev.saturating_add(delta)));
+            info.set_key_int(&format!("trackmoon:role_b:{rid}"), i64::from(b_prev.saturating_add(delta)));
+            info.set_key_int(&format!("trackmoon:role_c:{rid}"), i64::from(c_prev.saturating_add(delta)));
             role_settle.push(RoleProperSettle {
                 RoleId: rid,
                 PropertyA: delta,
@@ -3124,6 +3284,11 @@ pub fn handle_match_three_end_request(
     req: MatchThreeEndRequest,
 ) -> Result<MatchThreeEndResponse, String> {
     let key = format!("misc:m3_end:{}", req.LevelId);
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int(&format!("match3:pass:{}", req.LevelId), 1);
     pb_kv::save_msg(&mut state.dirty_saves, &mut state.player_components.progress, &key, &req)
         .map_err(|e| e.to_string())?;
     Ok(MatchThreeEndResponse {
@@ -3603,6 +3768,12 @@ pub fn handle_tetris_update_request(
         let key = format!("misc:tetris:{}", req.ActivityId);
         pb_kv::save_msg(&mut state.dirty_saves, &mut state.player_components.progress, &key, info)
             .map_err(|e| e.to_string())?;
+        if info.Id > 0 {
+            let pinfo = &mut state.player_components.progress.info;
+            pinfo.set_key_int("tetris:cur_level", i64::from(info.Id));
+            pinfo.mark_claim(&format!("tetris:level:{}", info.Id));
+            state.dirty_saves.mark_progress_dirty();
+        }
     }
     Ok(TetrisUpdateResponse {
         ErrCode: Some(ErrorCode::Success),

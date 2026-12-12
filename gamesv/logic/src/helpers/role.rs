@@ -1718,14 +1718,21 @@ fn resolve_teleporter_revive_point(
     let mut oz = 0.0f32;
     let mut yaw = base_rot[2];
 
-    let tc_opt = entity_cfg
+    let teleport_pos = entity_cfg
         .ComponentsData
         .TeleportComponent
         .as_ref()
-        .or(entity_cfg.ComponentsData.DynamicTeleportComponent.as_ref());
-    if let Some(tc) = tc_opt
-        && let Some(p) = tc.TeleportPos.as_ref()
-    {
+        .filter(|tc| !tc.Disabled.unwrap_or(false))
+        .and_then(|tc| tc.TeleportPos.as_ref())
+        .or_else(|| {
+            entity_cfg
+                .ComponentsData
+                .DynamicTeleportComponent
+                .as_ref()
+                .filter(|dtc| !dtc.Disabled.unwrap_or(false))
+                .and_then(|dtc| dtc.Offset.as_ref())
+        });
+    if let Some(p) = teleport_pos {
         let px = p.X.unwrap_or(0.0);
         let py = p.Y.unwrap_or(0.0);
         if !is_pillar_tp || (px * px + py * py >= 1.0) {

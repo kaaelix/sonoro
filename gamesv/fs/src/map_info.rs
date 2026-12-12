@@ -138,7 +138,7 @@ impl MapInfo {
 
     pub fn add_custom_mark(&mut self, request: &MarkPointRequestInfo) -> CustomMark {
         let mark_id = self.next_custom_mark_id;
-        self.next_custom_mark_id += 1;
+        self.next_custom_mark_id = self.next_custom_mark_id.saturating_add(1);
         let mark = CustomMark {
             id: mark_id,
             x: request.PosX,

@@ -50,17 +50,9 @@ impl PlayerComponentStorage {
         let weapon = PlayerWeaponComponent::init(fs, assets, player_id)?;
         let echo = PlayerEchoComponent::init(fs, assets, player_id)?;
 
-        let next_weapon_echo_id = weapon
-            .weapon_map
-            .keys()
-            .copied()
-            .chain(echo.echo_map.keys().copied())
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let next_special_item_id = next_weapon_echo_id.max(
-            echo_info::next_after_preset_groups(&echo.preset_info.groups),
-        );
+        let next_special_item_id =
+            special_item_incr::next_after_maps(&weapon.weapon_map, &echo.echo_map)
+                .max(echo_info::next_after_preset_groups(&echo.preset_info.groups));
         special_item_incr::ensure_at_least(fs, player_id, next_special_item_id)?;
 
         Ok(Self {
@@ -141,6 +133,7 @@ impl State {
     }
 
     pub fn cleanup(&mut self) {
+        super::handlers::chat::flush_pending_private_chats(self);
         let now_ms = now_millis();
         if self.scene.is_some() {
             self.dirty_saves.mark_scene_persistent(now_ms);
@@ -190,6 +183,7 @@ impl State {
                 role_show_list,
                 Some(now_s),
             );
+            cs.clear_live_session(self.player_id);
             cs.unregister_online(self.player_id);
         }
         if let Some(scene) = self.scene.as_ref() {

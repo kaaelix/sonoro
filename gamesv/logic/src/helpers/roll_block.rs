@@ -72,6 +72,7 @@ pub struct PendingRollMove {
     pub block_id: i32,
     pub target_occupied: Vec<(i32, i32)>,
     pub pending_jump: Option<RbGridDirection>,
+    pub visited_jumps: Vec<(i32, i32)>,
     pub fell_off: bool,
 }
 
@@ -318,7 +319,7 @@ fn resolve_template<'a>(assets: &'a Assets, template_id: i32) -> Option<&'a Roll
 fn laser_blocked_cells(session: &RollBlockSession, level: &RollBlockLevelConfig) -> HashSet<(i32, i32)> {
     let mut blocked = HashSet::new();
     for obs in &session.obstacles {
-        if !obs.broken && (!obs.is_quantum || obs.quantum_active) {
+        if !obs.broken && (!obs.is_quantum || !obs.quantum_active) {
             blocked.insert(obs.pos);
         }
     }
@@ -334,7 +335,7 @@ fn laser_blocked_cells(session: &RollBlockSession, level: &RollBlockLevelConfig)
             if session
                 .obstacles
                 .iter()
-                .any(|o| o.pos == (cx, cy) && !o.broken && (!o.is_quantum || o.quantum_active))
+                .any(|o| o.pos == (cx, cy) && !o.broken && (!o.is_quantum || !o.quantum_active))
             {
                 break;
             }
@@ -363,7 +364,7 @@ fn is_cell_solid_blocked(
     if session
         .obstacles
         .iter()
-        .any(|o| o.pos == (x, y) && !o.broken && (!o.is_quantum || o.quantum_active))
+        .any(|o| o.pos == (x, y) && !o.broken && (!o.is_quantum || !o.quantum_active))
     {
         return true;
     }
@@ -507,7 +508,7 @@ fn build_laser_points(
         if session
             .obstacles
             .iter()
-            .any(|o| o.pos == (cx, cy) && !o.broken && (!o.is_quantum || o.quantum_active))
+            .any(|o| o.pos == (cx, cy) && !o.broken && (!o.is_quantum || !o.quantum_active))
             || session.blocks.iter().any(|b| b.occupied.contains(&(cx, cy)))
         {
             break;
@@ -588,6 +589,7 @@ fn populate_board_entities<S: PushSink + ?Sized>(
         }
     }
 
+    let mut pending_lasers: Vec<(i64, (i32, i32), RbGridDirection, f32)> = Vec::new();
     for (idx, cell) in level_owned.GridConfig.Grids.iter().enumerate() {
         let x = idx as i32 % session.width;
         let y = idx as i32 / session.width;
@@ -714,7 +716,7 @@ fn populate_board_entities<S: PushSink + ?Sized>(
                 let q_active = item.InitActive.unwrap_or(true);
                 let (oneof, is_obs) = if item.Type == "LaserEmitter" {
                     let dir = dir_from_str(item.Direction.as_deref());
-                    let pts = build_laser_points(session, &level_owned, (x, y), dir, height);
+                    pending_lasers.push((net_id, (x, y), dir, height));
                     session.lasers.push(RollBlockLaserState {
                         net_id,
                         pos: (x, y),
@@ -723,7 +725,7 @@ fn populate_board_entities<S: PushSink + ?Sized>(
                     });
                     (
                         RbItemComponentPbTypeOneof::RbLaserEmitterType(RbLaserEmitterPbType {
-                            LaserPoints: pts,
+                            LaserPoints: Vec::new(),
                         }),
                         false,
                     )
@@ -781,12 +783,28 @@ fn populate_board_entities<S: PushSink + ?Sized>(
                     );
                 }
                 let scene_player_id = scene.player_id;
-                if let Some(ent) = scene.entity(net_id) {
+                if item.Type != "LaserEmitter"
+                    && let Some(ent) = scene.entity(net_id)
+                {
                     add_pbs.push(ent.to_proto_for_player(assets, now_ms, scene_player_id));
                 }
                 let _ = is_obs;
                 session.spawned_net_ids.push(net_id);
             }
+        }
+    }
+    let scene_player_id = scene.player_id;
+    for (laser_nid, lpos, ldir, lheight) in pending_lasers {
+        let pts = build_laser_points(session, &level_owned, lpos, ldir, lheight);
+        if let Some(ent) = scene.entity_mut(laser_nid) {
+            if let Some(RbItemComponentPb {
+                Type: Some(RbItemComponentPbTypeOneof::RbLaserEmitterType(ref mut laser_pb)),
+                ..
+            }) = ent.world_item.rb_item
+            {
+                laser_pb.LaserPoints = pts;
+            }
+            add_pbs.push(ent.to_proto_for_player(assets, now_ms, scene_player_id));
         }
     }
 
@@ -1253,11 +1271,17 @@ pub fn handle_input<S: PushSink + ?Sized>(
         } else {
             None
         };
+        let visited_jumps = if pending_jump.is_some() {
+            vec![next_occ[0]]
+        } else {
+            Vec::new()
+        };
         session.pending_move = Some(PendingRollMove {
             block_net_id: blk_net_id,
             block_id: blk_id,
             target_occupied: next_occ,
             pending_jump,
+            visited_jumps,
             fell_off,
         });
         RbBlockStateChangeNotify {
@@ -1397,11 +1421,31 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
             let ty = jy + 2 * jdy;
             let fell_after_jump = session.fallen_cells.contains(&(tx, ty))
                 || grid_cell_at(&level_owned, tx, ty).is_none_or(|c| c.Type == "Empty");
+            let mut next_visited = pending.visited_jumps;
+            let chained_jump = if !fell_after_jump
+                && !next_visited.contains(&(tx, ty))
+                && let Some(next_cell) = grid_cell_at(&level_owned, tx, ty)
+                && next_cell.Type == "JumpFloor"
+            {
+                let njdir = dir_from_str(next_cell.JumpDirection.as_deref());
+                let (njdx, njdy) = dir_delta(njdir);
+                let ntx = tx + 2 * njdx;
+                let nty = ty + 2 * njdy;
+                if !is_cell_solid_blocked(&session, &level_owned, pending.block_id, ntx, nty) {
+                    next_visited.push((tx, ty));
+                    Some(njdir)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             session.pending_move = Some(PendingRollMove {
                 block_net_id: pending.block_net_id,
                 block_id: pending.block_id,
                 target_occupied: vec![(tx, ty)],
-                pending_jump: None,
+                pending_jump: chained_jump,
+                visited_jumps: next_visited,
                 fell_off: fell_after_jump,
             });
             scene.roll_block_sessions.insert(inc_id, session);
@@ -1462,17 +1506,27 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
                     }
                 }
             }
-            // QuantumObstacle toggle
+            // QuantumObstacle toggle: only when upright on a Quantum cell
+            let landed_on_quantum = !pending.fell_off
+                && pending.target_occupied.len() == 1
+                && grid_cell_at(
+                    &level_owned,
+                    pending.target_occupied[0].0,
+                    pending.target_occupied[0].1,
+                )
+                .is_some_and(|c| c.Type == "Quantum");
             let mut quantum_toggled = Vec::new();
-            for obs in &mut session.obstacles {
-                if obs.is_quantum && !obs.broken {
-                    obs.quantum_active = !obs.quantum_active;
-                    quantum_toggled.push((
-                        obs.net_id,
-                        obs.pos,
-                        obs.quantum_active,
-                        obs.link_points.clone(),
-                    ));
+            if landed_on_quantum {
+                for obs in &mut session.obstacles {
+                    if obs.is_quantum && !obs.broken {
+                        obs.quantum_active = !obs.quantum_active;
+                        quantum_toggled.push((
+                            obs.net_id,
+                            obs.pos,
+                            obs.quantum_active,
+                            obs.link_points.clone(),
+                        ));
+                    }
                 }
             }
             for nid in &removed_entities {
@@ -1654,6 +1708,7 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
                 pc.info.set_key_int("rb_blk:fin", 1);
                 pc.info.mark_claim(&format!("rb_blk:fin:{group_id}"));
             }
+            ctx.save_progress_dirty()?;
             push_roll_block_actions(
                 ctx,
                 bt_type,
@@ -1902,5 +1957,86 @@ pub fn try_grant_action_reward<S: PushSink + ?Sized>(
         && let Some(lv) = grp.Levels.iter().find(|l| l.Difficulty == diff)
     {
         grant_level_reward(ctx, lv.RewardId);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sonoro_gamesv_data::assets::{RollBlockCellConfig, RollBlockGridConfig, RollBlockGridSize};
+
+    #[test]
+    fn quantum_obstacle_polarity_blocks_when_inactive_and_stops_laser() {
+        let level = RollBlockLevelConfig {
+            Difficulty: 1,
+            GridConfig: RollBlockGridConfig {
+                BoardSize: RollBlockGridSize { X: 4, Y: 1 },
+                Grids: vec![
+                    RollBlockCellConfig {
+                        Type: "Normal".to_string(),
+                        ..Default::default()
+                    };
+                    4
+                ],
+            },
+            ..Default::default()
+        };
+        let mut session = RollBlockSession {
+            inc_id: 1,
+            bt_type: BtType::BtTypeLevelPlay,
+            owner_id: 1,
+            node_id: 1,
+            center_entity_id: 1,
+            group_id: 1,
+            template_id: 1,
+            cur_diff_idx: 0,
+            total_difficulties: 1,
+            cond_json: Value::Null,
+            center_pos: [0.0, 0.0, 0.0],
+            center_rot: [0.0, 0.0, 0.0],
+            forward: [1.0, 0.0, 0.0],
+            right: [0.0, 1.0, 0.0],
+            width: 4,
+            height: 1,
+            cell_len: 100.0,
+            controlled_block_id: 1,
+            floor_entities: HashMap::new(),
+            broken_keys: HashSet::new(),
+            move_count: 0,
+            hint_open: false,
+            ready: true,
+            blocks: Vec::new(),
+            obstacles: vec![RollBlockObstacleState {
+                net_id: 10,
+                config_id: 1,
+                key: 0,
+                is_quantum: true,
+                quantum_active: true,
+                pos: (2, 0),
+                broken: false,
+                link_points: Vec::new(),
+            }],
+            lasers: vec![RollBlockLaserState {
+                net_id: 20,
+                pos: (0, 0),
+                dir: RbGridDirection::RbRight,
+                height: 50.0,
+            }],
+            fallen_cells: HashSet::new(),
+            pending_move: None,
+            spawned_net_ids: Vec::new(),
+        };
+
+        // InitActive = true: QuantumObstacle is permeable (passable by block & laser)
+        assert!(!is_cell_solid_blocked(&session, &level, 1, 2, 0));
+        let hits_passable = laser_blocked_cells(&session, &level);
+        assert!(hits_passable.contains(&(3, 0)));
+
+        // Toggled to quantum_active = false: QuantumObstacle becomes solid and stops laser at (2, 0)
+        session.obstacles[0].quantum_active = false;
+        assert!(is_cell_solid_blocked(&session, &level, 1, 2, 0));
+        let hits_solid = laser_blocked_cells(&session, &level);
+        assert!(hits_solid.contains(&(2, 0)));
+        assert!(!hits_solid.contains(&(3, 0)));
     }
 }

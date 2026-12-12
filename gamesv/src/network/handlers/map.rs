@@ -13,24 +13,25 @@ use sonoro_gamesv_logic::helpers::consume::{self, CostItem};
 use sonoro_gamesv_logic::helpers::{quest_actions, quest_engine, reward::{self, RewardItem}};
 use sonoro_proto::enums::{AccessRangeType, ErrorCode, InfrStatusPb, InfrV2StatusPb};
 use sonoro_proto::pb::{
-    AccessRangeResultMessage, AreaExploreInfo, CountryExploreLevel, CountryExploreScoreInfoRequest,
-    CountryExploreScoreInfoResponse, CountryExploreScoreReceived, EntityAccessInfo,
-    EntityAccessRangeRequest, EntityAccessRangeResponse, ExploreLevelNotify,
+    AccessRangeResultMessage, AddMarkInfoNotify, AreaExploreInfo, CountryExploreLevel,
+    CountryExploreScoreInfoRequest, CountryExploreScoreInfoResponse, CountryExploreScoreReceived,
+    EntityAccessInfo, EntityAccessRangeRequest, EntityAccessRangeResponse, ExploreLevelNotify,
     ExploreProgressRequest, ExploreProgressResponse, ExploreProgressRewardIdsNotify,
     ExploreProgressRewardRequest, ExploreProgressRewardResponse, ExploreScoreRewardRequest,
     ExploreScoreRewardResponse, InfrFirePb, InfrInfoRequest, InfrInfoResponse, InfrOneRoad,
     InfrPb, InfrRoadPb, InfrV2FirePb, InfrV2InfoRequest, InfrV2InfoResponse, InfrV2OneTree,
-    InfrV2Pb, InfrV2TreePb, InitRangeRequest, InitRangeResponse, MapCancelTraceRequest,
-    MapCancelTraceResponse, MapMarkAddNotify, MapMarkInfoNotify, MapMarkInfoRequest,
-    MapMarkInfoResponse, MapMarkInfoUpdateRequest, MapMarkInfoUpdateResponse, MapMarkRequest,
-    MapMarkResponse, MapMarkShowInfo, MapRemoveAllMarkRequest, MapRemoveAllMarkResponse,
-    MapRemoveMarkRequest, MapRemoveMarkResponse, MapReplaceMarkRequest, MapReplaceMarkResponse,
-    MapTraceInfoRequest, MapTraceInfoResponse, MapTraceRequest, MapTraceResponse,
-    MapTravelFullRewardRequest, MapTravelFullRewardResponse, MapTravelLevelUpRequest,
-    MapTravelLevelUpResponse, MapUnlockFieldInfoRequest, MapUnlockFieldInfoResponse,
-    MulExploreScoreRewardRequest, MulExploreScoreRewardResponse, MulMapTravelSoarRewardRequest,
-    MulMapTravelSoarRewardResponse, MulMapTravelTaskRewardRequest, MulMapTravelTaskRewardResponse,
-    MultiMapInfoNotify, PlayerAccessRangeRequest, PlayerAccessRangeResponse,
+    InfrV2Pb, InfrV2TreePb, InitRangeRequest, InitRangeResponse, MapCancelTraceNotify,
+    MapCancelTraceRequest, MapCancelTraceResponse, MapMarkAddNotify, MapMarkInfoNotify,
+    MapMarkInfoRequest, MapMarkInfoResponse, MapMarkInfoUpdateRequest, MapMarkInfoUpdateResponse,
+    MapMarkRequest, MapMarkResponse, MapMarkShowInfo, MapRemoveAllMarkRequest,
+    MapRemoveAllMarkResponse, MapRemoveMarkRequest, MapRemoveMarkResponse, MapReplaceMarkRequest,
+    MapReplaceMarkResponse, MapTraceInfoRequest, MapTraceInfoResponse, MapTraceNotify,
+    MapTraceRequest, MapTraceResponse, MapTravelFullRewardRequest, MapTravelFullRewardResponse,
+    MapTravelLevelUpRequest, MapTravelLevelUpResponse, MapUnlockFieldInfoRequest,
+    MapUnlockFieldInfoResponse, MulExploreScoreRewardRequest, MulExploreScoreRewardResponse,
+    MulMapTravelSoarRewardRequest, MulMapTravelSoarRewardResponse, MulMapTravelTaskRewardRequest,
+    MulMapTravelTaskRewardResponse, MultiMapInfoNotify, PlayerAccessRangeRequest,
+    PlayerAccessRangeResponse, RemoveMarkInfoNotify,
 };
 
 use super::State;
@@ -79,6 +80,10 @@ pub fn handle_map_trace_request(
 ) -> Result<MapTraceResponse, String> {
     state.player_components.map.info.track_mark(req.MarkId);
     save_map_info(state)?;
+    let _ = state.conn.push_msg(
+        MapTraceNotify::MSG_ID,
+        &MapTraceNotify { MarkId: req.MarkId },
+    );
     Ok(MapTraceResponse {
         ErrorCode: Some(ErrorCode::Success),
         MarkId: req.MarkId,
@@ -91,6 +96,10 @@ pub fn handle_map_cancel_trace_request(
 ) -> Result<MapCancelTraceResponse, String> {
     state.player_components.map.info.untrack_mark(req.MarkId);
     save_map_info(state)?;
+    let _ = state.conn.push_msg(
+        MapCancelTraceNotify::MSG_ID,
+        &MapCancelTraceNotify { MarkId: req.MarkId },
+    );
     Ok(MapCancelTraceResponse {
         ErrorCode: Some(ErrorCode::Success),
         MarkId: req.MarkId,
@@ -134,6 +143,13 @@ pub fn handle_map_mark_request(
             ..Default::default()
         },
     );
+    let _ = state.conn.push_msg(
+        AddMarkInfoNotify::MSG_ID,
+        &AddMarkInfoNotify {
+            Info: Some(mark.clone()),
+            ..Default::default()
+        },
+    );
     Ok(MapMarkResponse {
         ErrorCode: Some(ErrorCode::Success),
         Info: Some(mark),
@@ -157,6 +173,14 @@ pub fn handle_map_remove_mark_request(
             ..Default::default()
         },
     );
+    if !req.MarkIds.is_empty() {
+        let _ = state.conn.push_msg(
+            RemoveMarkInfoNotify::MSG_ID,
+            &RemoveMarkInfoNotify {
+                MarkIds: req.MarkIds.clone(),
+            },
+        );
+    }
     Ok(MapRemoveMarkResponse {
         ErrorCode: Some(ErrorCode::Success),
         MarkIds: req.MarkIds,
@@ -285,15 +309,18 @@ pub fn handle_explore_progress_reward_request(
     let mut claimed_ids = Vec::new();
     let mut dirty = false;
     for reward_id in req.RewardIds {
-        let Some(drop_reward) = state
+        let Some((area_id, need_prog, drop_reward)) = state
             .assets
             .tables
             .explore_progress_reward
             .get_data_by_id(&reward_id)
-            .map(|c| c.DropReward)
+            .map(|c| (c.Area, c.NeedExploreProgress, c.DropReward))
         else {
             continue;
         };
+        if compute_area_explore_percent(state, area_id) < need_prog {
+            continue;
+        }
         if !state.player_components.map.info.claim_area_reward(reward_id) {
             continue;
         }
@@ -364,39 +391,28 @@ fn claim_explore_score_step(
     area_id: i32,
     progress_step: i32,
 ) -> Result<bool, String> {
-    let key = format!("explore_score:{area_id}:{progress_step}");
-    if !state.player_components.progress.info.mark_claim(&key) {
-        return Ok(false);
-    }
-    let table_id = if state
+    let valid_step = state
         .assets
         .tables
         .explore_score
         .get_data_by_id(&area_id)
-        .is_some()
-    {
-        i64::from(area_id)
-    } else {
-        i64::from(progress_step)
-    };
+        .is_some_and(|es| es.Score.contains_key(&progress_step));
+    if !valid_step || compute_area_explore_percent(state, area_id) < progress_step {
+        return Ok(false);
+    }
+    let key = format!("explore_score:{area_id}:{progress_step}");
+    if !state.player_components.progress.info.mark_claim(&key) {
+        return Ok(false);
+    }
     let mut rctx = state.reward_context();
     let _ = reward::grant_table_reward(
         &mut rctx,
         "ExploreScoreReward",
-        table_id,
+        i64::from(area_id),
         false,
         true,
         1,
-        &[
-            RewardItem {
-                item_id: 3,
-                count: 40,
-            },
-            RewardItem {
-                item_id: 2,
-                count: 15_000,
-            },
-        ],
+        &[],
         None,
     )
     .map_err(|e| e.to_string())?;
@@ -1773,6 +1789,18 @@ pub fn handle_map_travel_full_reward_request(
     state: &mut State,
     _req: MapTravelFullRewardRequest,
 ) -> Result<MapTravelFullRewardResponse, String> {
+    let (max_lv, _, final_reward_id) = map_travel_config(&state.assets);
+    let cur_lv = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("map_travel:level")
+        .max(0) as i32;
+    if cur_lv < max_lv {
+        return Ok(MapTravelFullRewardResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
     if state
         .player_components
         .progress
@@ -1780,33 +1808,11 @@ pub fn handle_map_travel_full_reward_request(
         .mark_claim("map_travel:full_reward")
     {
         state.dirty_saves.mark_progress_dirty();
-        let cfg_key = state
-            .assets
-            .reward_index
-            .get_rows("MapTravelLevel")
-            .first()
-            .map_or(1, |r| r.key);
-        let mut rctx = state.reward_context();
-        let _ = reward::grant_table_reward(
-            &mut rctx,
-            "MapTravelLevel",
-            cfg_key,
-            false,
-            true,
-            1,
-            &[
-                RewardItem {
-                    item_id: 3,
-                    count: 160,
-                },
-                RewardItem {
-                    item_id: 2,
-                    count: 30_000,
-                },
-            ],
-            None,
-        )
-        .map_err(|e| e.to_string())?;
+        if final_reward_id > 0 {
+            let mut rctx = state.reward_context();
+            let _ = reward::grant_drop_package_popup(&mut rctx, final_reward_id, 1)
+                .map_err(|e| e.to_string())?;
+        }
     }
     Ok(MapTravelFullRewardResponse {
         ErrorCode: Some(ErrorCode::Success),

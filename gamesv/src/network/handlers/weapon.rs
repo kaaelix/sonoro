@@ -179,21 +179,37 @@ fn weapon_exp_item_value(assets: &Assets, item_id: i32) -> i32 {
         .map_or(0, |item| item.BasicExp)
 }
 
-fn weapon_quality_base_exp(quality: i32) -> i32 {
+fn weapon_quality_info(assets: &Assets, quality: i32) -> (i32, i32) {
+    #[derive(serde::Deserialize)]
+    #[allow(non_snake_case)]
+    struct WeaponQualityRow {
+        Id: i32,
+        #[serde(default)]
+        BasicExp: i32,
+        #[serde(default)]
+        Cost: i32,
+    }
+    for val in assets.raw_json_cached("WeaponQualityInfo").iter() {
+        if let Ok(row) = serde_json::from_value::<WeaponQualityRow>(val.clone())
+            && row.Id == quality
+        {
+            return (row.BasicExp.max(0), row.Cost.max(0));
+        }
+    }
     match quality {
-        1 => 100,
-        2 => 800,
-        3 => 1800,
-        4 => 21000,
-        5 => 90000,
-        _ => 800,
+        1 => (100, 40),
+        2 => (800, 320),
+        3 => (1800, 720),
+        4 => (21000, 8400),
+        5 => (90000, 36000),
+        _ => (800, 320),
     }
 }
 
 fn total_weapon_invested_exp(assets: &Assets, level_id: i32, weapon: &WeaponItem) -> i64 {
     let mut total = i64::from(weapon.exp.max(0));
     for lv in 1..weapon.level {
-        total += i64::from(weapon_level_exp(assets, level_id, lv).max(0));
+        total = total.saturating_add(i64::from(weapon_level_exp(assets, level_id, lv).max(0)));
     }
     total
 }
@@ -249,6 +265,7 @@ pub fn handle_weapon_level_up_request(
 
     let mut gained_exp_i64 = 0i64;
     let mut item_exp_i64 = 0i64;
+    let mut fodder_coin_cost_i64 = 0i64;
     let mut costs = Vec::new();
     let mut seen_fodder = HashSet::new();
     let mut fodder_ids = Vec::new();
@@ -267,7 +284,7 @@ pub fn handle_weapon_level_up_request(
                     ..Default::default()
                 });
             };
-            if fodder.role_id.is_some() || fodder.func_value == 1 {
+            if fodder.role_id.is_some() || (fodder.func_value & 1) != 0 {
                 return Ok(err_invalid());
             }
             let Some(fodder_cfg) = state
@@ -282,10 +299,21 @@ pub fn handle_weapon_level_up_request(
                     ..Default::default()
                 });
             };
-            let base_exp = i64::from(weapon_quality_base_exp(fodder_cfg.QualityId));
+            let (q_exp, q_cost) = weapon_quality_info(&state.assets, fodder_cfg.QualityId);
+            let base_exp = i64::from(q_exp);
             let invested =
                 (total_weapon_invested_exp(&state.assets, fodder_cfg.LevelId, fodder) * 90) / 100;
-            gained_exp_i64 += base_exp + invested;
+            let Some(next_gained) = gained_exp_i64
+                .checked_add(base_exp)
+                .and_then(|v| v.checked_add(invested))
+            else {
+                return Ok(err_invalid());
+            };
+            gained_exp_i64 = next_gained;
+            let Some(next_fcost) = fodder_coin_cost_i64.checked_add(i64::from(q_cost)) else {
+                return Ok(err_invalid());
+            };
+            fodder_coin_cost_i64 = next_fcost;
             fodder_ids.push(item.IncId);
         } else {
             if item.ItemId == 0 || item.Count <= 0 {
@@ -298,8 +326,14 @@ pub fn handle_weapon_level_up_request(
             let Some(add) = i64::from(exp).checked_mul(i64::from(item.Count)) else {
                 return Ok(err_invalid());
             };
-            item_exp_i64 += add;
-            gained_exp_i64 += add;
+            let Some(next_item_exp) = item_exp_i64.checked_add(add) else {
+                return Ok(err_invalid());
+            };
+            item_exp_i64 = next_item_exp;
+            let Some(next_gained) = gained_exp_i64.checked_add(add) else {
+                return Ok(err_invalid());
+            };
+            gained_exp_i64 = next_gained;
             costs.push(consume::CostItem {
                 id: item.ItemId,
                 count: item.Count,
@@ -318,14 +352,18 @@ pub fn handle_weapon_level_up_request(
     }
     let gained_exp = gained_exp_i64 as i32;
 
-    if item_exp_i64 > 0 {
-        let coin_cost_i64 = ((item_exp_i64 * 40) / 100).max(1);
-        if coin_cost_i64 > i64::from(i32::MAX) {
+    let total_coin_cost_i64 = fodder_coin_cost_i64.saturating_add(if item_exp_i64 > 0 {
+        ((item_exp_i64 * 40) / 100).max(1)
+    } else {
+        0
+    });
+    if total_coin_cost_i64 > 0 {
+        if total_coin_cost_i64 > i64::from(i32::MAX) {
             return Ok(err_invalid());
         }
         costs.push(consume::CostItem {
             id: 2,
-            count: coin_cost_i64 as i32,
+            count: total_coin_cost_i64 as i32,
         });
     }
     if !costs.is_empty() {
@@ -1100,8 +1138,41 @@ pub fn handle_equip_take_on_request(
                 role_id: old_role_id,
             });
         } else {
+            swapped_role_id = Some(old_role_id);
             if let Some(old_role) = state.player_components.role.role_map.get_mut(&old_role_id) {
                 old_role.weapon = 0;
+            }
+            let _ = sync_weapon_passive_buffs(
+                state,
+                events,
+                old_role_id,
+                &current_weapon_effects,
+                &[],
+                now_ms_val,
+            );
+            if let Some(scene) = state.scene.as_mut() {
+                let mut updated = None;
+                for storage in &mut scene.entities {
+                    if storage.config.config_id != old_role_id {
+                        continue;
+                    }
+                    if let Some(equip) = storage.equip.as_mut() {
+                        equip.weapon_id = 0;
+                        equip.weapon_breach_level = 0;
+                        updated = Some((storage.net_id, equip.to_proto()));
+                    }
+                    break;
+                }
+                if let Some((net_id, pb_equip)) = updated {
+                    state.dirty_saves.mark_entity_dirty(net_id);
+                    state.conn.push(
+                        EntityEquipChangeNotify::MSG_ID,
+                        &EntityEquipChangeNotify {
+                            EntityId: net_id,
+                            EquipComponent: Some(pb_equip),
+                        },
+                    );
+                }
             }
             events.enqueue(Event::RoleInfoModified {
                 player_id: state.player_id,

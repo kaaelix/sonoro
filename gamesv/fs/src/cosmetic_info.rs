@@ -138,7 +138,7 @@ impl CosmeticInfo {
             .iter_mut()
             .find(|r| r.entry_type == entry_type && r.id == id)
         {
-            rec.num += 1;
+            rec.num = rec.num.saturating_add(1);
             return rec.clone();
         }
         let rec = IllustratedRecord {

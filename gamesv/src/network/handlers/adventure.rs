@@ -7,6 +7,7 @@ use sonoro_gamesv_logic::component::player::{
     PlayerQuestComponent, PlayerRoleComponent, PlayerWeaponComponent,
 };
 use sonoro_gamesv_logic::helpers::{calabash, client_compat, condition, quest_engine, reward};
+use sonoro_proto::PbEnum;
 use sonoro_proto::enums::{AdventreTaskState, DetectionType, ErrorCode, SlientFirstAwardState};
 use sonoro_proto::pb::{
     AddChapterResultRequest, AddChapterResultResponse, AdventreTask, AdventureDetectionConfig,
@@ -17,8 +18,8 @@ use sonoro_proto::pb::{
     GetChapterRewardRequest, GetChapterRewardResponse, MulGetAdventureRewardRequest,
     MulGetAdventureRewardResponse, NormalMonsterManualInfoRequest,
     NormalMonsterManualInfoResponse, ReceivedSilentFirstAwardRequest,
-    ReceivedSilentFirstAwardResponse, WeeklyFrameworkInfo, WeeklyFrameworkInfoRequest,
-    WeeklyFrameworkInfoResponse, WeeklyFrameworkScoreRewardRequest,
+    ReceivedSilentFirstAwardResponse, SlientFirstAwardNotify, WeeklyFrameworkInfo,
+    WeeklyFrameworkInfoRequest, WeeklyFrameworkInfoResponse, WeeklyFrameworkScoreRewardRequest,
     WeeklyFrameworkScoreRewardResponse,
 };
 
@@ -285,6 +286,98 @@ fn is_detection_unlocked(
     let lock_ok = lock_con <= 0 || condition::eval_condition_or_group(eval_ctx, lock_con);
     let pre_ok = pre_open <= 0 || condition::eval_condition_or_group(eval_ctx, pre_open);
     lock_ok && pre_ok
+}
+
+pub(super) fn collect_detection_targets_filtered(
+    state: &State,
+    params_filter: &[i32],
+) -> Vec<DetectionTarget> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
+    let eval_ctx = state.eval_context();
+    let snap = AdventureSnapshot::from_state(state);
+    let monster_gates = load_detection_gates(snap.assets, "MonsterDetection");
+    let dungeon_gates = load_detection_gates(snap.assets, "DungeonDetection");
+    let silent_gates = load_detection_gates(snap.assets, "SilentAreaDetection");
+    let sel_type = snap.progress_comp.info.get_key_int("det:selected_type") as i32;
+    let sel_det_id = snap.progress_comp.info.get_key_int("det:selected_det_id") as i32;
+    let mut targets = Vec::new();
+
+    for md in &snap.assets.tables.monster_detection.items {
+        if pre_4_0 && client_compat::is_v4_only_monster_detection(md.Id) {
+            continue;
+        }
+        if !params_filter.is_empty() && !params_filter.contains(&md.Id) {
+            continue;
+        }
+        let unlocked = is_detection_unlocked(&eval_ctx, &monster_gates, md.Id, false)
+            || snap
+                .progress_comp
+                .info
+                .has_claim(&format!("det_unlock:{}", md.Id));
+        let trace = i32::from(
+            sel_det_id == md.Id && sel_type == DetectionType::NormalMonster.to_i32(),
+        );
+        let refresher = snap
+            .progress_comp
+            .info
+            .get_key_int(&format!("det_cd:m:{}", md.Id));
+        targets.push(DetectionTarget {
+            Id: md.Id,
+            Type: Some(DetectionType::NormalMonster),
+            UnlockState: unlocked,
+            RefresherTime: refresher,
+            DetectionId: md.Id,
+            IsTrace: trace,
+        });
+    }
+    for dd in &snap.assets.tables.dungeon_detection.items {
+        if pre_4_0 && client_compat::is_v4_only_dungeon_detection(dd.Id) {
+            continue;
+        }
+        if !params_filter.is_empty() && !params_filter.contains(&dd.Id) && !params_filter.contains(&dd.DungeonId) {
+            continue;
+        }
+        let completed = dd.DungeonId > 0
+            && snap
+                .quest_comp
+                .info
+                .completed_dungeons
+                .contains(&dd.DungeonId);
+        let unlocked = is_detection_unlocked(&eval_ctx, &dungeon_gates, dd.Id, completed);
+        let trace = i32::from(
+            sel_det_id == dd.Id && sel_type == DetectionType::Dungeon.to_i32(),
+        );
+        targets.push(DetectionTarget {
+            Id: dd.Id,
+            Type: Some(DetectionType::Dungeon),
+            UnlockState: unlocked,
+            RefresherTime: 0,
+            DetectionId: dd.Id,
+            IsTrace: trace,
+        });
+    }
+    for sd in &snap.assets.tables.silent_area_detection.items {
+        if pre_4_0 && client_compat::is_v4_only_silent_area_detection(sd.Id) {
+            continue;
+        }
+        if !params_filter.is_empty() && !params_filter.contains(&sd.Id) {
+            continue;
+        }
+        let done = has_silent_area_done(&snap, sd);
+        let unlocked = is_detection_unlocked(&eval_ctx, &silent_gates, sd.Id, done);
+        let trace = i32::from(
+            sel_det_id == sd.Id && sel_type == DetectionType::SilentArea.to_i32(),
+        );
+        targets.push(DetectionTarget {
+            Id: sd.Id,
+            Type: Some(DetectionType::SilentArea),
+            UnlockState: unlocked,
+            RefresherTime: 0,
+            DetectionId: sd.Id,
+            IsTrace: trace,
+        });
+    }
+    targets
 }
 
 fn count_tower_stars(snap: &AdventureSnapshot<'_>, min_difficulty: i32) -> i32 {
@@ -633,9 +726,15 @@ pub fn handle_adventure_manual_request(
             EffectBeginTime: sd.BeginTimeStamp,
             EffectEndTime: 0,
         });
+        let claimed = snap
+            .progress_comp
+            .info
+            .has_claim(&format!("silent_first:{}", sd.Id));
         silent_first_award.insert(
             sd.Id,
-            if done {
+            if claimed {
+                SlientFirstAwardState::IsReceive
+            } else if done {
                 SlientFirstAwardState::IsFinish
             } else {
                 SlientFirstAwardState::NotFinish
@@ -941,13 +1040,39 @@ pub fn handle_get_chapter_reward_request(
     })
 }
 
+fn is_valid_chapter_result_tuple(assets: &Assets, activity_id: i32, chapter_id: i32, result_id: i32) -> bool {
+    if activity_id <= 0 || chapter_id <= 0 || result_id <= 0 {
+        return false;
+    }
+    let in_ciaccona = assets
+        .raw_json_cached("CiacconaGalChapter")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .any(|o| {
+            o.get("Id").and_then(|v| v.as_i64()) == Some(i64::from(chapter_id))
+                && ["SubEnding1", "SubEnding2", "SubEnding3"].iter().any(|k| {
+                    o.get(*k).and_then(|v| v.as_i64()) == Some(i64::from(result_id))
+                })
+        });
+    if in_ciaccona {
+        return true;
+    }
+    assets.reward_index.get_row("ActivityReward", i64::from(result_id)).is_some()
+}
+
 pub fn handle_add_chapter_result_request(
     state: &mut State,
     req: AddChapterResultRequest,
 ) -> Result<AddChapterResultResponse, String> {
+    if !is_valid_chapter_result_tuple(&state.assets, req.ActivityId, req.ChapterId, req.ResultId) {
+        return Ok(AddChapterResultResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
     let k = format!("chap_res:{}:{}:{}", req.ActivityId, req.ChapterId, req.ResultId);
-    let _ = state.player_components.progress.info.mark_claim(&k);
-    state.dirty_saves.mark_progress_dirty();
+    if state.player_components.progress.info.mark_claim(&k) {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(AddChapterResultResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -957,6 +1082,11 @@ pub fn handle_chapter_result_reward_request(
     state: &mut State,
     req: ChapterResultRewardRequest,
 ) -> Result<ChapterResultRewardResponse, String> {
+    if !is_valid_chapter_result_tuple(&state.assets, req.ActivityId, req.ChapterId, req.ResultId) {
+        return Ok(ChapterResultRewardResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
     let unlock_key = format!("chap_res:{}:{}:{}", req.ActivityId, req.ChapterId, req.ResultId);
     if !state.player_components.progress.info.has_claim(&unlock_key) {
         return Ok(ChapterResultRewardResponse {
@@ -970,21 +1100,15 @@ pub fn handle_chapter_result_reward_request(
     if state.player_components.progress.info.mark_claim(&k) {
         state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
-        reward::grant_items(
+        reward::grant_table_reward(
             &mut rctx,
-            0,
+            "ActivityReward",
+            i64::from(req.ResultId),
+            false,
             true,
-            &[
-                reward::RewardItem {
-                    item_id: 3,
-                    count: 50,
-                },
-                reward::RewardItem {
-                    item_id: 2,
-                    count: 10000,
-                },
-            ],
             19500,
+            &[],
+            None,
         )
         .map_err(|e| e.to_string())?;
     }
@@ -1032,22 +1156,17 @@ pub fn handle_received_silent_first_award_request(
             false,
             true,
             1,
-            &[
-                reward::RewardItem {
-                    item_id: 3,
-                    count: 40,
-                },
-                reward::RewardItem {
-                    item_id: 2,
-                    count: 10000,
-                },
-            ],
+            &[],
             Some(&mut granted),
         )
         .map_err(|e| e.to_string())?;
         for it in granted {
-            item_map.insert(it.item_id, it.count);
+            *item_map.entry(it.item_id).or_insert(0) += it.count;
         }
+        let _ = state.conn.push_msg(
+            SlientFirstAwardNotify::MSG_ID,
+            &SlientFirstAwardNotify { Id: req.Id },
+        );
     }
     Ok(ReceivedSilentFirstAwardResponse {
         ErrorCode: Some(ErrorCode::Success),

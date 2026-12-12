@@ -25,7 +25,7 @@ use sonoro_proto::pb::{
     ItemLockRequest, ItemLockResponse, ItemUseRequest, ItemUseResponse, MingSuHandRewardRequest,
     MingSuHandRewardResponse, NewHandInItemRequest, NewHandInItemResponse, NormalItem,
     NormalItemRequest, NormalItemResponse, PbGetRoleListNotify, PhantomItem,
-    PhantomItemRemoveNotify, WeaponItemAddNotify, WeaponItemRemoveNotify,
+    PhantomItemRemoveNotify, PhantomItemUpdateNotify, WeaponItemAddNotify, WeaponItemRemoveNotify,
 };
 
 use super::State;
@@ -69,8 +69,10 @@ pub fn handle_item_lock_request(
     state: &mut State,
     req: ItemLockRequest,
 ) -> Result<ItemLockResponse, String> {
-    let func_value = if req.ItemId == 1 { 1 } else { 0 };
+    let lock = req.ItemId == 1;
+    let next_func = |old: i32| if lock { (old | 1) & !2 } else { old & !1 };
     if let Some(item) = state.player_components.weapon.weapon_map.get_mut(&req.IncrId) {
+        let func_value = next_func(item.func_value);
         item.func_value = func_value;
         state.dirty_saves.mark_weapon_dirty(req.IncrId);
         state.conn.push(
@@ -90,6 +92,7 @@ pub fn handle_item_lock_request(
             ErrorCode: Some(ErrorCode::ErrPhantomItemNotExist),
         });
     };
+    let func_value = next_func(item.func_value);
     item.func_value = func_value;
     state.dirty_saves.mark_echo_dirty(req.IncrId);
     state.conn.push(
@@ -107,23 +110,28 @@ pub fn handle_item_lock_request(
 fn apply_item_func_value_update(
     state: &mut State,
     incr_id: i32,
-    new_func: i32,
+    disuse: bool,
 ) -> Result<ErrorCode, String> {
-    if let Some(item) = state.player_components.echo.echo_map.get_mut(&incr_id) {
-        item.func_value = new_func;
+    let next_func = |old: i32| if disuse { (old | 2) & !1 } else { old & !2 };
+    let updated_func = if let Some(item) = state.player_components.echo.echo_map.get_mut(&incr_id) {
+        let val = next_func(item.func_value);
+        item.func_value = val;
         state.dirty_saves.mark_echo_dirty(incr_id);
+        val
     } else if let Some(weapon) = state.player_components.weapon.weapon_map.get_mut(&incr_id) {
-        weapon.func_value = new_func;
+        let val = next_func(weapon.func_value);
+        weapon.func_value = val;
         state.dirty_saves.mark_weapon_dirty(incr_id);
+        val
     } else {
         return Ok(ErrorCode::ErrPhantomItemNotExist);
-    }
+    };
 
     state.conn.push(
         ItemFuncValueUpdateNotify::MSG_ID,
         &ItemFuncValueUpdateNotify {
             IncrId: incr_id,
-            FuncValue: new_func,
+            FuncValue: updated_func,
         },
     );
     Ok(ErrorCode::Success)
@@ -133,8 +141,7 @@ pub fn handle_item_disuse_request(
     state: &mut State,
     req: ItemDisuseRequest,
 ) -> Result<ItemDisuseResponse, String> {
-    let new_func = if req.Oper == 1 { 2 } else { 0 };
-    let err = apply_item_func_value_update(state, req.IncrId, new_func)?;
+    let err = apply_item_func_value_update(state, req.IncrId, req.Oper == 1)?;
     Ok(ItemDisuseResponse { ErrCode: Some(err) })
 }
 
@@ -198,21 +205,29 @@ fn expand_gift_package(
     let picks_per_open = pkg.AvailableNum.max(1) as usize;
     for _ in 0..open_count {
         if matches!(pkg.Type, 1 | 5 | 6) {
-            let mut picked = vec![false; pool_ids.len()];
-            let target = picks_per_open.min(pool_ids.len());
+            let mut rem_indices: Vec<usize> = (0..pool_ids.len()).collect();
+            let target = picks_per_open.min(rem_indices.len());
             for _ in 0..target {
-                let start_idx = roll_random_usize(pool_ids.len())?;
-                for step in 0..pool_ids.len() {
-                    let idx = (start_idx + step) % pool_ids.len();
-                    if !picked[idx] {
-                        picked[idx] = true;
-                        out.push(reward::RewardItem {
-                            item_id: pool_ids[idx],
-                            count: pool_counts[idx],
-                        });
+                let total_weight: usize = rem_indices.iter().map(|&i| pool_weights[i]).sum();
+                let mut target_w = if total_weight > 0 {
+                    roll_random_usize(total_weight)?
+                } else {
+                    0
+                };
+                let mut pick_pos = 0usize;
+                for (pos, &orig_idx) in rem_indices.iter().enumerate() {
+                    let w = pool_weights[orig_idx];
+                    if target_w < w {
+                        pick_pos = pos;
                         break;
                     }
+                    target_w -= w;
                 }
+                let chosen = rem_indices.remove(pick_pos);
+                out.push(reward::RewardItem {
+                    item_id: pool_ids[chosen],
+                    count: pool_counts[chosen],
+                });
             }
         } else {
             let total_weight: usize = pool_weights.iter().sum();
@@ -314,13 +329,13 @@ fn grant_gift_rewards(state: &mut State, raw_items: &[reward::RewardItem]) -> Re
                             });
                         }
                         normal_items.push(reward::RewardItem {
-                            item_id: 50003,
+                            item_id: 50004,
                             count: if is_five_star { 15 } else { 3 },
                         });
                     } else {
                         normal_items.push(reward::RewardItem {
-                            item_id: 50003,
-                            count: if is_five_star { 45 } else { 8 },
+                            item_id: 50004,
+                            count: if is_five_star { 40 } else { 8 },
                         });
                     }
                 } else {
@@ -753,38 +768,50 @@ pub fn handle_item_gift_use_request(
         });
     }
 
-    let mut rewards = Vec::new();
-    if let Some(cfg) = state
+    let Some(pkg) = state
         .assets
         .tables
         .item_info
         .get_data_by_id(&item_id)
         .map(|r| r.into_owned())
-        && let Some(pkg) = find_gift_package(&state.assets, &cfg)
-    {
-        for &sel_id in &req.SelectedId {
-            if sel_id <= 0 {
-                continue;
-            }
-            let unit_count = pkg.Content.get(&sel_id).copied().unwrap_or(1).max(1);
-            rewards.push(reward::RewardItem {
-                item_id: sel_id,
-                count: unit_count * count,
+        .and_then(|cfg| find_gift_package(&state.assets, &cfg))
+    else {
+        return Ok(ItemGiftUseResponse {
+            ErrorCode: Some(ErrorCode::ErrItemCfgNotFound),
+            Infos: Vec::new(),
+        });
+    };
+
+    let mut rewards = Vec::new();
+    for &sel_id in &req.SelectedId {
+        if sel_id <= 0 {
+            continue;
+        }
+        let Some(&raw_unit) = pkg.Content.get(&sel_id) else {
+            return Ok(ItemGiftUseResponse {
+                ErrorCode: Some(ErrorCode::RequestParamError),
+                Infos: Vec::new(),
             });
-        }
-        if rewards.is_empty() {
-            rewards = expand_gift_package(&pkg, count)?;
-        }
+        };
+        let Some(mul_cnt) = raw_unit.max(1).checked_mul(count) else {
+            return Ok(ItemGiftUseResponse {
+                ErrorCode: Some(ErrorCode::ErrItemCount),
+                Infos: Vec::new(),
+            });
+        };
+        rewards.push(reward::RewardItem {
+            item_id: sel_id,
+            count: mul_cnt,
+        });
     }
     if rewards.is_empty() {
-        for &sel_id in &req.SelectedId {
-            if sel_id > 0 {
-                rewards.push(reward::RewardItem {
-                    item_id: sel_id,
-                    count,
-                });
-            }
-        }
+        rewards = expand_gift_package(&pkg, count)?;
+    }
+    if rewards.is_empty() {
+        return Ok(ItemGiftUseResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            Infos: Vec::new(),
+        });
     }
 
     let consumed = {
@@ -850,18 +877,57 @@ fn calc_decompose_rewards(
                     count: tier * 100,
                 });
             } else if let Some(e) = echo_comp.echo_map.get(&entry.IncrId) {
-                let quality = assets
-                    .tables
-                    .phantom_item
-                    .get_data_by_id(&e.id)
-                    .map_or(2, |p| p.QualityId.max(1));
-                rewards.push(reward::RewardItem {
-                    item_id: 41100011,
-                    count: quality.max(1),
-                });
+                let stack_used = if entry.Count > 0 {
+                    entry.Count.min(e.stack_count.max(1))
+                } else {
+                    e.stack_count.max(1)
+                };
+                let cfg_opt = assets.tables.phantom_item.get_data_by_id(&e.id);
+                let quality = cfg_opt.as_ref().map_or(2, |p| p.QualityId.max(1));
+                let group_id = cfg_opt.as_ref().map_or(0, |p| p.LevelUpGroupId);
+                let mut total_exp = i64::from(e.exp.max(0));
+                if group_id > 0 && e.level > 0 {
+                    for lv in 1..=e.level {
+                        let lv_exp = assets
+                            .tables
+                            .phantom_level
+                            .items
+                            .iter()
+                            .find(|r| r.GroupId == group_id && r.Level == lv)
+                            .map_or(0, |r| r.Exp.max(0));
+                        total_exp = total_exp.saturating_add(i64::from(lv_exp));
+                    }
+                }
+                let mut rem_exp = ((total_exp * 75) / 100).saturating_mul(i64::from(stack_used));
+                for (exp_item_id, exp_val) in
+                    [(41_100_023, 5000i64), (41_100_022, 2000i64), (41_100_021, 500i64)]
+                {
+                    let cnt = rem_exp / exp_val;
+                    if cnt > 0 {
+                        rewards.push(reward::RewardItem {
+                            item_id: exp_item_id,
+                            count: cnt.min(i64::from(i32::MAX)) as i32,
+                        });
+                        rem_exp %= exp_val;
+                    }
+                }
+                let sub_cnt = e.sub_prop.len() as i32;
+                let tuner_per_copy = if sub_cnt > 0 {
+                    (sub_cnt * 10 * 30) / 100
+                } else {
+                    quality.max(1)
+                };
+                let tuner_total = tuner_per_copy.saturating_mul(stack_used);
+                if tuner_total > 0 {
+                    rewards.push(reward::RewardItem {
+                        item_id: 41_100_011,
+                        count: tuner_total,
+                    });
+                }
+                let coin_total = (quality * 250 + e.level * 100).saturating_mul(stack_used);
                 rewards.push(reward::RewardItem {
                     item_id: 2,
-                    count: quality * 250 + e.level * 100,
+                    count: coin_total,
                 });
             }
         } else if entry.ItemId > 0 && entry.Count > 0 {
@@ -917,7 +983,7 @@ pub fn handle_item_decompose_request(
                 });
             }
             if let Some(w) = state.player_components.weapon.weapon_map.get(&entry.IncrId) {
-                if w.func_value == 1 || w.role_id.is_some() {
+                if (w.func_value & 1) != 0 || w.role_id.is_some() {
                     return Ok(ItemDecomposeResponse {
                         ErrCode: Some(if w.role_id.is_some() {
                             ErrorCode::ErrPhantomDecomposeEquiped
@@ -928,7 +994,7 @@ pub fn handle_item_decompose_request(
                 }
                 incr_weapons.push(entry.IncrId);
             } else if let Some(e) = state.player_components.echo.echo_map.get(&entry.IncrId) {
-                if e.func_value == 1 || e.role_id.is_some() {
+                if (e.func_value & 1) != 0 || e.role_id.is_some() {
                     return Ok(ItemDecomposeResponse {
                         ErrCode: Some(if e.role_id.is_some() {
                             ErrorCode::ErrPhantomDecomposeEquiped
@@ -937,7 +1003,14 @@ pub fn handle_item_decompose_request(
                         }),
                     });
                 }
-                incr_echoes.push(entry.IncrId);
+                let stack_max = e.stack_count.max(1);
+                if entry.Count < 0 || entry.Count > stack_max {
+                    return Ok(ItemDecomposeResponse {
+                        ErrCode: Some(ErrorCode::ErrItemCount),
+                    });
+                }
+                let used = if entry.Count == 0 { stack_max } else { entry.Count };
+                incr_echoes.push((entry.IncrId, used));
             } else {
                 return Ok(ItemDecomposeResponse {
                     ErrCode: Some(ErrorCode::ErrPhantomItemNotExist),
@@ -997,14 +1070,33 @@ pub fn handle_item_decompose_request(
         )
         .map_err(|e| e.to_string())?;
     }
-    for &incr_id in &incr_echoes {
-        state.player_components.echo.echo_map.remove(&incr_id);
-        PlayerEchoComponent::delete_echo_file(
-            &state.fs,
-            state.player_components.echo.player_id,
-            incr_id,
-        )
-        .map_err(|e| e.to_string())?;
+    let mut removed_echoes = Vec::new();
+    let mut updated_echoes = Vec::new();
+    for &(incr_id, used_count) in &incr_echoes {
+        let remove_full = if let Some(e) = state.player_components.echo.echo_map.get_mut(&incr_id) {
+            let remaining = e.stack_count.max(1) - used_count;
+            if remaining <= 0 {
+                true
+            } else {
+                e.stack_count = remaining;
+                updated_echoes.push(e.to_proto(incr_id));
+                false
+            }
+        } else {
+            false
+        };
+        if remove_full {
+            state.player_components.echo.echo_map.remove(&incr_id);
+            PlayerEchoComponent::delete_echo_file(
+                &state.fs,
+                state.player_components.echo.player_id,
+                incr_id,
+            )
+            .map_err(|e| e.to_string())?;
+            removed_echoes.push(incr_id);
+        } else {
+            state.dirty_saves.mark_echo_dirty(incr_id);
+        }
     }
 
     if !incr_weapons.is_empty() {
@@ -1016,12 +1108,20 @@ pub fn handle_item_decompose_request(
             },
         );
     }
-    if !incr_echoes.is_empty() {
+    if !removed_echoes.is_empty() {
         state.dirty_saves.mark_echo_all_dirty();
         state.conn.push(
             PhantomItemRemoveNotify::MSG_ID,
             &PhantomItemRemoveNotify {
-                PhantomItemIncrIdList: incr_echoes,
+                PhantomItemIncrIdList: removed_echoes,
+            },
+        );
+    }
+    if !updated_echoes.is_empty() {
+        state.conn.push(
+            PhantomItemUpdateNotify::MSG_ID,
+            &PhantomItemUpdateNotify {
+                UpdateInfo: updated_echoes,
             },
         );
     }
@@ -1157,6 +1257,12 @@ pub fn handle_get_inst_exchange_reward_request(
         }
     }
 
+    if inst_id <= 0 || matched_ex.is_none() {
+        return Ok(GetInstExchangeRewardResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
+
     let unit_wp_cost = matched_ex.as_ref().map_or(60, |ex| ex.waveplate_cost);
     let Some(waveplate_cost) = cnt.checked_mul(unit_wp_cost) else {
         return Ok(GetInstExchangeRewardResponse {
@@ -1199,36 +1305,12 @@ pub fn handle_get_inst_exchange_reward_request(
         })
         .unwrap_or(fallback_drop_id);
 
-    let mut granted_any = false;
     if resolved_drop_id > 0 {
         for _ in 0..cnt {
             let mut rctx = state.reward_context();
-            let res = reward::grant_drop_package_popup(&mut rctx, resolved_drop_id, 1)
+            let _ = reward::grant_drop_package_popup(&mut rctx, resolved_drop_id, 1)
                 .map_err(|e| e.to_string())?;
-            if res.granted_count > 0 {
-                granted_any = true;
-            }
         }
-    }
-    if !granted_any {
-        let mut rctx = state.reward_context();
-        reward::grant_items(
-            &mut rctx,
-            0,
-            true,
-            &[
-                reward::RewardItem {
-                    item_id: 3,
-                    count: cnt * 20,
-                },
-                reward::RewardItem {
-                    item_id: 2,
-                    count: cnt * 5000,
-                },
-            ],
-            1,
-        )
-        .map_err(|e| e.to_string())?;
     }
     Ok(GetInstExchangeRewardResponse {
         ErrorCode: Some(ErrorCode::Success),

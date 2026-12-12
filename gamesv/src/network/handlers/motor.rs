@@ -1028,7 +1028,7 @@ pub fn handle_motor_task_one_key_reward_request(
     state: &mut State,
     req: MotorTaskOneKeyRewardRequest,
 ) -> Result<MotorTaskOneKeyRewardResponse, String> {
-    let mut updated_tree: Option<i32> = None;
+    let mut updated_trees = std::collections::BTreeSet::new();
     for task_id in req.TaskIds {
         let Some(pos) = state
             .player_components
@@ -1073,15 +1073,17 @@ pub fn handle_motor_task_one_key_reward_request(
             )
             .map_err(|e| e.to_string())?;
         }
-        updated_tree = Some(tree_type);
+        updated_trees.insert(tree_type);
     }
 
-    if let Some(tree_id) = updated_tree {
+    if !updated_trees.is_empty() {
         state.dirty_saves.mark_motor_dirty();
-        let tasks = build_motor_task_list_data(&state.player_components.motor, tree_id);
-        let _ = state
-            .conn
-            .push_msg(MotorTaskUpdateNotify::MSG_ID, &MotorTaskUpdateNotify { Task: tasks });
+        for tree_id in updated_trees {
+            let tasks = build_motor_task_list_data(&state.player_components.motor, tree_id);
+            let _ = state
+                .conn
+                .push_msg(MotorTaskUpdateNotify::MSG_ID, &MotorTaskUpdateNotify { Task: tasks });
+        }
     }
     Ok(MotorTaskOneKeyRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -2014,9 +2016,12 @@ pub fn handle_motor_fight_settle_request(
     let pc = &mut state.player_components.progress;
     let sub_lv = pc.info.get_key_int("motor:fight_sub_lv").max(1) as i32;
     let main_lv = if sub_lv >= 100_000 { sub_lv / 100 } else { sub_lv };
+    let run_active = pc.info.get_key_int("motor:fight_run_active") > 0;
     let kills = pc.info.get_key_int("motor_fight:run_kills").max(0) as i32;
     let score = pc.info.get_key_int("motor_fight:run_score").max(0);
-    let win = pc.info.get_key_int("motor_fight:run_deaths") == 0;
+    let win = run_active
+        && (kills > 0 || score > 0)
+        && pc.info.get_key_int("motor_fight:run_deaths") == 0;
     let is_first_clear = win && pc.info.mark_claim(&format!("motor_fight:clear:{sub_lv}"));
     let best_key = format!("motor_fight:best:{sub_lv}");
     let mf_best_key = format!("mf:best:{main_lv}");

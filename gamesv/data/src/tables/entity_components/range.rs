@@ -38,12 +38,18 @@ pub struct ShapeConfig {
     #[serde(default)]
     pub Rotator: Option<Vec3>,
     #[serde(default)]
+    pub VolumeKey: Option<String>,
+    #[serde(default)]
+    pub ActorRef: Option<serde_json::Value>,
+    #[serde(default)]
     pub CombinationShapes: Option<Vec<ShapeConfig>>,
 }
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct RangeComponent {
+    #[serde(default, deserialize_with = "super::super::de_present_bool")]
+    pub Disabled: Option<bool>,
     #[serde(default)]
     pub ExtraRange: Option<f32>,
     #[serde(default)]

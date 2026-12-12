@@ -418,15 +418,35 @@ fn bypasses_aki_logic_bridge(msg_id: u16) -> bool {
             | pb::FarmGoldLevelPlayRequest::MSG_ID
             | pb::FarmGoldPointRequest::MSG_ID
             | pb::EnableDamageRecordRequest::MSG_ID
+            | pb::AccessPathTimeServerConfigRequest::MSG_ID
+            | pb::UpdateAchievementInfoRequest::MSG_ID
+            | pb::GetMusicInfoRequest::MSG_ID
+            | pb::FavoriteMusicMotorCycleUpdateRequest::MSG_ID
+            | pb::FormationRequest::MSG_ID
+            | pb::RogueWeeklyRewardRequest::MSG_ID
+            | pb::RoguelikeWriteCatRewardRequest::MSG_ID
+            | pb::PhantomBattleMasterLevelRewardRequest::MSG_ID
+            | pb::CorniceMeetingRewardRequest::MSG_ID
+            | pb::FloroRanchPlayRefreshGachaRequest::MSG_ID
+            | pb::GameplayTagRequest::MSG_ID
+            | pb::RTimeStopAnimRequest::MSG_ID
+            | pb::UpdatePhantomEquipGroupRequest::MSG_ID
     )
 }
 
 pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), DispatchError> {
+    if matches!(message.header, Header::Response(_)) {
+        return Err(DispatchError::HandlerNotFound);
+    }
     let msg_id = message.header.message_id();
     let rpc_id = match message.header {
         Header::Request(req) => req.rpc_id,
         _ => 0,
     };
+    let expect_resp = response_id_for(msg_id).is_some();
+    if matches!(message.header, Header::Push(_)) && expect_resp {
+        return Err(DispatchError::HandlerNotFound);
+    }
     let payload = &message.payload;
 
     // 1. Universal primary: delegate requests to AkiLogicService unless handled natively by gamesv
@@ -1999,6 +2019,15 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::DeleteVisionEquipGroupResponse,
             echo::presets::handle_delete_vision_equip_group_request
         ),
+        pb::UpdatePhantomEquipGroupRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::UpdatePhantomEquipGroupRequest,
+            pb::UpdatePhantomEquipGroupResponse,
+            echo::presets::handle_update_phantom_equip_group_request
+        ),
         // Note: PhantomEquipGroupInfosRequest / AddPhantomEquipGroupRequest /
         // TopPhantomEquipGroupRequest / ChangePhantomEquipGroupNameRequest /
         // DeletePhantomEquipGroupRequest / UsePhantomEquipGroupRequest share the same MSG_IDs
@@ -2339,6 +2368,15 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::RenameFormationRequest,
             pb::RenameFormationResponse,
             formation::handle_rename_formation_request
+        ),
+        pb::FormationRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::FormationRequest,
+            pb::FormationResponse,
+            formation::handle_formation_request
         ),
         // skin (aliases sharing MSG_IDs: 20817, 26601, 28824, 16426, 25017)
         pb::LoadCalabashSkinInfoRequest::MSG_ID => req_noev!(
@@ -3768,6 +3806,24 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::EntityStaticHookMoveRequest,
             pb::EntityStaticHookMoveResponse,
             combat_sync::handle_entity_static_hook_move_request
+        ),
+        pb::GameplayTagRequest::MSG_ID => req_ev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::GameplayTagRequest,
+            pb::GameplayTagResponse,
+            combat_sync::handle_gameplay_tag_request
+        ),
+        pb::RTimeStopAnimRequest::MSG_ID => req_ev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::RTimeStopAnimRequest,
+            pb::RTimeStopAnimResponse,
+            combat_sync::handle_r_time_stop_anim_request
         ),
         pb::FsmStateBehaviorRequest::MSG_ID => req_ev!(
             state,
@@ -6435,6 +6491,15 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::MulPhantomBattleMasterLevelRewardResponse,
             phantom_battle::handle_mul_phantom_battle_master_level_reward_request
         ),
+        pb::PhantomBattleMasterLevelRewardRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::PhantomBattleMasterLevelRewardRequest,
+            pb::PhantomBattleMasterLevelRewardResponse,
+            phantom_battle::handle_phantom_battle_master_level_reward_request
+        ),
         // roguelike
         pb::RoguelikeStartRequest::MSG_ID => req_noev!(
             state,
@@ -6868,6 +6933,15 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::MulRogueWeeklyRewardResponse,
             roguelike::handle_mul_rogue_weekly_reward_request
         ),
+        pb::RogueWeeklyRewardRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::RogueWeeklyRewardRequest,
+            pb::RogueWeeklyRewardResponse,
+            roguelike::handle_rogue_weekly_reward_request
+        ),
         pb::RogueWhiteCatLimitedRewardRequest::MSG_ID => req_noev!(
             state,
             rpc_id,
@@ -6894,6 +6968,15 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::MulRoguelikeWriteCatRewardRequest,
             pb::MulRoguelikeWriteCatRewardResponse,
             roguelike::handle_mul_roguelike_write_cat_reward_request
+        ),
+        pb::RoguelikeWriteCatRewardRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::RoguelikeWriteCatRewardRequest,
+            pb::RoguelikeWriteCatRewardResponse,
+            roguelike::handle_roguelike_write_cat_reward_request
         ),
         pb::RoguelikeWriteCatBossRewardRequest::MSG_ID => req_noev!(
             state,
@@ -8356,6 +8439,15 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::FloroRanchPlayGachaRefreshRequest,
             pb::FloroRanchPlayGachaRefreshResponse,
             events_major::handle_floro_ranch_play_gacha_refresh_request
+        ),
+        pb::FloroRanchPlayRefreshGachaRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::FloroRanchPlayRefreshGachaRequest,
+            pb::FloroRanchPlayRefreshGachaResponse,
+            events_major::handle_floro_ranch_play_refresh_gacha_request
         ),
         pb::FloroRanchPlayRefreshShopRequest::MSG_ID => req_noev!(
             state,
@@ -9947,6 +10039,15 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::MulCorniceMeetingRewardRequest,
             pb::MulCorniceMeetingRewardResponse,
             events_misc::handle_mul_cornice_meeting_reward_request
+        ),
+        pb::CorniceMeetingRewardRequest::MSG_ID => req_noev!(
+            state,
+            rpc_id,
+            msg_id,
+            payload,
+            pb::CorniceMeetingRewardRequest,
+            pb::CorniceMeetingRewardResponse,
+            events_misc::handle_cornice_meeting_reward_request
         ),
         pb::DarkCoastInfoRequest::MSG_ID => req_noev!(
             state,

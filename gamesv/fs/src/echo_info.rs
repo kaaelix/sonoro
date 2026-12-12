@@ -176,6 +176,7 @@ pub struct CalabashInfo {
     pub projector_skins: Vec<ProjectorSkin>,
     pub discovered_monsters: Vec<DiscoveredMonster>,
     pub direct_refine_week_times: i32,
+    pub direct_refine_week: i64,
 }
 
 impl CalabashInfo {

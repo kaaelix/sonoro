@@ -543,6 +543,12 @@ impl DirtySaveQueue {
         self.flush_roles_and_weapons(fs, role_comp, weapon_comp)?;
 
         if let Some(scene_ref) = scene {
+            for &entity_id in &self.buff_entity_ids {
+                buff_timers.ensure_entity_registered(scene_ref, assets, entity_id, now_ms);
+            }
+            for &entity_id in &self.buff_entity_ids {
+                buff_timers.sync_entity_left_durations(scene_ref, entity_id, now_ms);
+            }
             if self.scene_all_dirty {
                 scene_ref.save(fs)?;
             } else {
@@ -568,23 +574,19 @@ impl DirtySaveQueue {
                     }
                 }
                 for &entity_id in &self.entity_net_ids {
-                    if !self.position_entity_ids.contains(&entity_id)
-                        && !self.buff_entity_ids.contains(&entity_id)
-                    {
+                    if !self.position_entity_ids.contains(&entity_id) {
                         scene_ref.save_entity_by_net_id(fs, entity_id)?;
                     }
                 }
                 for &entity_id in &self.position_entity_ids {
                     scene_ref.save_entity_by_net_id(fs, entity_id)?;
                 }
-            }
-            for &entity_id in &self.buff_entity_ids {
-                buff_timers.ensure_entity_registered(scene_ref, assets, entity_id, now_ms);
-            }
-            for &entity_id in &self.buff_entity_ids {
-                buff_timers.sync_entity_left_durations(scene_ref, entity_id, now_ms);
-                if !self.scene_all_dirty {
-                    scene_ref.save_entity_by_net_id(fs, entity_id)?;
+                for &entity_id in &self.buff_entity_ids {
+                    if !self.entity_net_ids.contains(&entity_id)
+                        && !self.position_entity_ids.contains(&entity_id)
+                    {
+                        scene_ref.save_entity_by_net_id(fs, entity_id)?;
+                    }
                 }
             }
         }

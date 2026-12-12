@@ -5,9 +5,10 @@ use sonoro_gamesv_data::tables::blueprint_config::EntityLogic;
 use sonoro_gamesv_data::tables::entity_components::components::Components;
 use sonoro_gamesv_data::tables::monster_property_growth::MonsterPropertyGrowth;
 use sonoro_proto::enums::EAttributeType;
+use sonoro_proto::pb::CombatReceiveData;
 use sonoro_proto::wire::PbEnum;
 
-use crate::component::entity::AttributeComponent;
+use crate::component::entity::{AttributeComponent, EntityType};
 
 const SCALE: i64 = 10000;
 const WORLD_LEVEL_BONUS_FIXED_ID: i32 = 10011;
@@ -117,6 +118,7 @@ fn is_fixed_special_elite(components: &Components, explicit_level: Option<i32>) 
     components
         .AiComponent
         .as_ref()
+        .filter(|ai| !ai.Disabled.unwrap_or(false))
         .and_then(|ai| ai.AiTeamLevelId)
         == Some(RED_NAME_AI_TEAM_LEVEL_ID)
 }
@@ -312,4 +314,92 @@ pub fn create_combat_attributes_with_trial(
         hardness_mode_id(components),
         rage_mode_id(components),
     ))
+}
+
+/// Rescales already-spawned scene monsters when `cur_world_level` changes so their level, max HP,
+/// combat stats, and proportional current HP update immediately without requiring reload/teleport.
+pub fn rescale_scene_monsters_for_world_level(
+    assets: &Assets,
+    scene: &mut crate::scene::Scene,
+    world_level: i32,
+) -> Vec<CombatReceiveData> {
+    let instance_id = scene.instance_id;
+    let trial_max_level = scene.active_trial_max_level(assets);
+    let max_enum = EAttributeType::MAX.to_i32();
+    let life_idx = attr_index(EAttributeType::Life);
+    let mut combat_pack = Vec::new();
+
+    for entity in &mut scene.entities {
+        if entity.config.entity_type != EntityType::Monster
+            || entity.config.config_id <= 0
+            || entity.attribute.is_none()
+        {
+            continue;
+        }
+        let Some(cfg) = crate::commands::entity::select_spawn_config(
+            assets,
+            i64::from(entity.config.config_id),
+            instance_id,
+            None,
+        ) else {
+            continue;
+        };
+        let Some(mut new_attr) = create_combat_attributes_with_trial(
+            assets,
+            &cfg.entity_config.ComponentsData,
+            cfg.blueprint_config.EntityLogic,
+            instance_id,
+            cfg.entity_config.AreaId,
+            world_level,
+            trial_max_level,
+        ) else {
+            continue;
+        };
+
+        let Some(old_attr) = entity.attribute.as_ref() else {
+            continue;
+        };
+        let old_life = old_attr.get_current(EAttributeType::Life);
+        let old_life_max = old_attr.get_current(EAttributeType::LifeMax);
+        let new_life_max = new_attr.get_current(EAttributeType::LifeMax);
+        let scaled_life = if old_life <= 0 {
+            0
+        } else if old_life_max > 0 && new_life_max > 0 {
+            ((i64::from(old_life) * i64::from(new_life_max)) / i64::from(old_life_max))
+                .clamp(1, i64::from(new_life_max)) as i32
+        } else {
+            new_life_max
+        };
+        new_attr.set_prop(EAttributeType::Life, scaled_life);
+
+        let limit = (max_enum as usize).min(new_attr.attributes.len());
+        let mut changed = Vec::new();
+        for idx in 1..limit {
+            if idx == life_idx {
+                continue;
+            }
+            if old_attr.attributes.get(idx) != new_attr.attributes.get(idx) {
+                changed.push(EAttributeType::from_i32_or_default(idx as i32));
+            }
+        }
+        if life_idx < limit && old_attr.attributes.get(life_idx) != new_attr.attributes.get(life_idx)
+        {
+            changed.push(EAttributeType::Life);
+        }
+        if changed.is_empty() {
+            continue;
+        }
+
+        if let Some(attr_slot) = entity.attribute.as_mut() {
+            *attr_slot = new_attr;
+            crate::helpers::attributes::generate_attr_messages(
+                &mut combat_pack,
+                entity.net_id,
+                attr_slot,
+                &changed,
+            );
+        }
+    }
+
+    combat_pack
 }

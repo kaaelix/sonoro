@@ -257,7 +257,7 @@ impl Kcp {
         }
 
         let count = buf.len().div_ceil(self.mss);
-        if !self.stream && count >= IKCP_WND_RCV as usize {
+        if !self.stream && (count > 256 || count >= IKCP_WND_RCV as usize) {
             return Err(KcpError::TooManyFragments);
         }
 

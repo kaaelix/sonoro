@@ -20,7 +20,7 @@ use sonoro_gamesv_fs::echo_info;
 use sonoro_gamesv_logic::commands;
 use sonoro_gamesv_logic::commands::{attribute, cheat, progression};
 use sonoro_gamesv_logic::event_queue::EventQueue;
-use sonoro_gamesv_logic::helpers::{calabash, client_compat};
+use sonoro_gamesv_logic::helpers::{calabash, client_compat, entity_attributes};
 use tokio::sync::oneshot;
 
 use super::aki_logic_bridge;
@@ -1306,6 +1306,20 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     job.int_a,
                 )
                 .map_err(|e| e.to_string())?;
+                let cur_wl = state.player_components.basic.info.attributes.cur_world_level;
+                if let Some(scene) = state.scene.as_mut() {
+                    let combat_pack = entity_attributes::rescale_scene_monsters_for_world_level(
+                        &state.assets,
+                        scene,
+                        cur_wl,
+                    );
+                    if !combat_pack.is_empty() {
+                        let _ = state.conn.push_msg(
+                            sonoro_proto::pb::CombatReceivePackNotify::MSG_ID,
+                            &sonoro_proto::pb::CombatReceivePackNotify { Data: combat_pack },
+                        );
+                    }
+                }
             }
             GmAction::SetRoleLevel => {
                 let subj = if job.target_str.is_empty() {

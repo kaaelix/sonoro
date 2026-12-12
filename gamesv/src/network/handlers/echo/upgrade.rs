@@ -145,7 +145,7 @@ pub fn handle_phantom_level_up_request(
                     ..Default::default()
                 });
             }
-            if fodder.func_value == 1 {
+            if (fodder.func_value & 1) != 0 {
                 return Ok(PhantomLevelUpResponse {
                     ErrorCode: Some(ErrorCode::ErrPhantomLevelUpMaterialLock),
                     ..Default::default()
@@ -744,8 +744,28 @@ pub fn handle_phantom_batch_polish_request(
     }
 
     let mut seen = HashSet::new();
-    let mut costs = Vec::new();
+    let mut costs: Vec<consume::CostItem> = Vec::new();
+    let mut total_count = 0i32;
     for stack in &req.StackEntries {
+        if stack.Count <= 0 {
+            return Ok(PhantomBatchPolishResponse {
+                ErrorCode: Some(ErrorCode::ErrPhantomConsumeItemCount),
+                ..Default::default()
+            });
+        }
+        let Some(next_total) = total_count.checked_add(stack.Count) else {
+            return Ok(PhantomBatchPolishResponse {
+                ErrorCode: Some(ErrorCode::ErrPhantomBatchPolishCount),
+                ..Default::default()
+            });
+        };
+        total_count = next_total;
+        if total_count > 10 {
+            return Ok(PhantomBatchPolishResponse {
+                ErrorCode: Some(ErrorCode::ErrPhantomBatchPolishCount),
+                ..Default::default()
+            });
+        }
         let inc_id = stack.IncrId;
         if !seen.insert(inc_id) {
             return Ok(PhantomBatchPolishResponse {
@@ -759,6 +779,12 @@ pub fn handle_phantom_batch_polish_request(
                 ..Default::default()
             });
         };
+        if stack.Count > item.stack_count.max(1) {
+            return Ok(PhantomBatchPolishResponse {
+                ErrorCode: Some(ErrorCode::ErrPhantomConsumeItemCount),
+                ..Default::default()
+            });
+        }
         let Some(item_config) = state.assets.tables.phantom_item.get_data_by_id(&item.id) else {
             return Ok(PhantomBatchPolishResponse {
                 ErrorCode: Some(ErrorCode::ErrPhantomConfigNotFound),
@@ -793,7 +819,9 @@ pub fn handle_phantom_batch_polish_request(
                 ..Default::default()
             });
         }
-        consume::append_int_map(&mut costs, &rarity_cfg.PolishCost);
+        for _ in 0..stack.Count {
+            consume::append_int_map(&mut costs, &rarity_cfg.PolishCost);
+        }
     }
 
     let paid = {
@@ -813,44 +841,59 @@ pub fn handle_phantom_batch_polish_request(
     }
 
     let mut changed_roles = Vec::new();
-    let mut update_infos = Vec::with_capacity(req.StackEntries.len());
+    let mut update_infos = Vec::with_capacity(total_count as usize);
     let mut split_infos = Vec::new();
 
     for stack in &req.StackEntries {
-        let inc_id = stack.IncrId;
-        if let Some(split) =
-            shared::split_single_from_stack(&state.fs, &mut state.player_components.echo, inc_id)?
-        {
-            split_infos.push(split);
+        let mut cur_id = stack.IncrId;
+        for copy_idx in 0..stack.Count {
+            let next_rem_id = if let Some(split) =
+                shared::split_single_from_stack(&state.fs, &mut state.player_components.echo, cur_id)?
+            {
+                let rem_id = split.RemainderItem.as_ref().map(|r| r.IncrId);
+                split_infos.push(split);
+                rem_id
+            } else {
+                None
+            };
+            let Some(item) = state.player_components.echo.echo_map.get_mut(&cur_id) else {
+                return Ok(PhantomBatchPolishResponse {
+                    ErrorCode: Some(ErrorCode::ErrPhantomItemNotExist),
+                    ..Default::default()
+                });
+            };
+            let Some(item_config) = state
+                .assets
+                .tables
+                .phantom_item
+                .get_data_by_id(&item.id)
+                .map(|r| r.into_owned())
+            else {
+                return Ok(PhantomBatchPolishResponse {
+                    ErrorCode: Some(ErrorCode::ErrPhantomConfigNotFound),
+                    ..Default::default()
+                });
+            };
+            if let Some(err) =
+                apply_main_prop_polish(&state.assets, item, &item_config, req.PhantomMainPropItemId)
+            {
+                return Ok(PhantomBatchPolishResponse {
+                    ErrorCode: Some(err),
+                    ..Default::default()
+                });
+            }
+            update_infos.push(item.to_proto(cur_id));
+            shared::append_roles_equipping_echo(
+                &state.player_components.echo,
+                cur_id,
+                &mut changed_roles,
+            );
+            if copy_idx + 1 < stack.Count
+                && let Some(rem_id) = next_rem_id
+            {
+                cur_id = rem_id;
+            }
         }
-        let Some(item) = state.player_components.echo.echo_map.get_mut(&inc_id) else {
-            return Ok(PhantomBatchPolishResponse {
-                ErrorCode: Some(ErrorCode::ErrPhantomItemNotExist),
-                ..Default::default()
-            });
-        };
-        let Some(item_config) = state
-            .assets
-            .tables
-            .phantom_item
-            .get_data_by_id(&item.id)
-            .map(|r| r.into_owned())
-        else {
-            return Ok(PhantomBatchPolishResponse {
-                ErrorCode: Some(ErrorCode::ErrPhantomConfigNotFound),
-                ..Default::default()
-            });
-        };
-        if let Some(err) =
-            apply_main_prop_polish(&state.assets, item, &item_config, req.PhantomMainPropItemId)
-        {
-            return Ok(PhantomBatchPolishResponse {
-                ErrorCode: Some(err),
-                ..Default::default()
-            });
-        }
-        update_infos.push(item.to_proto(inc_id));
-        shared::append_roles_equipping_echo(&state.player_components.echo, inc_id, &mut changed_roles);
     }
 
     state.dirty_saves.mark_echo_all_dirty();

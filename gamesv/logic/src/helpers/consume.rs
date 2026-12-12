@@ -5,8 +5,8 @@ use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_fs::inventory_info::InventoryInfo;
 use sonoro_proto::enums::{PlayerAttrKey, PlayerAttrType};
 use sonoro_proto::pb::{
-    NormalItem as PbNormalItem, NormalItemUpdateNotify, PlayerAttr, PlayerAttrNotify,
-    PlayerAttrValueOneof,
+    NormalItem as PbNormalItem, NormalItemRemoveNotify, NormalItemUpdateNotify, PlayerAttr,
+    PlayerAttrNotify, PlayerAttrValueOneof,
 };
 
 use crate::component::comp_util;
@@ -43,13 +43,7 @@ pub fn has_costs(
     for (id, needed) in totals {
         let owned = match id {
             2 => i64::from(basic_comp.info.attributes.coin),
-            3 => i64::from(
-                basic_comp
-                    .info
-                    .attributes
-                    .rare_coin
-                    .max(inventory_comp.info.normal_item_count(3)),
-            ),
+            3 => i64::from(basic_comp.info.attributes.rare_coin),
             4 => i64::from(basic_comp.info.attributes.cash_coin),
             _ => i64::from(inventory_comp.info.normal_item_count(id)),
         };
@@ -78,13 +72,15 @@ pub fn consume_costs<S: PushSink + ?Sized>(
         if entry.id <= 0 || entry.count <= 0 {
             continue;
         }
-        totals
-            .entry(entry.id)
-            .and_modify(|v| *v += entry.count)
-            .or_insert_with(|| {
-                ordered_ids.push(entry.id);
-                entry.count
-            });
+        if let Some(prev) = totals.get_mut(&entry.id) {
+            let Some(next) = prev.checked_add(entry.count) else {
+                return Ok(false);
+            };
+            *prev = next;
+        } else {
+            ordered_ids.push(entry.id);
+            totals.insert(entry.id, entry.count);
+        }
     }
     if ordered_ids.is_empty() {
         return Ok(true);
@@ -93,6 +89,7 @@ pub fn consume_costs<S: PushSink + ?Sized>(
     let mut basic_dirty = false;
     let mut inv_dirty = false;
     let mut updated_items = Vec::new();
+    let mut removed_item_ids = Vec::new();
     let mut attr_updates = Vec::new();
 
     for id in ordered_ids {
@@ -116,16 +113,9 @@ pub fn consume_costs<S: PushSink + ?Sized>(
                 )),
             });
         } else if id == 3 {
-            let next_val = basic_comp
-                .info
-                .attributes
-                .rare_coin
-                .max(inventory_comp.info.normal_item_count(3))
-                - count;
+            let next_val = basic_comp.info.attributes.rare_coin - count;
             basic_comp.info.attributes.rare_coin = next_val;
             basic_dirty = true;
-            let _ = inventory_comp.info.consume_normal_item(3, count);
-            inv_dirty = true;
             updated_items.push(PbNormalItem {
                 Id: 3,
                 Count: next_val,
@@ -154,11 +144,16 @@ pub fn consume_costs<S: PushSink + ?Sized>(
         } else {
             let _ = inventory_comp.info.consume_normal_item(id, count);
             inv_dirty = true;
-            updated_items.push(PbNormalItem {
-                Id: id,
-                Count: inventory_comp.info.normal_item_count(id),
-                ExpireTime: 0,
-            });
+            let remaining = inventory_comp.info.normal_item_count(id);
+            if remaining <= 0 {
+                removed_item_ids.push(id);
+            } else {
+                updated_items.push(PbNormalItem {
+                    Id: id,
+                    Count: remaining,
+                    ExpireTime: 0,
+                });
+            }
         }
     }
 
@@ -189,6 +184,14 @@ pub fn consume_costs<S: PushSink + ?Sized>(
             &NormalItemUpdateNotify {
                 NormalItemList: updated_items,
                 NoTips: true,
+            },
+        );
+    }
+    if !removed_item_ids.is_empty() {
+        sink.push(
+            NormalItemRemoveNotify::MSG_ID,
+            &NormalItemRemoveNotify {
+                NormalItemIdList: removed_item_ids,
             },
         );
     }

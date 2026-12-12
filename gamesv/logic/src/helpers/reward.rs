@@ -243,32 +243,14 @@ fn quest_drop_override_items(drop_id: i32) -> Option<&'static [RewardItem]> {
     }
 }
 
-fn preview_item_count(drop_id: i32, item_id: i32, raw_count: i32) -> i32 {
+fn preview_item_count(_drop_id: i32, item_id: i32, raw_count: i32) -> i32 {
     if raw_count > 0 {
         return raw_count;
     }
-    let tier = match drop_id % 10 {
-        2 | 6 => 2,
-        3 | 7 => 3,
-        4 | 8 => 4,
-        _ => 1,
-    };
-    match item_id {
-        1 => tier * 10,
-        2 => match tier {
-            1 => 1000,
-            2 => 2000,
-            3 => 4000,
-            _ => 8000,
-        },
-        3 => match tier {
-            1 => 5,
-            2 => 10,
-            3 => 20,
-            _ => 40,
-        },
-        43_010_001..=43_029_999 | 36_000_001..=36_000_999 => (tier + 1).min(4),
-        _ => 1,
+    if matches!(item_id, 1 | 2 | 3) {
+        0
+    } else {
+        1
     }
 }
 
@@ -287,10 +269,10 @@ pub fn preview_drop_items(assets: &Assets, drop_id: i32) -> Vec<RewardItem> {
         if item_id <= 0 {
             continue;
         }
-        grants.push(RewardItem {
-            item_id,
-            count: preview_item_count(drop_id, item_id, raw_count),
-        });
+        let count = preview_item_count(drop_id, item_id, raw_count);
+        if count > 0 {
+            grants.push(RewardItem { item_id, count });
+        }
     }
     grants
 }
@@ -581,20 +563,11 @@ pub fn grant_items<S: PushSink + ?Sized>(
                 .rare_coin
                 .saturating_add(entry.count);
             basic_dirty = true;
-            let old_count = ctx.inventory_comp.info.normal_item_count(3);
-            ctx.inventory_comp.info.add_normal_item(3, entry.count);
-            inv_dirty = true;
-            let new_total = ctx.inventory_comp.info.normal_item_count(3);
-            let pb_item = NormalItem {
+            upd_normal_list.push(NormalItem {
                 Id: 3,
-                Count: new_total,
+                Count: ctx.basic_comp.info.attributes.rare_coin,
                 ExpireTime: 0,
-            };
-            if old_count == 0 {
-                add_normal_list.push(pb_item);
-            } else {
-                upd_normal_list.push(pb_item);
-            }
+            });
             reward_infos.push(RewardItemInfo {
                 ShowPlanId: 0,
                 ItemId: 3,
@@ -625,8 +598,13 @@ pub fn grant_items<S: PushSink + ?Sized>(
             result.granted_count += 1;
             let now_sec = energy::now_seconds();
             energy::sync_energy(ctx.basic_comp, now_sec);
+            let was_below = ctx.basic_comp.info.energy_count < energy::WAVEPLATE_NATURAL_CAP;
             ctx.basic_comp.info.energy_count = energy::WAVEPLATE_HARD_CAP
                 .min(ctx.basic_comp.info.energy_count.saturating_add(entry.count));
+            if was_below && ctx.basic_comp.info.energy_count >= energy::WAVEPLATE_NATURAL_CAP {
+                ctx.basic_comp.info.last_renew_energy_time = now_sec;
+                ctx.basic_comp.info.last_store_energy_time = now_sec;
+            }
             basic_dirty = true;
             energy_dirty = true;
             reward_infos.push(RewardItemInfo {
@@ -804,11 +782,12 @@ pub fn grant_items<S: PushSink + ?Sized>(
     let mut world_level_promoted = false;
     if bonus_union_exp > 0 {
         add_union_exp(ctx.assets, ctx.basic_comp, bonus_union_exp, &mut result);
-        if result.leveled_up {
-            let target_wl =
-                compute_unlocked_world_level(ctx.assets, ctx.basic_comp.info.attributes.level, None);
-            world_level_promoted = apply_world_level_promotion(ctx.basic_comp, target_wl);
-        }
+        basic_dirty = true;
+    }
+    if result.leveled_up {
+        let target_wl =
+            compute_unlocked_world_level(ctx.assets, ctx.basic_comp.info.attributes.level, None);
+        world_level_promoted = apply_world_level_promotion(ctx.basic_comp, target_wl);
         basic_dirty = true;
     }
 
@@ -878,6 +857,33 @@ pub fn grant_items<S: PushSink + ?Sized>(
 
     if inv_dirty {
         ctx.save_inventory_dirty()?;
+    }
+
+    if !add_normal_list.is_empty() {
+        let mut dedup_add: Vec<NormalItem> = Vec::with_capacity(add_normal_list.len());
+        for entry in add_normal_list {
+            if let Some(existing) = dedup_add.iter_mut().find(|x| x.Id == entry.Id) {
+                existing.Count = entry.Count;
+            } else {
+                dedup_add.push(entry);
+            }
+        }
+        add_normal_list = dedup_add;
+    }
+    if !upd_normal_list.is_empty() {
+        let mut dedup_upd: Vec<NormalItem> = Vec::with_capacity(upd_normal_list.len());
+        for entry in upd_normal_list {
+            if let Some(add_existing) = add_normal_list.iter_mut().find(|a| a.Id == entry.Id) {
+                add_existing.Count = entry.Count;
+                continue;
+            }
+            if let Some(existing) = dedup_upd.iter_mut().find(|x| x.Id == entry.Id) {
+                existing.Count = entry.Count;
+            } else {
+                dedup_upd.push(entry);
+            }
+        }
+        upd_normal_list = dedup_upd;
     }
 
     if !add_normal_list.is_empty() {
@@ -979,7 +985,7 @@ fn add_union_exp(
     if amount <= 0 {
         return;
     }
-    basic_comp.info.attributes.exp += amount;
+    basic_comp.info.attributes.exp = basic_comp.info.attributes.exp.saturating_add(amount);
     let prev_level = basic_comp.info.attributes.level;
     apply_player_exp_level_up(
         assets,

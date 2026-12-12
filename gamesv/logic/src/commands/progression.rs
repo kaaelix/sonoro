@@ -651,9 +651,16 @@ fn clear_wavebands<S: PushSink + ?Sized>(
                     let Some(buffs) = storage.buffs.as_ref() else {
                         continue;
                     };
+                    let group_id = assets
+                        .tables
+                        .role_info
+                        .get_data_by_id(&role_id)
+                        .map(|r| r.ResonantChainGroupId)
+                        .filter(|&g| g > 0)
+                        .unwrap_or(role_id);
                     let mut handles_to_remove = Vec::new();
                     for chain in &assets.tables.resonant_chain.items {
-                        if chain.GroupId != role_id
+                        if chain.GroupId != group_id
                             || chain.GroupIndex > role.resonant_chain_group_index
                         {
                             continue;

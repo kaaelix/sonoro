@@ -16,7 +16,7 @@ use sonoro_proto::pb::{
     QuestBranchResponse, QuestBranchSelectRequest, QuestBranchSelectResponse,
     QuestFinishActionEndRequest, QuestFinishActionEndResponse, QuestFinishActionRequest,
     QuestFinishActionResponse, QuestRedDotRequest, QuestRedDotResponse, QuestReviewInfoRequest,
-    QuestReviewInfoResponse, QuestTreeInfoRequest, QuestTreeInfoResponse,
+    QuestFocusInfoNotify, QuestReviewInfoResponse, QuestTreeInfoRequest, QuestTreeInfoResponse,
     RoleFavorAcceptQuestRequest, RoleFavorAcceptQuestResponse, RoleQuestAcceptRequest,
     RoleQuestAcceptResponse, SetFocusModeDeterCondRequest, SetFocusModeDeterCondResponse,
     SetQuestFocusModeRequest, SetQuestFocusModeResponse, SubmitAwakeAndLoadEntityNodeRequest,
@@ -71,6 +71,12 @@ pub fn handle_set_quest_focus_mode_request(
             Reason: Some(QuestFocusReason::Request),
         },
     );
+    let _ = state.conn.push_msg(
+        QuestFocusInfoNotify::MSG_ID,
+        &QuestFocusInfoNotify {
+            FocusQuestId: req.QuestId,
+        },
+    );
     Ok(SetQuestFocusModeResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -82,6 +88,10 @@ pub fn handle_cancel_quest_focus_mode_request(
 ) -> Result<CancelQuestFocusModeResponse, String> {
     state.player_components.quest.info.focus_quest_id = 0;
     state.dirty_saves.mark_quest_dirty();
+    let _ = state.conn.push_msg(
+        QuestFocusInfoNotify::MSG_ID,
+        &QuestFocusInfoNotify { FocusQuestId: 0 },
+    );
     Ok(CancelQuestFocusModeResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

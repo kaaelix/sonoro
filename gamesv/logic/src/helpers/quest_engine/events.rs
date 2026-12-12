@@ -717,6 +717,7 @@ fn execute_wuwago_interact<S: PushSink + ?Sized>(
             comps
                 .EntityStateComponent
                 .as_ref()
+                .filter(|e| !e.Disabled.unwrap_or(false))
                 .and_then(|e| e.State.clone())
                 .filter(|s| !s.is_empty())
         })
@@ -1778,6 +1779,7 @@ fn resolve_entity_state_for_group_cond<S: PushSink + ?Sized>(
             .ComponentsData
             .EntityStateComponent
             .as_ref()
+            .filter(|esc| !esc.Disabled.unwrap_or(false))
             .and_then(|esc| esc.State.as_deref())
             .filter(|s| !s.is_empty())
         {
@@ -1788,6 +1790,7 @@ fn resolve_entity_state_for_group_cond<S: PushSink + ?Sized>(
                 .ComponentsData
                 .EntityStateComponent
                 .as_ref()
+                .filter(|esc| !esc.Disabled.unwrap_or(false))
                 .and_then(|esc| esc.State.as_deref())
                 .filter(|s| !s.is_empty())
         {
@@ -5237,6 +5240,40 @@ pub fn on_bt_set_timer_info<S: PushSink + ?Sized>(
     };
     let now_ms = now_millis();
     let bt = scene.adjust_bt_timer(owner_id, inc_id, node_id, timer_type, now_ms, second, set_type);
+    if bt.node_id > 0 {
+        let delta_ms = bt.end_time_ms.saturating_sub(now_ms);
+        let _ = delta_ms;
+        let (is_lp, _) = crate::helpers::quest_types::decode_tree_inc_id(inc_id);
+        let target_due_ms = if bt.paused && bt.pause_time_ms > 0 {
+            bt.end_time_ms
+                .saturating_add(now_ms.saturating_sub(bt.pause_time_ms).max(0))
+        } else {
+            bt.end_time_ms
+        };
+        if is_lp {
+            if let Some(prev) = scene.lp_timers.get_due_ms(owner_id, bt.node_id) {
+                let _ = scene
+                    .lp_timers
+                    .shift_due_ms_for(owner_id, bt.node_id, target_due_ms.saturating_sub(prev));
+            }
+            if let Some(prev) = scene.lp_fail_timers.get_due_ms(owner_id, bt.node_id) {
+                let _ = scene
+                    .lp_fail_timers
+                    .shift_due_ms_for(owner_id, bt.node_id, target_due_ms.saturating_sub(prev));
+            }
+        } else {
+            if let Some(prev) = scene.quest_timers.get_due_ms(owner_id, bt.node_id) {
+                let _ = scene
+                    .quest_timers
+                    .shift_due_ms_for(owner_id, bt.node_id, target_due_ms.saturating_sub(prev));
+            }
+            if let Some(prev) = scene.fail_timers.get_due_ms(owner_id, bt.node_id) {
+                let _ = scene
+                    .fail_timers
+                    .shift_due_ms_for(owner_id, bt.node_id, target_due_ms.saturating_sub(prev));
+            }
+        }
+    }
     let flow_end = scene.wall_to_flow_timestamp(bt.end_time_ms, now_ms);
     let flow_pause = if bt.pause_time_ms > 0 {
         scene.wall_to_flow_timestamp(bt.pause_time_ms, now_ms)

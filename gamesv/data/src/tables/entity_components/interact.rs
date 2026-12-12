@@ -170,6 +170,32 @@ pub struct InteractComponent {
     pub InterruptBehavior: Option<Vec<Action>>,
     #[serde(default)]
     pub AutoTriggerOptions: Option<Vec<i32>>,
+    #[serde(default)]
+    pub ExitRange: Option<i32>,
+    #[serde(default)]
+    pub InteractAdditionalInfo: Option<serde_json::Value>,
+    #[serde(default)]
+    pub InteractDefaultIcon: Option<String>,
+    #[serde(default)]
+    pub InteractPointOffset: Option<serde_json::Value>,
+    #[serde(default)]
+    pub InteractStyleType: Option<serde_json::Value>,
+    #[serde(default)]
+    pub IsWaitForTurnAroundComplete: Option<bool>,
+    #[serde(default)]
+    pub NotInterruptPlotModeLevelD: Option<bool>,
+    #[serde(default)]
+    pub PointIconConfig: Option<serde_json::Value>,
+    #[serde(default)]
+    pub PreFlow: Option<serde_json::Value>,
+    #[serde(default)]
+    pub RangesByTags: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub SectorRange: Option<serde_json::Value>,
+    #[serde(default)]
+    pub SectorRangeFromPlayerToEntity: Option<serde_json::Value>,
+    #[serde(default)]
+    pub TurnAroundType: Option<String>,
 }
 
 #[cfg(test)]

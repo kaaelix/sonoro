@@ -1413,7 +1413,11 @@ pub fn sync_teleport_range_states_after_teleport(
         {
             continue;
         }
-        let shape = components.RangeComponent.as_ref().and_then(|rc| rc.Shape.as_ref());
+        let shape = components
+            .RangeComponent
+            .as_ref()
+            .filter(|rc| !rc.Disabled.unwrap_or(false))
+            .and_then(|rc| rc.Shape.as_ref());
         let is_volume = shape.and_then(|sh| sh.Type.as_deref()) == Some("Volume");
         let inside = visible
             && !is_volume
@@ -4308,7 +4312,27 @@ pub fn remove_do_interact_options_for_node<S: PushSink + ?Sized>(
     remove_do_interact_options_for_bt_node(ctx, BtType::BtTypeQuest, quest_id, node_id);
 }
 
-pub fn remove_do_interact_options_for_bt_node<S: PushSink + ?Sized>(
+    pub fn remove_do_interact_options_for_bt<S: PushSink + ?Sized>(
+        ctx: &mut QuestContext<'_, S>,
+        bt_type: BtType,
+        owner_id: i32,
+    ) {
+        let Some(scene) = ctx.scene.as_deref_mut() else {
+            return;
+        };
+        let removed = scene.take_dynamic_interact_options_for_bt(bt_type, owner_id);
+        for opt in removed {
+            ctx.sink.push(
+                EntityRemoveDynamicInteractNotify::MSG_ID,
+                &EntityRemoveDynamicInteractNotify {
+                    OptionGuid: opt.option_guid.into_bytes(),
+                    EntityId: opt.entity_net_id,
+                },
+            );
+        }
+    }
+
+    pub fn remove_do_interact_options_for_bt_node<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     bt_type: BtType,
     owner_id: i32,
@@ -4962,6 +4986,7 @@ pub fn consume_hand_in_items<S: PushSink + ?Sized>(
     }
 
     let mut removed_any = false;
+    let mut consumed_iids = std::collections::BTreeSet::new();
     for it in items {
         let Value::Object(obj) = it else {
             continue;
@@ -4985,6 +5010,7 @@ pub fn consume_hand_in_items<S: PushSink + ?Sized>(
                     if ctx.inventory_comp.info.consume_normal_item(iid, take) {
                         rem -= take;
                         removed_any = true;
+                        consumed_iids.insert(iid);
                     }
                 }
             }
@@ -4992,6 +5018,37 @@ pub fn consume_hand_in_items<S: PushSink + ?Sized>(
     }
 
     if removed_any {
+        let mut updated_items = Vec::new();
+        let mut removed_ids = Vec::new();
+        for iid in consumed_iids {
+            let remaining = ctx.inventory_comp.info.normal_item_count(iid);
+            if remaining > 0 {
+                updated_items.push(sonoro_proto::pb::NormalItem {
+                    Id: iid,
+                    Count: remaining,
+                    ExpireTime: 0,
+                });
+            } else {
+                removed_ids.push(iid);
+            }
+        }
+        if !updated_items.is_empty() {
+            ctx.sink.push(
+                sonoro_proto::pb::NormalItemUpdateNotify::MSG_ID,
+                &sonoro_proto::pb::NormalItemUpdateNotify {
+                    NormalItemList: updated_items,
+                    NoTips: true,
+                },
+            );
+        }
+        if !removed_ids.is_empty() {
+            ctx.sink.push(
+                sonoro_proto::pb::NormalItemRemoveNotify::MSG_ID,
+                &sonoro_proto::pb::NormalItemRemoveNotify {
+                    NormalItemIdList: removed_ids,
+                },
+            );
+        }
         ctx.save_inventory_dirty()?;
     }
     Ok(true)

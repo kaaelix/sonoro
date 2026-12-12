@@ -342,6 +342,186 @@ pub fn handle_role_tag_change_request_with_state(
     }
 }
 
+pub fn handle_ai_blackboard_cd_request_with_pack(
+    common: Option<CombatCommon>,
+    receive_data_pack: &mut Vec<CombatReceiveData>,
+    req: AiBlackboardCdRequest,
+) -> AiBlackboardCdResponse {
+    push_combat_notify(
+        receive_data_pack,
+        common,
+        CombatNotifyDataMessageOneof::AiBlackboardCdNotify(
+            sonoro_proto::pb::AiBlackboardCdNotify {
+                AiBlackboardCdDel: Vec::new(),
+                AiBlackboardCdModify: req.AiBlackboardCdModify,
+                AiBlackboardCdComplete: req.AiBlackboardCdComplete,
+            },
+        ),
+    );
+    AiBlackboardCdResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    }
+}
+
+pub fn handle_r_time_stop_request_with_state(
+    state: &mut State,
+    req: RTimeStopRequest,
+) -> RTimeStopResponse {
+    if let Some(scene) = state.scene.as_mut() {
+        let scale = if !req.IsStopCharacter || req.Duration <= 0 {
+            1.0
+        } else {
+            0.0
+        };
+        scene.scene_time.set_time_stop_dilation(
+            sonoro_gamesv_logic::scene::now_millis(),
+            scale,
+            i64::from(req.Duration),
+        );
+    }
+    RTimeStopResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    }
+}
+
+pub fn handle_r_time_stop_inst_request_with_state(
+    state: &mut State,
+    req: RTimeStopInstRequest,
+) -> RTimeStopInstResponse {
+    if let Some(scene) = state.scene.as_mut() {
+        let dilation = if req.Flag { 0.0 } else { 1.0 };
+        scene.scene_time.set_time_stop_dilation(
+            sonoro_gamesv_logic::scene::now_millis(),
+            dilation,
+            i64::from(req.Duration),
+        );
+    }
+    RTimeStopInstResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    }
+}
+
+pub fn handle_ts_anim_stop_request_with_state(
+    state: &mut State,
+    req: TsAnimNotifyStateAbsoluteTimeStopRequest,
+) -> TsAnimNotifyStateAbsoluteTimeStopResponse {
+    if let Some(scene) = state.scene.as_mut() {
+        let dilation = if req.Duration <= 0 || req.Dilation >= 100 {
+            1.0
+        } else {
+            (f64::from(req.Dilation) / 100.0).clamp(0.0, 1.0)
+        };
+        scene.scene_time.set_time_stop_dilation(
+            sonoro_gamesv_logic::scene::now_millis(),
+            dilation,
+            i64::from(req.Duration),
+        );
+    }
+    TsAnimNotifyStateAbsoluteTimeStopResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    }
+}
+
+pub fn apply_ai_blackboard_params(
+    state: &mut State,
+    eid: i64,
+    params: Vec<sonoro_proto::pb::BlackboardParam>,
+) {
+    let cfg_id = if eid != 0 {
+        state
+            .scene
+            .as_ref()
+            .and_then(|sc| sc.find_config_id_by_net_id(eid))
+            .map_or(eid, i64::from)
+    } else {
+        0
+    };
+    let mut dirty = false;
+    let mut fsm_dirty = false;
+    for param in &params {
+        if param.Key.is_empty() {
+            continue;
+        }
+        let pkey = String::from_utf8_lossy(&param.Key);
+        let full_k = format!("ent_bb:{cfg_id}:{pkey}");
+        let mut fsm_val: Option<i32> = None;
+        let info = &mut state.player_components.progress.info;
+        match &param.Value {
+            Some(BlackboardParamValueOneof::IntValue(v)) => {
+                let next = i64::from(*v);
+                if info.get_key_int(&full_k) != next {
+                    info.set_key_int(&full_k, next);
+                    dirty = true;
+                }
+                fsm_val = Some(*v);
+            }
+            Some(BlackboardParamValueOneof::LongValue(v)) => {
+                if info.get_key_int(&full_k) != *v {
+                    info.set_key_int(&full_k, *v);
+                    dirty = true;
+                }
+                fsm_val = Some((*v).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+            }
+            Some(BlackboardParamValueOneof::BooleanValue(v)) => {
+                let next = i64::from(*v);
+                if info.get_key_int(&full_k) != next {
+                    info.set_key_int(&full_k, next);
+                    dirty = true;
+                }
+                fsm_val = Some(i32::from(*v));
+            }
+            Some(BlackboardParamValueOneof::StringValue(s)) => {
+                let next = String::from_utf8_lossy(s);
+                if info.get_key_str(&full_k) != next.as_ref() {
+                    info.set_key_str(&full_k, &next);
+                    dirty = true;
+                }
+            }
+            Some(BlackboardParamValueOneof::FloatValue(f)) if f.is_finite() => {
+                let next = (*f * 1000.0) as i64;
+                if info.get_key_int(&full_k) != next {
+                    info.set_key_int(&full_k, next);
+                    dirty = true;
+                }
+                fsm_val = Some(next.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+            }
+            _ => {}
+        }
+        if let Some(iv) = fsm_val
+            && eid != 0
+            && let Some(scene) = state.scene.as_mut()
+            && let Some(ent) = scene.entity_mut(eid)
+            && let Some(fsm) = ent.fsm.as_mut()
+        {
+            fsm.set_custom_blackboard_int(&pkey, iv);
+            fsm_dirty = true;
+        }
+    }
+    if fsm_dirty
+        && eid != 0
+        && let Some(scene) = state.scene.as_mut()
+    {
+        scene.mark_fsm_dirty(eid, wake_reason::BLACKBOARD);
+    }
+    if dirty {
+        state
+            .dirty_saves
+            .mark_progress(sonoro_gamesv_logic::scene::now_millis());
+    }
+    if let Some(coop) = state.coop_service.as_ref()
+        && !params.is_empty()
+    {
+        coop.broadcast_room_except(
+            state.player_id,
+            EntityBlackboardNotify::MSG_ID,
+            &EntityBlackboardNotify {
+                EntityId: eid,
+                Params: params,
+            },
+        );
+    }
+}
+
 pub fn handle_ai_blackboards_request_with_state(
     state: &mut State,
     common: Option<&CombatCommon>,
@@ -358,64 +538,7 @@ pub fn handle_ai_blackboards_request_with_state(
                 .filter(|&id| id != 0)
         })
         .unwrap_or(0);
-    let cfg_id = if eid != 0 {
-        state
-            .scene
-            .as_ref()
-            .and_then(|sc| sc.find_config_id_by_net_id(eid))
-            .map_or(eid, i64::from)
-    } else {
-        0
-    };
-    let mut dirty = false;
-    for param in &req.AiBlackboards {
-        if param.Key.is_empty() {
-            continue;
-        }
-        let pkey = String::from_utf8_lossy(&param.Key);
-        let full_k = format!("ent_bb:{cfg_id}:{pkey}");
-        let info = &mut state.player_components.progress.info;
-        match &param.Value {
-            Some(BlackboardParamValueOneof::IntValue(v)) => {
-                info.set_key_int(&full_k, i64::from(*v));
-                dirty = true;
-            }
-            Some(BlackboardParamValueOneof::LongValue(v)) => {
-                info.set_key_int(&full_k, *v);
-                dirty = true;
-            }
-            Some(BlackboardParamValueOneof::BooleanValue(v)) => {
-                info.set_key_int(&full_k, i64::from(*v));
-                dirty = true;
-            }
-            Some(BlackboardParamValueOneof::StringValue(s)) => {
-                info.set_key_str(&full_k, &String::from_utf8_lossy(s));
-                dirty = true;
-            }
-            Some(BlackboardParamValueOneof::FloatValue(f)) if f.is_finite() => {
-                info.set_key_int(&full_k, (*f * 1000.0) as i64);
-                dirty = true;
-            }
-            _ => {}
-        }
-    }
-    if dirty {
-        state
-            .dirty_saves
-            .mark_progress(sonoro_gamesv_logic::scene::now_millis());
-    }
-    if let Some(coop) = state.coop_service.as_ref()
-        && !req.AiBlackboards.is_empty()
-    {
-        coop.broadcast_room_except(
-            state.player_id,
-            EntityBlackboardNotify::MSG_ID,
-            &EntityBlackboardNotify {
-                EntityId: eid,
-                Params: req.AiBlackboards,
-            },
-        );
-    }
+    apply_ai_blackboard_params(state, eid, req.AiBlackboards);
     AiBlackboardsResponse {
         ErrorCode: Some(ErrorCode::Success),
     }

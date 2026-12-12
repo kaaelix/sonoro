@@ -280,11 +280,7 @@ impl Connection {
     #[allow(dead_code)]
     pub fn push_msg<M: PbMessage>(&self, msg_id: u16, message: &M) -> Result<(), &'static str> {
         let _guard = self.send_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let seq_no = self.next_seq_no();
-        if msg_id == LeaveSceneNotify::MSG_ID || msg_id == JoinSceneNotify::MSG_ID {
-            self.last_scene_transition_seq
-                .store(seq_no, Ordering::Release);
-        }
+        let seq_no = self.seq.load(Ordering::Acquire).wrapping_add(1);
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
         let payload = message.encode_to_vec();
         let bytes = encode_raw_alloc(
@@ -292,8 +288,14 @@ impl Connection {
             &payload,
             key.as_ref(),
         );
+        self.send_frame(bytes)?;
+        self.seq.store(seq_no, Ordering::Release);
+        if msg_id == LeaveSceneNotify::MSG_ID || msg_id == JoinSceneNotify::MSG_ID {
+            self.last_scene_transition_seq
+                .store(seq_no, Ordering::Release);
+        }
         self.record_downlink_frame(BufferedHeader::Push { seq_no, msg_id }, payload);
-        self.send_frame(bytes)
+        Ok(())
     }
 
     pub fn respond_with_msg_id<M: PbMessage>(
@@ -303,7 +305,7 @@ impl Connection {
         response: &M,
     ) -> Result<(), &'static str> {
         let _guard = self.send_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let seq_no = self.next_seq_no();
+        let seq_no = self.seq.load(Ordering::Acquire).wrapping_add(1);
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
         let payload = response.encode_to_vec();
         let bytes = encode_raw_alloc(
@@ -315,6 +317,8 @@ impl Connection {
             &payload,
             key.as_ref(),
         );
+        self.send_frame(bytes)?;
+        self.seq.store(seq_no, Ordering::Release);
         self.record_downlink_frame(
             BufferedHeader::Response {
                 seq_no,
@@ -323,7 +327,7 @@ impl Connection {
             },
             payload,
         );
-        self.send_frame(bytes)
+        Ok(())
     }
 
     pub fn respond_seq0_with_msg_id<M: PbMessage>(
@@ -352,11 +356,7 @@ impl Connection {
         raw_payload: &[u8],
     ) -> Result<(), &'static str> {
         let _guard = self.send_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let seq_no = self.next_seq_no();
-        if message_id == LeaveSceneNotify::MSG_ID || message_id == JoinSceneNotify::MSG_ID {
-            self.last_scene_transition_seq
-                .store(seq_no, Ordering::Release);
-        }
+        let seq_no = self.seq.load(Ordering::Acquire).wrapping_add(1);
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = encode_raw_alloc(
             Header::Push(PushHeader {
@@ -366,6 +366,12 @@ impl Connection {
             raw_payload,
             key.as_ref(),
         );
+        self.send_frame(bytes)?;
+        self.seq.store(seq_no, Ordering::Release);
+        if message_id == LeaveSceneNotify::MSG_ID || message_id == JoinSceneNotify::MSG_ID {
+            self.last_scene_transition_seq
+                .store(seq_no, Ordering::Release);
+        }
         self.record_downlink_frame(
             BufferedHeader::Push {
                 seq_no,
@@ -373,7 +379,7 @@ impl Connection {
             },
             raw_payload.to_vec(),
         );
-        self.send_frame(bytes)
+        Ok(())
     }
 
     pub fn respond_raw_with_message_id(
@@ -383,7 +389,7 @@ impl Connection {
         raw_payload: &[u8],
     ) -> Result<(), &'static str> {
         let _guard = self.send_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        let seq_no = self.next_seq_no();
+        let seq_no = self.seq.load(Ordering::Acquire).wrapping_add(1);
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
         let bytes = encode_raw_alloc(
             Header::Response(ResponseHeader {
@@ -394,6 +400,8 @@ impl Connection {
             raw_payload,
             key.as_ref(),
         );
+        self.send_frame(bytes)?;
+        self.seq.store(seq_no, Ordering::Release);
         self.record_downlink_frame(
             BufferedHeader::Response {
                 seq_no,
@@ -402,7 +410,7 @@ impl Connection {
             },
             raw_payload.to_vec(),
         );
-        self.send_frame(bytes)
+        Ok(())
     }
 }
 
@@ -522,6 +530,7 @@ pub fn drain_event_queue_best_effort(events: &mut EventQueue, state: &mut State)
 }
 
 fn drain_gameplay_deadlines(state: &mut State, now_ms: i64) -> bool {
+    super::handlers::chat::flush_pending_private_chats(state);
     let mut budget = GameplayBudget::start();
     let mut scheduled_changed = false;
 
@@ -916,6 +925,7 @@ fn register_online_coop(coop: &CoopService, s: &State, player_id: i32) {
     };
     let birthday = normalize_birthday_mmdd(info.birthday);
     let role_show_list = build_role_show_records(s);
+    coop.mark_live_session(player_id);
     coop.register_online(OnlinePlayer {
         player_id,
         sender: Arc::new(s.conn.clone()),
@@ -1040,6 +1050,7 @@ fn dispatch_state_batch(
         }
         conn.record_client_seq_no(&ready_message.header);
     }
+    super::handlers::chat::flush_pending_private_chats(&mut st);
     (st, true)
 }
 
@@ -1135,6 +1146,7 @@ async fn process_auth_inbound_message(
             player_id: None,
             enter: false,
             pending_reconnect: None,
+            pending_enter_rpc: None,
         },
     );
     let Ok((returned_conn, returned_auth, auth_ok)) =
@@ -1376,7 +1388,7 @@ async fn process_auth_inbound_message(
                 Some(st)
             }
         });
-        let Some(st) = await_init_servicing_heartbeats(
+        let Some(mut st) = await_init_servicing_heartbeats(
             handle,
             inbound_rx,
             &gameplay.connection,
@@ -1387,6 +1399,19 @@ async fn process_auth_inbound_message(
         else {
             return false;
         };
+        if let Some(enter_rpc) = auth.pending_enter_rpc.take()
+            && st
+                .conn
+                .respond(enter_rpc, &sonoro_proto::pb::EnterGameResponse::default())
+                .is_err()
+        {
+            st.cleanup();
+            session_manager.release(
+                handle,
+                gameplay.claimed_player_id.take().unwrap_or(st.player_id),
+            );
+            return false;
+        }
         gameplay.state = Some(st);
     }
 
@@ -1465,6 +1490,7 @@ pub async fn run_gameplay(
         player_id: None,
         enter: false,
         pending_reconnect: None,
+        pending_enter_rpc: None,
     };
     let mut deferred_inbound: Vec<Vec<u8>> = Vec::new();
 

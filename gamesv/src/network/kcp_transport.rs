@@ -519,18 +519,22 @@ impl Registry {
             return false;
         }
         let current_addr = session.handle.address();
-        if !registered_endpoint_matches(&current_addr, &from) {
-            if is_loopback_endpoint(&current_addr) && is_loopback_endpoint(&from) {
-                session.handle.set_address(from);
-            } else {
-                return false;
-            }
+        let addr_matched = registered_endpoint_matches(&current_addr, &from);
+        if !addr_matched
+            && is_loopback_endpoint(&current_addr) != is_loopback_endpoint(&from)
+        {
+            return false;
         }
 
         session.kcp.advance_clock(session.elapsed_ms(now_ms));
         if session.kcp.input(bytes).is_err() {
-            self.mark_closing(conv_id, CloseReason::InvalidKcpPacket);
+            if addr_matched {
+                self.mark_closing(conv_id, CloseReason::InvalidKcpPacket);
+            }
             return false;
+        }
+        if !addr_matched {
+            session.handle.set_address(from);
         }
         session.last_receive_time_ms = now_ms;
         flush_kcp_to_socket(session, socket, now_ms);

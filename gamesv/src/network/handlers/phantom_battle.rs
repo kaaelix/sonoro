@@ -26,7 +26,8 @@ use sonoro_proto::pb::{
     PhantomBattleEnterSlotRequest, PhantomBattleEnterSlotResponse, PhantomBattleEvolveRequest,
     PhantomBattleEvolveResponse, PhantomBattleFighterInfo, PhantomBattleGuideRewardRequest,
     PhantomBattleGuideRewardResponse, PhantomBattleHandCardInfo, PhantomBattleLeaveSlotRequest,
-    PhantomBattleLeaveSlotResponse, PhantomBattleNpcShowOverRequest,
+    PhantomBattleLeaveSlotResponse, PhantomBattleMasterLevelRewardRequest,
+    PhantomBattleMasterLevelRewardResponse, PhantomBattleNpcShowOverRequest,
     PhantomBattleNpcShowOverResponse, PhantomBattleReChallengeRequest,
     PhantomBattleReChallengeResponse, PhantomBattleReconstructCardRequest,
     PhantomBattleReconstructCardResponse, PhantomBattleRepeatedTaskRewardRequest,
@@ -301,33 +302,65 @@ pub fn handle_phantom_battle_round_over_request(
     events: &mut EventQueue,
     _req: PhantomBattleRoundOverRequest,
 ) -> Result<PhantomBattleRoundOverResponse, String> {
-    let round = state
-        .player_components
-        .progress
-        .info
-        .add_key_int("pb:round", 1);
     let active_ch = state
         .player_components
         .progress
         .info
         .get_key_int("pb:challenge") as i32;
+    if active_ch <= 0 {
+        return Ok(PhantomBattleRoundOverResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
+    let cur_round = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("pb:round")
+        .clamp(0, 3);
+    let round = if cur_round >= 3 {
+        3
+    } else {
+        state
+            .player_components
+            .progress
+            .info
+            .add_key_int("pb:round", 1)
+    };
+    let npc_life = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("pb:npc_life");
+    let prev_npc_life = if npc_life > 0 { npc_life } else { 30 };
+    let dmg = 10i64;
+    let next_npc_life = (prev_npc_life - dmg).max(0);
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int("pb:npc_life", next_npc_life);
     state.dirty_saves.mark_progress_dirty();
-    let is_final = round >= 3;
-    let npc_cur_life = (30 - (round.clamp(0, 3) as i32) * 10).max(0);
+    let is_final = round >= 3 || next_npc_life <= 0;
     let _ = state.conn.push_msg(
         PhantomBattleBvBSettleNotify::MSG_ID,
         &PhantomBattleBvBSettleNotify {
-            NpcOriginalDamage: 10,
-            NpcCurLife: npc_cur_life,
+            NpcOriginalDamage: dmg as i32,
+            NpcCurLife: next_npc_life as i32,
             IsFinalSettle: is_final,
             IsWin: is_final,
             PlayerDeductLife: 0,
             PlayerOriginalDamage: 0,
-            NpcDeductLife: 10,
+            NpcDeductLife: dmg as i32,
             PlayerCurLife: 30,
         },
     );
-    if is_final && active_ch > 0 {
+    if is_final {
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int("pb:challenge", 0);
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_bvb_finish(&mut qctx, active_ch);
     }
@@ -703,13 +736,27 @@ fn claim_pb_reward_ids_with_fallback(
     ids: &[i32],
     fallback: &[reward::RewardItem],
 ) -> Result<(), String> {
+    let mut dirty = false;
     for &id in ids {
+        if id <= 0 {
+            continue;
+        }
+        if fallback.is_empty()
+            && state
+                .assets
+                .reward_index
+                .get_row(table, i64::from(id))
+                .is_none()
+        {
+            continue;
+        }
         if state
             .player_components
             .progress
             .info
             .mark_claim(&format!("{prefix}:{id}"))
         {
+            dirty = true;
             let mut rctx = state.reward_context();
             reward::grant_table_reward(
                 &mut rctx,
@@ -724,7 +771,9 @@ fn claim_pb_reward_ids_with_fallback(
             .map_err(|e| e.to_string())?;
         }
     }
-    state.dirty_saves.mark_progress_dirty();
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(())
 }
 
@@ -820,7 +869,13 @@ pub fn handle_phantom_battle_repeated_task_reward_request(
 ) -> Result<PhantomBattleRepeatedTaskRewardResponse, String> {
     let mut dirty = false;
     for &tid in &req.TaskId {
-        if tid <= 0 {
+        if tid <= 0
+            || state
+                .assets
+                .reward_index
+                .get_row("PhantomBattleTask", i64::from(tid))
+                .is_none()
+        {
             continue;
         }
         let done_cnt = state
@@ -830,7 +885,7 @@ pub fn handle_phantom_battle_repeated_task_reward_request(
             .get_key_int(&format!("pb:rtask_done:{tid}"));
         let clm_key = format!("pb:rtask_cnt:{tid}");
         let claimed_cnt = state.player_components.progress.info.get_key_int(&clm_key);
-        if done_cnt > 0 && claimed_cnt >= done_cnt {
+        if done_cnt <= 0 || claimed_cnt >= done_cnt {
             continue;
         }
         state.player_components.progress.info.add_key_int(&clm_key, 1);
@@ -867,6 +922,21 @@ pub fn handle_phantom_battle_role_reward_request(
         &[req.PhantomBattleRoleId],
     )?;
     Ok(PhantomBattleRoleRewardResponse {
+        ErrorCode: Some(ErrorCode::Success),
+    })
+}
+
+pub fn handle_phantom_battle_master_level_reward_request(
+    state: &mut State,
+    req: PhantomBattleMasterLevelRewardRequest,
+) -> Result<PhantomBattleMasterLevelRewardResponse, String> {
+    claim_pb_reward_ids(
+        state,
+        "pb_master",
+        "PhantomBattleMasterLevel",
+        &[req.PhantomBattleMasterLevelId],
+    )?;
+    Ok(PhantomBattleMasterLevelRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
 }

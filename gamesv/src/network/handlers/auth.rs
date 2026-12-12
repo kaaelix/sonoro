@@ -35,6 +35,7 @@ pub struct AuthSessionState {
     pub player_id: Option<i32>,
     pub enter: bool,
     pub pending_reconnect: Option<PendingReconnect>,
+    pub pending_enter_rpc: Option<u16>,
 }
 
 fn now_millis() -> i64 {
@@ -323,22 +324,16 @@ fn handle_reconnect(
 ) -> Result<(), String> {
     let token_str = String::from_utf8_lossy(&req.ReconnectToken);
     let mut resolved_player_id = req.PlayerId;
-    if resolved_player_id <= 0 && token_str.len() == RECONNECT_TOKEN_BYTES * 2 {
-        if let Some(known_pid) = auth.player_id
-            && validate_reconnect_token(fs, known_pid, &token_str).unwrap_or(false)
-        {
-            resolved_player_id = known_pid;
-        }
-        if resolved_player_id <= 0 {
-            let fallback_pid = 597_938_510;
-            if validate_reconnect_token(fs, fallback_pid, &token_str).unwrap_or(false) {
-                resolved_player_id = fallback_pid;
-            }
-        }
+    if resolved_player_id <= 0
+        && token_str.len() == RECONNECT_TOKEN_BYTES * 2
+        && let Some(known_pid) = auth.player_id
+        && validate_reconnect_token(fs, known_pid, &token_str).unwrap_or(false)
+    {
+        resolved_player_id = known_pid;
     }
 
     if resolved_player_id <= 0 {
-        conn.respond(
+        conn.respond_seq0(
             rpc_id,
             &ReconnectResponse {
                 ErrorCode: Some(ErrorCode::ErrReconnectGwgetGatePlayerFailed),
@@ -357,7 +352,7 @@ fn handle_reconnect(
         .map_err(|e| e.to_string())?
         .is_none()
     {
-        conn.respond(
+        conn.respond_seq0(
             rpc_id,
             &ReconnectResponse {
                 ErrorCode: Some(ErrorCode::ErrReconnectGwgetGatePlayerFailed),
@@ -375,19 +370,13 @@ fn handle_reconnect(
         .read_file(&fresh_path)
         .map_err(|e| e.to_string())?
         .is_some();
-    let token_valid = if token_str.is_empty() && has_fresh_marker {
+    let token_valid = validate_reconnect_token(fs, resolved_player_id, &token_str).unwrap_or(false);
+    if token_valid && has_fresh_marker {
         let _ = fs.delete_file(&fresh_path);
-        true
-    } else {
-        let valid = validate_reconnect_token(fs, resolved_player_id, &token_str).unwrap_or(false);
-        if valid && has_fresh_marker {
-            let _ = fs.delete_file(&fresh_path);
-        }
-        valid
-    };
+    }
 
     if !token_valid {
-        conn.respond(
+        conn.respond_seq0(
             rpc_id,
             &ReconnectResponse {
                 ErrorCode: Some(ErrorCode::ErrReconnectGwgetGatePlayerFailed),
@@ -450,8 +439,7 @@ fn handle_enter_game(
     }
 
     auth.enter = true;
-    conn.respond(rpc_id, &EnterGameResponse::default())
-        .map_err(|e| e.to_string())?;
+    auth.pending_enter_rpc = Some(rpc_id);
     Ok(())
 }
 
@@ -466,6 +454,17 @@ fn issue_reconnect_token(fs: &FileSystem, player_id: i32) -> io::Result<String> 
     Ok(hex)
 }
 
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn validate_reconnect_token(fs: &FileSystem, player_id: i32, token: &str) -> io::Result<bool> {
     if token.len() != RECONNECT_TOKEN_BYTES * 2 {
         return Ok(false);
@@ -473,7 +472,7 @@ fn validate_reconnect_token(fs: &FileSystem, player_id: i32, token: &str) -> io:
     let Some(saved) = fs.read_file(&reconnect_token_path(player_id))? else {
         return Ok(false);
     };
-    Ok(saved == token.as_bytes())
+    Ok(constant_time_eq_bytes(&saved, token.as_bytes()))
 }
 
 fn reconnect_token_path(player_id: i32) -> String {

@@ -36,10 +36,15 @@ pub enum CalculationPolicy {
     AddFromAttrRate = 9,
 }
 
-fn is_base_scaled_attr(attr: EAttributeType) -> bool {
+fn is_advance_multiply_attr(attr: EAttributeType) -> bool {
     matches!(
         attr,
-        EAttributeType::LifeMax | EAttributeType::Atk | EAttributeType::Def
+        EAttributeType::CdReduse
+            | EAttributeType::ToughChange
+            | EAttributeType::SkillToughRatio
+            | EAttributeType::SpeedRatio
+            | EAttributeType::AutoAttackSpeed
+            | EAttributeType::CastAttackSpeed
     )
 }
 
@@ -85,6 +90,29 @@ fn magnitude_at_level(buff_data: &Buff, level: i32) -> i32 {
     buff_data.ModifierMagnitude[idx.min(buff_data.ModifierMagnitude.len() - 1)]
 }
 
+fn magnitude2_at_level(buff_data: &Buff, level: i32) -> i32 {
+    if buff_data.ModifierMagnitude2.is_empty() {
+        return 0;
+    }
+    let idx = (level - 1).max(0) as usize;
+    buff_data.ModifierMagnitude2[idx.min(buff_data.ModifierMagnitude2.len() - 1)]
+}
+
+fn read_source_attr_value(attr_comp: &AttributeComponent, attr_id: i32, calc_type: i32) -> i32 {
+    let Some(a) = (attr_id >= 0)
+        .then(|| attr_comp.attributes.get(attr_id as usize))
+        .flatten()
+    else {
+        return 0;
+    };
+    match calc_type {
+        0 => a.base,
+        1 => a.current,
+        2 => a.current - a.base,
+        _ => a.current,
+    }
+}
+
 fn resolve_from_attr_source<'a>(
     scene: Option<&'a Scene>,
     target_id: i64,
@@ -104,56 +132,71 @@ fn resolve_from_attr_source<'a>(
     }
 }
 
+fn compute_attr_policy_f64(
+    source_attr: &AttributeComponent,
+    buff_data: &Buff,
+    level: i32,
+    apply_period_1102: bool,
+    is_rate: bool,
+) -> Option<f64> {
+    let &based_attr_id = buff_data.CalculationPolicy.get(1)?;
+    let src_calc_type = buff_data.CalculationPolicy.get(3).copied().unwrap_or(0);
+    let mut source_value = f64::from(read_source_attr_value(source_attr, based_attr_id, src_calc_type));
+    let min_required = buff_data.CalculationPolicy.get(5).copied().unwrap_or(0);
+    if min_required != 0 {
+        source_value -= f64::from(min_required);
+        if source_value <= 0.0 {
+            return None;
+        }
+    }
+    let ratio = buff_data.CalculationPolicy.get(6).copied().unwrap_or(0);
+    if ratio != 0 {
+        source_value /= f64::from(ratio);
+        if buff_data.CalculationPolicy.get(8).copied() == Some(1) {
+            source_value = source_value.floor();
+        }
+    }
+
+    let v1 = f64::from(magnitude_at_level(buff_data, level));
+    if is_rate {
+        return Some(source_value * (v1 / 1e4));
+    }
+
+    let v2 = f64::from(magnitude2_at_level(buff_data, level));
+    let mut calculated = source_value * (v1 / 1e4) + v2;
+    if apply_period_1102 && buff_data.Id == 1102 && buff_data.Period > 0.0 {
+        // HardnessRecover is specified per second while Buff 1102 ticks on a 0.1s period.
+        calculated *= f64::from(buff_data.Period);
+    }
+    if let Some(&max_val) = buff_data.CalculationPolicy.get(7).filter(|&&m| m != 0) {
+        let max_f = f64::from(max_val);
+        if calculated > max_f {
+            calculated = max_f;
+        }
+    }
+    Some(calculated)
+}
+
 fn compute_from_attr_raw(
     source_attr: &AttributeComponent,
     buff_data: &Buff,
     level: i32,
 ) -> Option<i32> {
-    let &based_attr_id = buff_data.CalculationPolicy.get(1)?;
-    let modifier = f64::from(magnitude_at_level(buff_data, level));
-    let raw_source = attributes::get_attr_by_id(source_attr, based_attr_id);
-    let source_value = f64::from(raw_source);
-    let min_required = buff_data
-        .CalculationPolicy
-        .get(5)
-        .copied()
-        .map_or(0.0, f64::from);
-    if source_value < min_required {
-        return None;
-    }
-
-    let conversion_factor = buff_data
-        .CalculationPolicy
-        .get(6)
-        .copied()
-        .map_or(1.0, |v| f64::from(v).max(1.0));
-    let max_value = buff_data
-        .CalculationPolicy
-        .get(7)
-        .copied()
-        .map_or(f64::from(i32::MAX), f64::from);
-
-    let calculated = ((source_value - min_required) / conversion_factor) * (modifier / 1e4);
-    let scaled = if buff_data.Id == 1102 && buff_data.Period > 0.0 {
-        // HardnessRecover is specified per second while Buff 1102 ticks on a 0.1s period.
-        calculated * f64::from(buff_data.Period)
-    } else {
-        calculated
-    };
-    Some(scaled.min(max_value).trunc() as i32)
+    compute_attr_policy_f64(source_attr, buff_data, level, true, false).map(|v| v.trunc() as i32)
 }
 
-fn compute_from_attr_delta(
+fn compute_from_attr_delta_with_mode(
     scene: Option<&Scene>,
     target_id: i64,
     instigator_id: i64,
     target_attr: &AttributeComponent,
     buff_data: &Buff,
     level: i32,
-) -> Option<i32> {
+    is_rate: bool,
+) -> Option<f64> {
     let source_attr =
         resolve_from_attr_source(scene, target_id, instigator_id, None, target_attr, buff_data)?;
-    compute_from_attr_raw(source_attr, buff_data, level)
+    compute_attr_policy_f64(source_attr, buff_data, level, false, is_rate)
 }
 
 fn compute_override_from_attr(
@@ -161,10 +204,7 @@ fn compute_override_from_attr(
     buff_data: &Buff,
     level: i32,
 ) -> Option<i32> {
-    let &based_attr_id = buff_data.CalculationPolicy.get(1)?;
-    let src_val = attributes::get_attr_by_id(source_attr, based_attr_id);
-    let modifier = magnitude_at_level(buff_data, level);
-    Some((f64::from(src_val) * f64::from(modifier) / 1e4).round() as i32)
+    compute_attr_policy_f64(source_attr, buff_data, level, false, false).map(|v| v.round() as i32)
 }
 
 fn scale_rate_bp(attr_type: EAttributeType, target_attr: &AttributeComponent, bp: i32) -> i32 {
@@ -176,10 +216,6 @@ fn scale_rate_bp(attr_type: EAttributeType, target_attr: &AttributeComponent, bp
 }
 
 fn compute_rate_reference(attr_type: EAttributeType, target_attr: &AttributeComponent) -> i32 {
-    if is_base_scaled_attr(attr_type) {
-        let idx = attr_type.to_i32() as usize;
-        return target_attr.attributes.get(idx).map_or(0, |a| a.base);
-    }
     if is_pooled_attr(attr_type) {
         if let Some(max_attr) = attributes::get_related_attr(attr_type, RelatedAttrKind::Max) {
             let max_val = attributes::get_attr_value(target_attr, max_attr);
@@ -189,7 +225,8 @@ fn compute_rate_reference(attr_type: EAttributeType, target_attr: &AttributeComp
         }
         return attributes::get_attr_value(target_attr, attr_type);
     }
-    10_000
+    let idx = attr_type.to_i32() as usize;
+    target_attr.attributes.get(idx).map_or(0, |a| a.base)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,7 +683,9 @@ pub fn sync_continuous_buff_modifiers(
         }
     }
 
-    let mut desired = vec![0i64; ATTR_COUNT];
+    let mut add_val = vec![0.0f64; ATTR_COUNT];
+    let mut add_rate_bp = vec![0.0f64; ATTR_COUNT];
+    let mut advance_mult = vec![1.0f64; ATTR_COUNT];
     let mut override_targets: Vec<Option<i64>> = vec![None; ATTR_COUNT];
     for info in &buff_infos {
         let is_prebaked = prebaked_handles.contains(&info.HandleId);
@@ -697,45 +736,67 @@ pub fn sync_continuous_buff_modifiers(
         } else {
             &attr_snapshot
         };
-        let per_stack: i64 = match policy {
-            CalculationPolicy::AddValue => i64::from(magnitude_at_level(&buff_data, level)),
-            CalculationPolicy::AddRate => {
-                let modifier = magnitude_at_level(&buff_data, level);
-                i64::from(scale_rate_bp(
-                    buff_data.GameAttributeID,
-                    &attr_snapshot,
-                    modifier,
-                ))
+        let needs_adv = is_advance_multiply_attr(buff_data.GameAttributeID);
+        let stacks_f = f64::from(stacks);
+        match policy {
+            CalculationPolicy::AddValue => {
+                let v = f64::from(magnitude_at_level(&buff_data, level));
+                if needs_adv {
+                    let factor = v * 1e-4 + 1.0;
+                    if factor > 0.0 {
+                        advance_mult[attr_idx] *= factor.powi(stacks);
+                    }
+                } else {
+                    add_val[attr_idx] += v * stacks_f;
+                }
             }
-            CalculationPolicy::AddFromAttr => i64::from(
-                compute_from_attr_delta(
+            CalculationPolicy::AddRate => {
+                add_rate_bp[attr_idx] += f64::from(magnitude_at_level(&buff_data, level)) * stacks_f;
+            }
+            CalculationPolicy::AddFromAttr => {
+                let v = compute_from_attr_delta_with_mode(
                     Some(scene),
                     entity_id,
                     info.InstigatorId,
                     target_src_attr,
                     &buff_data,
                     level,
+                    false,
                 )
-                .unwrap_or(0),
-            ),
+                .unwrap_or(0.0);
+                if needs_adv {
+                    let factor = v * 1e-4 + 1.0;
+                    if factor > 0.0 {
+                        advance_mult[attr_idx] *= factor.powi(stacks);
+                    }
+                } else {
+                    add_val[attr_idx] += v * stacks_f;
+                }
+            }
             CalculationPolicy::AddFromAttrRate => {
-                let bp = compute_from_attr_delta(
+                let bp = compute_from_attr_delta_with_mode(
                     Some(scene),
                     entity_id,
                     info.InstigatorId,
                     target_src_attr,
                     &buff_data,
                     level,
+                    true,
                 )
-                .unwrap_or(0);
-                i64::from(scale_rate_bp(buff_data.GameAttributeID, &attr_snapshot, bp))
+                .unwrap_or(0.0);
+                add_rate_bp[attr_idx] += bp * stacks_f;
+            }
+            CalculationPolicy::AdvancedMultiplyMagnitude1 => {
+                let factor = f64::from(magnitude_at_level(&buff_data, level)) * 1e-4;
+                if factor > 0.0 {
+                    advance_mult[attr_idx] *= factor.powi(stacks);
+                }
             }
             CalculationPolicy::OverrideValue => {
                 if !is_prebaked {
                     override_targets[attr_idx] =
                         Some(i64::from(magnitude_at_level(&buff_data, level)));
                 }
-                continue;
             }
             CalculationPolicy::OverrideFromAttr => {
                 if !is_prebaked
@@ -752,18 +813,25 @@ pub fn sync_continuous_buff_modifiers(
                 {
                     override_targets[attr_idx] = Some(i64::from(override_val));
                 }
-                continue;
             }
-            _ => 0,
-        };
-        desired[attr_idx] += per_stack * i64::from(stacks);
+            _ => {}
+        }
     }
 
+    let mut desired = vec![0i64; ATTR_COUNT];
     for i in 0..ATTR_COUNT {
+        let base_i64 = i64::from(attr_snapshot.attributes[i].base);
         if let Some(override_val) = override_targets[i] {
-            let non_buff_total = i64::from(attr_snapshot.attributes[i].base)
-                + (i64::from(attr_snapshot.attributes[i].increment) - prev[i]);
-            desired[i] += override_val - non_buff_total;
+            let non_buff_total =
+                base_i64 + (i64::from(attr_snapshot.attributes[i].increment) - prev[i]);
+            desired[i] = override_val - non_buff_total;
+        } else {
+            let rate_factor = add_rate_bp[i] * 1e-4 + 1.0;
+            let evaluated = ((base_i64 as f64) * rate_factor + add_val[i]) * advance_mult[i];
+            let clamped = evaluated
+                .floor()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i64;
+            desired[i] = clamped - base_i64;
         }
     }
 
@@ -868,7 +936,7 @@ pub fn sync_buff_shield(
             .and_then(|e| e.attribute.as_ref())
             .or(scene.entities[idx].attribute.as_ref())
             .map_or(0, |attr| {
-                attributes::get_attr_by_id(attr, shield_cfg.RefrenceAttribute).max(0)
+                read_source_attr_value(attr, shield_cfg.RefrenceAttribute, shield_cfg.AttributeType).max(0)
             });
 
         let lv_idx = (buff_info.Level - 1).max(0) as usize;

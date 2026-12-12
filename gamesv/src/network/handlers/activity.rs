@@ -389,15 +389,20 @@ fn build_team_parkour_activity(
         .filter(|r| r.ActivityId == activity_id)
         .map(|r| {
             let target = r.RewardThreshold.max(1);
+            let current = info
+                .get_key_int(&format!("team_pk:prog:{activity_id}"))
+                .clamp(0, i64::from(target)) as i32;
             let claimed = info.has_claim(&format!("team_pk:{activity_id}:{}", r.Id));
             ActivityTask {
                 Id: r.Id,
-                Current: target,
+                Current: if claimed { target } else { current },
                 Target: target,
                 Status: Some(if claimed {
                     ActivityTaskState::ActivityTaskTaken
-                } else {
+                } else if current >= target {
                     ActivityTaskState::ActivityTaskFinish
+                } else {
+                    ActivityTaskState::ActivityTaskRunning
                 }),
                 ..Default::default()
             }
@@ -794,8 +799,13 @@ pub fn build_activity_list(
         }
 
         let act_data = if act_type == ActivityType::Sign {
+            let today_idx = (energy::now_seconds() - 4 * 3_600).div_euclid(86_400);
+            let signed_today = progress_comp
+                .info
+                .get_key_int(&format!("sign_day:{}", def.Id))
+                == today_idx;
             let mut sign_states = Vec::with_capacity(7);
-            let mut prev_claimed = true;
+            let mut prev_claimed = !signed_today;
             for day_idx in 0..7 {
                 let key = format!("sign_act:{}:{day_idx}", def.Id);
                 if progress_comp.info.has_claim(&key) {

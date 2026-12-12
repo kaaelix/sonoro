@@ -169,7 +169,13 @@ pub fn get_related_attr(attr_type: EAttributeType, kind: RelatedAttrKind) -> Opt
             EAttributeType::SpecialEnergy3 => Some(EAttributeType::SpecialEnergy3Max),
             EAttributeType::SpecialEnergy4 => Some(EAttributeType::SpecialEnergy4Max),
             EAttributeType::SpecialEnergy5 => Some(EAttributeType::SpecialEnergy5Max),
-            EAttributeType::ElementEnergy => Some(EAttributeType::ElementEnergyMax),
+            EAttributeType::ElementEnergy
+            | EAttributeType::ElementPower1
+            | EAttributeType::ElementPower2
+            | EAttributeType::ElementPower3
+            | EAttributeType::ElementPower4
+            | EAttributeType::ElementPower5
+            | EAttributeType::ElementPower6 => Some(EAttributeType::ElementEnergyMax),
             EAttributeType::Hardness => Some(EAttributeType::HardnessMax),
             EAttributeType::Tough => Some(EAttributeType::ToughMax),
             EAttributeType::Rage => Some(EAttributeType::RageMax),
@@ -211,12 +217,20 @@ const ATTR_ALLOW_NEGATIVES: &[EAttributeType] = &[
     EAttributeType::DamageResistanceElement5,
     EAttributeType::DamageResistanceElement6,
     EAttributeType::ParalysisTimeRecover,
+    EAttributeType::HealedChange,
 ];
 
 fn clamp_attr(attr_type: EAttributeType, value: i32, max_value: Option<i32>) -> i32 {
     match attr_type {
         EAttributeType::AutoAttackSpeed | EAttributeType::CastAttackSpeed => value.clamp(0, 20000),
-        EAttributeType::DamageReduce => value.clamp(-10000, 10000),
+        EAttributeType::DamageReduce
+        | EAttributeType::DamageReducePhys
+        | EAttributeType::DamageReduceElement1
+        | EAttributeType::DamageReduceElement2
+        | EAttributeType::DamageReduceElement3
+        | EAttributeType::DamageReduceElement4
+        | EAttributeType::DamageReduceElement5
+        | EAttributeType::DamageReduceElement6 => value.min(10000),
         _ => {
             if let Some(max) = max_value {
                 return value.clamp(0, max);
@@ -238,7 +252,6 @@ pub fn change_attr(
     value: i32,
 ) -> Vec<EAttributeType> {
     let life_idx = EAttributeType::Life.to_i32() as usize;
-    let life_max_idx = EAttributeType::LifeMax.to_i32() as usize;
     let is_alive = attr_comp.attributes.len() > life_idx && attr_comp.attributes[life_idx].current > 0;
     if attr_type == EAttributeType::Life && !is_alive {
         return Vec::new();
@@ -262,20 +275,54 @@ pub fn change_attr(
         max_value,
     );
 
-    if attr_type == EAttributeType::LifeMax
-        && life_max_idx < attr_comp.attributes.len()
-        && life_idx < attr_comp.attributes.len()
-    {
-        let new_max = attr_comp.attributes[life_max_idx].current.max(0);
-        let cur_life = attr_comp.attributes[life_idx].current;
-        if cur_life > new_max {
-            attr_comp.attributes[life_idx].current = new_max;
-            if attr_comp.attributes[life_idx].base > new_max {
-                attr_comp.attributes[life_idx].base = new_max;
+    const STATE_ATTRS_FOR_MAX: &[EAttributeType] = &[
+        EAttributeType::Life,
+        EAttributeType::Strength,
+        EAttributeType::Energy,
+        EAttributeType::SpecialEnergy1,
+        EAttributeType::SpecialEnergy2,
+        EAttributeType::SpecialEnergy3,
+        EAttributeType::SpecialEnergy4,
+        EAttributeType::SpecialEnergy5,
+        EAttributeType::ElementEnergy,
+        EAttributeType::ElementPower1,
+        EAttributeType::ElementPower2,
+        EAttributeType::ElementPower3,
+        EAttributeType::ElementPower4,
+        EAttributeType::ElementPower5,
+        EAttributeType::ElementPower6,
+        EAttributeType::Hardness,
+        EAttributeType::Tough,
+        EAttributeType::Rage,
+        EAttributeType::ParalysisTime,
+        EAttributeType::WeaknessBuildUp,
+        EAttributeType::StatusBuildUp1,
+        EAttributeType::StatusBuildUp2,
+        EAttributeType::StatusBuildUp3,
+        EAttributeType::StatusBuildUp4,
+        EAttributeType::StatusBuildUp5,
+    ];
+    let max_attr_idx = attr_type.to_i32() as usize;
+    if max_attr_idx < attr_comp.attributes.len() {
+        for &cur_attr in STATE_ATTRS_FOR_MAX {
+            if get_related_attr(cur_attr, RelatedAttrKind::Max) != Some(attr_type) {
+                continue;
             }
-            result.push(EAttributeType::Life);
-        } else if attr_comp.attributes[life_idx].base > new_max {
-            attr_comp.attributes[life_idx].base = new_max;
+            let cidx = cur_attr.to_i32() as usize;
+            if cidx >= attr_comp.attributes.len() {
+                continue;
+            }
+            let new_max = attr_comp.attributes[max_attr_idx].current.max(0);
+            let cur_val = attr_comp.attributes[cidx].current;
+            if cur_val > new_max {
+                attr_comp.attributes[cidx].current = new_max;
+                if attr_comp.attributes[cidx].base > new_max {
+                    attr_comp.attributes[cidx].base = new_max;
+                }
+                result.push(cur_attr);
+            } else if attr_comp.attributes[cidx].base > new_max {
+                attr_comp.attributes[cidx].base = new_max;
+            }
         }
     }
 

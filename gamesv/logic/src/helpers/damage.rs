@@ -120,9 +120,14 @@ fn calculate_hurt_core(
     let ignore_def =
         (f64::from(attributes::get_attr_value(attacker_attr, EAttributeType::IgnoreDefRate))
             / 10_000.0)
-            .clamp(0.0, 1.0);
+            .max(0.0);
     let lv_term = 800.0 + 8.0 * f64::from(attacker_lv);
-    let def_mult = (1.0 / (f64::from(target_def) * (1.0 - ignore_def) / lv_term + 1.0)).min(2.0);
+    let denom = f64::from(target_def) * (1.0 - ignore_def) / lv_term + 1.0;
+    let def_mult = if denom <= 0.0 {
+        2.0
+    } else {
+        (1.0 / denom).clamp(0.0, 2.0)
+    };
 
     let raw_res =
         attributes::get_attr_value(target_attr, attributes::get_element_res(damage.Element));
@@ -142,6 +147,7 @@ fn calculate_hurt_core(
         .max(0.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_formula_raw(
     assets: &Assets,
     damage: &Damage,
@@ -150,6 +156,8 @@ fn compute_formula_raw(
     skill_level: i32,
     is_crit: bool,
     weakness_mult: f64,
+    accumulation: f64,
+    multi_ratio: f64,
 ) -> f64 {
     let rate_bp = level_slice_value(&damage.RateLv, skill_level, 0);
     let prop_id = if damage.RelatedProperty > 0 {
@@ -212,13 +220,18 @@ fn compute_formula_raw(
                 (t_life - num10).max(0.0)
             }
         }
-        3 | 4 => {
+        3 => {
             (attr_from_owner(attacker_attr, target_attr, p1, p0) * (p2 / 10_000.0) + p3).max(0.0)
+        }
+        4 => {
+            let raw = attr_from_owner(attacker_attr, target_attr, p1, p0) * (p2 / 10_000.0) + p3;
+            let cap = accumulation * (p4 / 10_000.0);
+            raw.min(cap).max(0.0)
         }
         5 => {
             let t_max =
                 f64::from(attributes::get_attr_value(target_attr, EAttributeType::LifeMax));
-            (t_max * (p0 / 10_000.0) + p1).max(0.0)
+            (t_max * (p0 / 10_000.0) / multi_ratio.max(1.0) + p1).max(0.0)
         }
         6 => {
             let a = attr_from_owner(attacker_attr, target_attr, p1, p0) * (p2 / 10_000.0);
@@ -281,10 +294,14 @@ fn compute_formula_raw(
                 attacker_attr,
                 EAttributeType::IgnoreDefRate,
             )) / 10_000.0)
-                .clamp(0.0, 1.0);
+                .max(0.0);
             let lv_term = 800.0 + 8.0 * f64::from(attacker_lv);
-            let def_mult =
-                (1.0 / (f64::from(target_def) * (1.0 - ignore_def) / lv_term + 1.0)).min(2.0);
+            let denom = f64::from(target_def) * (1.0 - ignore_def) / lv_term + 1.0;
+            let def_mult = if denom <= 0.0 {
+                2.0
+            } else {
+                (1.0 / denom).clamp(0.0, 2.0)
+            };
             let raw_res = attributes::get_attr_value(
                 target_attr,
                 attributes::get_element_res(damage.Element),
@@ -954,7 +971,7 @@ pub fn damage_entity(
         .clone();
 
     let crit_rate = attributes::get_attr_value(&attacker_attr, EAttributeType::Crit);
-    let is_crit = if damage.CalculateType == 0 {
+    let is_crit = if damage.CalculateType == 0 && damage.FormulaType != 1001 {
         roll_is_crit(request, crit_rate)
     } else {
         false
@@ -967,6 +984,7 @@ pub fn damage_entity(
         &target_attr_snap,
         &scene.entities[target_idx],
     );
+    let multi_ratio = f64::from((scene.instance.players.len() as i32).max(1));
     let base_val = compute_formula_raw(
         assets,
         damage,
@@ -975,6 +993,8 @@ pub fn damage_entity(
         request.SkillLevel,
         is_crit,
         weakness_mult,
+        0.0,
+        multi_ratio,
     );
     let fluct = fluctuation_factor(damage, request);
 
@@ -984,10 +1004,14 @@ pub fn damage_entity(
     let mut shield_cover_damage = 0;
 
     if damage.CalculateType == 1 {
-        let heal_change = attributes::get_attr_value(&attacker_attr, EAttributeType::HealChange);
-        let healed_change =
-            attributes::get_attr_value(&target_attr_snap, EAttributeType::HealedChange);
-        let heal_mult = (1.0 + f64::from(heal_change + healed_change) / 10_000.0).max(0.0);
+        let heal_mult = if matches!(damage.FormulaType, 0 | 1) {
+            let heal_change = attributes::get_attr_value(&attacker_attr, EAttributeType::HealChange);
+            let healed_change =
+                attributes::get_attr_value(&target_attr_snap, EAttributeType::HealedChange);
+            (1.0 + f64::from(heal_change + healed_change) / 10_000.0).max(0.0)
+        } else {
+            1.0
+        };
         let heal_amount = ((base_val * heal_mult * fluct).ceil() as i32).max(0);
         if heal_amount > 0 {
             let target_attr = scene.entities[target_idx].attribute.as_mut().unwrap();
@@ -1000,7 +1024,7 @@ pub fn damage_entity(
             );
             let after_hp = attributes::get_attr_value(target_attr, EAttributeType::Life);
             change_life = after_hp - before_hp;
-            reported_value = heal_amount;
+            reported_value = -heal_amount;
             if !target_change.is_empty() {
                 attributes::generate_attr_messages(
                     combat_receive_pack,

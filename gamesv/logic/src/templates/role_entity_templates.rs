@@ -124,7 +124,11 @@ pub fn append_vision_entity_passive_skills(
 fn vision_summon_actor_path(assets: &Assets, summon_id: i32) -> Option<String> {
     let summon_cfg = assets.tables.summon_cfg.get_data_by_id(&summon_id)?;
     let template_config = assets.find_template_config(&summon_cfg.BlueprintType)?;
-    let model_comp = template_config.ComponentsData.ModelComponent.as_ref()?;
+    let model_comp = template_config
+        .ComponentsData
+        .ModelComponent
+        .as_ref()
+        .filter(|m| !m.Disabled.unwrap_or(false))?;
     let model_id = model_comp.ModelType.ModelId;
     if model_id == 0 {
         return None;

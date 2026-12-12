@@ -12,15 +12,16 @@ use sonoro_gamesv_data::tables::function_condition::FunctionCondition;
 use sonoro_gamesv_fs::progress_info::ProgressInfo;
 use sonoro_gamesv_fs::role_info::RoleInfo;
 use sonoro_proto::enums::EAttributeType;
-use sonoro_proto::pb::{FuncOpenNotify, Function};
+use sonoro_proto::pb::{FuncOpenNotify, Function, TetrisLevelInfo};
 use sonoro_proto::wire::PbEnum;
 
+use crate::component::entity::EntityType;
 use crate::component::player::{
     PlayerBasicComponent, PlayerEchoComponent, PlayerGuideComponent, PlayerInventoryComponent,
     PlayerMapComponent, PlayerProgressComponent, PlayerQuestComponent, PlayerRoleComponent,
     PlayerWeaponComponent,
 };
-use crate::helpers::{calabash, gameplay_tags, gravity, morale};
+use crate::helpers::{calabash, gameplay_tags, gravity, morale, pb_kv};
 use crate::scene::Scene;
 use crate::sink::PushSink;
 
@@ -236,6 +237,20 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             let cur = quest_state_value(ctx, qid);
             cur == st || (st == 4 && cur == 3)
         }
+        "QuestState" => {
+            let qkey = get_param_str(lp, "QuestID").unwrap_or("");
+            let st = get_param_int(lp, "State").unwrap_or(3);
+            if let Ok(qid) = qkey.parse::<i32>() {
+                let cur = quest_state_value(ctx, qid);
+                cur == st || (st == 4 && cur == 3)
+            } else {
+                ctx.progress_comp.is_some_and(|pc| {
+                    let key = format!("quest_state:{qkey}");
+                    pc.info.get_key_int(&key) == i64::from(st)
+                        || (st >= 3 && pc.info.has_claim(&key))
+                })
+            }
+        }
         "NewQuestStepState" | "QuestNodeStatus" => {
             let Some(qid) = get_param_int(lp, "NewQuestId") else {
                 return false;
@@ -287,7 +302,7 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             let op = resolve_limit_op(cond, lp, "Count", "Ge");
             compare_ints(item_count(ctx, item_id), cond.NeedNum.max(1), op)
         }
-        "CheckItemWithOperator" => {
+        "CheckItemWithOperator" | "AccumulateItemCount" => {
             let Some(item_id) = get_param_int(lp, "ItemId").or_else(|| get_param_int(lp, "ItemID")) else {
                 return false;
             };
@@ -314,6 +329,28 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             };
             ctx.map_comp.info.unlocked_teleporters.contains(&tid)
         }
+        "CheckTeleportTypeUnlock" => {
+            let Some(tp_type) = get_param_int(lp, "TeleportType") else {
+                return false;
+            };
+            let need = cond.NeedNum.max(1) as usize;
+            let Some(a) = ctx.assets else {
+                return false;
+            };
+            let cnt = ctx
+                .map_comp
+                .info
+                .unlocked_teleporters
+                .iter()
+                .filter(|tid| {
+                    a.tables
+                        .teleporter
+                        .get_data_by_id(tid)
+                        .is_some_and(|tp| tp.Type == tp_type)
+                })
+                .count();
+            cnt >= need
+        }
         "VarDefineInt" => {
             let Some(vd_name) = get_param_str(lp, "VDName") else {
                 return false;
@@ -321,7 +358,7 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             let expected = get_param_int(lp, "VDValueInt").unwrap_or(0);
             ctx.quest_comp.info.get_var_int(vd_name) == expected
         }
-        "CheckClientQuestNodeStatus" | "CheckClientQuest" => {
+        "CheckClientQuestNodeStatus" | "CheckClientQuest" | "CheckClientQuestNode" => {
             let Some(qid) = get_param_int(lp, "任务Id") else {
                 return false;
             };
@@ -517,7 +554,7 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             let Some(fid) = get_param_int(lp, "Id").or_else(|| get_param_int(lp, "FunctionId")) else {
                 return false;
             };
-            ctx.quest_comp.info.has_unlocked_system(fid)
+            is_function_open(ctx, fid)
         }
         "ReduceWorldLevel" => {
             ctx.basic_comp.info.attributes.cur_world_level
@@ -720,6 +757,16 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             let st = get_param_int(lp, "State").unwrap_or(3);
             eval_quest_state(ctx, qid, st)
         }
+        "RecallQuestStepState" => {
+            let Some(qid) = get_param_int(lp, "RecallQuestId") else {
+                return false;
+            };
+            let Some(nid) = get_param_int(lp, "QuestNodeId") else {
+                return false;
+            };
+            let st = get_param_int(lp, "State").unwrap_or(3);
+            eval_recall_quest_step_state(ctx, qid, nid, st)
+        }
         "SceneGamePlayStatus" => {
             let Some(qid) = get_param_int(lp, "NewQuestId") else {
                 return false;
@@ -839,6 +886,21 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
                 .get_key_int("kurotato:unlock_cnt")
                 .max(i64::from(pc.info.count_claims_prefix("kurotato:info:")));
             cnt >= i64::from(cond.NeedNum.max(1))
+        }
+        "CheckInTodTimeSpan" => {
+            let (Some(start), Some(end)) = (
+                get_param_int(lp, "StartMinute"),
+                get_param_int(lp, "EndMinute"),
+            ) else {
+                return false;
+            };
+            let (hour, minute) = current_map_hour_minute(ctx);
+            let now_min = hour.rem_euclid(24) * 60 + minute.rem_euclid(60);
+            if start <= end {
+                now_min >= start && now_min <= end
+            } else {
+                now_min >= start || now_min <= end
+            }
         }
         other => {
             if let Some(handled) = eval_extra_condition_types(ctx, cond, lp, other) {
@@ -1335,6 +1397,7 @@ fn eval_entity_state_by_bp_type(
                     comps
                         .EntityStateComponent
                         .as_ref()
+                        .filter(|esc| !esc.Disabled.unwrap_or(false))
                         .and_then(|esc| esc.State.as_ref())
                         .filter(|s| !s.is_empty())
                         .cloned()
@@ -1743,8 +1806,366 @@ fn eval_extra_condition_types(
         "CheckTeamWeaponCouldLevelUp" => ctx
             .weapon_comp
             .is_some_and(|wc| wc.weapon_map.values().any(|w| w.level < 90)),
+        "SolarSchoolFlowRead" => {
+            let fid = get_param_int(lp, "Id").unwrap_or(0);
+            fid > 0
+                && pc.is_some_and(|p| {
+                    let key = format!("solar:flow:{fid}");
+                    p.info.has_claim(&key) || p.info.get_key_int(&key) > 0
+                })
+        }
+        "SolarSchoolEndingUnlocked" => {
+            let eid = get_param_int(lp, "Id").unwrap_or(0);
+            eid > 0
+                && pc.is_some_and(|p| {
+                    let key = format!("solar:ending:{eid}");
+                    p.info.has_claim(&key) || p.info.get_key_int(&key) > 0
+                })
+        }
+        "SolarSchoolEndingUnlockCount" => {
+            let cnt = pc.map_or(0, |p| {
+                p.info
+                    .count_claims_prefix("solar:ending:")
+                    .max(p.info.get_key_int("solar:ending_cnt") as i32)
+            });
+            let op = resolve_limit_op(cond, lp, "Count", "Ge");
+            compare_ints(cnt, cond.NeedNum.max(1), op)
+        }
+        "CheckTetrisLevelId" => {
+            let tid = get_param_int(lp, "Id").unwrap_or(0);
+            tid > 0
+                && pc.is_some_and(|p| {
+                    p.info.get_key_int("tetris:cur_level") == i64::from(tid)
+                        || p.info.has_claim(&format!("tetris:level:{tid}"))
+                        || p.info.dynamic.strs.iter().any(|s| {
+                            s.key.starts_with("misc:tetris:")
+                                && pb_kv::load_msg::<TetrisLevelInfo>(p, &s.key)
+                                    .is_some_and(|m| m.Id == tid)
+                        })
+                })
+        }
+        "PassTowerStarCountV2" => {
+            let Some(pc) = pc else {
+                return Some(false);
+            };
+            let diff = get_param_int(lp, "Difficulty").unwrap_or(0);
+            let season = pc.info.challenge.tower_season;
+            let floor_sum: i32 = pc
+                .info
+                .challenge
+                .tower_floors
+                .iter()
+                .filter(|fl| {
+                    (diff <= 0 || fl.difficulty == diff)
+                        && (fl.season == 0 || season == 0 || fl.season == season)
+                })
+                .map(|fl| fl.star)
+                .sum();
+            let fallback_key = if diff > 0 {
+                format!("tower:diff_stars:{diff}")
+            } else {
+                "tower:total_stars".to_string()
+            };
+            let stars = floor_sum.max(pc.info.get_key_int(&fallback_key) as i32);
+            let op = resolve_limit_op(cond, lp, "Count", "Ge");
+            compare_ints(stars, cond.NeedNum.max(0), op)
+        }
+        "DiceGameBeatTargetNpc" => {
+            let aid = get_param_int(lp, "ActivityId").unwrap_or(0);
+            let need = get_param_int(lp, "Count").unwrap_or(cond.NeedNum).max(1);
+            let npcs = get_param_str(lp, "NpcIds").unwrap_or("");
+            let cnt = pc.map_or(0, |p| {
+                let matched = npcs
+                    .split(['-', '|', ','])
+                    .filter(|s| !s.is_empty())
+                    .filter(|nid| {
+                        p.info.has_claim(&format!("dice_game:npc:{nid}"))
+                            || p.info.has_claim(&format!("dice_game:{aid}:npc:{nid}"))
+                    })
+                    .count() as i32;
+                matched.max(p.info.get_key_int("dice_game:beat_npc_cnt") as i32)
+            });
+            compare_ints(cnt, need, resolve_limit_op(cond, lp, "Count", "Ge"))
+        }
+        "DiceGameHotDiceTimes" => {
+            let aid = get_param_int(lp, "ActivityId").unwrap_or(0);
+            let need = get_param_int(lp, "Count").unwrap_or(cond.NeedNum).max(1);
+            let val = pc.map_or(0, |p| {
+                p.info
+                    .get_key_int("dice_game:hot_dice")
+                    .max(p.info.get_key_int(&format!("dice_game:{aid}:hot_dice")))
+                    as i32
+            });
+            compare_ints(val, need, resolve_limit_op(cond, lp, "Count", "Ge"))
+        }
+        "DiceGamePointGroup" => {
+            let aid = get_param_int(lp, "ActivityId").unwrap_or(0);
+            let pts = get_param_str(lp, "Points").unwrap_or("");
+            let need = get_param_int(lp, "Count").unwrap_or(cond.NeedNum).max(1);
+            let val = pc.map_or(0, |p| {
+                p.info
+                    .get_key_int(&format!("dice_game:point_group:{pts}"))
+                    .max(p.info.get_key_int("dice_game:point_group"))
+                    .max(p.info.get_key_int(&format!("dice_game:{aid}:point_group")))
+                    as i32
+            });
+            compare_ints(val, need, resolve_limit_op(cond, lp, "Count", "Ge"))
+        }
+        "DiceGamePointInOneRound" => {
+            let aid = get_param_int(lp, "ActivityId").unwrap_or(0);
+            let need = get_param_int(lp, "Count").unwrap_or(cond.NeedNum).max(1);
+            let val = pc.map_or(0, |p| {
+                p.info
+                    .get_key_int("dice_game:round_pts")
+                    .max(p.info.get_key_int(&format!("dice_game:{aid}:round_pts")))
+                    as i32
+            });
+            compare_ints(val, need, resolve_limit_op(cond, lp, "Count", "Ge"))
+        }
+        "DiceGameTotalRound" => {
+            let aid = get_param_int(lp, "ActivityId").unwrap_or(0);
+            let need = get_param_int(lp, "Round")
+                .or_else(|| get_param_int(lp, "Count"))
+                .unwrap_or(cond.NeedNum)
+                .max(1);
+            let val = pc.map_or(0, |p| {
+                p.info
+                    .get_key_int("dice_game:total_round")
+                    .max(p.info.get_key_int(&format!("dice_game:{aid}:total_round")))
+                    as i32
+            });
+            compare_ints(val, need, resolve_limit_op(cond, lp, "Round", "Ge"))
+        }
+        "CheckActivityCondition" => {
+            let acid = get_param_int(lp, "ActivityConditionId").unwrap_or(0);
+            acid > 0 && eval_activity_condition(ctx, acid)
+        }
+        "LevelConditionCheckBuff" => {
+            let Some(buff_id) = get_param_int(lp, "BuffId") else {
+                return Some(false);
+            };
+            let is_player = get_param_int(lp, "IsPlayer").unwrap_or(0) != 0;
+            let pb_id = get_param_int(lp, "PbDataId").unwrap_or(0);
+            let Some(scene) = ctx.scene else {
+                return Some(false);
+            };
+            if is_player {
+                entity_has_buff(scene, scene.current_role_entity_id(), i64::from(buff_id))
+            } else if pb_id > 0 {
+                scene
+                    .find_entity_net_id_by_config_id(pb_id)
+                    .is_some_and(|nid| entity_has_buff(scene, nid, i64::from(buff_id)))
+            } else {
+                any_enemy_has_buff(scene, i64::from(buff_id))
+            }
+        }
+        "CheckEnemyBuff" => {
+            let Some(buff_id) = get_param_int(lp, "BuffId") else {
+                return Some(false);
+            };
+            ctx.scene
+                .is_some_and(|scene| any_enemy_has_buff(scene, i64::from(buff_id)))
+        }
+        "RoleAddBuff" => {
+            let Some(buff_id) = get_param_int(lp, "BuffId") else {
+                return Some(false);
+            };
+            let in_scene = ctx.scene.is_some_and(|scene| {
+                entity_has_buff(scene, scene.current_role_entity_id(), i64::from(buff_id))
+                    || scene.entities.iter().any(|e| {
+                        e.config.entity_type == EntityType::Player
+                            && e.buffs
+                                .as_ref()
+                                .is_some_and(|b| b.get_by_buff_id(i64::from(buff_id)).is_some())
+                    })
+            });
+            in_scene || pc.is_some_and(|p| p.info.has_claim(&format!("combat:buff:{buff_id}")))
+        }
+        "CheckEnemyTag" => {
+            let Some(tag_name) = get_param_str(lp, "Tag") else {
+                return Some(false);
+            };
+            let (Some(scene), Some(assets)) = (ctx.scene, ctx.assets) else {
+                return Some(false);
+            };
+            let Some(tid) = gameplay_tags::id_from_name(&assets.tables.gameplay_tag_remap, tag_name)
+            else {
+                return Some(false);
+            };
+            scene.entities.iter().any(|e| {
+                e.config.entity_type != EntityType::Player
+                    && e.tag
+                        .as_ref()
+                        .is_some_and(|t| t.has_tag(&assets.tables.gameplay_tag_parent, tid))
+            })
+        }
+        "CheckCharacterTagByEvent" => {
+            let Some(tag_name) = get_param_str(lp, "Tag") else {
+                return Some(false);
+            };
+            player_role_has_tag_name(ctx, tag_name)
+        }
+        "HpLowerThan" => {
+            let Some(hp_thresh) = get_param_int(lp, "Hp") else {
+                return Some(false);
+            };
+            let Some(scene) = ctx.scene else {
+                return Some(false);
+            };
+            let eid = get_param_int(lp, "PbDataId")
+                .or_else(|| get_param_int(lp, "EntityConfigId"))
+                .and_then(|cid| scene.find_entity_net_id_by_config_id(cid))
+                .unwrap_or_else(|| scene.current_role_entity_id());
+            let Some(ent) = scene.entity(eid) else {
+                return Some(false);
+            };
+            let Some(attr) = ent.attribute.as_ref() else {
+                return Some(false);
+            };
+            let life_idx = EAttributeType::Life.to_i32() as usize;
+            let max_idx = EAttributeType::LifeMax.to_i32() as usize;
+            let life_max = attr.attributes.get(max_idx).map_or(0, |a| a.current);
+            let life = attr.attributes.get(life_idx).map_or(0, |a| a.current);
+            life_max > 0 && life <= hp_thresh
+        }
+        "AlwaysFalse" => false,
         _ => return None,
     })
+}
+
+fn entity_has_buff(scene: &Scene, net_id: i64, buff_id: i64) -> bool {
+    net_id > 0
+        && scene
+            .entity(net_id)
+            .and_then(|e| e.buffs.as_ref())
+            .is_some_and(|b| b.get_by_buff_id(buff_id).is_some())
+}
+
+fn any_enemy_has_buff(scene: &Scene, buff_id: i64) -> bool {
+    scene.entities.iter().any(|e| {
+        e.config.entity_type != EntityType::Player
+            && e.buffs
+                .as_ref()
+                .is_some_and(|b| b.get_by_buff_id(buff_id).is_some())
+    })
+}
+
+fn eval_recall_quest_step_state(ctx: &EvalContext<'_>, qid: i32, nid: i32, st: i32) -> bool {
+    if eval_quest_node_status(ctx, qid, nid, st) {
+        return true;
+    }
+    let Some(pc) = ctx.progress_comp else {
+        return false;
+    };
+    let fin_prefix = format!("recall:qfin:{qid}:{nid}:");
+    let act_prefix = format!("recall:qact:{qid}:{nid}:");
+    let has_fin = pc.info.count_claims_prefix(&fin_prefix) > 0
+        || pc.info.has_claim(&format!("recall:qend:{qid}"));
+    let has_act = pc.info.count_claims_prefix(&act_prefix) > 0
+        || pc.info.has_claim(&format!("recall:started:{qid}"));
+    match st {
+        0 => !has_act && !has_fin,
+        1 | 2 => has_act && !has_fin,
+        3 | 4 => has_fin,
+        _ => false,
+    }
+}
+
+fn max_solar_int_for_suffix(pc: &PlayerProgressComponent, prefix: &str, suffix: &str) -> i64 {
+    pc.info
+        .dynamic
+        .ints
+        .iter()
+        .filter(|e| e.key.starts_with(prefix) && e.key.ends_with(suffix))
+        .map(|e| e.val)
+        .max()
+        .unwrap_or(0)
+}
+
+fn has_solar_claim_for_suffix(pc: &PlayerProgressComponent, prefix: &str, suffix: &str) -> bool {
+    pc.info
+        .dynamic
+        .claims
+        .iter()
+        .any(|c| c.starts_with(prefix) && c.ends_with(suffix))
+}
+
+fn eval_activity_condition(ctx: &EvalContext<'_>, acid: i32) -> bool {
+    let Some(pc) = ctx.progress_comp else {
+        return false;
+    };
+    if pc.info.has_claim(&format!("act_cond:{acid}"))
+        || pc.info.get_key_int(&format!("act_cond:{acid}")) > 0
+    {
+        return true;
+    }
+    let Some(assets) = ctx.assets else {
+        return false;
+    };
+    let rows = assets.raw_json_cached("ActivityCondition");
+    let Some(row) = rows
+        .iter()
+        .find(|v| v.get("Id").and_then(Value::as_i64) == Some(i64::from(acid)))
+    else {
+        return false;
+    };
+    let ctype = row.get("Type").and_then(Value::as_i64).unwrap_or(0);
+    let empty = Map::new();
+    let params = row
+        .get("Params")
+        .and_then(Value::as_object)
+        .unwrap_or(&empty);
+    match ctype {
+        1 | 24 => {
+            let attr = get_param_int(params, "Attr").unwrap_or(0);
+            let min = get_param_int(params, "Min")
+                .or_else(|| get_param_int(params, "Count"))
+                .unwrap_or(1);
+            max_solar_int_for_suffix(pc, "solar:attr:", &format!(":{attr}")) >= i64::from(min)
+        }
+        2 | 8 | 22 => {
+            let bh = get_param_int(params, "BehaviorId").unwrap_or(0);
+            let min = get_param_int(params, "Count").unwrap_or(1);
+            max_solar_int_for_suffix(pc, "solar:behave:", &format!(":{bh}")) >= i64::from(min)
+        }
+        3 | 19 => {
+            let role = get_param_int(params, "RoleId").unwrap_or(0);
+            let min = get_param_int(params, "Min")
+                .or_else(|| get_param_int(params, "FavorLevel"))
+                .unwrap_or(1);
+            max_solar_int_for_suffix(pc, "solar:favor:", &format!(":{role}")) >= i64::from(min)
+        }
+        4 => {
+            let exam = get_param_int(params, "ExamId").unwrap_or(0);
+            let min = get_param_int(params, "Min").unwrap_or(0);
+            let score = max_solar_int_for_suffix(pc, "solar:exam:", &format!(":{exam}"));
+            score > 0 && score >= i64::from(min)
+        }
+        10 | 29 => {
+            let item = get_param_int(params, "ItemId").unwrap_or(0);
+            let min = get_param_int(params, "Min")
+                .or_else(|| get_param_int(params, "Count"))
+                .unwrap_or(1);
+            max_solar_int_for_suffix(pc, "solar:item:", &format!(":{item}")) >= i64::from(min)
+        }
+        17 | 30 => {
+            let raw = get_param_str(params, "EndingId")
+                .or_else(|| get_param_str(params, "EndingIds"))
+                .unwrap_or("");
+            raw.split(['|', '-', ','])
+                .filter_map(|t| t.parse::<i32>().ok())
+                .any(|eid| pc.info.has_claim(&format!("solar:ending:{eid}")))
+        }
+        23 => {
+            let iid = get_param_int(params, "InfluenceId").unwrap_or(0);
+            has_solar_claim_for_suffix(pc, "solar:inf:", &format!(":{iid}"))
+        }
+        27 => {
+            let qid = get_param_int(params, "QuestId").unwrap_or(0);
+            has_solar_claim_for_suffix(pc, "solar:quest:", &format!(":{qid}"))
+        }
+        _ => false,
+    }
 }
 
 pub fn eval_quest_provide_conditions(ctx: &EvalContext<'_>, provide_val: Option<&Value>) -> bool {
@@ -1758,17 +2179,30 @@ pub fn eval_quest_provide_conditions(ctx: &EvalContext<'_>, provide_val: Option<
         return true;
     }
 
-    let is_or = json_int(pv.get("Type")).unwrap_or(0) == 1;
-    for cond_item in conds_val {
-        let passed = eval_single_provide_condition(ctx, cond_item);
-        if is_or && passed {
-            return true;
-        }
-        if !is_or && !passed {
+    let req_count = required_condition_count(
+        json_int(pv.get("Type")).unwrap_or(0),
+        conds_val.len(),
+    );
+    let mut passed_count = 0usize;
+    for (idx, cond_item) in conds_val.iter().enumerate() {
+        if eval_single_provide_condition(ctx, cond_item) {
+            passed_count += 1;
+            if passed_count >= req_count {
+                return true;
+            }
+        } else if passed_count + (conds_val.len() - idx - 1) < req_count {
             return false;
         }
     }
-    !is_or
+    passed_count >= req_count
+}
+
+pub(crate) fn required_condition_count(count_type: i32, total: usize) -> usize {
+    match count_type {
+        1 => 1.min(total),
+        n @ 2..=5 => (n as usize).min(total),
+        _ => total,
+    }
 }
 
 fn eval_system_state_provide_condition(ctx: &EvalContext<'_>, obj: &Map<String, Value>) -> bool {
@@ -1985,18 +2419,23 @@ pub fn eval_inline_condition_block(ctx: &EvalContext<'_>, block_val: &Value) -> 
         return true;
     }
 
-    // Type 0 = AND, Type 1 = OR
-    let is_or = json_int(obj.get("Type")).unwrap_or(0) == 1;
-    for c in conds_val {
-        let passed = eval_single_inline_condition(ctx, c);
-        if is_or && passed {
-            return true;
-        }
-        if !is_or && !passed {
+    // EConditionCount: 0 = All, 1 = Any, 2..=5 = at least N
+    let req_count = required_condition_count(
+        json_int(obj.get("Type")).unwrap_or(0),
+        conds_val.len(),
+    );
+    let mut passed_count = 0usize;
+    for (idx, c) in conds_val.iter().enumerate() {
+        if eval_single_inline_condition(ctx, c) {
+            passed_count += 1;
+            if passed_count >= req_count {
+                return true;
+            }
+        } else if passed_count + (conds_val.len() - idx - 1) < req_count {
             return false;
         }
     }
-    !is_or
+    passed_count >= req_count
 }
 
 fn get_saved_entity_state_in_ctx<'a>(ctx: &'a EvalContext<'_>, eid: i64) -> Option<&'a str> {
@@ -2027,6 +2466,7 @@ fn resolve_current_entity_state_cow<'a>(
                 tpl.ComponentsData.merge_into(&mut comps);
             }
             if let Some(esc) = comps.EntityStateComponent
+                && !esc.Disabled.unwrap_or(false)
                 && let Some(st) = esc.State
                 && !st.is_empty()
             {
@@ -7204,6 +7644,104 @@ mod tests {
             ctx.owner_is_level_play = true;
             assert!(!eval_single_inline_condition(&ctx, &lp_active_cond));
             assert!(eval_single_inline_condition(&ctx, &lp_finished_cond));
+        }
+    }
+
+    #[test]
+    fn tier2_conditions_always_false_accumulate_item_and_teleport_type_unlock() {
+        use sonoro_gamesv_data::data_tables::Table;
+        use sonoro_gamesv_data::tables::condition::Condition as DataCondition;
+        use sonoro_gamesv_data::tables::teleporter::Teleporter as DataTeleporter;
+
+        let mut assets = Assets::default();
+        assets.tables.condition = Table::from_items(
+            vec![
+                DataCondition {
+                    Id: 900_100,
+                    Type: "AlwaysFalse".to_string(),
+                    NeedNum: 1,
+                    ..Default::default()
+                },
+                DataCondition {
+                    Id: 1_002_801,
+                    Type: "AccumulateItemCount".to_string(),
+                    NeedNum: 1,
+                    LimitParams: Some(serde_json::json!({
+                        "ItemId": "44010072",
+                        "Count": "1200"
+                    })),
+                    ..Default::default()
+                },
+                DataCondition {
+                    Id: 131_200_084,
+                    Type: "CheckTeleportTypeUnlock".to_string(),
+                    NeedNum: 1,
+                    LimitParams: Some(serde_json::json!({
+                        "TeleportType": "2"
+                    })),
+                    ..Default::default()
+                },
+                DataCondition {
+                    Id: 12_980_250,
+                    Type: "CheckClientQuestNode".to_string(),
+                    NeedNum: 1,
+                    LimitParams: Some(serde_json::json!({
+                        "任务Id": "915000004",
+                        "步骤Id": "172",
+                        "状态": "3"
+                    })),
+                    ..Default::default()
+                },
+            ],
+            |c| c.Id,
+        );
+        assets.tables.teleporter = Table::from_items(
+            vec![
+                DataTeleporter {
+                    Id: 10,
+                    Type: 2,
+                    ..Default::default()
+                },
+                DataTeleporter {
+                    Id: 11,
+                    Type: 1,
+                    ..Default::default()
+                },
+            ],
+            |t| t.Id,
+        );
+
+        let basic = PlayerBasicComponent::default();
+        let echo = PlayerEchoComponent::default();
+        let mut inv = PlayerInventoryComponent::default();
+        let mut map = PlayerMapComponent::default();
+        let mut quest = PlayerQuestComponent::default();
+
+        {
+            let mut ctx = EvalContext::new(&basic, &echo, &inv, &map, &quest);
+            ctx.assets = Some(&assets);
+            assert!(!eval_condition_id(&ctx, 900_100));
+            assert!(!eval_condition_id(&ctx, 1_002_801));
+            assert!(!eval_condition_id(&ctx, 131_200_084));
+        }
+
+        inv.info.add_normal_item(44_010_072, 1200);
+        map.info.unlocked_teleporters.push(11); // Type 1 != Type 2
+        {
+            let mut ctx = EvalContext::new(&basic, &echo, &inv, &map, &quest);
+            ctx.assets = Some(&assets);
+            assert!(eval_condition_id(&ctx, 1_002_801));
+            assert!(!eval_condition_id(&ctx, 131_200_084));
+        }
+
+        map.info.unlocked_teleporters.push(10); // Type 2 matches
+        quest.info.finished_quests.push(915_000_004);
+        {
+            let mut ctx = EvalContext::new(&basic, &echo, &inv, &map, &quest);
+            ctx.assets = Some(&assets);
+            assert!(eval_condition_id(&ctx, 131_200_084));
+            assert!(!eval_condition_id(&ctx, 900_100));
+            assert!(eval_condition_id(&ctx, 12_980_250));
         }
     }
 }
