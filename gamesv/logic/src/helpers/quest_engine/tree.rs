@@ -4354,6 +4354,7 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
                 scene.operation_restriction_active = false;
                 scene.operation_restriction_owner_quest = 0;
             }
+            quest_actions::clear_persisted_operation_restriction(ctx);
             ctx.sink.push(
                 OperationRestrictionNotify::MSG_ID,
                 &OperationRestrictionNotify {

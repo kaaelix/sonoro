@@ -225,16 +225,16 @@ pub fn handle_fsm_wake_qctx<S: PushSink + ?Sized>(
                         None
                     }
                 };
-                if let Some(is_monster) = removed_is_monster {
-                    qctx.sink.push(
-                        EntityRemoveNotify::MSG_ID,
-                        &EntityRemoveNotify {
-                            IsRemove: true,
-                            RemoveInfos: vec![EntityRemoveInfo {
-                                EntityId: due.entity_id,
-                                Type: delayed_destroy_remove_type(is_monster),
-                            }],
-                        },
+                if let Some(is_monster) = removed_is_monster
+                    && let Some(scene) = qctx.scene.as_deref_mut()
+                {
+                    scene.push_entity_remove(
+                        qctx.sink,
+                        vec![EntityRemoveInfo {
+                            EntityId: due.entity_id,
+                            Type: delayed_destroy_remove_type(is_monster),
+                        }],
+                        true,
                     );
                 }
             }
@@ -513,6 +513,13 @@ pub fn handle_fsm_gameplay_tag_change<S: PushSink + ?Sized>(
 
     if tag_changed
         && let Some(cfg_id) = cfg_id_opt
+        && quest_engine::has_active_tag_change_listener(
+            qctx.assets,
+            qctx.scene.as_deref(),
+            &qctx.quest_comp.info,
+            qctx.progress_comp.as_deref().map(|p| &p.info),
+            cfg_id,
+        )
         && let Err(err) = quest_engine::on_entity_state_changed(qctx, cfg_id, "")
     {
         tracing::warn!(target: "quest_engine", "on_entity_state_changed failed: {err}");

@@ -1147,6 +1147,7 @@ async fn process_auth_inbound_message(
             enter: false,
             pending_reconnect: None,
             pending_enter_rpc: None,
+            client_platform: Vec::new(),
         },
     );
     let Ok((returned_conn, returned_auth, auth_ok)) =
@@ -1324,6 +1325,8 @@ async fn process_auth_inbound_message(
         let sm_clone = Arc::clone(session_manager);
         let fs_clone = Arc::clone(fs);
         let assets_clone = Arc::clone(assets);
+        let mut enter_rpc = auth.pending_enter_rpc.take();
+        let login_platform = std::mem::take(&mut auth.client_platform);
         let init_task = tokio::task::spawn_blocking(move || -> Option<State> {
             if is_reconnect {
                 let mut handoff = maybe_handoff.expect("checked permit_silent_login above");
@@ -1335,6 +1338,19 @@ async fn process_auth_inbound_message(
                     id,
                     handoff.state.conn.seq()
                 );
+
+                // Send EnterGameResponse before initial resync pushes so the client exits DoingLogin
+                // before receiving EnterWorld/scene notifications.
+                if let Some(rpc) = enter_rpc.take()
+                    && handoff
+                        .state
+                        .conn
+                        .respond(rpc, &sonoro_proto::pb::EnterGameResponse::default())
+                        .is_err()
+                {
+                    handoff.state.cleanup();
+                    return None;
+                }
 
                 let mut events = EventQueue::new();
                 events.enqueue(Event::ReconnectResync {
@@ -1372,8 +1388,28 @@ async fn process_auth_inbound_message(
                     pcs,
                     id,
                 );
+                if !login_platform.is_empty() {
+                    let plat = String::from_utf8_lossy(&login_platform);
+                    st.player_components
+                        .progress
+                        .info
+                        .set_key_str("client:platform", &plat);
+                    st.dirty_saves.mark_progress_dirty();
+                }
                 st.coop_service = Some(Arc::clone(&sm_clone.coop));
                 register_online_coop(&sm_clone.coop, &st, id);
+
+                // Must respond to EnterGameRequest before drain_event_queue pushes FuncOpenNotify/JoinSceneNotify;
+                // otherwise the client is still in Net state `DoingLogin` and drops startup/scene packets.
+                if let Some(rpc) = enter_rpc.take()
+                    && st
+                        .conn
+                        .respond(rpc, &sonoro_proto::pb::EnterGameResponse::default())
+                        .is_err()
+                {
+                    st.cleanup();
+                    return None;
+                }
 
                 let mut events = EventQueue::new();
                 events.enqueue(Event::EnterGame { player_id: id });
@@ -1388,7 +1424,7 @@ async fn process_auth_inbound_message(
                 Some(st)
             }
         });
-        let Some(mut st) = await_init_servicing_heartbeats(
+        let Some(st) = await_init_servicing_heartbeats(
             handle,
             inbound_rx,
             &gameplay.connection,
@@ -1399,19 +1435,6 @@ async fn process_auth_inbound_message(
         else {
             return false;
         };
-        if let Some(enter_rpc) = auth.pending_enter_rpc.take()
-            && st
-                .conn
-                .respond(enter_rpc, &sonoro_proto::pb::EnterGameResponse::default())
-                .is_err()
-        {
-            st.cleanup();
-            session_manager.release(
-                handle,
-                gameplay.claimed_player_id.take().unwrap_or(st.player_id),
-            );
-            return false;
-        }
         gameplay.state = Some(st);
     }
 
@@ -1491,6 +1514,7 @@ pub async fn run_gameplay(
         enter: false,
         pending_reconnect: None,
         pending_enter_rpc: None,
+        client_platform: Vec::new(),
     };
     let mut deferred_inbound: Vec<Vec<u8>> = Vec::new();
 

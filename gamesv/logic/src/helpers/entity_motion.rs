@@ -163,6 +163,115 @@ pub fn clear_entity_motion_and_hook_progress(
     changed_i || changed_c
 }
 
+pub fn batch_clear_entity_motion_and_hook_progress(
+    info: &mut ProgressInfo,
+    assets: Option<&Assets>,
+    map_id: i32,
+    cfg_ids: &[i64],
+) -> bool {
+    let mut all_ids = std::collections::HashSet::with_capacity(cfg_ids.len());
+    let mut allow_unscoped_ids = std::collections::HashSet::with_capacity(cfg_ids.len());
+    for &cfg_id in cfg_ids {
+        if cfg_id <= 0 {
+            continue;
+        }
+        all_ids.insert(cfg_id);
+        let multi_map =
+            assets.is_some_and(|a| a.indexes.level_entity_indices_by_id(cfg_id).len() > 1);
+        if map_id <= 0 || !multi_map {
+            allow_unscoped_ids.insert(cfg_id);
+        }
+    }
+    if all_ids.is_empty() {
+        return false;
+    }
+
+    let mut candidate_hook_ids = std::collections::HashSet::new();
+    let collect_hook = |key: &str, out: &mut std::collections::HashSet<i64>| {
+        if let Some(tail) = key
+            .strip_prefix("hook_point:active:")
+            .or_else(|| key.strip_prefix("hook_point:disabled:"))
+            && let Ok(cid) = tail.parse::<i64>()
+            && all_ids.contains(&cid)
+        {
+            out.insert(cid);
+        }
+    };
+    for e in &info.dynamic.ints {
+        collect_hook(&e.key, &mut candidate_hook_ids);
+    }
+    for c in &info.dynamic.claims {
+        collect_hook(c, &mut candidate_hook_ids);
+    }
+    let mut hook_ids = std::collections::HashSet::with_capacity(candidate_hook_ids.len());
+    for cid in candidate_hook_ids {
+        if allow_unscoped_ids.contains(&cid)
+            || assets.is_some_and(|a| {
+                use sonoro_gamesv_data::tables::entity_components::extra::ExtraKind;
+                a.find_level_entity(map_id, cid).is_some_and(|lcfg| {
+                    lcfg.ComponentsData.has_extra(ExtraKind::HookLockPoint)
+                        || a.find_template_config(&lcfg.BlueprintType)
+                            .is_some_and(|tpl| tpl.ComponentsData.has_extra(ExtraKind::HookLockPoint))
+                })
+            })
+        {
+            hook_ids.insert(cid);
+        }
+    }
+
+    let motion_prefixes = [
+        "world_pos:",
+        "quest_spline:",
+        "quest_spline_active:",
+        "scene_item_spline_active:",
+        "scene_item_spline_cfg:",
+        "scene_item_spline_status:",
+        "scene_item_spline_opt:",
+        "vehicle:spline_active:",
+        "vehicle:spline:",
+        "scene_item_move_target_active:",
+        "scene_item_move_target:",
+        "patrol:dir:",
+    ];
+    let hook_prefixes = ["hook_point:active:", "hook_point:disabled:"];
+
+    let matches_any = |key: &str| {
+        if let Some(prefix) = motion_prefixes.iter().find(|&&p| key.starts_with(p)) {
+            let rest = &key[prefix.len()..];
+            if map_id > 0
+                && let Some(after_m) = rest.strip_prefix('m')
+                && let Some((m_str, cid_and_tail)) = after_m.split_once(':')
+                && m_str.parse::<i32>().ok() == Some(map_id)
+            {
+                let cid_str = cid_and_tail.split_once(':').map_or(cid_and_tail, |(id, _)| id);
+                if let Ok(cid) = cid_str.parse::<i64>()
+                    && all_ids.contains(&cid)
+                {
+                    return true;
+                }
+            }
+            let cid_str = rest.split_once(':').map_or(rest, |(id, _)| id);
+            if let Ok(cid) = cid_str.parse::<i64>()
+                && allow_unscoped_ids.contains(&cid)
+            {
+                return true;
+            }
+        }
+        if hook_prefixes.iter().any(|&p| {
+            key.strip_prefix(p)
+                .and_then(|tail| tail.parse::<i64>().ok())
+                .is_some_and(|cid| hook_ids.contains(&cid))
+        }) {
+            return true;
+        }
+        false
+    };
+
+    let changed_i = info.retain_key_ints(|e| !matches_any(&e.key));
+    let changed_c = info.retain_claims(|c| !matches_any(c));
+    changed_i || changed_c
+}
+
 pub fn clear_scoped_lift_progress(
     info: &mut ProgressInfo,
     assets: Option<&Assets>,
@@ -751,4 +860,31 @@ pub fn parse_json_pos_vec3(v: Option<&Value>) -> Option<[f32; 3]> {
 #[allow(dead_code)]
 fn _unused_json_int_keep(_v: Option<&Value>) -> Option<i32> {
     json_int(_v)
+}
+
+#[cfg(test)]
+mod batch_clear_tests {
+    #[test]
+    fn batch_clear_entity_motion_clears_target_and_keeps_others() {
+        let mut info = sonoro_gamesv_fs::progress_info::ProgressInfo::default();
+        info.set_key_int("world_pos:m8:1001:x", 123);
+        info.set_key_int("quest_spline_active:1001", 1);
+        info.set_key_int("hook_point:active:1001", 1);
+        info.set_key_int("world_pos:m8:2002:x", 456);
+        info.mark_claim("scene_item_move_target:1001");
+        info.mark_claim("scene_item_move_target:2002");
+
+        assert!(super::batch_clear_entity_motion_and_hook_progress(
+            &mut info,
+            None,
+            8,
+            &[1001, 9999],
+        ));
+        assert_eq!(info.get_key_int("world_pos:m8:1001:x"), 0);
+        assert_eq!(info.get_key_int("quest_spline_active:1001"), 0);
+        assert_eq!(info.get_key_int("hook_point:active:1001"), 0);
+        assert!(!info.has_claim("scene_item_move_target:1001"));
+        assert_eq!(info.get_key_int("world_pos:m8:2002:x"), 456);
+        assert!(info.has_claim("scene_item_move_target:2002"));
+    }
 }

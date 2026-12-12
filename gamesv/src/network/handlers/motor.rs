@@ -345,6 +345,10 @@ fn push_entity_add_notify(state: &mut State, entity: EntityHandle, now_ms: i64) 
         }
     }
 
+    if let Some(scene) = state.scene.as_mut() {
+        scene.note_client_entities_added(&role_entity_pbs);
+        scene.note_client_entities_added(&concom_entity_pbs);
+    }
     let _ = state.conn.push_msg(
         EntityAddNotify::MSG_ID,
         &EntityAddNotify {
@@ -380,13 +384,19 @@ fn push_entity_refresh_notify(state: &mut State, entity: EntityHandle, now_ms: i
         EntityId: entity.net_id,
         ..Default::default()
     });
-    let _ = state.conn.push_msg(
-        EntityRemoveNotify::MSG_ID,
-        &EntityRemoveNotify {
-            IsRemove: true,
-            RemoveInfos: remove_infos,
-        },
-    );
+    let filtered_removes = state
+        .scene
+        .as_mut()
+        .map_or(remove_infos.clone(), |scene| scene.filter_client_entity_removes(remove_infos));
+    if !filtered_removes.is_empty() {
+        let _ = state.conn.push_msg(
+            EntityRemoveNotify::MSG_ID,
+            &EntityRemoveNotify {
+                IsRemove: true,
+                RemoveInfos: filtered_removes,
+            },
+        );
+    }
     push_entity_add_notify(state, entity, now_ms);
 }
 
@@ -417,14 +427,17 @@ fn push_entity_remove_notify(state: &mut State, entity: EntityHandle) -> Result<
             EntityId: entity.net_id,
             ..Default::default()
         });
+        remove_infos = scene.filter_client_entity_removes(remove_infos);
     }
-    let _ = state.conn.push_msg(
-        EntityRemoveNotify::MSG_ID,
-        &EntityRemoveNotify {
-            IsRemove: true,
-            RemoveInfos: remove_infos,
-        },
-    );
+    if !remove_infos.is_empty() {
+        let _ = state.conn.push_msg(
+            EntityRemoveNotify::MSG_ID,
+            &EntityRemoveNotify {
+                IsRemove: true,
+                RemoveInfos: remove_infos,
+            },
+        );
+    }
     Ok(())
 }
 

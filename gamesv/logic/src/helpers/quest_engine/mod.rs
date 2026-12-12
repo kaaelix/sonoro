@@ -569,14 +569,15 @@ pub fn reset_quest_awakened_entity_states<S: PushSink + ?Sized>(
             state_changed = true;
         }
     }
+    let mut reset_motion_eids: Vec<i64> = Vec::new();
     for eid in awake {
         if eid <= 0 || kept_awake.contains(&eid) {
             continue;
         }
         let in_sleep = ctx
             .assets
-            .find_level_entity(map_id, i64::from(eid))
-            .is_some_and(|cfg| cfg.InSleep);
+            .is_entity_in_sleep(map_id, i64::from(eid))
+            .unwrap_or(false);
         if !in_sleep {
             continue;
         }
@@ -592,23 +593,25 @@ pub fn reset_quest_awakened_entity_states<S: PushSink + ?Sized>(
             .quest_comp
             .info
             .clear_entity_state_in_map(map_id, i64::from(eid), multi_map);
-        let cleared_motion = ctx.progress_comp.as_deref_mut().is_some_and(|pc| {
-            crate::helpers::entity_motion::clear_entity_motion_and_hook_progress(
-                &mut pc.info,
-                Some(ctx.assets),
-                map_id,
-                i64::from(eid),
-            )
-        });
-        if cleared_motion && ctx.progress_comp.is_some() {
-            let _ = ctx.save_progress_dirty();
-        }
-        if unmarked_shown || cleared_state || cleared_motion {
+        reset_motion_eids.push(i64::from(eid));
+        if unmarked_shown || cleared_state {
             tracing::info!(
                 target: "quest_engine",
                 "login restore: reset stale state/motion of awakened entity {eid} on map {map_id}"
             );
         }
+    }
+    let cleared_motion = !reset_motion_eids.is_empty()
+        && ctx.progress_comp.as_deref_mut().is_some_and(|pc| {
+            crate::helpers::entity_motion::batch_clear_entity_motion_and_hook_progress(
+                &mut pc.info,
+                Some(ctx.assets),
+                map_id,
+                &reset_motion_eids,
+            )
+        });
+    if cleared_motion && ctx.progress_comp.is_some() {
+        let _ = ctx.save_progress_dirty();
     }
     if shown_changed || state_changed {
         let _ = ctx.save_quest_dirty();
@@ -682,18 +685,34 @@ fn forget_save_block_node_progress<S: PushSink + ?Sized>(
                 progress_changed = true;
             }
         }
+        let nid_set: HashSet<i32> = rolled_back_node_ids.iter().copied().collect();
+        let uid_set: HashSet<i64> = unique_target_ids.iter().copied().map(i64::from).collect();
+        let qte_set: HashSet<i64> = qte_ids.iter().copied().collect();
+        let sub_pfx = format!("quest_sub:{quest_id}:");
+        let psp_pfx = format!("quest_psp:{quest_id}:");
         let matches_reset = |key: &str| {
-            for &nid in &rolled_back_node_ids {
-                if key == format!("quest_sub:{quest_id}:{nid}")
-                    || key == format!("quest_psp:{quest_id}:{nid}")
-                {
-                    return true;
-                }
-            }
-            if unique_target_ids.iter().any(|&eid| key == format!("trig:cnt:{eid}")) {
+            if let Some(nid_s) = key.strip_prefix(&sub_pfx)
+                && let Ok(nid) = nid_s.parse::<i32>()
+                && nid_set.contains(&nid)
+            {
                 return true;
             }
-            if qte_ids.iter().any(|&qid| key == format!("qte:result:{qid}")) {
+            if let Some(nid_s) = key.strip_prefix(&psp_pfx)
+                && let Ok(nid) = nid_s.parse::<i32>()
+                && nid_set.contains(&nid)
+            {
+                return true;
+            }
+            if let Some(eid_s) = key.strip_prefix("trig:cnt:")
+                && let Ok(eid) = eid_s.parse::<i64>()
+                && uid_set.contains(&eid)
+            {
+                return true;
+            }
+            if let Some(qid_s) = key.strip_prefix("qte:result:")
+                && let Ok(qid) = qid_s.parse::<i64>()
+                && qte_set.contains(&qid)
+            {
                 return true;
             }
             if let Some(rest) = key
@@ -701,7 +720,7 @@ fn forget_save_block_node_progress<S: PushSink + ?Sized>(
                 .or_else(|| key.strip_prefix("ent_evt:"))
                 && let Some((id_str, ev_name)) = rest.split_once(':')
                 && let Ok(id) = id_str.parse::<i64>()
-                && unique_target_ids.iter().any(|&eid| i64::from(eid) == id)
+                && uid_set.contains(&id)
                 && qte_events.iter().any(|e| e == ev_name)
             {
                 return true;

@@ -1538,22 +1538,25 @@ pub fn handle_vfx_npc_patrol_finish_request(
         &format!("vfx_patrol:fin:{}", req.EntityId),
     )
     .map_err(|e| e.to_string())?;
-    let mut removed_pb = None;
+    let mut remove_infos = Vec::new();
     if let Some(scene) = state.scene.as_mut()
         && let Some(ent) = scene.entity(req.EntityId)
         && ent.world_item.npc_spawn_id != 0
         && scene.remove(&state.fs, req.EntityId).is_ok()
     {
-        removed_pb = Some(EntityRemoveNotify {
-            IsRemove: true,
-            RemoveInfos: vec![EntityRemoveInfo {
-                EntityId: req.EntityId,
-                Type: Some(sonoro_proto::enums::ERemoveEntityType::RemoveTypeNormal),
-            }],
-        });
+        remove_infos = scene.filter_client_entity_removes(vec![EntityRemoveInfo {
+            EntityId: req.EntityId,
+            Type: Some(sonoro_proto::enums::ERemoveEntityType::RemoveTypeNormal),
+        }]);
     }
-    if let Some(notify) = removed_pb {
-        let _ = state.conn.push_msg(EntityRemoveNotify::MSG_ID, &notify);
+    if !remove_infos.is_empty() {
+        let _ = state.conn.push_msg(
+            EntityRemoveNotify::MSG_ID,
+            &EntityRemoveNotify {
+                IsRemove: true,
+                RemoveInfos: remove_infos,
+            },
+        );
     }
     Ok(VfxNpcPatrolFinishResponse {
         Code: Some(ErrorCode::Success),
@@ -3911,6 +3914,11 @@ pub fn handle_hook_lock_batch_collect_request(
     if dirty {
         state.dirty_saves.mark_progress_dirty();
     }
+    let remove_infos = if let Some(scene) = state.scene.as_mut() {
+        scene.filter_client_entity_removes(remove_infos)
+    } else {
+        remove_infos
+    };
     if !remove_infos.is_empty() {
         let _ = state.conn.push_msg(
             EntityRemoveNotify::MSG_ID,
@@ -4404,16 +4412,26 @@ pub fn handle_be_controlled_destroy_request(
         });
     };
 
-    let _ = state.conn.push_msg(
-        EntityRemoveNotify::MSG_ID,
-        &EntityRemoveNotify {
-            IsRemove: true,
-            RemoveInfos: vec![EntityRemoveInfo {
-                EntityId: req.EntityId,
-                ..Default::default()
-            }],
-        },
-    );
+    let remove_infos = if let Some(scene) = state.scene.as_mut() {
+        scene.filter_client_entity_removes(vec![EntityRemoveInfo {
+            EntityId: req.EntityId,
+            ..Default::default()
+        }])
+    } else {
+        vec![EntityRemoveInfo {
+            EntityId: req.EntityId,
+            ..Default::default()
+        }]
+    };
+    if !remove_infos.is_empty() {
+        let _ = state.conn.push_msg(
+            EntityRemoveNotify::MSG_ID,
+            &EntityRemoveNotify {
+                IsRemove: true,
+                RemoveInfos: remove_infos,
+            },
+        );
+    }
     let _ = state
         .player_components
         .progress
@@ -5168,6 +5186,11 @@ pub fn handle_remote_batch_collect_request(
     if dirty {
         state.dirty_saves.mark_progress_dirty();
     }
+    let remove_infos = if let Some(scene) = state.scene.as_mut() {
+        scene.filter_client_entity_removes(remove_infos)
+    } else {
+        remove_infos
+    };
     if !remove_infos.is_empty() {
         let _ = state.conn.push_msg(
             EntityRemoveNotify::MSG_ID,
@@ -5210,6 +5233,11 @@ pub fn handle_capture_entity_request(
         state.dirty_saves.mark_progress_dirty();
         captured_any = true;
     }
+    let remove_infos = if let Some(scene) = state.scene.as_mut() {
+        scene.filter_client_entity_removes(remove_infos)
+    } else {
+        remove_infos
+    };
     if !remove_infos.is_empty() {
         let _ = state.conn.push_msg(
             EntityRemoveNotify::MSG_ID,
@@ -5254,6 +5282,11 @@ pub fn handle_capture_batch_entity_request(
     if dirty {
         state.dirty_saves.mark_progress_dirty();
     }
+    let remove_infos = if let Some(scene) = state.scene.as_mut() {
+        scene.filter_client_entity_removes(remove_infos)
+    } else {
+        remove_infos
+    };
     if !remove_infos.is_empty() {
         let _ = state.conn.push_msg(
             EntityRemoveNotify::MSG_ID,
@@ -5324,16 +5357,19 @@ pub fn handle_pick_up_drop_item_request(
             scene
                 .remove(&state.fs, req.DropEntityId)
                 .map_err(|e| e.to_string())?;
-            let _ = state.conn.push_msg(
-                EntityRemoveNotify::MSG_ID,
-                &EntityRemoveNotify {
-                    IsRemove: true,
-                    RemoveInfos: vec![EntityRemoveInfo {
-                        EntityId: req.DropEntityId,
-                        ..Default::default()
-                    }],
-                },
-            );
+            let remove_infos = scene.filter_client_entity_removes(vec![EntityRemoveInfo {
+                EntityId: req.DropEntityId,
+                ..Default::default()
+            }]);
+            if !remove_infos.is_empty() {
+                let _ = state.conn.push_msg(
+                    EntityRemoveNotify::MSG_ID,
+                    &EntityRemoveNotify {
+                        IsRemove: true,
+                        RemoveInfos: remove_infos,
+                    },
+                );
+            }
         }
         pb_kv::persist_claim(&mut state.dirty_saves, &mut state.player_components.progress, &key)
             .map_err(|e| e.to_string())?;

@@ -1141,12 +1141,13 @@ pub fn handle_combat_send_pack_request(
     {
         let mut remove_infos = Vec::new();
         scene.flush_due_killed_removals(&state.fs, now_millis(), &mut remove_infos);
-        if !remove_infos.is_empty() {
+        let filtered = scene.filter_client_entity_removes(remove_infos);
+        if !filtered.is_empty() {
             let _ = state.conn.push_msg(
                 EntityRemoveNotify::MSG_ID,
                 &EntityRemoveNotify {
                     IsRemove: true,
-                    RemoveInfos: remove_infos,
+                    RemoveInfos: filtered,
                 },
             );
         }

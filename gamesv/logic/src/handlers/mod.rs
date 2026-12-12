@@ -406,11 +406,13 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                 let _guard = BuffConditionDepthGuard;
                 let mut qctx = rt.as_quest_ctx();
                 if let Err(err) =
-                    crate::helpers::quest_engine::events::on_condition_state_changed(&mut qctx)
+                    crate::helpers::quest_engine::events::on_buff_or_tag_condition_changed(
+                        &mut qctx,
+                    )
                 {
                     tracing::warn!(
                         target: "buff",
-                        "on_condition_state_changed after BuffChange failed: {err}"
+                        "on_buff_or_tag_condition_changed after BuffChange failed: {err}"
                     );
                 }
             }

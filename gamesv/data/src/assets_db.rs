@@ -54,6 +54,7 @@ pub struct LevelEntityIndexRow {
     pub is_hidden: bool,
     pub blueprint_type: String,
     pub is_client_flag: bool,
+    pub pc_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -615,7 +616,8 @@ impl AssetsDb {
              CASE WHEN cell_x IS NULL OR cell_y IS NULL THEN CAST(json_extract(data, '$.Transform[0].X') AS REAL) ELSE NULL END, \
              CASE WHEN cell_x IS NULL OR cell_y IS NULL THEN CAST(json_extract(data, '$.Transform[0].Y') AS REAL) ELSE NULL END, \
              spawnable, area_id, in_sleep, is_hidden, blueprint_type, \
-             COALESCE(json_extract(data, '$.ComponentsData.BaseInfoComponent.IsClientEntityFlag'), 0) \
+             COALESCE(json_extract(data, '$.ComponentsData.BaseInfoComponent.IsClientEntityFlag'), 0), \
+             COALESCE(json_extract(data, '$.ComponentsData.EntityVisibleComponent.TargetPlatform'), 0) == 1 \
              FROM level_entities ORDER BY idx",
         )?;
         let mut rows = stmt.query([])?;
@@ -641,6 +643,7 @@ impl AssetsDb {
                 is_hidden: row.get::<_, i32>(10)? != 0,
                 blueprint_type: row.get::<_, String>(11)?,
                 is_client_flag: row.get::<_, i32>(12)? != 0,
+                pc_only: row.get::<_, i32>(13)? != 0,
             });
         }
         Ok(out)
@@ -652,12 +655,29 @@ impl AssetsDb {
     pub fn query_entity_listener_and_positions(
         &self,
         wanted_pos_entity_ids: &HashSet<i64>,
-    ) -> Result<(Vec<(i32, i64)>, HashMap<(i32, i64), [f32; 3]>), SqliteError> {
+    ) -> Result<(Vec<(i32, i64)>, Vec<(i32, i64)>, HashMap<(i32, i64), [f32; 3]>), SqliteError> {
         #[allow(non_snake_case)]
         #[derive(serde::Deserialize)]
         struct TransformOnly {
             #[serde(default)]
             Transform: Vec<crate::tables::level_entity_config::Vector>,
+        }
+
+        #[inline]
+        fn has_tag_or_battle_listener_cond(raw: &str) -> bool {
+            raw.contains("\"CheckGameplayTag\"")
+                || raw.contains("\"SelfTagCheck\"")
+                || raw.contains("\"TargetTagCheck\"")
+                || raw.contains("\"CheckCreatureTag\"")
+                || raw.contains("\"DetectCombatState")
+                || raw.contains("\"WaitBattleCondition\"")
+                || raw.contains("\"CheckTargetBattleAttribute\"")
+                || raw.contains("\"HasBuff\"")
+                || raw.contains("\"CheckEntityHasBuff\"")
+                || raw.contains("\"CheckEntityHasSceneItemAttributeTag\"")
+                || raw.contains("\"CheckEntityState\"")
+                || raw.contains("\"CompareEntityState\"")
+                || raw.contains("\"CompareEntitySelfState\"")
         }
 
         let guard = self
@@ -669,16 +689,21 @@ impl AssetsDb {
         )?;
         let mut tpl_rows = tpl_stmt.query([])?;
         let mut tpl_cl_bps = HashSet::new();
+        let mut tpl_cl_tag_bps = HashSet::new();
         while let Some(row) = tpl_rows.next()? {
             let bp: String = row.get(0)?;
             let raw: String = row.get(1)?;
             if !bp.is_empty() && raw.contains("\"ConditionListenerComponent\"") {
+                if has_tag_or_battle_listener_cond(&raw) {
+                    tpl_cl_tag_bps.insert(bp.clone());
+                }
                 tpl_cl_bps.insert(bp);
             }
         }
         drop(tpl_rows);
 
         let mut listeners = Vec::new();
+        let mut tag_listeners = Vec::new();
         let mut positions: HashMap<(i32, i64), [f32; 3]> =
             HashMap::with_capacity(wanted_pos_entity_ids.len());
         let mut stmt = guard.conn.prepare_cached(
@@ -694,6 +719,11 @@ impl AssetsDb {
                 || (!bp.is_empty() && tpl_cl_bps.contains(&bp))
             {
                 listeners.push((map_id, entity_id));
+                if has_tag_or_battle_listener_cond(&raw)
+                    || (!bp.is_empty() && tpl_cl_tag_bps.contains(&bp))
+                {
+                    tag_listeners.push((map_id, entity_id));
+                }
             }
             if wanted_pos_entity_ids.contains(&entity_id)
                 && let Ok(parsed) = serde_json::from_str::<TransformOnly>(&raw)
@@ -707,7 +737,7 @@ impl AssetsDb {
                 }
             }
         }
-        Ok((listeners, positions))
+        Ok((listeners, tag_listeners, positions))
     }
 
     fn query_kv_int<T: DeserializeOwned>(

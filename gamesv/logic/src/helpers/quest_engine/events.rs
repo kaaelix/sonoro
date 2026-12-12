@@ -1740,10 +1740,36 @@ pub fn on_entity_state_changed<S: PushSink + ?Sized>(
     let mut listener_fired = false;
     if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
         level_play::on_entity_state_changed(&mut lp_ctx, entity_config_id, state_name)?;
-        listener_fired = reevaluate_condition_listeners(ctx)?;
+        if !is_tag_only || has_scene_tag_condition_listener(ctx.assets, ctx.scene.as_deref()) {
+            listener_fired = reevaluate_condition_listeners(ctx)?;
+        }
     }
-    let eg_changed = evaluate_entity_group_triggers_for_member(ctx, entity_config_id)?;
-    let tg_changed = evaluate_target_gear_groups_for_member(ctx, entity_config_id)?;
+    let resolved_map_id = ctx
+        .scene
+        .as_deref()
+        .map(|s| ctx.assets.resolve_map_config_id(s.instance_id));
+    let member_key = resolved_map_id.map(|map_id| MapEntityKey {
+        map_id,
+        entity_id: i64::from(entity_config_id),
+    });
+    let eg_changed = if entity_config_id > 0
+        && member_key.is_some_and(|k| ctx.assets.indexes.entity_groups_by_member.contains_key(&k))
+    {
+        evaluate_entity_group_triggers_for_member(ctx, entity_config_id)?
+    } else {
+        false
+    };
+    let tg_changed = if entity_config_id > 0
+        && member_key.is_some_and(|k| {
+            ctx.assets
+                .indexes
+                .target_gear_groups_by_member
+                .contains_key(&k)
+        }) {
+        evaluate_target_gear_groups_for_member(ctx, entity_config_id)?
+    } else {
+        false
+    };
     if !is_tag_only || progressed || listener_fired || eg_changed || tg_changed {
         if refresh_available_quests(ctx, true)? {
             progressed = true;
@@ -3132,6 +3158,60 @@ pub fn allows_client_submit_node(node: &Value) -> bool {
     )
 }
 
+fn requires_server_verify_on_quest_submit(ctype: &str) -> bool {
+    matches!(
+        ctype,
+        "WaitBattleCondition"
+            | "CheckTargetBattleAttribute"
+            | "DetectCombatState"
+            | "DetectCombatState2"
+            | "CheckLevelPlay"
+            | "CheckLevelPlayState"
+            | "CheckLevelPlayCompleteNumber"
+            | "CheckLevelPlayChildQuestFinished"
+            | "CheckConditionGroup"
+            | "CompareVar"
+            | "CompareActorVar"
+            | "CheckEntityState"
+            | "CompareEntityState"
+            | "GetItem"
+            | "GetSkill"
+            | "EnterDungeon"
+            | "LeaveDungeon"
+            | "CheckDungeonFinish"
+            | "CompareDungeonId"
+            | "ScheduleTime"
+            | "ReadMail"
+            | "ReadPhoneMessage"
+            | "ReceiveTelecom"
+            | "InformationViewCheck"
+            | "CheckSystemState"
+            | "CheckDataLayer"
+            | "CheckEntitesExist"
+            | "CheckQuestFinished"
+            | "CompareQuestState"
+            | "CheckQuestState"
+            | "CheckInRange"
+            | "CheckInRangeProperly"
+            | "CheckPlayerPosition"
+            | "CheckEntityPosition"
+            | "AwakeAndLoadEntity"
+            | "CheckHasBuff"
+            | "CheckEntityHasBuff"
+            | "HasBuff"
+            | "CheckEntityBuffStack"
+            | "CheckGameplayTag"
+            | "SelfTagCheck"
+            | "TargetTagCheck"
+            | "CheckCreatureTag"
+            | "CheckEntityHasSceneItemAttributeTag"
+            | "ComparePlayerMotionState"
+            | "ComparePlayerMotionState2"
+            | "PlayerInCombat"
+            | "CheckInCombat"
+    )
+}
+
 pub fn execute_level_play_dynamic_interact<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     opt: &crate::scene::DynamicInteractOption,
@@ -3469,6 +3549,18 @@ fn submit_node_inner<S: PushSink + ?Sized>(
             })
             && !matches_reach_area(ctx, quest_id, &node.data, cond, pos)
             && !matches_recent_waterfall_exit_reach_area(ctx, quest_id, &node.data, cond)
+        {
+            return Ok(ErrorCode::ErrPreCondition);
+        }
+        if let Some(cond) = cond_opt
+            && let Some(ctype) = json_str(cond.get("Type"))
+            && requires_server_verify_on_quest_submit(ctype)
+            && !super::triggers::eval_child_condition_auto_bt(
+                ctx,
+                BtType::BtTypeQuest,
+                quest_id,
+                &node,
+            )
         {
             return Ok(ErrorCode::ErrPreCondition);
         }
@@ -5455,6 +5547,105 @@ pub fn on_condition_state_changed<S: PushSink + ?Sized>(
     Ok(())
 }
 
+/// Lightweight condition refresh for high-frequency combat buff/tag changes: avoids scanning all
+/// unaccepted quest accept-trees and range triggers when no active buff/tag progress changed.
+pub fn on_buff_or_tag_condition_changed<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) -> io::Result<()> {
+    let mut cond_prog = recheck_pending_conditions(ctx)?;
+    if check_active_quest_failed_monitors(ctx, None)? {
+        cond_prog = true;
+    }
+    if super::tree::REFRESH_LOOP_DEPTH.with(|d| d.get()) == 0
+        && super::tree::step_pending_control_nodes(ctx)?
+    {
+        cond_prog = true;
+    }
+    if cond_prog {
+        let _ = refresh_available_quests(ctx, true)?;
+        finalize_progression(ctx)?;
+    }
+    let _ = reevaluate_condition_listeners(ctx)?;
+    if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
+        level_play::on_condition_state_changed(&mut lp_ctx)?;
+    }
+    crate::helpers::level_ai::evaluate_spawned_level_ai_entities(ctx)?;
+    Ok(())
+}
+
+fn json_cond_mentions_motion(val: &Value) -> bool {
+    match val {
+        Value::Object(obj) => {
+            if matches!(
+                json_str(obj.get("Type")),
+                Some(
+                    "PlayerMotionStateCondition"
+                        | "ComparePlayerMotionState"
+                        | "ComparePlayerMotionState2"
+                        | "PlayerMovementModeCondition"
+                )
+            ) || obj.contains_key("PlayerMotionStateCondition")
+                || obj.contains_key("PlayerMovementModeCondition")
+            {
+                return true;
+            }
+            obj.values().any(json_cond_mentions_motion)
+        }
+        Value::Array(arr) => arr.iter().any(json_cond_mentions_motion),
+        _ => false,
+    }
+}
+
+pub fn has_active_motion_listener(
+    assets: &sonoro_gamesv_data::Assets,
+    quest_info: &sonoro_gamesv_fs::quest_info::QuestInfo,
+    progress_info: Option<&sonoro_gamesv_fs::progress_info::ProgressInfo>,
+) -> bool {
+    has_active_condition_predicate(assets, quest_info, progress_info, json_cond_mentions_motion)
+}
+
+fn has_active_condition_predicate(
+    assets: &sonoro_gamesv_data::Assets,
+    quest_info: &sonoro_gamesv_fs::quest_info::QuestInfo,
+    progress_info: Option<&sonoro_gamesv_fs::progress_info::ProgressInfo>,
+    pred: fn(&Value) -> bool,
+) -> bool {
+    for aq in &quest_info.active_quests {
+        let Ok(nodes) = assets.quest_nodes.get_owner_nodes(aq.quest_id) else {
+            continue;
+        };
+        for &nid in &aq.active_nodes {
+            if let Some(node) = find_node_by_id(&nodes, nid)
+                && (node.data.get("Condition").is_some_and(pred)
+                    || node.data.get("FailedCondition").is_some_and(pred))
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(pi) = progress_info {
+        for &lp_id in &quest_info.progress.entered_level_plays {
+            if quest_info.completed_level_plays.contains(&lp_id) {
+                continue;
+            }
+            let Ok(nodes) = assets.level_play_nodes.get_owner_nodes(lp_id) else {
+                continue;
+            };
+            for node in nodes.iter() {
+                if pi.get_key_int(&format!("lp_act:{lp_id}:{}", node.id)) == 0 {
+                    continue;
+                }
+                if node.data.get("Condition").is_some_and(pred)
+                    || node.data.get("FailedCondition").is_some_and(pred)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn json_cond_mentions_buff_or_tag(val: &Value) -> bool {
     match val {
         Value::Object(obj) => {
@@ -5491,48 +5682,118 @@ pub fn has_active_buff_or_tag_listener(
     quest_info: &sonoro_gamesv_fs::quest_info::QuestInfo,
     progress_info: Option<&sonoro_gamesv_fs::progress_info::ProgressInfo>,
 ) -> bool {
-    for aq in &quest_info.active_quests {
-        let Ok(nodes) = assets.quest_nodes.get_owner_nodes(aq.quest_id) else {
-            continue;
-        };
-        for &nid in &aq.active_nodes {
-            if let Some(node) = find_node_by_id(&nodes, nid)
-                && (node
-                    .data
-                    .get("Condition")
-                    .is_some_and(json_cond_mentions_buff_or_tag)
-                    || node
-                        .data
-                        .get("FailedCondition")
-                        .is_some_and(json_cond_mentions_buff_or_tag))
+    has_active_condition_predicate(
+        assets,
+        quest_info,
+        progress_info,
+        json_cond_mentions_buff_or_tag,
+    )
+}
+
+fn json_cond_mentions_entity_state_or_tag(val: &Value) -> bool {
+    if json_cond_mentions_buff_or_tag(val) {
+        return true;
+    }
+    match val {
+        Value::Object(obj) => {
+            let ctype = json_str(obj.get("Type"));
+            if matches!(
+                ctype,
+                Some(
+                    "CheckEntityState"
+                        | "CompareEntityState"
+                        | "CompareEntitySelfState"
+                        | "DetectCombatState"
+                        | "DetectCombatState2"
+                        | "WaitCondition"
+                )
+            ) || (ctype == Some("ListenToEvent")
+                && obj
+                    .get("EventType")
+                    .and_then(Value::as_object)
+                    .and_then(|et| json_str(et.get("Type")))
+                    == Some("EntityStateChange"))
             {
                 return true;
             }
+            obj.values().any(json_cond_mentions_entity_state_or_tag)
         }
+        Value::Array(arr) => arr.iter().any(json_cond_mentions_entity_state_or_tag),
+        _ => false,
     }
-    if let Some(pi) = progress_info {
-        for &lp_id in &quest_info.progress.entered_level_plays {
-            if quest_info.completed_level_plays.contains(&lp_id) {
-                continue;
-            }
-            let Ok(nodes) = assets.level_play_nodes.get_owner_nodes(lp_id) else {
-                continue;
-            };
-            for node in nodes.iter() {
-                if pi.get_key_int(&format!("lp_act:{lp_id}:{}", node.id)) == 0 {
-                    continue;
-                }
-                if node
-                    .data
-                    .get("Condition")
-                    .is_some_and(json_cond_mentions_buff_or_tag)
-                    || node
-                        .data
-                        .get("FailedCondition")
-                        .is_some_and(json_cond_mentions_buff_or_tag)
-                {
-                    return true;
-                }
+}
+
+fn has_scene_tag_condition_listener(
+    assets: &sonoro_gamesv_data::Assets,
+    scene: Option<&crate::scene::Scene>,
+) -> bool {
+    let Some(sc) = scene else {
+        return false;
+    };
+    if !assets.indexes.has_condition_listener_index {
+        return !sc.entities.is_empty();
+    }
+    let map_id = assets.resolve_map_config_id(sc.instance_id);
+    sc.entities.iter().any(|s| {
+        s.config.config_id > 0
+            && assets.indexes.condition_listener_tag_entities.contains(&MapEntityKey {
+                map_id,
+                entity_id: i64::from(s.config.config_id),
+            })
+    })
+}
+
+/// Returns `true` when an entity gameplay-tag change (`state_name == ""`) could affect any
+/// active quest, active/candidate level play, entity/target-gear group, or tag listener.
+pub fn has_active_tag_change_listener(
+    assets: &sonoro_gamesv_data::Assets,
+    scene: Option<&crate::scene::Scene>,
+    quest_info: &sonoro_gamesv_fs::quest_info::QuestInfo,
+    progress_info: Option<&sonoro_gamesv_fs::progress_info::ProgressInfo>,
+    entity_config_id: i32,
+) -> bool {
+    if has_active_condition_predicate(
+        assets,
+        quest_info,
+        progress_info,
+        json_cond_mentions_entity_state_or_tag,
+    ) {
+        return true;
+    }
+    if has_scene_tag_condition_listener(assets, scene) {
+        return true;
+    }
+    if entity_config_id > 0 {
+        let map_id = scene.map_or(8, |s| assets.resolve_map_config_id(s.instance_id));
+        let key = MapEntityKey {
+            map_id,
+            entity_id: i64::from(entity_config_id),
+        };
+        if assets.indexes.entity_groups_by_member.contains_key(&key)
+            || assets.indexes.target_gear_groups_by_member.contains_key(&key)
+        {
+            return true;
+        }
+        for &lp_idx in assets
+            .indexes
+            .level_play_indices_for_entity(entity_config_id)
+            .iter()
+            .chain(
+                assets
+                    .indexes
+                    .level_play_indices_for_ref_entity(entity_config_id)
+                    .iter(),
+            )
+        {
+            if let Some(lp) = assets.tables.level_play_data.items.get(lp_idx as usize)
+                && lp.LevelPlayId > 0
+                && !quest_info.completed_level_plays.contains(&lp.LevelPlayId)
+                && !quest_info
+                    .progress
+                    .entered_level_plays
+                    .contains(&lp.LevelPlayId)
+            {
+                return true;
             }
         }
     }
@@ -6073,6 +6334,7 @@ fn start_entity_interact_flow<S: PushSink + ?Sized>(
             )),
         }
     };
+    super::triggers::prepare_flow_state_entities(ctx, &flow_name, flow_id, state_id);
     ctx.sink.push(
         sonoro_proto::pb::FlowStartNotify::MSG_ID,
         &sonoro_proto::pb::FlowStartNotify {
@@ -6234,5 +6496,58 @@ mod tests {
         assert!(!is_entity_kill_relevant_to_quest(&aq, &[unrelated_talk], 109_750_023));
         assert!(!is_entity_kill_relevant_to_quest(&aq, &[empty_mc], 109_750_023));
         assert!(is_entity_kill_relevant_to_quest(&aq, &[matched_kill], 109_750_023));
+    }
+
+    #[test]
+    fn server_verified_conditions_require_server_check_and_motion_pred() {
+        for ctype in [
+            "WaitBattleCondition",
+            "CheckTargetBattleAttribute",
+            "CheckConditionGroup",
+            "CheckLevelPlay",
+            "CheckEntityState",
+            "GetItem",
+            "ScheduleTime",
+        ] {
+            assert!(
+                requires_server_verify_on_quest_submit(ctype),
+                "{ctype} must require server verification on client SubmitNodeRequest"
+            );
+        }
+        assert!(!requires_server_verify_on_quest_submit("CheckClientConditionGroup"));
+        assert!(!requires_server_verify_on_quest_submit("ShowUi"));
+
+        assert!(json_cond_mentions_motion(&json!({
+            "Type": "ComparePlayerMotionState",
+            "MotionState": "Sprint"
+        })));
+        assert!(json_cond_mentions_motion(&json!({
+            "PlayerMotionStateCondition": { "MotionState": "Glide" }
+        })));
+        assert!(!json_cond_mentions_motion(&json!({
+            "Type": "Kill",
+            "EntityId": 100
+        })));
+    }
+
+    #[test]
+    fn tag_change_listener_guard_skips_unrelated_combat_tags() {
+        let assets = sonoro_gamesv_data::Assets::default();
+        let scene = crate::scene::Scene::from_parts(
+            1,
+            8,
+            sonoro_gamesv_fs::scene_instance::SceneInstance::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let quest_info = sonoro_gamesv_fs::quest_info::QuestInfo::default();
+        let progress_info = sonoro_gamesv_fs::progress_info::ProgressInfo::default();
+        assert!(!super::has_active_tag_change_listener(
+            &assets,
+            Some(&scene),
+            &quest_info,
+            Some(&progress_info),
+            125_850_038,
+        ));
     }
 }

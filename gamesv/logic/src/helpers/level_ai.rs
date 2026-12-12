@@ -12,15 +12,49 @@ use crate::schedulers::MotionSource;
 use crate::scene::now_millis;
 use crate::sink::PushSink;
 
-fn resolve_level_ai_states(ctx: &QuestContext<'_, impl PushSink + ?Sized>, cfg_id: i32) -> Option<Vec<Value>> {
+fn has_level_ai_states(ctx: &QuestContext<'_, impl PushSink + ?Sized>, cfg_id: i32) -> bool {
+    let Some(instance_id) = ctx.scene.as_deref().map(|s| s.instance_id) else {
+        return false;
+    };
+    let Some(lcfg) = ctx.assets.find_level_entity(instance_id, i64::from(cfg_id)) else {
+        return false;
+    };
+    if let Some(ExtraEntry::LevelAiComponent(lai)) =
+        lcfg.ComponentsData.find_extra_entry(ExtraKind::LevelAiComponent)
+    {
+        if lai.Disabled == Some(true) {
+            return false;
+        }
+        if !lai.States.is_empty() {
+            return true;
+        }
+    }
+    ctx.assets
+        .find_template_config(&lcfg.BlueprintType)
+        .and_then(|tpl| {
+            tpl.ComponentsData
+                .find_extra_entry(ExtraKind::LevelAiComponent)
+                .and_then(|entry| match entry {
+                    ExtraEntry::LevelAiComponent(tlai)
+                        if !tlai.Disabled.unwrap_or(false) && !tlai.States.is_empty() =>
+                    {
+                        Some(true)
+                    }
+                    _ => None,
+                })
+        })
+        .unwrap_or(false)
+}
+
+fn resolve_level_ai_states(
+    ctx: &QuestContext<'_, impl PushSink + ?Sized>,
+    cfg_id: i32,
+) -> Option<Vec<Value>> {
     let instance_id = ctx.scene.as_deref()?.instance_id;
     let lcfg = ctx.assets.find_level_entity(instance_id, i64::from(cfg_id))?;
-    let mut merged = lcfg.ComponentsData.clone();
-    if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
-        tpl.ComponentsData.merge_into(&mut merged);
-    }
-    let (ent, tpl) = merged.find_extra_entry_pair(ExtraKind::LevelAiComponent);
-    if let Some(ExtraEntry::LevelAiComponent(lai)) = ent {
+    if let Some(ExtraEntry::LevelAiComponent(lai)) =
+        lcfg.ComponentsData.find_extra_entry(ExtraKind::LevelAiComponent)
+    {
         if lai.Disabled == Some(true) {
             return None;
         }
@@ -28,7 +62,9 @@ fn resolve_level_ai_states(ctx: &QuestContext<'_, impl PushSink + ?Sized>, cfg_i
             return Some(lai.States.clone());
         }
     }
-    if let Some(ExtraEntry::LevelAiComponent(tlai)) = tpl
+    if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType)
+        && let Some(ExtraEntry::LevelAiComponent(tlai)) =
+            tpl.ComponentsData.find_extra_entry(ExtraKind::LevelAiComponent)
         && !tlai.Disabled.unwrap_or(false)
         && !tlai.States.is_empty()
     {
@@ -139,7 +175,10 @@ pub fn evaluate_spawned_level_ai_entities<S: PushSink + ?Sized>(
         Some(sc) => sc
             .entities
             .iter()
-            .filter_map(|e| (e.config.config_id > 0).then_some(e.config.config_id))
+            .filter_map(|e| {
+                let cid = e.config.config_id;
+                (cid > 0 && has_level_ai_states(ctx, cid)).then_some(cid)
+            })
             .collect(),
         None => return Ok(()),
     };

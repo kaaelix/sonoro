@@ -256,13 +256,16 @@ pub(crate) fn apply_current_formation_roles(
                 ..Default::default()
             });
         }
-        conn.push(
-            EntityRemoveNotify::MSG_ID,
-            &EntityRemoveNotify {
-                IsRemove: true,
-                RemoveInfos: remove_infos,
-            },
-        );
+        let filtered_removes = scene.filter_client_entity_removes(remove_infos);
+        if !filtered_removes.is_empty() {
+            conn.push(
+                EntityRemoveNotify::MSG_ID,
+                &EntityRemoveNotify {
+                    IsRemove: true,
+                    RemoveInfos: filtered_removes,
+                },
+            );
+        }
 
         let mut vis_pack: Vec<CombatReceiveData> = Vec::new();
         for (role_id, entity_id) in kept_roles {
@@ -340,6 +343,7 @@ pub(crate) fn apply_current_formation_roles(
             }
         }
 
+        scene.note_client_entities_added(&role_entity_pbs);
         conn.push(
             EntityAddNotify::MSG_ID,
             &EntityAddNotify {
@@ -347,6 +351,7 @@ pub(crate) fn apply_current_formation_roles(
                 EntityPbs: role_entity_pbs,
             },
         );
+        scene.note_client_entities_added(&concom_entity_pbs);
         conn.push(
             EntityAddNotify::MSG_ID,
             &EntityAddNotify {

@@ -4777,15 +4777,13 @@ fn remove_entity_from_scene_and_notify<S: PushSink + ?Sized>(
     net_id: i64,
 ) {
     let _ = ctx.scene.remove(ctx.fs, net_id);
-    ctx.sink.push(
-        EntityRemoveNotify::MSG_ID,
-        &EntityRemoveNotify {
-            RemoveInfos: vec![EntityRemoveInfo {
-                EntityId: net_id,
-                Type: None,
-            }],
-            IsRemove: true,
-        },
+    ctx.scene.push_entity_remove(
+        ctx.sink,
+        vec![EntityRemoveInfo {
+            EntityId: net_id,
+            Type: None,
+        }],
+        true,
     );
 }
 
@@ -5177,13 +5175,7 @@ pub fn spawn_vision_capture_phantom<S: PushSink + ?Sized>(
     let player_id = ctx.scene.player_id;
     if let Some(s) = ctx.scene.entity(entity.net_id) {
         let proto_pb = s.to_proto_for_player(ctx.assets, now_millis(), player_id);
-        ctx.sink.push(
-            EntityAddNotify::MSG_ID,
-            &EntityAddNotify {
-                EntityPbs: vec![proto_pb],
-                RemoveTagIds: false,
-            },
-        );
+        ctx.scene.push_entity_add(ctx.sink, vec![proto_pb], false);
     }
 }
 
@@ -6825,22 +6817,45 @@ fn plan_single_lp_login_restore(
             reset_nodes.push(nid);
         }
     }
-    if let Some(pc) = progress_comp.as_deref_mut() {
+    if let Some(pc) = progress_comp.as_deref_mut()
+        && !reset_nodes.is_empty()
+    {
         let lp_bt_key = format!("lp_bt:{lp_id}");
-        for &nid in &reset_nodes {
-            let active_key = lp_key("lp_act", lp_id, nid);
-            if pc.info.get_key_int(&active_key) != 0 {
-                pc.info.set_key_int(&active_key, 0);
+        let reset_nid_set: HashSet<i32> = reset_nodes.iter().copied().collect();
+        let act_pfx = format!("lp_act:{lp_id}:");
+        let node_pfx = format!("lp_node:{lp_id}:");
+        let save_pfx = format!("lp_save_entered:{lp_id}:");
+        for kv in &mut pc.info.dynamic.ints {
+            if let Some(nid_s) = kv.key.strip_prefix(&act_pfx)
+                && let Ok(nid) = nid_s.parse::<i32>()
+                && reset_nid_set.contains(&nid)
+                && kv.val != 0
+            {
+                kv.val = 0;
+            } else if let Some(nid_s) = kv.key.strip_prefix(&node_pfx)
+                && let Ok(nid) = nid_s.parse::<i32>()
+                && reset_nid_set.contains(&nid)
+                && kv.val != 0
+            {
+                kv.val = 0;
             }
-            let node_key = lp_key("lp_node", lp_id, nid);
-            pc.info.remove_claim(&node_key);
-            if pc.info.get_key_int(&node_key) != 0 {
-                pc.info.set_key_int(&node_key, 0);
-            }
-            let save_key = lp_key("lp_save_entered", lp_id, nid);
-            pc.info.remove_claim(&save_key);
         }
-        if pc.info.get_key_int(&lp_bt_key) == 0 && !reset_nodes.is_empty() {
+        pc.info.retain_claims(|c| {
+            if let Some(nid_s) = c.strip_prefix(&node_pfx)
+                && let Ok(nid) = nid_s.parse::<i32>()
+                && reset_nid_set.contains(&nid)
+            {
+                return false;
+            }
+            if let Some(nid_s) = c.strip_prefix(&save_pfx)
+                && let Ok(nid) = nid_s.parse::<i32>()
+                && reset_nid_set.contains(&nid)
+            {
+                return false;
+            }
+            true
+        });
+        if pc.info.get_key_int(&lp_bt_key) == 0 {
             pc.info.set_key_int(&lp_bt_key, 1);
         }
     }
@@ -8229,6 +8244,223 @@ fn collect_lp_despawn_and_state_ids(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn batch_clear_lp_entity_progress(
+    assets: &Assets,
+    quest_comp: &mut PlayerQuestComponent,
+    progress_info: &mut sonoro_gamesv_fs::progress_info::ProgressInfo,
+    map_id: i32,
+    clear_ids: &[i32],
+) {
+    if clear_ids.is_empty() {
+        return;
+    }
+    let map_cfg_id = assets.resolve_map_config_id(map_id);
+    let mut id_meta: std::collections::HashMap<i64, (bool, bool, bool)> =
+        std::collections::HashMap::with_capacity(clear_ids.len());
+    for &eid in clear_ids {
+        if eid <= 0 {
+            continue;
+        }
+        let eid64 = i64::from(eid);
+        let multi_map = quest_actions::is_multi_map_entity(assets, eid64);
+        quest_comp.info.clear_entity_state_in_map(map_id, eid64, multi_map);
+        let allow_unscoped = map_cfg_id <= 0 || !multi_map;
+        let is_hook = {
+            use sonoro_gamesv_data::tables::entity_components::extra::ExtraKind;
+            assets.find_level_entity(map_id, eid64).is_some_and(|lcfg| {
+                lcfg.ComponentsData.has_extra(ExtraKind::HookLockPoint)
+                    || assets
+                        .find_template_config(&lcfg.BlueprintType)
+                        .is_some_and(|tpl| tpl.ComponentsData.has_extra(ExtraKind::HookLockPoint))
+            })
+        };
+        id_meta.insert(eid64, (multi_map, allow_unscoped, is_hook));
+    }
+    if id_meta.is_empty() {
+        return;
+    }
+
+    let matches_motion_target = |rest: &str| -> bool {
+        if let Some(after_m) = rest.strip_prefix('m')
+            && let Some(colon) = after_m.find(':')
+            && let Ok(scoped_map) = after_m[..colon].parse::<i32>()
+        {
+            if map_id > 0 && scoped_map != map_id {
+                return false;
+            }
+            let tail = &after_m[colon + 1..];
+            let end = tail.find(':').unwrap_or(tail.len());
+            return tail[..end]
+                .parse::<i64>()
+                .ok()
+                .is_some_and(|cid| id_meta.contains_key(&cid));
+        }
+        let end = rest.find(':').unwrap_or(rest.len());
+        rest[..end]
+            .parse::<i64>()
+            .ok()
+            .and_then(|cid| id_meta.get(&cid))
+            .is_some_and(|&(_, allow_unscoped, _)| allow_unscoped)
+    };
+
+    let mut destroyed_eids: Vec<i32> = Vec::new();
+    progress_info.retain_key_ints(|e| {
+        let k = e.key.as_str();
+        if let Some(tail) = k
+            .strip_prefix("gear_hit:")
+            .or_else(|| k.strip_prefix("entity_dead:"))
+        {
+            if let Ok(cid) = tail.parse::<i64>()
+                && id_meta.contains_key(&cid)
+            {
+                if e.val != 0
+                    && let Ok(c32) = i32::try_from(cid)
+                    && !destroyed_eids.contains(&c32)
+                {
+                    destroyed_eids.push(c32);
+                }
+                return false;
+            }
+            return true;
+        }
+        if let Some(tail) = k
+            .strip_prefix("be_ctrl:active:")
+            .or_else(|| k.strip_prefix("be_ctrl:show:"))
+            .or_else(|| k.strip_prefix("be_ctrl:hover:"))
+            .or_else(|| k.strip_prefix("be_ctrl:throw:"))
+            .or_else(|| k.strip_prefix("item_bb:").map(|s| s.split(':').next().unwrap_or(s)))
+        {
+            return !(tail.parse::<i64>().ok().is_some_and(|cid| id_meta.contains_key(&cid)));
+        }
+        if let Some(tail) = k.strip_prefix("durability:")
+            && let Some((scoped_map, cid)) = parse_lp_scoped_map_and_id(tail)
+            && let Some(&(_, allow_unscoped, _)) = id_meta.get(&cid)
+        {
+            let map_match = match scoped_map {
+                Some(m) => (map_id > 0 && m == map_id) || (map_cfg_id > 0 && m == map_cfg_id),
+                None => allow_unscoped,
+            };
+            if map_match {
+                return false;
+            }
+        }
+        for pfx in [
+            "world_pos:",
+            "quest_spline:",
+            "quest_spline_active:",
+            "scene_item_spline_active:",
+            "scene_item_spline_cfg:",
+            "scene_item_spline_status:",
+            "scene_item_spline_opt:",
+            "vehicle:spline_active:",
+            "vehicle:spline:",
+            "scene_item_move_target_active:",
+            "scene_item_move_target:",
+            "patrol:dir:",
+        ] {
+            if let Some(rest) = k.strip_prefix(pfx)
+                && matches_motion_target(rest)
+            {
+                return false;
+            }
+        }
+        if let Some(rest) = k
+            .strip_prefix("hook_point:active:")
+            .or_else(|| k.strip_prefix("hook_point:disabled:"))
+            && let Ok(cid) = rest.parse::<i64>()
+            && let Some(&(_, allow_unscoped, is_hook)) = id_meta.get(&cid)
+            && (allow_unscoped || is_hook)
+        {
+            return false;
+        }
+        true
+    });
+
+    progress_info.retain_claims(|raw| {
+        let k = raw.as_str();
+        if let Some(tail) = k
+            .strip_prefix("be_ctrl:destroy:")
+            .or_else(|| k.strip_prefix("explore:durability_empty:"))
+            && let Ok(cid) = tail.parse::<i64>()
+            && id_meta.contains_key(&cid)
+        {
+            if let Ok(c32) = i32::try_from(cid)
+                && !destroyed_eids.contains(&c32)
+            {
+                destroyed_eids.push(c32);
+            }
+            return false;
+        }
+        if let Some(tail) = k.strip_prefix("durability_empty:")
+            && let Some((scoped_map, cid)) = parse_lp_scoped_map_and_id(tail)
+            && let Some(&(_, allow_unscoped, _)) = id_meta.get(&cid)
+        {
+            let map_match = match scoped_map {
+                Some(m) => (map_id > 0 && m == map_id) || (map_cfg_id > 0 && m == map_cfg_id),
+                None => allow_unscoped,
+            };
+            if map_match {
+                if let Ok(c32) = i32::try_from(cid)
+                    && !destroyed_eids.contains(&c32)
+                {
+                    destroyed_eids.push(c32);
+                }
+                return false;
+            }
+        }
+        for pfx in [
+            "world_pos:",
+            "quest_spline:",
+            "quest_spline_active:",
+            "scene_item_spline_active:",
+            "scene_item_spline_cfg:",
+            "scene_item_spline_status:",
+            "scene_item_spline_opt:",
+            "vehicle:spline_active:",
+            "vehicle:spline:",
+            "scene_item_move_target_active:",
+            "scene_item_move_target:",
+            "patrol:dir:",
+        ] {
+            if let Some(rest) = k.strip_prefix(pfx)
+                && matches_motion_target(rest)
+            {
+                return false;
+            }
+        }
+        if let Some(rest) = k
+            .strip_prefix("hook_point:active:")
+            .or_else(|| k.strip_prefix("hook_point:disabled:"))
+            && let Ok(cid) = rest.parse::<i64>()
+            && let Some(&(_, allow_unscoped, is_hook)) = id_meta.get(&cid)
+            && (allow_unscoped || is_hook)
+        {
+            return false;
+        }
+        true
+    });
+
+    for eid in destroyed_eids {
+        if let Some(&(multi_map, _, _)) = id_meta.get(&i64::from(eid)) {
+            quest_comp.info.unhide_entity_in_map(map_id, eid, multi_map);
+            if multi_map {
+                quest_comp.info.unhide_entity_in_map(map_id, eid, false);
+            }
+        }
+    }
+}
+
+fn parse_lp_scoped_map_and_id(tail: &str) -> Option<(Option<i32>, i64)> {
+    if let Some(rest) = tail.strip_prefix('m')
+        && let Some(colon) = rest.find(':')
+    {
+        let map_v = rest[..colon].parse::<i32>().ok()?;
+        let cid = rest[colon + 1..].parse::<i64>().ok()?;
+        return Some((Some(map_v), cid));
+    }
+    Some((None, tail.parse::<i64>().ok()?))
+}
+
 fn clear_lp_prejoin_rollback_state(
     assets: &Assets,
     quest_comp: &mut PlayerQuestComponent,
@@ -8252,8 +8484,8 @@ fn clear_lp_prejoin_rollback_state(
         .copied()
         .filter(|&cid| {
             assets
-                .find_level_entity(map_id, i64::from(cid))
-                .is_some_and(|cfg| cfg.InSleep)
+                .is_entity_in_sleep(map_id, i64::from(cid))
+                .unwrap_or(false)
         })
         .collect();
 
@@ -8286,31 +8518,15 @@ fn clear_lp_prejoin_rollback_state(
             clear_ids.push(cid);
         }
     }
-    for &eid in &clear_ids {
-        let eid64 = i64::from(eid);
-        let multi_map = quest_actions::is_multi_map_entity(assets, eid64);
-        quest_comp
-            .info
-            .clear_entity_state_in_map(map_id, eid64, multi_map);
-        if let Some(pc) = progress_comp.as_deref_mut() {
-            let _ = crate::helpers::entity_motion::clear_entity_motion_and_hook_progress(
-                &mut pc.info,
-                Some(assets),
-                map_id,
-                eid64,
-            );
-            let (_, had_destruction) = clear_entity_combat_and_destructible_progress(
-                assets,
-                &mut pc.info,
-                map_id,
-                eid64,
-            );
-            if had_destruction && eid > 0 {
-                quest_comp.info.unhide_entity_in_map(map_id, eid, multi_map);
-                if multi_map {
-                    quest_comp.info.unhide_entity_in_map(map_id, eid, false);
-                }
-            }
+    if let Some(pc) = progress_comp.as_deref_mut() {
+        batch_clear_lp_entity_progress(assets, quest_comp, &mut pc.info, map_id, &clear_ids);
+    } else {
+        for &eid in &clear_ids {
+            let eid64 = i64::from(eid);
+            let multi_map = quest_actions::is_multi_map_entity(assets, eid64);
+            quest_comp
+                .info
+                .clear_entity_state_in_map(map_id, eid64, multi_map);
         }
     }
 
@@ -8321,22 +8537,25 @@ fn clear_lp_prejoin_rollback_state(
             pc.info.set_key_int(&awake_key, 0);
         }
         let has_any_qte = !qte_ids.is_empty();
-        let node_pfx_psp: Vec<String> = reset_node_ids
-            .iter()
-            .map(|nid| format!("quest_psp:{lp_id}:{nid}"))
-            .collect();
-        let node_pfx_sub: Vec<String> = reset_node_ids
-            .iter()
-            .map(|nid| format!("quest_sub:{lp_id}:{nid}"))
-            .collect();
-        let node_pfx_interact: Vec<String> = reset_node_ids
-            .iter()
-            .map(|nid| format!("interact_done:{lp_id}:{nid}:"))
-            .collect();
+        let reset_nid_set: HashSet<i32> = reset_node_ids.iter().copied().collect();
+        let sleep_reset_set: HashSet<i64> = sleep_reset_ids.iter().copied().map(i64::from).collect();
+        let qte_set: HashSet<i64> = qte_ids.iter().copied().collect();
+        let despawn_set: HashSet<i32> = despawn_cfg_ids.iter().copied().collect();
+        let psp_pfx = format!("quest_psp:{lp_id}:");
+        let sub_pfx = format!("quest_sub:{lp_id}:");
+        let interact_pfx = format!("interact_done:{lp_id}:");
+        let lp_interact_pfx = format!("lp_interact:{lp_id}:");
         let matches_prejoin_transient = |key: &str| {
-            if node_pfx_psp.iter().any(|k| k == key)
-                || node_pfx_sub.iter().any(|k| k == key)
-                || node_pfx_interact.iter().any(|p| key.starts_with(p))
+            if let Some(nid_s) = key.strip_prefix(&psp_pfx).or_else(|| key.strip_prefix(&sub_pfx))
+                && let Ok(nid) = nid_s.parse::<i32>()
+                && reset_nid_set.contains(&nid)
+            {
+                return true;
+            }
+            if let Some(rest) = key.strip_prefix(&interact_pfx)
+                && let Some((nid_s, _)) = rest.split_once(':')
+                && let Ok(nid) = nid_s.parse::<i32>()
+                && reset_nid_set.contains(&nid)
             {
                 return true;
             }
@@ -8347,7 +8566,7 @@ fn clear_lp_prejoin_rollback_state(
                 && let Ok(id) = id_str.parse::<i64>()
                 && qte_events.iter().any(|e| e == ev_name)
             {
-                if sleep_reset_ids.iter().any(|&cid| i64::from(cid) == id) {
+                if sleep_reset_set.contains(&id) {
                     return true;
                 }
                 if has_any_qte
@@ -8359,10 +8578,16 @@ fn clear_lp_prejoin_rollback_state(
                     return true;
                 }
             }
-            if sleep_reset_ids.iter().any(|&cid| key == format!("trig:cnt:{cid}")) {
+            if let Some(cid_s) = key.strip_prefix("trig:cnt:")
+                && let Ok(cid) = cid_s.parse::<i64>()
+                && sleep_reset_set.contains(&cid)
+            {
                 return true;
             }
-            if qte_ids.iter().any(|&qid| key == format!("qte:result:{qid}")) {
+            if let Some(qid_s) = key.strip_prefix("qte:result:")
+                && let Ok(qid) = qid_s.parse::<i64>()
+                && qte_set.contains(&qid)
+            {
                 return true;
             }
             let is_lp_motion = key.starts_with("world_pos:")
@@ -8370,12 +8595,12 @@ fn clear_lp_prejoin_rollback_state(
                 || key.starts_with("scene_item_spline")
                 || key.starts_with("vehicle:spline_active:")
                 || key.starts_with("scene_item_move_target_active:")
-                || key.starts_with(&format!("lp_interact:{lp_id}:"));
+                || key.starts_with(&lp_interact_pfx);
             is_lp_motion
-                && despawn_cfg_ids.iter().any(|&cid| {
-                    let s = cid.to_string();
-                    key.ends_with(&format!(":{s}")) || key.contains(&format!(":{s}:"))
-                })
+                && key
+                    .split(':')
+                    .skip(1)
+                    .any(|seg| seg.parse::<i32>().ok().is_some_and(|cid| despawn_set.contains(&cid)))
         };
         pc.info.retain_key_ints(|e| !matches_prejoin_transient(&e.key));
         pc.info.retain_claims(|c| !matches_prejoin_transient(c));
@@ -8406,8 +8631,8 @@ fn reset_lp_entities_on_cleanup<S: PushSink + ?Sized>(
         .copied()
         .filter(|&cid| {
             ctx.assets
-                .find_level_entity(ctx.scene.instance_id, i64::from(cid))
-                .is_some_and(|cfg| cfg.InSleep)
+                .is_entity_in_sleep(ctx.scene.instance_id, i64::from(cid))
+                .unwrap_or(false)
         })
         .collect();
 
@@ -10063,17 +10288,36 @@ fn has_pending_sibling_child_quests(
             break;
         }
     }
-    let parent_type = if completed_parent > 0 {
-        nodes
-            .iter()
-            .find(|n| n.id == completed_parent)
-            .map(|n| n.node_type.as_str())
+    let parent_node = if completed_parent > 0 {
+        nodes.iter().find(|n| n.id == completed_parent)
     } else {
         None
     };
+    let parent_type = parent_node.map(|n| n.node_type.as_str());
 
-    if matches!(parent_type, Some("Parallel" | "ParallelSelect")) {
-        return false;
+    if parent_type == Some("ParallelSelect") {
+        let required = parent_node
+            .and_then(|n| crate::helpers::quest_types::json_int(n.data.get("Count")))
+            .unwrap_or(1)
+            .max(1) as usize;
+        let completed_count = nodes
+            .iter()
+            .filter(|n| {
+                n.parent_id == completed_parent
+                    && n.node_type == "ChildQuest"
+                    && (n.id == completed_node_id
+                        || is_level_play_node_marked(progress_comp, lp_id, n.id))
+            })
+            .count();
+        if completed_count >= required {
+            return false;
+        }
+        return nodes.iter().any(|n| {
+            n.parent_id == completed_parent
+                && n.node_type == "ChildQuest"
+                && n.id != completed_node_id
+                && !is_level_play_node_marked(progress_comp, lp_id, n.id)
+        });
     }
 
     nodes.iter().any(|n| {
@@ -11369,5 +11613,80 @@ mod tests {
         .unwrap();
         assert!(!condition_has_any_entity_id(&bare));
         assert!(!condition_matches_tag_entity(&bare, 10000101));
+    }
+
+    #[test]
+    fn parallel_and_parallel_select_wait_for_required_children() {
+        let lp_id = 991_000_001;
+        let nodes = vec![
+            NodeEntry {
+                id: 1,
+                parent_id: 0,
+                node_type: "Parallel".to_string(),
+                count: 0,
+                reward_id: 0,
+                data: serde_json::json!({}),
+            },
+            NodeEntry {
+                id: 2,
+                parent_id: 1,
+                node_type: "ChildQuest".to_string(),
+                count: 0,
+                reward_id: 0,
+                data: serde_json::json!({}),
+            },
+            NodeEntry {
+                id: 3,
+                parent_id: 1,
+                node_type: "ChildQuest".to_string(),
+                count: 0,
+                reward_id: 0,
+                data: serde_json::json!({}),
+            },
+            NodeEntry {
+                id: 10,
+                parent_id: 0,
+                node_type: "ParallelSelect".to_string(),
+                count: 0,
+                reward_id: 0,
+                data: serde_json::json!({ "Count": 2 }),
+            },
+            NodeEntry {
+                id: 11,
+                parent_id: 10,
+                node_type: "ChildQuest".to_string(),
+                count: 0,
+                reward_id: 0,
+                data: serde_json::json!({}),
+            },
+            NodeEntry {
+                id: 12,
+                parent_id: 10,
+                node_type: "ChildQuest".to_string(),
+                count: 0,
+                reward_id: 0,
+                data: serde_json::json!({}),
+            },
+            NodeEntry {
+                id: 13,
+                parent_id: 10,
+                node_type: "ChildQuest".to_string(),
+                count: 0,
+                reward_id: 0,
+                data: serde_json::json!({}),
+            },
+        ];
+
+        assert!(has_pending_sibling_child_quests(None, lp_id, &nodes, 2));
+        assert!(has_pending_sibling_child_quests(None, lp_id, &nodes, 11));
+
+        let mut pc = crate::component::player::PlayerProgressComponent::default();
+        pc.info.set_key_int(&format!("lp_node:{lp_id}:11"), 1);
+        assert!(!has_pending_sibling_child_quests(
+            Some(&pc),
+            lp_id,
+            &nodes,
+            12
+        ));
     }
 }

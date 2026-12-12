@@ -844,6 +844,24 @@ impl Assets {
             .map(TableRef::Borrowed)
     }
 
+    pub fn is_entity_in_sleep(&self, map_id: i32, entity_id: i64) -> Option<bool> {
+        let resolved = self.resolve_map_config_id(map_id);
+        self.indexes
+            .is_entity_in_sleep(resolved, entity_id)
+            .or_else(|| {
+                (resolved != map_id)
+                    .then(|| self.indexes.is_entity_in_sleep(map_id, entity_id))
+                    .flatten()
+            })
+            .or_else(|| self.find_level_entity(map_id, entity_id).map(|c| c.InSleep))
+    }
+
+    pub fn is_entity_pc_only(&self, map_id: i32, entity_id: i64) -> bool {
+        let resolved = self.resolve_map_config_id(map_id);
+        self.indexes.is_entity_pc_only(resolved, entity_id)
+            || (resolved != map_id && self.indexes.is_entity_pc_only(map_id, entity_id))
+    }
+
     pub fn find_blueprint_config(&self, blueprint_type: &str) -> Option<&BlueprintConfig> {
         self.indexes.find_blueprint_config(&self.tables, blueprint_type)
     }

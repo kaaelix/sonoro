@@ -147,7 +147,11 @@ pub struct WorldState {
     pub active_guests: Vec<i32>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TrialRangeRule {
     pub role_ids: Vec<i32>,
@@ -157,7 +161,25 @@ pub struct TrialRangeRule {
     pub leave_range_bits: u32,
     pub create_temp_team: bool,
     pub auto_change: bool,
+    #[serde(default = "default_true")]
+    pub enable_map_and_tp: bool,
     pub currently_active: bool,
+}
+
+impl Default for TrialRangeRule {
+    fn default() -> Self {
+        Self {
+            role_ids: Vec::new(),
+            dungeon_ids: Vec::new(),
+            center_bits: [0; 3],
+            enter_range_bits: 0,
+            leave_range_bits: 0,
+            create_temp_team: false,
+            auto_change: false,
+            enable_map_and_tp: true,
+            currently_active: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -176,6 +198,11 @@ pub struct EnvState {
     pub trial_ranges: Vec<TrialRangeRule>,
     pub pre_trial_roles: Vec<i32>,
     pub pre_trial_cur_role: i32,
+    #[serde(default = "default_true")]
+    pub trial_enable_map_and_tp: bool,
+    pub op_restriction_active: bool,
+    pub op_restriction_owner_quest: i32,
+    pub op_restriction_params_json: String,
 }
 
 impl Default for EnvState {
@@ -194,6 +221,10 @@ impl Default for EnvState {
             trial_ranges: Vec::new(),
             pre_trial_roles: Vec::new(),
             pre_trial_cur_role: 0,
+            trial_enable_map_and_tp: true,
+            op_restriction_active: false,
+            op_restriction_owner_quest: 0,
+            op_restriction_params_json: String::new(),
         }
     }
 }

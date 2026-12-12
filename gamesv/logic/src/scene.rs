@@ -265,6 +265,13 @@ pub struct PendingDelayedActions {
     pub due_ms: i64,
 }
 
+pub fn is_mobile_platform(platform: &[u8]) -> bool {
+    platform.eq_ignore_ascii_case(b"android")
+        || platform.eq_ignore_ascii_case(b"ios")
+        || platform.eq_ignore_ascii_case(b"openharmony")
+        || platform.eq_ignore_ascii_case(b"harmony")
+}
+
 #[derive(Debug)]
 pub struct Scene {
     pub player_id: i32,
@@ -414,6 +421,9 @@ pub struct Scene {
     pub level_ai_active_states: HashMap<i32, i32>,
     pub voxel_env: i32,
     pub client_tracks_entity_active: bool,
+    pub client_is_mobile: bool,
+    pub aoi_tracking_active: bool,
+    pub client_visible_entities: HashSet<i64>,
     pub player_reported_range_state: HashMap<i32, bool>,
     pub flow_deferred_awake_ids: Vec<i32>,
     pub active_air_passage_cfg_ids: Vec<i32>,
@@ -591,6 +601,9 @@ impl Scene {
             level_ai_active_states: HashMap::new(),
             voxel_env: 0,
             client_tracks_entity_active: false,
+            client_is_mobile: false,
+            aoi_tracking_active: false,
+            client_visible_entities: HashSet::new(),
             player_reported_range_state: HashMap::new(),
             flow_deferred_awake_ids: Vec::new(),
             active_air_passage_cfg_ids: Vec::new(),
@@ -1934,6 +1947,80 @@ impl Scene {
             return;
         };
         sync_fsm_deadlines_with(&mut self.fsm_wakes, entity_id, fsm);
+    }
+
+    pub fn reset_client_aoi(&mut self, entity_ids: impl IntoIterator<Item = i64>) {
+        self.aoi_tracking_active = true;
+        self.client_visible_entities.clear();
+        self.client_visible_entities
+            .extend(entity_ids.into_iter().filter(|&id| id > 0));
+    }
+
+    pub fn note_client_entities_added(&mut self, pbs: &[sonoro_proto::pb::EntityPb]) {
+        for pb in pbs {
+            if pb.Id > 0 {
+                self.client_visible_entities.insert(pb.Id);
+            }
+        }
+    }
+
+    pub fn filter_client_entity_removes(
+        &mut self,
+        mut remove_infos: Vec<sonoro_proto::pb::EntityRemoveInfo>,
+    ) -> Vec<sonoro_proto::pb::EntityRemoveInfo> {
+        if self.aoi_tracking_active {
+            remove_infos.retain(|info| self.client_visible_entities.remove(&info.EntityId));
+        } else {
+            for info in &remove_infos {
+                self.client_visible_entities.remove(&info.EntityId);
+            }
+        }
+        remove_infos
+    }
+
+    pub fn push_entity_add<S: PushSink + ?Sized>(
+        &mut self,
+        sink: &mut S,
+        mut entity_pbs: Vec<sonoro_proto::pb::EntityPb>,
+        remove_tag_ids: bool,
+    ) {
+        if self.client_is_mobile {
+            entity_pbs.retain(|pb| {
+                !self
+                    .entity(pb.Id)
+                    .is_some_and(|s| s.pc_only && s.player_id.is_none())
+            });
+        }
+        if entity_pbs.is_empty() {
+            return;
+        }
+        self.note_client_entities_added(&entity_pbs);
+        sink.push(
+            sonoro_proto::pb::EntityAddNotify::MSG_ID,
+            &sonoro_proto::pb::EntityAddNotify {
+                EntityPbs: entity_pbs,
+                RemoveTagIds: remove_tag_ids,
+            },
+        );
+    }
+
+    pub fn push_entity_remove<S: PushSink + ?Sized>(
+        &mut self,
+        sink: &mut S,
+        remove_infos: Vec<sonoro_proto::pb::EntityRemoveInfo>,
+        is_remove: bool,
+    ) {
+        let filtered = self.filter_client_entity_removes(remove_infos);
+        if filtered.is_empty() {
+            return;
+        }
+        sink.push(
+            sonoro_proto::pb::EntityRemoveNotify::MSG_ID,
+            &sonoro_proto::pb::EntityRemoveNotify {
+                RemoveInfos: filtered,
+                IsRemove: is_remove,
+            },
+        );
     }
 
     pub fn entity_requires_client_active(entity_type: EntityType) -> bool {
@@ -3798,5 +3885,140 @@ mod tests {
         scene.flow_deferred_awake_ids.push(145_750_026);
         scene.clear_active_flow();
         assert!(scene.flow_deferred_awake_ids.is_empty());
+    }
+
+    #[test]
+    fn client_aoi_guards_unpushed_entity_removes() {
+        let mut scene = Scene::from_parts(
+            1,
+            8,
+            SceneInstance::default(),
+            FormationInfo::default(),
+            ExploreToolsInfo::default(),
+        );
+        // Before JoinSceneNotify resets AOI tracking, unit helpers calling filter still pass.
+        let pre = scene.filter_client_entity_removes(vec![EntityRemoveInfo {
+            EntityId: 181,
+            Type: None,
+        }]);
+        assert_eq!(pre.len(), 1);
+
+        // Once JoinSceneNotify activates AOI tracking with [10, 20], unpushed 181 is dropped.
+        scene.reset_client_aoi([10, 20]);
+        let dropped = scene.filter_client_entity_removes(vec![EntityRemoveInfo {
+            EntityId: 181,
+            Type: None,
+        }]);
+        assert!(dropped.is_empty());
+
+        // Visible 10 passes once and is evicted from client_visible_entities.
+        let first = scene.filter_client_entity_removes(vec![
+            EntityRemoveInfo {
+                EntityId: 10,
+                Type: None,
+            },
+            EntityRemoveInfo {
+                EntityId: 181,
+                Type: None,
+            },
+        ]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].EntityId, 10);
+        assert!(scene
+            .filter_client_entity_removes(vec![EntityRemoveInfo {
+                EntityId: 10,
+                Type: None,
+            }])
+            .is_empty());
+
+        // Subsequent EntityAddNotify registers new entities into client AOI.
+        let pb = sonoro_proto::pb::EntityPb {
+            Id: 30,
+            ..Default::default()
+        };
+        scene.note_client_entities_added(&[pb]);
+        let after_add = scene.filter_client_entity_removes(vec![EntityRemoveInfo {
+            EntityId: 30,
+            Type: None,
+        }]);
+        assert_eq!(after_add.len(), 1);
+        assert_eq!(after_add[0].EntityId, 30);
+    }
+
+    #[test]
+    fn push_entity_add_skips_pc_only_on_mobile_and_prevents_stale_remove() {
+        assert!(super::is_mobile_platform(b"Android"));
+        assert!(super::is_mobile_platform(b"iOS"));
+        assert!(!super::is_mobile_platform(b"Windows"));
+
+        let mut scene = Scene::from_parts(
+            1,
+            8,
+            SceneInstance::default(),
+            FormationInfo::default(),
+            ExploreToolsInfo::default(),
+        );
+        scene.client_is_mobile = true;
+        scene.reset_client_aoi([]);
+
+        let mut pc_only = EntityComponentStorage::new(
+            0,
+            crate::component::entity::small::ConfigComponent {
+                camp: 0,
+                config_id: 125_850_111,
+                config_type: crate::component::entity::small::ConfigType::Level,
+                entity_type: EntityType::Npc,
+                state: crate::component::entity::small::EntityState::Default,
+            },
+        );
+        pc_only.pc_only = true;
+        let pc_only_h = scene.spawn(pc_only);
+
+        let normal = EntityComponentStorage::new(
+            0,
+            crate::component::entity::small::ConfigComponent {
+                camp: 0,
+                config_id: 125_850_112,
+                config_type: crate::component::entity::small::ConfigType::Level,
+                entity_type: EntityType::Npc,
+                state: crate::component::entity::small::EntityState::Default,
+            },
+        );
+        let normal_h = scene.spawn(normal);
+
+        let mut sink = crate::sink::VecPushSink::default();
+        scene.push_entity_add(
+            &mut sink,
+            vec![
+                sonoro_proto::pb::EntityPb {
+                    Id: pc_only_h.net_id,
+                    ..Default::default()
+                },
+                sonoro_proto::pb::EntityPb {
+                    Id: normal_h.net_id,
+                    ..Default::default()
+                },
+            ],
+            false,
+        );
+        assert_eq!(sink.packets.len(), 1);
+        use sonoro_proto::PbMessage as _;
+        let add = sonoro_proto::pb::EntityAddNotify::decode(sink.packets[0].payload.as_slice())
+            .expect("EntityAddNotify");
+        assert_eq!(add.EntityPbs.len(), 1);
+        assert_eq!(add.EntityPbs[0].Id, normal_h.net_id);
+
+        let rem = scene.filter_client_entity_removes(vec![
+            EntityRemoveInfo {
+                EntityId: pc_only_h.net_id,
+                Type: None,
+            },
+            EntityRemoveInfo {
+                EntityId: normal_h.net_id,
+                Type: None,
+            },
+        ]);
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].EntityId, normal_h.net_id);
     }
 }

@@ -896,7 +896,8 @@ pub fn sync_formation_entities_with_dirty<S: PushSink + ?Sized>(
             });
         }
     }
-    if !remove_infos.is_empty() {
+    let filtered_removes = scene.filter_client_entity_removes(remove_infos);
+    if !filtered_removes.is_empty() {
         sink.push(
             WillSwitchSceneGroupNotify::MSG_ID,
             &WillSwitchSceneGroupNotify {},
@@ -905,7 +906,7 @@ pub fn sync_formation_entities_with_dirty<S: PushSink + ?Sized>(
             EntityRemoveNotify::MSG_ID,
             &EntityRemoveNotify {
                 IsRemove: true,
-                RemoveInfos: remove_infos,
+                RemoveInfos: filtered_removes,
             },
         );
     }
@@ -1019,24 +1020,8 @@ pub fn sync_formation_entities_with_dirty<S: PushSink + ?Sized>(
         }
     }
 
-    if !add_role_pbs.is_empty() {
-        sink.push(
-            EntityAddNotify::MSG_ID,
-            &EntityAddNotify {
-                EntityPbs: add_role_pbs,
-                RemoveTagIds: false,
-            },
-        );
-    }
-    if !add_concom_pbs.is_empty() {
-        sink.push(
-            EntityAddNotify::MSG_ID,
-            &EntityAddNotify {
-                EntityPbs: add_concom_pbs,
-                RemoveTagIds: false,
-            },
-        );
-    }
+    scene.push_entity_add(sink, add_role_pbs, false);
+    scene.push_entity_add(sink, add_concom_pbs, false);
 
     let cur_form = &scene.formation_info.formations[cur_idx];
     let fight_role_infos: Vec<FightRoleInfo> = cur_form
@@ -1383,22 +1368,8 @@ fn setup_phantom_formation_group<S: PushSink + ?Sized>(
     attach_battle_phantom_role_links(scene, cur_phantom_eid);
     scene.phantom_role_entity_ids = entity_ids;
 
-    sink.push(
-        EntityAddNotify::MSG_ID,
-        &EntityAddNotify {
-            EntityPbs: add_role_pbs,
-            RemoveTagIds: false,
-        },
-    );
-    if !add_concom_pbs.is_empty() {
-        sink.push(
-            EntityAddNotify::MSG_ID,
-            &EntityAddNotify {
-                EntityPbs: add_concom_pbs,
-                RemoveTagIds: false,
-            },
-        );
-    }
+    scene.push_entity_add(sink, add_role_pbs, false);
+    scene.push_entity_add(sink, add_concom_pbs, false);
     if !switch_to_phantom {
         sink.push(
             EntityPreloadNotify::MSG_ID,
@@ -1593,15 +1564,7 @@ fn cleanup_phantom_role_entities<S: PushSink + ?Sized>(
         .filter(|rid| role_comp.is_trial_role(*rid) && !keep_trial_ids.contains(rid))
         .collect();
     let remove_infos = remove_role_entities(scene, fs, &entity_ids);
-    if !remove_infos.is_empty() {
-        sink.push(
-            EntityRemoveNotify::MSG_ID,
-            &EntityRemoveNotify {
-                IsRemove: true,
-                RemoveInfos: remove_infos,
-            },
-        );
-    }
+    scene.push_entity_remove(sink, remove_infos, true);
     cleanup_removed_trial_roles(role_comp, weapon_comp, echo_comp, &role_ids);
 }
 

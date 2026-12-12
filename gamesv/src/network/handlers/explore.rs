@@ -143,27 +143,32 @@ fn sync_active_explore_skill_on_roles(
         new_skill,
     )?;
     if let Some(removed_net_id) = aux_sync.removed_net_id {
-        conn.push(
-            EntityRemoveNotify::MSG_ID,
-            &EntityRemoveNotify {
-                IsRemove: true,
-                RemoveInfos: vec![EntityRemoveInfo {
-                    EntityId: removed_net_id,
-                    Type: None,
-                }],
-            },
-        );
+        let filtered = scene.filter_client_entity_removes(vec![EntityRemoveInfo {
+            EntityId: removed_net_id,
+            Type: None,
+        }]);
+        if !filtered.is_empty() {
+            conn.push(
+                EntityRemoveNotify::MSG_ID,
+                &EntityRemoveNotify {
+                    IsRemove: true,
+                    RemoveInfos: filtered,
+                },
+            );
+        }
     }
     if let Some(added_net_id) = aux_sync.added_net_id {
         buff_timers.ensure_entity_registered(scene, assets, added_net_id, now_ms);
         buff_timers.sync_entity_left_durations(scene, added_net_id, now_ms);
         let pb = entity_proto::build(assets, scene, buff_timers, added_net_id, now_ms)
             .map_err(|e| e.to_string())?;
+        let pbs = vec![pb];
+        scene.note_client_entities_added(&pbs);
         conn.push(
             EntityAddNotify::MSG_ID,
             &EntityAddNotify {
                 RemoveTagIds: false,
-                EntityPbs: vec![pb],
+                EntityPbs: pbs,
             },
         );
     }
@@ -566,11 +571,13 @@ pub(crate) fn spawn_custom_summon_entity(
 
     let pb = entity_proto::build(assets, scene, buff_timers, entity.net_id, now_ms)
         .map_err(|e| e.to_string())?;
+    let pbs = vec![pb];
+    scene.note_client_entities_added(&pbs);
     conn.push(
         EntityAddNotify::MSG_ID,
         &EntityAddNotify {
             RemoveTagIds: false,
-            EntityPbs: vec![pb],
+            EntityPbs: pbs,
         },
     );
     if let Some(player_ent) = updated_follower_owner {
@@ -678,11 +685,13 @@ pub fn handle_summon3_request(
 
     let pb = entity_proto::build(assets, scene, buff_timers, entity.net_id, now_ms)
         .map_err(|e| e.to_string())?;
+    let pbs = vec![pb];
+    scene.note_client_entities_added(&pbs);
     conn.push(
         EntityAddNotify::MSG_ID,
         &EntityAddNotify {
             RemoveTagIds: false,
-            EntityPbs: vec![pb],
+            EntityPbs: pbs,
         },
     );
     Ok(Summon3Response {
@@ -773,13 +782,16 @@ pub fn handle_remove_summon_entity_request(
     }
 
     if !remove_infos.is_empty() {
-        conn.push(
-            EntityRemoveNotify::MSG_ID,
-            &EntityRemoveNotify {
-                IsRemove: true,
-                RemoveInfos: remove_infos,
-            },
-        );
+        let filtered = scene.filter_client_entity_removes(remove_infos);
+        if !filtered.is_empty() {
+            conn.push(
+                EntityRemoveNotify::MSG_ID,
+                &EntityRemoveNotify {
+                    IsRemove: true,
+                    RemoveInfos: filtered,
+                },
+            );
+        }
         if cleared_follower
             && let Some(player_ent) =
                 player_entity_templates::find_player_scene_entity(scene, scene.player_id)

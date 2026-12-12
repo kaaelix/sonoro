@@ -616,15 +616,19 @@ fn sync_vision_entities(
 
     let changed = !same_ids || !remove_infos.is_empty() || !add_pbs.is_empty();
     if !remove_infos.is_empty() {
-        conn.push(
-            EntityRemoveNotify::MSG_ID,
-            &EntityRemoveNotify {
-                IsRemove: true,
-                RemoveInfos: remove_infos,
-            },
-        );
+        let filtered = scene.filter_client_entity_removes(remove_infos);
+        if !filtered.is_empty() {
+            conn.push(
+                EntityRemoveNotify::MSG_ID,
+                &EntityRemoveNotify {
+                    IsRemove: true,
+                    RemoveInfos: filtered,
+                },
+            );
+        }
     }
     if !add_pbs.is_empty() {
+        scene.note_client_entities_added(&add_pbs);
         conn.push(
             EntityAddNotify::MSG_ID,
             &EntityAddNotify {

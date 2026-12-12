@@ -36,6 +36,7 @@ pub struct AuthSessionState {
     pub enter: bool,
     pub pending_reconnect: Option<PendingReconnect>,
     pub pending_enter_rpc: Option<u16>,
+    pub client_platform: Vec<u8>,
 }
 
 fn now_millis() -> i64 {
@@ -191,12 +192,16 @@ fn handle_login(
         .map_err(|e| e.to_string())?
         .is_some();
 
-    let response_platform = req
+    let raw_platform = req
         .ClientBasicInfo
         .as_ref()
         .map(|info| info.Platform.clone())
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| b"OS".to_vec());
+        .filter(|p| !p.is_empty());
+    if let Some(ref plat) = raw_platform {
+        auth.client_platform = plat.clone();
+        let _ = fs.write_file(&format!("player/{}/client_platform", acc.player_id), plat);
+    }
+    let response_platform = raw_platform.unwrap_or_else(|| b"OS".to_vec());
 
     let reconnect_token = issue_reconnect_token(fs, acc.player_id).map_err(|e| e.to_string())?;
     if !has_character {
@@ -299,6 +304,12 @@ fn handle_create_character(
         .map_err(|e| e.to_string())?;
 
     Account::sync_login_sex_for_player(fs, player_id, req.Sex).map_err(|e| e.to_string())?;
+    if !auth.client_platform.is_empty() {
+        let _ = fs.write_file(
+            &format!("player/{player_id}/client_platform"),
+            &auth.client_platform,
+        );
+    }
     fs.write_file(&fresh_reconnect_path(player_id), b"1")
         .map_err(|e| e.to_string())?;
 

@@ -106,6 +106,7 @@ pub struct EntityQuickMeta {
     pub in_sleep: bool,
     pub is_hidden: bool,
     pub spawnable: bool,
+    pub pc_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -168,6 +169,7 @@ pub struct AssetIndexes {
     pub non_spawnable_enter_fallback_lps: Vec<u32>,
     pub has_non_spawnable_map_index: bool,
     pub condition_listener_entities: HashSet<MapEntityKey>,
+    pub condition_listener_tag_entities: HashSet<MapEntityKey>,
     pub has_condition_listener_index: bool,
     pub non_spawnable_enter_entity_pos: HashMap<MapEntityKey, [f32; 3]>,
     pub recall_lp_ids: HashSet<i32>,
@@ -226,8 +228,14 @@ impl AssetIndexes {
             .map(|lp| i64::from(lp.Data.LevelPlayEntityId))
             .filter(|&eid| eid > 0)
             .collect();
-        if let Ok((listeners, positions)) = db.query_entity_listener_and_positions(&wanted_pos_ids) {
+        if let Ok((listeners, tag_listeners, positions)) =
+            db.query_entity_listener_and_positions(&wanted_pos_ids)
+        {
             out.condition_listener_entities = listeners
+                .into_iter()
+                .map(|(map_id, entity_id)| MapEntityKey { map_id, entity_id })
+                .collect();
+            out.condition_listener_tag_entities = tag_listeners
                 .into_iter()
                 .map(|(map_id, entity_id)| MapEntityKey { map_id, entity_id })
                 .collect();
@@ -295,6 +303,18 @@ impl AssetIndexes {
         self.level_entity_idx(map_id, entity_id)
             .and_then(|idx| self.quick_entity_meta(idx))
             .is_some_and(|meta| meta.spawnable)
+    }
+
+    pub fn is_entity_in_sleep(&self, map_id: i32, entity_id: i64) -> Option<bool> {
+        self.level_entity_idx(map_id, entity_id)
+            .and_then(|idx| self.quick_entity_meta(idx))
+            .map(|meta| meta.in_sleep)
+    }
+
+    pub fn is_entity_pc_only(&self, map_id: i32, entity_id: i64) -> bool {
+        self.level_entity_idx(map_id, entity_id)
+            .and_then(|idx| self.quick_entity_meta(idx))
+            .is_some_and(|meta| meta.pc_only)
     }
 
     pub fn is_exit_reset_to_default_target(&self, map_id: i32, entity_id: i64) -> bool {
@@ -393,6 +413,36 @@ impl AssetIndexes {
 
     pub fn is_action_opened_function(&self, function_id: i32) -> bool {
         self.action_opened_functions.contains(&function_id)
+    }
+}
+
+fn serde_json_value_has_tag_or_battle_cond(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(map) => {
+            if let Some(t) = map.get("Type").and_then(serde_json::Value::as_str)
+                && (t.starts_with("DetectCombatState")
+                    || matches!(
+                        t,
+                        "CheckGameplayTag"
+                            | "SelfTagCheck"
+                            | "TargetTagCheck"
+                            | "CheckCreatureTag"
+                            | "WaitBattleCondition"
+                            | "CheckTargetBattleAttribute"
+                            | "HasBuff"
+                            | "CheckEntityHasBuff"
+                            | "CheckEntityHasSceneItemAttributeTag"
+                            | "CheckEntityState"
+                            | "CompareEntityState"
+                            | "CompareEntitySelfState"
+                    ))
+            {
+                return true;
+            }
+            map.values().any(serde_json_value_has_tag_or_battle_cond)
+        }
+        serde_json::Value::Array(arr) => arr.iter().any(serde_json_value_has_tag_or_battle_cond),
+        _ => false,
     }
 }
 
@@ -700,6 +750,7 @@ fn build_level_entity_indexes_from_db(
                 in_sleep: r.in_sleep,
                 is_hidden: r.is_hidden,
                 spawnable,
+                pc_only: r.pc_only,
             };
         }
         out.entity_by_map_pair
@@ -1025,12 +1076,22 @@ fn build_level_entity_indexes(
             templates,
             &out.template_by_type,
         );
+        let pc_only = cfg
+            .ComponentsData
+            .find_extra_entry(ExtraKind::EntityVisibleComponent)
+            .is_some_and(|e| {
+                matches!(
+                    e,
+                    ExtraEntry::EntityVisibleComponent(ev) if ev.TargetPlatform == Some(1)
+                )
+            });
         out.entity_meta_by_idx[idx] = EntityQuickMeta {
             entity_id: cfg.EntityId,
             area_id: cfg.AreaId,
             in_sleep: cfg.InSleep,
             is_hidden: cfg.IsHidden,
             spawnable: spawnable_cell.is_some(),
+            pc_only,
         };
         out.entity_by_map_pair
             .entry(MapEntityKey {
@@ -1062,10 +1123,25 @@ fn build_level_entity_indexes(
         if cfg.ComponentsData.ConditionListenerComponent.is_some()
             || tpl_opt.is_some_and(|t| t.ComponentsData.ConditionListenerComponent.is_some())
         {
-            out.condition_listener_entities.insert(MapEntityKey {
+            let key = MapEntityKey {
                 map_id: cfg.MapId,
                 entity_id: cfg.EntityId,
-            });
+            };
+            out.condition_listener_entities.insert(key);
+            if cfg
+                .ComponentsData
+                .ConditionListenerComponent
+                .as_ref()
+                .is_some_and(|cl| serde_json_value_has_tag_or_battle_cond(&cl.Listeners))
+                || tpl_opt.is_some_and(|t| {
+                    t.ComponentsData
+                        .ConditionListenerComponent
+                        .as_ref()
+                        .is_some_and(|cl| serde_json_value_has_tag_or_battle_cond(&cl.Listeners))
+                })
+            {
+                out.condition_listener_tag_entities.insert(key);
+            }
         }
         if let Some(merged) = merge_target_gear_group(cfg, tpl_opt) {
             register_target_gear_group_spec(
@@ -1704,5 +1780,35 @@ mod tests {
         assert_eq!(specs.len(), 1);
         assert!(specs[0].contains_pos([500.0, 200.0, 3.0]));
         assert!(!specs[0].contains_pos([3000.0, 200.0, 3.0]));
+    }
+
+    #[test]
+    fn indexes_pc_only_and_in_sleep_metadata() {
+        let payload = r#"[
+          {
+            "Id": 1, "EntityId": 125850111, "MapId": 8,
+            "BlueprintType": "Npc_Test", "InSleep": true, "IsHidden": false, "AreaId": 1,
+            "Transform": [{"X": 0.0, "Y": 0.0, "Z": 0.0}],
+            "ComponentsData": { "EntityVisibleComponent": { "TargetPlatform": 1 } }
+          },
+          {
+            "Id": 2, "EntityId": 125850112, "MapId": 8,
+            "BlueprintType": "Npc_Test", "InSleep": false, "IsHidden": false, "AreaId": 1,
+            "Transform": [{"X": 0.0, "Y": 0.0, "Z": 0.0}],
+            "ComponentsData": { "EntityVisibleComponent": { "TargetPlatform": 3 } }
+          }
+        ]"#;
+        let entities: Vec<LevelEntityConfig> = serde_json::from_str(payload).unwrap();
+        let indexes = AssetIndexes::from_slices(Inputs {
+            level_entity_configs: &entities,
+            blueprint_configs: &[],
+            template_configs: &[],
+            teleporters: &[],
+            level_play_data: &[],
+        });
+        assert!(indexes.is_entity_pc_only(8, 125_850_111));
+        assert!(!indexes.is_entity_pc_only(8, 125_850_112));
+        assert_eq!(indexes.is_entity_in_sleep(8, 125_850_111), Some(true));
+        assert_eq!(indexes.is_entity_in_sleep(8, 125_850_112), Some(false));
     }
 }

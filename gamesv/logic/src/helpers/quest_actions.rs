@@ -1031,20 +1031,29 @@ pub fn execute_action<S: PushSink + ?Sized>(
         }
         "SetPlayerOperationRestriction" => {
             let is_enable_all = json_str(params.get("Type")) == Some("EnableAll");
+            let owner_quest = if !is_enable_all && callbacks.bt_type == BtType::BtTypeQuest {
+                quest_id
+            } else {
+                0
+            };
             if let Some(scene) = ctx.scene.as_deref_mut() {
                 scene.operation_restriction_active = !is_enable_all;
-                scene.operation_restriction_owner_quest =
-                    if !is_enable_all && callbacks.bt_type == BtType::BtTypeQuest {
-                        quest_id
-                    } else {
-                        0
-                    };
+                scene.operation_restriction_owner_quest = owner_quest;
             }
             let encoded_params = if is_enable_all {
                 Vec::new()
             } else {
                 serde_json::to_vec(&Value::Object(params.clone())).unwrap_or_default()
             };
+            let env = &mut ctx.quest_comp.info.env;
+            env.op_restriction_active = !is_enable_all;
+            env.op_restriction_owner_quest = owner_quest;
+            env.op_restriction_params_json = if is_enable_all {
+                String::new()
+            } else {
+                String::from_utf8_lossy(&encoded_params).into_owned()
+            };
+            ctx.save_quest_dirty()?;
             ctx.sink.push(
                 OperationRestrictionNotify::MSG_ID,
                 &OperationRestrictionNotify {
@@ -2379,13 +2388,7 @@ pub fn apply_data_layer_change_with_notify<S: PushSink + ?Sized>(
                 });
                 let _ = scene.remove(ctx.fs, net_id);
             }
-            ctx.sink.push(
-                EntityRemoveNotify::MSG_ID,
-                &EntityRemoveNotify {
-                    RemoveInfos: remove_infos,
-                    IsRemove: true,
-                },
-            );
+            scene.push_entity_remove(ctx.sink, remove_infos, true);
         }
         if !scene.instance.players.is_empty() {
             ctx.events.enqueue(Event::SpatialSpawnsCheck {
@@ -3067,6 +3070,10 @@ fn apply_trial_roles_with_options<S: PushSink + ?Sized>(
     }
 
     let mut env_dirty = false;
+    if ctx.quest_comp.info.env.trial_enable_map_and_tp != enable_map_and_tp {
+        ctx.quest_comp.info.env.trial_enable_map_and_tp = enable_map_and_tp;
+        env_dirty = true;
+    }
     let mut newly_materialized = Vec::new();
     for &tid in &resolved_ids {
         if append_unique_int(&mut ctx.quest_comp.info.env.trial_roles, tid) {
@@ -3172,6 +3179,7 @@ fn remove_trial_roles_with_rule_cleanup<S: PushSink + ?Sized>(
             }
         }
         ctx.quest_comp.info.env.trial_roles.clear();
+        ctx.quest_comp.info.env.trial_enable_map_and_tp = true;
     } else {
         let world_level = ctx.basic_comp.info.attributes.cur_world_level.max(1);
         let gender = ctx.basic_comp.info.attributes.sex;
@@ -4026,6 +4034,7 @@ pub fn transition_to_scene_with_transition<S: PushSink + ?Sized>(
                 scene.operation_restriction_active = false;
                 scene.operation_restriction_owner_quest = 0;
             }
+            clear_persisted_operation_restriction(ctx);
             ctx.sink.push(
                 OperationRestrictionNotify::MSG_ID,
                 &OperationRestrictionNotify {
@@ -5016,9 +5025,25 @@ pub fn clear_operation_restriction_on_scene<S: PushSink + ?Sized>(
     }
 }
 
+pub fn clear_persisted_operation_restriction<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) {
+    let env = &mut ctx.quest_comp.info.env;
+    if env.op_restriction_active
+        || env.op_restriction_owner_quest != 0
+        || !env.op_restriction_params_json.is_empty()
+    {
+        env.op_restriction_active = false;
+        env.op_restriction_owner_quest = 0;
+        env.op_restriction_params_json.clear();
+        let _ = ctx.save_quest_dirty();
+    }
+}
+
 pub fn clear_operation_restriction_if_active<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
 ) {
+    clear_persisted_operation_restriction(ctx);
     if let Some(scene) = ctx.scene.as_deref_mut() {
         clear_operation_restriction_on_scene(scene, ctx.sink);
     }
@@ -5027,7 +5052,33 @@ pub fn clear_operation_restriction_if_active<S: PushSink + ?Sized>(
 pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
 ) -> io::Result<()> {
-    if let Some(scene) = ctx.scene.as_deref()
+    let owner_quest = ctx.quest_comp.info.env.op_restriction_owner_quest;
+    if ctx.quest_comp.info.env.op_restriction_active
+        && owner_quest > 0
+        && ctx.quest_comp.info.find_active_quest(owner_quest).is_none()
+    {
+        clear_persisted_operation_restriction(ctx);
+    }
+    if ctx.quest_comp.info.env.op_restriction_active {
+        let params_bytes = ctx
+            .quest_comp
+            .info
+            .env
+            .op_restriction_params_json
+            .as_bytes()
+            .to_vec();
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene.operation_restriction_active = true;
+            scene.operation_restriction_owner_quest = owner_quest;
+        }
+        ctx.sink.push(
+            OperationRestrictionNotify::MSG_ID,
+            &OperationRestrictionNotify {
+                IsNull: false,
+                Params: params_bytes,
+            },
+        );
+    } else if let Some(scene) = ctx.scene.as_deref()
         && scene.instance_id == 8
         && !scene.operation_restriction_active
     {
@@ -5039,6 +5090,7 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
             },
         );
     }
+    restore_persisted_enable_functions(ctx);
     // Only push WeatherNotify when a quest or player action has explicitly set a weather;
     // otherwise leave weather unset so quest weather triggers apply at their proper step.
     if ctx.quest_comp.info.env.weather_id > 0 {
@@ -5087,10 +5139,11 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
     if !ctx.quest_comp.info.env.trial_roles.is_empty() {
         let trial_roles_copy = ctx.quest_comp.info.env.trial_roles.clone();
         let is_temp_team = !ctx.quest_comp.info.env.pre_trial_roles.is_empty();
+        let enable_map_and_tp = ctx.quest_comp.info.env.trial_enable_map_and_tp;
         apply_trial_roles_with_options(
             ctx,
             &trial_roles_copy,
-            true,
+            enable_map_and_tp,
             is_temp_team,
             is_temp_team,
             &[],
@@ -6341,6 +6394,7 @@ fn apply_add_trial_character<S: PushSink + ?Sized>(
     }
     let auto_change = json_bool(params.get("AutoChange")).unwrap_or(false);
     let create_temp_team = json_bool(params.get("CreateTempTeam")).unwrap_or(false);
+    let enable_map_and_tp = json_bool(params.get("EnableMapAndTeleport")).unwrap_or(true);
     let dungeon_ids = parse_int_list(params.get("DungeonList"));
 
     if let Some(range_obj) = params.get("ActiveRange").and_then(|v| v.as_object())
@@ -6356,6 +6410,7 @@ fn apply_add_trial_character<S: PushSink + ?Sized>(
             leave_range_bits: leave_r.to_bits(),
             create_temp_team,
             auto_change,
+            enable_map_and_tp,
             currently_active: false,
         };
         ctx.quest_comp
@@ -6377,7 +6432,14 @@ fn apply_add_trial_character<S: PushSink + ?Sized>(
         return Ok(());
     }
 
-    apply_trial_roles_with_options(ctx, &ids, true, create_temp_team, auto_change, &dungeon_ids)?;
+    apply_trial_roles_with_options(
+        ctx,
+        &ids,
+        enable_map_and_tp,
+        create_temp_team,
+        auto_change,
+        &dungeon_ids,
+    )?;
     Ok(())
 }
 
@@ -6413,7 +6475,7 @@ pub fn sync_trial_ranges_at_pos<S: PushSink + ?Sized>(
                 apply_trial_roles_with_options(
                     ctx,
                     &rule.role_ids,
-                    true,
+                    rule.enable_map_and_tp,
                     rule.create_temp_team,
                     rule.auto_change,
                     &rule.dungeon_ids,
@@ -7136,6 +7198,71 @@ fn apply_enable_system_action<S: PushSink + ?Sized>(
             }],
         },
     );
+}
+
+fn restore_persisted_enable_functions<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) {
+    let Some(pc) = ctx.progress_comp.as_deref() else {
+        return;
+    };
+    let mut infos: Vec<EnableFunctionInfo> = Vec::new();
+    let mut enabled_tp_dungeons: Vec<i32> = Vec::new();
+    let mut disabled_tp_dungeons: Vec<i32> = Vec::new();
+
+    for entry in &pc.info.dynamic.ints {
+        match entry.key.as_str() {
+            "func:interactive_items" => infos.push(EnableFunctionInfo {
+                Type: Some(EnableFunctionType::IinteractiveItems),
+                IsEnable: entry.val != 0,
+                FBParamList: None,
+            }),
+            "func:motor_radio_ui" => infos.push(EnableFunctionInfo {
+                Type: Some(EnableFunctionType::MotorRadioUi),
+                IsEnable: entry.val != 0,
+                FBParamList: None,
+            }),
+            "func:tp_dungeon_all" => infos.push(EnableFunctionInfo {
+                Type: Some(EnableFunctionType::TeleportDungeon),
+                IsEnable: entry.val != 0,
+                FBParamList: None,
+            }),
+            other => {
+                if let Some(did_str) = other.strip_prefix("func:tp_dungeon:")
+                    && let Ok(did) = did_str.parse::<i32>()
+                    && did > 0
+                {
+                    if entry.val != 0 {
+                        enabled_tp_dungeons.push(did);
+                    } else {
+                        disabled_tp_dungeons.push(did);
+                    }
+                }
+            }
+        }
+    }
+    if !enabled_tp_dungeons.is_empty() {
+        infos.push(EnableFunctionInfo {
+            Type: Some(EnableFunctionType::TeleportDungeon),
+            IsEnable: true,
+            FBParamList: Some(EnableFBParam {
+                ParamIntList: enabled_tp_dungeons,
+            }),
+        });
+    }
+    if !disabled_tp_dungeons.is_empty() {
+        infos.push(EnableFunctionInfo {
+            Type: Some(EnableFunctionType::TeleportDungeon),
+            IsEnable: false,
+            FBParamList: Some(EnableFBParam {
+                ParamIntList: disabled_tp_dungeons,
+            }),
+        });
+    }
+    if !infos.is_empty() {
+        ctx.sink.push(
+            UpdateEnableFunctionNotify::MSG_ID,
+            &UpdateEnableFunctionNotify { FuncInfo: infos },
+        );
+    }
 }
 
 fn apply_enable_function_action<S: PushSink + ?Sized>(
@@ -8351,6 +8478,21 @@ pub fn ensure_quest_entity_pre_spawned_hidden<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     entity_config_id: i32,
 ) {
+    ensure_quest_entity_pre_spawned_hidden_inner(ctx, entity_config_id, false);
+}
+
+pub fn ensure_quest_entity_pre_spawned_hidden_for_flow<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    entity_config_id: i32,
+) {
+    ensure_quest_entity_pre_spawned_hidden_inner(ctx, entity_config_id, true);
+}
+
+fn ensure_quest_entity_pre_spawned_hidden_inner<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    entity_config_id: i32,
+    allow_if_quest_hidden: bool,
+) {
     if ctx.scene.is_none() || entity_config_id <= 0 {
         return;
     }
@@ -8359,10 +8501,11 @@ pub fn ensure_quest_entity_pre_spawned_hidden<S: PushSink + ?Sized>(
     }
     let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
     let multi_map = is_multi_map_entity(ctx.assets, i64::from(entity_config_id));
-    if ctx
-        .quest_comp
-        .info
-        .is_entity_hidden_in_map(map_id, entity_config_id, multi_map)
+    if !allow_if_quest_hidden
+        && ctx
+            .quest_comp
+            .info
+            .is_entity_hidden_in_map(map_id, entity_config_id, multi_map)
     {
         return;
     }
@@ -9156,15 +9299,13 @@ pub(crate) fn apply_destroy_self<S: PushSink + ?Sized>(
         ERemoveEntityType::RemoveTypeNormal,
     );
     let _ = scene.remove(ctx.fs, owner_nid);
-    ctx.sink.push(
-        EntityRemoveNotify::MSG_ID,
-        &EntityRemoveNotify {
-            RemoveInfos: vec![EntityRemoveInfo {
-                EntityId: owner_nid,
-                Type: Some(eff_type),
-            }],
-            IsRemove: true,
-        },
+    scene.push_entity_remove(
+        ctx.sink,
+        vec![EntityRemoveInfo {
+            EntityId: owner_nid,
+            Type: Some(eff_type),
+        }],
+        true,
     );
     Ok(())
 }
@@ -9498,13 +9639,7 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
                         Type: Some(eff_type),
                     });
                 }
-                ctx.sink.push(
-                    EntityRemoveNotify::MSG_ID,
-                    &EntityRemoveNotify {
-                        RemoveInfos: remove_infos,
-                        IsRemove: true,
-                    },
-                );
+                scene.push_entity_remove(ctx.sink, remove_infos, true);
             }
         }
     } else if is_collect || is_sun_spirit {
@@ -9769,15 +9904,7 @@ fn despawn_tracked_net_ids<S: PushSink + ?Sized>(
             });
         }
     }
-    if !infos.is_empty() {
-        ctx.sink.push(
-            EntityRemoveNotify::MSG_ID,
-            &EntityRemoveNotify {
-                RemoveInfos: infos,
-                IsRemove: true,
-            },
-        );
-    }
+    scene.push_entity_remove(ctx.sink, infos, true);
 }
 
 fn apply_summon_entity_action<S: PushSink + ?Sized>(
@@ -10134,13 +10261,7 @@ pub(crate) fn remove_entities_by_config_ids_with_type<S: PushSink + ?Sized>(
             Type: Some(eff_type),
         });
     }
-    ctx.sink.push(
-        EntityRemoveNotify::MSG_ID,
-        &EntityRemoveNotify {
-            RemoveInfos: remove_infos,
-            IsRemove: true,
-        },
-    );
+    scene.push_entity_remove(ctx.sink, remove_infos, true);
     Ok(())
 }
 
@@ -14196,5 +14317,109 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn sync_world_state_restores_op_restriction_trial_tp_and_enable_functions() {
+        let dir = std::env::temp_dir().join(format!(
+            "wuwa_sync_restore_test_{}_{}",
+            std::process::id(),
+            crate::scene::now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = sonoro_common::fs::FileSystem::open(dir.to_str().unwrap()).unwrap();
+        let assets = Assets::default();
+        let mut sink = VecPushSink::default();
+        let mut events = crate::event_queue::EventQueue::default();
+        let mut basic = PlayerBasicComponent::default();
+        let mut inv = crate::component::player::PlayerInventoryComponent::default();
+        let mut wep = crate::component::player::PlayerWeaponComponent::default();
+        let mut echo = crate::component::player::PlayerEchoComponent::default();
+        let mut map = crate::component::player::PlayerMapComponent::default();
+        let mut quest = crate::component::player::PlayerQuestComponent::default();
+        let mut prog = crate::component::player::PlayerProgressComponent::default();
+        let mut scene = crate::scene::Scene::from_parts(
+            1,
+            8,
+            sonoro_gamesv_fs::scene_instance::SceneInstance::default(),
+            sonoro_gamesv_fs::formation_info::FormationInfo::default(),
+            sonoro_gamesv_fs::explore_tools_info::ExploreToolsInfo::default(),
+        );
+
+        quest.info.get_or_add_active_quest(125_000_126);
+        quest.info.env.op_restriction_active = true;
+        quest.info.env.op_restriction_owner_quest = 125_000_126;
+        quest.info.env.op_restriction_params_json =
+            r#"{"Type":"DisableModule","ShowMiniMap":false}"#.to_string();
+        quest.info.env.trial_roles = vec![14091005];
+        quest.info.env.trial_enable_map_and_tp = false;
+        prog.info.set_key_int("func:tp_dungeon_all", 0);
+        prog.info.set_key_int("func:interactive_items", 0);
+
+        {
+            let mut ctx = QuestContext {
+                assets: &assets,
+                fs: &fs,
+                sink: &mut sink,
+                scene: Some(&mut scene),
+                scene_comp: None,
+                events: &mut events,
+                basic_comp: &mut basic,
+                inventory_comp: &mut inv,
+                weapon_comp: &mut wep,
+                echo_comp: &mut echo,
+                map_comp: &mut map,
+                quest_comp: &mut quest,
+                role_comp: None,
+                guide_comp: None,
+                mail_comp: None,
+                progress_comp: Some(&mut prog),
+                dirty_saves: None,
+                activity_notify: None,
+            };
+            sync_world_state_on_join(&mut ctx).unwrap();
+        }
+
+        assert!(scene.operation_restriction_active);
+        assert_eq!(scene.operation_restriction_owner_quest, 125_000_126);
+
+        let op_notifies: Vec<OperationRestrictionNotify> = sink
+            .packets
+            .iter()
+            .filter(|p| p.msg_id == OperationRestrictionNotify::MSG_ID)
+            .map(|p| <OperationRestrictionNotify as PbMessage>::decode(&p.payload).unwrap())
+            .collect();
+        assert_eq!(op_notifies.len(), 1);
+        assert!(!op_notifies[0].IsNull);
+        assert_eq!(
+            String::from_utf8_lossy(&op_notifies[0].Params),
+            r#"{"Type":"DisableModule","ShowMiniMap":false}"#
+        );
+
+        let trial_notifies: Vec<RoleTrialOpenNotify> = sink
+            .packets
+            .iter()
+            .filter(|p| p.msg_id == RoleTrialOpenNotify::MSG_ID)
+            .map(|p| <RoleTrialOpenNotify as PbMessage>::decode(&p.payload).unwrap())
+            .collect();
+        assert_eq!(trial_notifies.len(), 1);
+        assert!(!trial_notifies[0].EnableMapAndTeleport);
+
+        let fn_notifies: Vec<UpdateEnableFunctionNotify> = sink
+            .packets
+            .iter()
+            .filter(|p| p.msg_id == UpdateEnableFunctionNotify::MSG_ID)
+            .map(|p| <UpdateEnableFunctionNotify as PbMessage>::decode(&p.payload).unwrap())
+            .collect();
+        assert_eq!(fn_notifies.len(), 1);
+        assert!(fn_notifies[0].FuncInfo.iter().any(|i| {
+            i.Type == Some(EnableFunctionType::TeleportDungeon) && !i.IsEnable
+        }));
+        assert!(fn_notifies[0].FuncInfo.iter().any(|i| {
+            i.Type == Some(EnableFunctionType::IinteractiveItems) && !i.IsEnable
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

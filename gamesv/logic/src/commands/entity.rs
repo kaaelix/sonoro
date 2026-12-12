@@ -721,13 +721,7 @@ fn publish_debug_spawn<S: PushSink + ?Sized>(
         is_tune_broken,
     )?;
 
-    sink.push(
-        EntityAddNotify::MSG_ID,
-        &EntityAddNotify {
-            EntityPbs: vec![entity_pb],
-            RemoveTagIds: false,
-        },
-    );
+    scene.push_entity_add(sink, vec![entity_pb], false);
     Ok(())
 }
 
@@ -981,13 +975,7 @@ pub fn spawn_synthetic_template_entity<S: PushSink + ?Sized>(
     let now_ms = now_millis();
     let mut entity_pb = scene.entity(handle.net_id)?.to_proto(assets, now_ms);
     attach_dynamic_interact_infos(scene, &mut entity_pb);
-    sink.push(
-        EntityAddNotify::MSG_ID,
-        &EntityAddNotify {
-            EntityPbs: vec![entity_pb],
-            RemoveTagIds: false,
-        },
-    );
+    scene.push_entity_add(sink, vec![entity_pb], false);
     Some(handle.net_id)
 }
 
@@ -1178,13 +1166,7 @@ pub fn spawn_passerby_npcs_for_spawner<S: PushSink + ?Sized>(
         let _ = scene.save_entity(fs, handle);
         if let Some(ent) = scene.entity(handle.net_id) {
             let pb = ent.to_proto(assets, now_ms);
-            sink.push(
-                EntityAddNotify::MSG_ID,
-                &EntityAddNotify {
-                    EntityPbs: vec![pb],
-                    RemoveTagIds: false,
-                },
-            );
+            scene.push_entity_add(sink, vec![pb], false);
             spawned.push(handle.net_id);
             remaining -= 1;
         }
@@ -1244,15 +1226,7 @@ pub fn publish_world_spawn_batch<S: PushSink + ?Sized>(
             }
             pbs.push(pb.clone());
         }
-        if !pbs.is_empty() {
-            sink.push(
-                EntityAddNotify::MSG_ID,
-                &EntityAddNotify {
-                    EntityPbs: pbs,
-                    RemoveTagIds: false,
-                },
-            );
-        }
+        scene.push_entity_add(sink, pbs, false);
     }
     published
 }
@@ -1544,6 +1518,16 @@ fn spawn_with_location_internal<S: PushSink + ?Sized>(
     );
     storage.visible = !initially_hidden;
     storage.actor_visible = true;
+    storage.pc_only = entity_config
+        .ComponentsData
+        .find_extra_entry(ExtraKind::EntityVisibleComponent)
+        .is_some_and(|e| {
+            matches!(
+                e,
+                ExtraEntry::EntityVisibleComponent(ev) if ev.TargetPlatform == Some(1)
+            )
+        })
+        || assets.indexes.is_entity_pc_only(entity_config.MapId, entity_id);
     storage.position = Some(PositionComponent { location, rotation });
     storage.buffs = Some(FightBuffComponent::default());
     storage.attribute = attribute_component;

@@ -180,9 +180,15 @@ pub fn handle_player_motion_request(
     {
         scene.player_motion_type = m;
         scene.has_player_motion = true;
-        let mut qctx = state.quest_context(events);
-        if let Err(err) = quest_engine::events::on_condition_state_changed(&mut qctx) {
-            tracing::warn!(target: "scene", "on_player_motion failed: {err}");
+        if quest_engine::events::has_active_motion_listener(
+            &state.assets,
+            &state.player_components.quest.info,
+            Some(&state.player_components.progress.info),
+        ) {
+            let mut qctx = state.quest_context(events);
+            if let Err(err) = quest_engine::events::on_condition_state_changed(&mut qctx) {
+                tracing::warn!(target: "scene", "on_player_motion failed: {err}");
+            }
         }
     }
     Ok(PlayerMotionResponse {
@@ -840,12 +846,13 @@ pub fn handle_awake_item_vehicle_request(
                 });
             }
         }
-        if !remove_infos.is_empty() {
+        let filtered = scene.filter_client_entity_removes(remove_infos);
+        if !filtered.is_empty() {
             let _ = state.conn.push_msg(
                 EntityRemoveNotify::MSG_ID,
                 &EntityRemoveNotify {
                     IsRemove: true,
-                    RemoveInfos: remove_infos,
+                    RemoveInfos: filtered,
                 },
             );
         }

@@ -2665,19 +2665,23 @@ fn apply_throw_damage_inner(
                         multi_map,
                     );
                 }
+                let mut remove_infos = vec![EntityRemoveInfo {
+                    EntityId: net_id,
+                    ..Default::default()
+                }];
                 if let Some(scene) = state.scene.as_mut() {
                     let _ = scene.remove(&state.fs, net_id);
+                    remove_infos = scene.filter_client_entity_removes(remove_infos);
                 }
-                let _ = state.conn.push_msg(
-                    EntityRemoveNotify::MSG_ID,
-                    &EntityRemoveNotify {
-                        IsRemove: true,
-                        RemoveInfos: vec![EntityRemoveInfo {
-                            EntityId: net_id,
-                            ..Default::default()
-                        }],
-                    },
-                );
+                if !remove_infos.is_empty() {
+                    let _ = state.conn.push_msg(
+                        EntityRemoveNotify::MSG_ID,
+                        &EntityRemoveNotify {
+                            IsRemove: true,
+                            RemoveInfos: remove_infos,
+                        },
+                    );
+                }
                 if fallback_destroyed {
                     let mut qctx = state.quest_context(events);
                     let _ = quest_engine::events::on_entity_state_changed(
@@ -3396,6 +3400,14 @@ pub fn handle_client_basic_info_request(
                 "client:platform",
                 &String::from_utf8_lossy(&info.Platform),
             );
+            let _ = state.fs.write_file(
+                &format!("player/{}/client_platform", state.player_id),
+                &info.Platform,
+            );
+            if let Some(scene) = state.scene.as_mut() {
+                scene.client_is_mobile =
+                    sonoro_gamesv_logic::scene::is_mobile_platform(&info.Platform);
+            }
         }
         if !info.OS.is_empty() {
             state

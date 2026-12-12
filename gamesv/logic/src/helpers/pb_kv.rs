@@ -43,6 +43,22 @@ pub fn load_msg<M: PbMessage>(pc: &PlayerProgressComponent, key: &str) -> Option
     M::decode(&bytes).ok()
 }
 
+/// Decodes all persisted protobuf sub-messages whose progress string key starts with `prefix`.
+pub fn load_msgs_by_prefix<M: PbMessage>(pc: &PlayerProgressComponent, prefix: &str) -> Vec<M> {
+    let mut out = Vec::new();
+    for entry in &pc.info.dynamic.strs {
+        if !entry.key.starts_with(prefix) || entry.val.is_empty() {
+            continue;
+        }
+        if let Ok(bytes) = STANDARD.decode(&entry.val)
+            && let Ok(msg) = M::decode(&bytes)
+        {
+            out.push(msg);
+        }
+    }
+    out
+}
+
 /// Persists `msg_opt` under `key` when present.
 pub fn persist_opt_msg<M: PbMessage>(
     dirty_saves: &mut crate::schedulers::DirtySaveQueue,

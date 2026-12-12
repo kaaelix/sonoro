@@ -920,15 +920,7 @@ pub fn handle_scene_pending_updates<S: PushSink + ?Sized>(
 
     let mut remove_infos = Vec::new();
     scene.flush_due_killed_removals(fs, now_ms, &mut remove_infos);
-    if !remove_infos.is_empty() {
-        sink.push(
-            EntityRemoveNotify::MSG_ID,
-            &EntityRemoveNotify {
-                IsRemove: true,
-                RemoveInfos: remove_infos,
-            },
-        );
-    }
+    scene.push_entity_remove(sink, remove_infos, true);
 }
 
 pub fn explore_skill_notify<S: PushSink + ?Sized>(scene: &Scene, sink: &mut S) {
@@ -1226,6 +1218,11 @@ pub fn on_initial_scene_join_with_transition(
     }
 
     let mut scene = Scene::init(fs, player_id, instance_dungeon.Id)?;
+    scene.client_is_mobile = fs
+        .read_file(&format!("player/{player_id}/client_platform"))
+        .ok()
+        .flatten()
+        .is_some_and(|p| crate::scene::is_mobile_platform(&p));
     scene.client_black_screen_open = preserve_client_black_screen;
     scene.client_black_screen_opened_ms = preserve_black_screen_opened_ms;
     scene.client_black_screen_auto_clearable = preserve_black_screen_auto_clearable;
@@ -2021,6 +2018,9 @@ pub fn notify_join_scene_with_dirty<S: PushSink + ?Sized>(
 
     let mut aoi_entities = Vec::with_capacity(scene.entities.len());
     for storage in &scene.entities {
+        if scene.client_is_mobile && storage.pc_only && storage.player_id.is_none() {
+            continue;
+        }
         let mut pb_ent = storage.to_proto_for_player(assets, now_ms, scene.player_id);
         entity_cmd::attach_dynamic_interact_infos(scene, &mut pb_ent);
         if force_hidden_ids.contains(&storage.net_id) {
@@ -2030,6 +2030,7 @@ pub fn notify_join_scene_with_dirty<S: PushSink + ?Sized>(
         aoi_entities.push(pb_ent);
     }
 
+    scene.reset_client_aoi(aoi_entities.iter().map(|e| e.Id));
     scene_info.AoiData = Some(PlayerSceneAoiData {
         Entities: aoi_entities,
         ..Default::default()
@@ -2409,22 +2410,13 @@ pub fn after_scene_join<S: PushSink + ?Sized>(
         &build_formation_attr_notify(qctx.assets, qctx.scene.as_deref(), qctx.role_comp.as_deref()),
     );
 
-    if let Some(scene) = qctx.scene.as_deref_mut() {
+    let ready_flow = if let Some(scene) = qctx.scene.as_deref_mut() {
         if let Some(p0) = scene.instance.players.first() {
             scene.last_spatial_check_loc = p0.location;
         }
         if let Some(flow) = pending_flow {
             if scene.scene_loading_finished {
-                qctx.sink.push(
-                    FlowStartNotify::MSG_ID,
-                    &FlowStartNotify {
-                        FlowIncId: i64::from(flow.start_action_id),
-                        FlowListName: flow.flow_list_name.as_bytes().to_vec(),
-                        FlowId: flow.flow_id,
-                        StateId: flow.state_id,
-                        ..Default::default()
-                    },
-                );
+                Some(flow)
             } else {
                 scene.deferred_join_flow = Some(DeferredJoinFlow {
                     inc_id: flow.start_action_id,
@@ -2432,8 +2424,31 @@ pub fn after_scene_join<S: PushSink + ?Sized>(
                     id: flow.flow_id,
                     state: flow.state_id,
                 });
+                None
             }
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(flow) = ready_flow {
+        quest_engine::triggers::prepare_flow_state_entities(
+            qctx,
+            &flow.flow_list_name,
+            flow.flow_id,
+            flow.state_id,
+        );
+        qctx.sink.push(
+            FlowStartNotify::MSG_ID,
+            &FlowStartNotify {
+                FlowIncId: i64::from(flow.start_action_id),
+                FlowListName: flow.flow_list_name.as_bytes().to_vec(),
+                FlowId: flow.flow_id,
+                StateId: flow.state_id,
+                ..Default::default()
+            },
+        );
     }
     let (init_hour, init_min) = qctx
         .scene
@@ -2783,15 +2798,7 @@ fn remove_evicted_entities<S: PushSink + ?Sized>(
             });
         }
     }
-    if !remove_infos.is_empty() {
-        sink.push(
-            EntityRemoveNotify::MSG_ID,
-            &EntityRemoveNotify {
-                RemoveInfos: remove_infos,
-                IsRemove: true,
-            },
-        );
-    }
+    scene.push_entity_remove(sink, remove_infos, true);
 }
 
 /// Client `IComponentDefine.AoiXyLayerValues`, keyed by BaseInfoComponent.AoiLayer
@@ -3298,6 +3305,9 @@ fn collect_nearby_passerby_spawners(
     let mut nearby = Vec::new();
     for &cfg_idx in assets.indexes.passerby_spawner_indices_for_map(map_id) {
         if let Some(meta) = assets.indexes.quick_entity_meta(cfg_idx) {
+            if scene.client_is_mobile && meta.pc_only {
+                continue;
+            }
             let cfg_id32 = i32::try_from(meta.entity_id).unwrap_or(0);
             let is_quest_target = cfg_id32 > 0 && active_quest_targets.contains(&cfg_id32);
             let multi_map = cfg_id32 > 0 && quest_actions::is_multi_map_entity(assets, meta.entity_id);
@@ -3319,6 +3329,9 @@ fn collect_nearby_passerby_spawners(
         let Some(cfg) = assets.get_level_entity_by_idx(cfg_idx) else {
             continue;
         };
+        if scene.client_is_mobile && assets.is_entity_pc_only(scene.instance_id, cfg.EntityId) {
+            continue;
+        }
         if scene.instance_id == 8
             && crate::helpers::client_compat::is_player_pre_4_0(scene.player_id)
             && crate::helpers::client_compat::is_v4_only_map8_entity(cfg.AreaId, &cfg.BlueprintType)
@@ -3410,6 +3423,9 @@ fn consider_spawn_candidates(
             continue;
         }
         if let Some(meta) = assets.indexes.quick_entity_meta(cfg_idx) {
+            if scene.client_is_mobile && meta.pc_only {
+                continue;
+            }
             let cfg_id32 = i32::try_from(meta.entity_id).unwrap_or(0);
             let is_quest_target = cfg_id32 > 0 && active_quest_targets.contains(&cfg_id32);
             let multi_map = cfg_id32 > 0 && quest_actions::is_multi_map_entity(assets, meta.entity_id);
@@ -3449,6 +3465,9 @@ fn consider_spawn_candidates(
         let Some(cfg) = assets.get_level_entity_by_idx(cfg_idx) else {
             continue;
         };
+        if scene.client_is_mobile && assets.is_entity_pc_only(scene.instance_id, cfg.EntityId) {
+            continue;
+        }
         if scene.instance_id == 8
             && crate::helpers::client_compat::is_player_pre_4_0(scene.player_id)
             && crate::helpers::client_compat::is_v4_only_map8_entity(cfg.AreaId, &cfg.BlueprintType)

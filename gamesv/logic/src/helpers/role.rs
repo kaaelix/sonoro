@@ -790,13 +790,7 @@ pub fn reset_roles<S: PushSink + ?Sized>(
             ..Default::default()
         });
     }
-    sink.push(
-        EntityRemoveNotify::MSG_ID,
-        &EntityRemoveNotify {
-            IsRemove: true,
-            RemoveInfos: remove_infos,
-        },
-    );
+    scene.push_entity_remove(sink, remove_infos, true);
 
     let mut role_entity_pbs = Vec::new();
     let mut concom_entity_pbs = Vec::new();
@@ -855,6 +849,7 @@ pub fn reset_roles<S: PushSink + ?Sized>(
         }
     }
 
+    scene.note_client_entities_added(&role_entity_pbs);
     sink.push(
         EntityAddNotify::MSG_ID,
         &EntityAddNotify {
@@ -862,6 +857,7 @@ pub fn reset_roles<S: PushSink + ?Sized>(
             RemoveTagIds: false,
         },
     );
+    scene.note_client_entities_added(&concom_entity_pbs);
     sink.push(
         EntityAddNotify::MSG_ID,
         &EntityAddNotify {

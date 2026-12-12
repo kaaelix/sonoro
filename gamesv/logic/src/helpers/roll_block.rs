@@ -808,15 +808,7 @@ fn populate_board_entities<S: PushSink + ?Sized>(
         }
     }
 
-    if !add_pbs.is_empty() {
-        sink.push(
-            EntityAddNotify::MSG_ID,
-            &EntityAddNotify {
-                EntityPbs: add_pbs,
-                RemoveTagIds: false,
-            },
-        );
-    }
+    scene.push_entity_add(sink, add_pbs, false);
     true
 }
 
@@ -836,15 +828,7 @@ fn despawn_board_entities<S: PushSink + ?Sized>(
             });
         }
     }
-    if !removed.is_empty() {
-        sink.push(
-            EntityRemoveNotify::MSG_ID,
-            &EntityRemoveNotify {
-                RemoveInfos: removed,
-                IsRemove: true,
-            },
-        );
-    }
+    scene.push_entity_remove(sink, removed, true);
 }
 
 fn update_bt_int_var<S: PushSink + ?Sized>(
@@ -1739,20 +1723,17 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
             state_tag_updates,
             combat_pack,
         } => {
-            if !removed_entities.is_empty() {
-                ctx.sink.push(
-                    EntityRemoveNotify::MSG_ID,
-                    &EntityRemoveNotify {
-                        RemoveInfos: removed_entities
-                            .into_iter()
-                            .map(|id| EntityRemoveInfo {
-                                EntityId: id,
-                                Type: None,
-                            })
-                            .collect(),
-                        IsRemove: true,
-                    },
-                );
+            if !removed_entities.is_empty()
+                && let Some(scene) = ctx.scene.as_deref_mut()
+            {
+                let infos = removed_entities
+                    .into_iter()
+                    .map(|id| EntityRemoveInfo {
+                        EntityId: id,
+                        Type: None,
+                    })
+                    .collect();
+                scene.push_entity_remove(ctx.sink, infos, true);
             }
             if !state_tag_updates.is_empty() {
                 if let Some(sc) = ctx.scene.as_deref() {

@@ -1856,13 +1856,25 @@ pub fn prepare_flow_state_entities<S: PushSink + ?Sized>(
     let mut entity_ids = Vec::new();
     lazy_flow_store::collect_initial_set_entity_visible_ids(&state_val, &mut entity_ids);
     for eid in entity_ids {
-        quest_actions::ensure_quest_entity_spawned(ctx, eid);
+        if eid <= 0 {
+            continue;
+        }
+        let multi_map = quest_actions::is_multi_map_entity(ctx.assets, i64::from(eid));
+        if ctx
+            .quest_comp
+            .info
+            .is_entity_hidden_in_map(map_id, eid, multi_map)
+        {
+            quest_actions::ensure_quest_entity_pre_spawned_hidden_for_flow(ctx, eid);
+        } else {
+            quest_actions::ensure_quest_entity_spawned(ctx, eid);
+        }
     }
 
     let mut post_awake_ids = Vec::new();
     lazy_flow_store::collect_post_boundary_awake_entity_ids(&state_val, &mut post_awake_ids);
     for eid in post_awake_ids {
-        quest_actions::ensure_quest_entity_pre_spawned_hidden(ctx, eid);
+        quest_actions::ensure_quest_entity_pre_spawned_hidden_for_flow(ctx, eid);
     }
 
     if lazy_flow_store::does_flow_switch_main_role(&state_val) {
@@ -1946,15 +1958,7 @@ fn remove_role_entity_and_concomitants<S: PushSink + ?Sized>(
         EntityId: entity_id,
         Type: None,
     });
-    if !remove_infos.is_empty() {
-        sink.push(
-            EntityRemoveNotify::MSG_ID,
-            &EntityRemoveNotify {
-                RemoveInfos: remove_infos,
-                IsRemove: true,
-            },
-        );
-    }
+    scene.push_entity_remove(sink, remove_infos, true);
 }
 
 pub fn ensure_plot_main_role<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) {
@@ -2067,22 +2071,8 @@ pub fn ensure_plot_main_role<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>
         .filter_map(|cid| entity_proto::build_optional(ctx.assets, scene, None, cid, now_ms).ok())
         .collect();
 
-    ctx.sink.push(
-        EntityAddNotify::MSG_ID,
-        &EntityAddNotify {
-            EntityPbs: vec![role_pb],
-            RemoveTagIds: false,
-        },
-    );
-    if !add_concom_pbs.is_empty() {
-        ctx.sink.push(
-            EntityAddNotify::MSG_ID,
-            &EntityAddNotify {
-                EntityPbs: add_concom_pbs,
-                RemoveTagIds: false,
-            },
-        );
-    }
+    scene.push_entity_add(ctx.sink, vec![role_pb], false);
+    scene.push_entity_add(ctx.sink, add_concom_pbs, false);
     let cur_form = scene.formation_info.formations[cur_idx].clone();
     push_formation_group_update(ctx.sink, scene, &cur_form);
 }
@@ -6217,16 +6207,10 @@ pub(super) fn should_auto_complete_child_quest_for_bt<S: PushSink + ?Sized>(
             false
         }
         "ShowUi" => {
-            if let Some(Value::Object(ut)) = cond.get("UiType") {
-                let utype = json_str(ut.get("Type")).unwrap_or("");
-                if matches!(
-                    utype,
-                    "All" | "CiacconaAvgBoard" | "ItemObtain" | "Cook" | "Synthetic" | "Forging"
-                ) {
-                    return false;
-                }
-            }
-            true
+            // Do not auto-complete ShowUi (including InformationView) on node entry; wait for
+            // UI completion/close action (on_ui_action or client SubmitNodeRequest).
+            let _ = cond;
+            false
         }
         "ProgramSpecialProcess" => ctx
             .progress_comp
@@ -6387,5 +6371,161 @@ mod tests {
         assert_eq!(merged.DoIntactType.as_deref(), Some("Auto"));
         assert_eq!(merged.Range, Some(250));
         assert_eq!(merged.Disabled, Some(false));
+    }
+
+    #[test]
+    fn show_ui_does_not_auto_complete_on_entry() {
+        let dir = std::env::temp_dir().join(format!(
+            "wuwa_show_ui_test_{}_{}",
+            std::process::id(),
+            crate::scene::now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = sonoro_common::fs::FileSystem::open(dir.to_str().unwrap()).unwrap();
+        let assets = sonoro_gamesv_data::Assets::default();
+        let mut sink = crate::sink::VecPushSink::default();
+        let mut events = crate::event_queue::EventQueue::default();
+        let mut basic = crate::component::player::PlayerBasicComponent::default();
+        let mut inv = crate::component::player::PlayerInventoryComponent::default();
+        let mut wep = crate::component::player::PlayerWeaponComponent::default();
+        let mut echo = crate::component::player::PlayerEchoComponent::default();
+        let mut map = crate::component::player::PlayerMapComponent::default();
+        let mut quest = crate::component::player::PlayerQuestComponent::default();
+
+        let qctx = crate::helpers::quest_types::QuestContext {
+            assets: &assets,
+            fs: &fs,
+            sink: &mut sink,
+            scene: None,
+            scene_comp: None,
+            events: &mut events,
+            basic_comp: &mut basic,
+            inventory_comp: &mut inv,
+            weapon_comp: &mut wep,
+            echo_comp: &mut echo,
+            map_comp: &mut map,
+            quest_comp: &mut quest,
+            role_comp: None,
+            guide_comp: None,
+            mail_comp: None,
+            progress_comp: None,
+            dirty_saves: None,
+            activity_notify: None,
+        };
+
+        for ui_type in ["InformationView", "All", "Cook", "CustomPopup"] {
+            let node = sonoro_gamesv_data::lazy_node_store::NodeEntry {
+                id: 10,
+                parent_id: 1,
+                node_type: "ChildQuest".to_string(),
+                count: 0,
+                reward_id: 0,
+                data: serde_json::json!({
+                    "Condition": {
+                        "Type": "ShowUi",
+                        "UiType": { "Type": ui_type }
+                    }
+                }),
+            };
+            assert!(
+                !should_auto_complete_child_quest_for_bt(
+                    &qctx,
+                    sonoro_proto::enums::BtType::BtTypeQuest,
+                    999_000_001,
+                    &node
+                ),
+                "ShowUi({ui_type}) must not auto-complete immediately on entry"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flow_prespawn_allows_hidden_set_entity_visible_target() {
+        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        if !db_path.is_file() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "wuwa_flow_hidden_prespawn_{}_{}",
+            std::process::id(),
+            crate::scene::now_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs = sonoro_common::fs::FileSystem::open(dir.to_str().unwrap()).unwrap();
+        let assets = sonoro_gamesv_data::Assets::load("/root/wuwa-server/assets/BinData")
+            .expect("load assets");
+        let mut sink = crate::sink::VecPushSink::default();
+        let mut events = crate::event_queue::EventQueue::default();
+        let mut basic = crate::component::player::PlayerBasicComponent::default();
+        let mut inv = crate::component::player::PlayerInventoryComponent::default();
+        let mut wep = crate::component::player::PlayerWeaponComponent::default();
+        let mut echo = crate::component::player::PlayerEchoComponent::default();
+        let mut map = crate::component::player::PlayerMapComponent::default();
+        let mut quest = crate::component::player::PlayerQuestComponent::default();
+        let multi_map = quest_actions::is_multi_map_entity(&assets, 152_850_071);
+        quest.info.set_entity_hidden_in_map(8, 152_850_071, multi_map);
+        let mut scene = crate::scene::Scene::from_parts(
+            1,
+            8,
+            sonoro_gamesv_fs::scene_instance::SceneInstance::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let mut qctx = crate::helpers::quest_types::QuestContext {
+            assets: &assets,
+            fs: &fs,
+            sink: &mut sink,
+            scene: Some(&mut scene),
+            scene_comp: None,
+            events: &mut events,
+            basic_comp: &mut basic,
+            inventory_comp: &mut inv,
+            weapon_comp: &mut wep,
+            echo_comp: &mut echo,
+            map_comp: &mut map,
+            quest_comp: &mut quest,
+            role_comp: None,
+            guide_comp: None,
+            mail_comp: None,
+            progress_comp: None,
+            dirty_saves: None,
+            activity_notify: None,
+        };
+
+        quest_actions::ensure_quest_entity_pre_spawned_hidden(&mut qctx, 152_850_071);
+        assert!(
+            qctx.scene
+                .as_deref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(152_850_071)
+                .is_none(),
+            "regular pre-spawn must skip quest-hidden entities"
+        );
+
+        quest_actions::ensure_quest_entity_pre_spawned_hidden_for_flow(&mut qctx, 152_850_071);
+        let net_id = qctx
+            .scene
+            .as_deref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(152_850_071)
+            .expect("flow pre-spawn must materialize quest-hidden SetEntityVisible targets");
+        let st = qctx.scene.as_deref().unwrap().entity(net_id).unwrap();
+        assert!(!st.visible);
+        use sonoro_proto::PbMessage as _;
+        let add_pkt = qctx
+            .sink
+            .packets
+            .iter()
+            .find(|p| p.msg_id == sonoro_proto::pb::EntityAddNotify::MSG_ID)
+            .expect("flow pre-spawn must emit EntityAddNotify");
+        let add = sonoro_proto::pb::EntityAddNotify::decode(add_pkt.payload.as_slice()).unwrap();
+        assert!(!add.EntityPbs[0].IsVisible);
+        assert!(qctx.quest_comp.info.is_entity_hidden_in_map(8, 152_850_071, multi_map));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::OnceLock;
 
@@ -6,14 +6,15 @@ use serde_json::Value;
 use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_data::Assets;
 use sonoro_proto::pb::{
-    AdviceSettingNotify, BuffItem, BuffItemNotify, CalabashLevelsRewardNotify, ControlInfoNotify,
-    CountryExploreLevel, ExploreLevelNotify, ExploreProgressRewardIdsNotify, InstDataNotify,
-    InstEnterInfoPb, ItemPkgOpenNotify, LevelPlayInfo, LevelPlayInfoNotify, MapMarkInfoNotify,
-    MapMarkShowInfo, MapUnlockFieldNotify, MoonChasingTargetGetCountNotify,
+    AdviceSettingNotify, BuffItem, BuffItemNotify, CalabashLevelsRewardNotify,
+    CommonUiSettingNotify, ControlInfoNotify, CountryExploreLevel, ExploreLevelNotify,
+    ExploreProgressRewardIdsNotify, InstDataNotify, InstEnterInfoPb, ItemPkgOpenNotify,
+    LevelPlayInfo, LevelPlayInfoNotify, MapMarkInfoNotify, MapMarkShowInfo, MapUnlockFieldNotify,
+    MobileButtonSetting, MoonChasingTargetGetCountNotify,
     MoonChasingTrackMoonHandbookRewardNotify, MultiMapInfoNotify, PassiveSkillNotify,
     PlayerVarNotify, RoguelikeCurrencyNotify, RoleConfigInfo, RoleConfigInfoNotify,
     SettingNotify, SilenceNpcNotify, TemporaryTeleportAllInfoNotify, TreasureBoxSlotAllInfoNotify,
-    TreasureBoxSlotInfo,
+    TreasureBoxSlotInfo, VarDefinePb, VarDefinePbValueOneof,
 };
 
 use crate::component::player::{
@@ -22,9 +23,68 @@ use crate::component::player::{
     PlayerRoleComponent,
 };
 use crate::helpers::quest_types::{ActivityNotifyFn, QuestContext};
-use crate::helpers::{calabash, condition, energy, phantom_projector, quest_engine};
+use crate::helpers::{calabash, condition, energy, pb_kv, phantom_projector, quest_engine};
 use crate::schedulers::DirtySaveQueue;
 use crate::sink::PushSink;
+
+fn build_player_var_notify(
+    quest_comp: &PlayerQuestComponent,
+    progress_comp: &PlayerProgressComponent,
+) -> PlayerVarNotify {
+    let mut entries = BTreeMap::new();
+    for str_entry in &progress_comp.info.dynamic.strs {
+        let Some(name) = str_entry.key.strip_prefix("var:") else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let has_int_shadow = progress_comp
+            .info
+            .dynamic
+            .ints
+            .iter()
+            .any(|i| i.key == str_entry.key);
+        let var_def = if has_int_shadow && let Ok(fv) = str_entry.val.parse::<f32>() {
+            VarDefinePb {
+                VarType: 3,
+                Value: Some(VarDefinePbValueOneof::Float(fv)),
+            }
+        } else {
+            VarDefinePb {
+                VarType: 2,
+                Value: Some(VarDefinePbValueOneof::String(str_entry.val.as_bytes().to_vec())),
+            }
+        };
+        entries.insert(name.as_bytes().to_vec(), var_def);
+    }
+    for int_entry in &progress_comp.info.dynamic.ints {
+        let Some(name) = int_entry.key.strip_prefix("var:") else {
+            continue;
+        };
+        if name.is_empty() || entries.contains_key(name.as_bytes()) {
+            continue;
+        }
+        let is_bool = quest_comp
+            .info
+            .vars
+            .iter()
+            .any(|v| v.key == name && v.bool_val);
+        let var_def = if is_bool {
+            VarDefinePb {
+                VarType: 0,
+                Value: Some(VarDefinePbValueOneof::Boolean(int_entry.val != 0)),
+            }
+        } else {
+            VarDefinePb {
+                VarType: 1,
+                Value: Some(VarDefinePbValueOneof::Int(int_entry.val)),
+            }
+        };
+        entries.insert(name.as_bytes().to_vec(), var_def);
+    }
+    PlayerVarNotify { VarInfos: entries }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn push_data<S: PushSink + ?Sized>(
@@ -192,7 +252,10 @@ pub fn push_data<S: PushSink + ?Sized>(
         quest_comp,
         instance_id,
     );
-    sink.push(PlayerVarNotify::MSG_ID, &PlayerVarNotify::default());
+    sink.push(
+        PlayerVarNotify::MSG_ID,
+        &build_player_var_notify(quest_comp, progress_comp),
+    );
     sink.push(
         RoguelikeCurrencyNotify::MSG_ID,
         &RoguelikeCurrencyNotify::default(),
@@ -202,7 +265,24 @@ pub fn push_data<S: PushSink + ?Sized>(
         sonoro_proto::pb::MailInfosNotify::MSG_ID,
         &mail_comp.info.to_proto_notify(),
     );
-    sink.push(SettingNotify::MSG_ID, &SettingNotify::default());
+    let mobile_btn_settings =
+        pb_kv::load_msgs_by_prefix::<MobileButtonSetting>(progress_comp, "ui:mobile_btn:");
+    sink.push(
+        SettingNotify::MSG_ID,
+        &SettingNotify {
+            MobileButtonSettings: mobile_btn_settings,
+        },
+    );
+    let common_touch_settings =
+        pb_kv::load_msgs_by_prefix::<MobileButtonSetting>(progress_comp, "ui:touch_btn:");
+    if !common_touch_settings.is_empty() {
+        sink.push(
+            CommonUiSettingNotify::MSG_ID,
+            &CommonUiSettingNotify {
+                CommonUiButtonSetting: common_touch_settings,
+            },
+        );
+    }
     sink.push(
         MoonChasingTrackMoonHandbookRewardNotify::MSG_ID,
         &MoonChasingTrackMoonHandbookRewardNotify::default(),
