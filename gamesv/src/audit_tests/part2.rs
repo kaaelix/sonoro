@@ -49588,3 +49588,221 @@ fn audit_352_lp_use_item_leave_dungeon_and_nested_check_level_play() {
         );
     }
 }
+
+#[test]
+fn audit_353_lp_146850007_login_restore_keeps_helmets_and_hook_spawned() {
+    let tmp = super::TempDirGuard::new("audit_353_lp_restore");
+    let assets = super::shared_assets();
+    let fs = Arc::new(sonoro_common::fs::FileSystem::open(&tmp.path).unwrap());
+    let pid = 990_353;
+    let mut events = EventQueue::default();
+
+    // Seed an account mid-way through LP 146850007 SaveConfig 181 (with 191..193 finished,
+    // 184 already marked, 186/26/188/190 active, and the 4 Tidal Blight corals shown on map 8)
+    // plus Quest 121000038 active right at 185/186/187.
+    let (tx, _rx) = tokio::sync::mpsc::channel(16_384);
+    let conn = crate::network::connection::Connection::new(tx, Arc::new(tokio::sync::Notify::new()));
+    let pcs = crate::network::state::PlayerComponentStorage::init(&fs, &assets, pid).unwrap();
+    let mut state = crate::network::state::State::new(fs.clone(), conn, assets.clone(), pcs, pid);
+    {
+        let q = &mut state.player_components.quest.info;
+        q.unlock_system(10035);
+        if !q.finished_quests.contains(&sonoro_gamesv_logic::helpers::quest_engine::PROLOGUE_QUEST_ID) {
+            q.finished_quests.push(sonoro_gamesv_logic::helpers::quest_engine::PROLOGUE_QUEST_ID);
+        }
+        q.active_quests.push(sonoro_gamesv_fs::quest_info::ActiveQuest {
+            quest_id: 121_000_038,
+            active_nodes: vec![185, 186, 187],
+            finished_nodes: vec![18, 19, 20, 211],
+            ..Default::default()
+        });
+        q.progress.entered_level_plays.push(146_850_007);
+        for eid in [
+            143_850_523_i32,
+            146_850_486,
+            146_850_326,
+            146_850_483,
+            146_850_329,
+        ] {
+            q.set_entity_shown_in_map(8, eid, eid != 143_850_523);
+        }
+        let p = &mut state.player_components.progress.info;
+        p.set_key_int("lp_state:146850007", 2);
+        p.mark_claim("lp_bt:146850007");
+        for nid in [191, 192, 193, 184] {
+            p.mark_claim(&format!("lp_node:146850007:{nid}"));
+            p.set_key_int(&format!("lp_node:146850007:{nid}"), 1);
+        }
+        p.mark_claim("lp_save_entered:146850007:181");
+        for nid in [1, 181, 182, 183, 186, 25, 26, 187, 188, 189, 190, 23] {
+            p.set_key_int(&format!("lp_act:146850007:{nid}"), 1);
+        }
+    }
+
+    {
+        let mut rt = state.as_runtime(&mut events, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(
+            &mut rt,
+            sonoro_gamesv_logic::events::Event::PushDataComplete { player_id: pid },
+        )
+        .unwrap();
+    }
+    {
+        let mut rt = state.as_runtime(&mut events, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(
+            &mut rt,
+            sonoro_gamesv_logic::events::Event::InitialSceneJoin {
+                player_id: pid,
+                map_config_id: 8,
+                instance_id: 8,
+                location: Some([1279471.1, 1120679.6, 38749.355]),
+                rotation: None,
+                pending_flow: None,
+                transition_option: None,
+            },
+        )
+        .unwrap();
+    }
+    while let Some(ev) = events.dequeue() {
+        let mut rt = state.as_runtime(&mut events, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(&mut rt, ev).unwrap();
+    }
+    let _ = crate::network::handlers::scene::handle_scene_loading_finish_request(
+        &mut state,
+        &mut events,
+        sonoro_proto::pb::SceneLoadingFinishRequest::default(),
+    )
+    .unwrap();
+    while let Some(ev) = events.dequeue() {
+        let mut rt = state.as_runtime(&mut events, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(&mut rt, ev).unwrap();
+    }
+
+    assert!(
+        state
+            .player_components
+            .quest
+            .login_restore
+            .reenter_level_play_blocks
+            .is_empty(),
+        "reenter_level_play_blocks must drain during scene loading finish"
+    );
+    let scene = state.scene.as_ref().expect("scene 8 active");
+    for cid in [
+        143_850_488,
+        143_850_489,
+        143_850_491,
+        146_850_335,
+        146_850_486,
+        146_850_326,
+        146_850_483,
+        146_850_329,
+    ] {
+        assert!(
+            state
+                .player_components
+                .quest
+                .info
+                .is_entity_shown_in_map(8, cid, cid >= 146_850_000),
+            "entity {cid} must remain shown after SaveConfig login restore"
+        );
+        assert!(
+            scene.find_entity_net_id_by_config_id(cid).is_some(),
+            "entity {cid} must be spawned in scene 8 after SaveConfig login restore"
+        );
+    }
+}
+
+#[test]
+fn audit_354_quest_121000038_heals_skipped_orb_stage_on_login() {
+    let tmp = super::TempDirGuard::new("audit_354_q121_heal");
+    let assets = super::shared_assets();
+    let fs = Arc::new(sonoro_common::fs::FileSystem::open(&tmp.path).unwrap());
+    let pid = 990_354;
+    let mut events = EventQueue::default();
+    let (tx, _rx) = tokio::sync::mpsc::channel(16_384);
+    let conn = crate::network::connection::Connection::new(tx, Arc::new(tokio::sync::Notify::new()));
+    let pcs = crate::network::state::PlayerComponentStorage::init(&fs, &assets, pid).unwrap();
+    let mut state = crate::network::state::State::new(fs.clone(), conn, assets.clone(), pcs, pid);
+
+    {
+        let q = &mut state.player_components.quest.info;
+        q.unlock_system(10035);
+        if !q.finished_quests.contains(&sonoro_gamesv_logic::helpers::quest_engine::PROLOGUE_QUEST_ID) {
+            q.finished_quests.push(sonoro_gamesv_logic::helpers::quest_engine::PROLOGUE_QUEST_ID);
+        }
+        q.active_quests.push(sonoro_gamesv_fs::quest_info::ActiveQuest {
+            quest_id: 121_000_038,
+            active_nodes: vec![188],
+            finished_nodes: vec![
+                165, 162, 159, 4, 5, 6, 7, 8, 10, 82, 12, 15, 14, 17, 16, 13, 18, 19, 20,
+            ],
+            ..Default::default()
+        });
+        q.progress.entered_level_plays.push(146_850_007);
+        q.set_entity_shown_in_map(8, 143_850_523, false);
+        let p = &mut state.player_components.progress.info;
+        p.set_key_int("lp_state:146850007", 2);
+        p.mark_claim("lp_bt:146850007");
+        for nid in [191, 192, 193, 184] {
+            p.mark_claim(&format!("lp_node:146850007:{nid}"));
+            p.set_key_int(&format!("lp_node:146850007:{nid}"), 1);
+        }
+        p.mark_claim("lp_save_entered:146850007:181");
+    }
+
+    {
+        let mut rt = state.as_runtime(&mut events, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(
+            &mut rt,
+            sonoro_gamesv_logic::events::Event::PushDataComplete { player_id: pid },
+        )
+        .unwrap();
+    }
+    {
+        let mut rt = state.as_runtime(&mut events, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(
+            &mut rt,
+            sonoro_gamesv_logic::events::Event::InitialSceneJoin {
+                player_id: pid,
+                map_config_id: 8,
+                instance_id: 8,
+                location: Some([1279471.1, 1120679.6, 38749.355]),
+                rotation: None,
+                pending_flow: None,
+                transition_option: None,
+            },
+        )
+        .unwrap();
+    }
+    while let Some(ev) = events.dequeue() {
+        let mut rt = state.as_runtime(&mut events, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(&mut rt, ev).unwrap();
+    }
+    let _ = crate::network::handlers::scene::handle_scene_loading_finish_request(
+        &mut state,
+        &mut events,
+        sonoro_proto::pb::SceneLoadingFinishRequest::default(),
+    )
+    .unwrap();
+    while let Some(ev) = events.dequeue() {
+        let mut rt = state.as_runtime(&mut events, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(&mut rt, ev).unwrap();
+    }
+    let aq = state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(121_000_038)
+        .expect("Quest 121000038 remains active");
+    assert!(
+        !aq.active_nodes.contains(&188),
+        "Node 188 must be rewound while 3-orb stage 210/21 was skipped: {:?}",
+        aq.active_nodes
+    );
+    assert!(
+        [185, 186, 187].iter().all(|nid| aq.active_nodes.contains(nid)),
+        "Quest 121000038 must restore active orb nodes 185/186/187: {:?}",
+        aq.active_nodes
+    );
+}

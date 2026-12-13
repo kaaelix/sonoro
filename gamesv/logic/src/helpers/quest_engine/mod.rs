@@ -1414,14 +1414,21 @@ pub fn on_scene_loading_finish<S: PushSink + ?Sized>(
         return Ok(());
     }
     reenter_save_blocks_after_login(ctx)?;
-    if ctx
+    let needs_lp_sync = ctx
         .scene
         .as_deref_mut()
         .is_some_and(|s| std::mem::take(&mut s.lp_post_load_sync_pending))
+        || !ctx
+            .quest_comp
+            .login_restore
+            .reenter_level_play_blocks
+            .is_empty();
+    if needs_lp_sync
         && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx)
     {
         crate::helpers::level_play::sync_on_login(&mut lp_ctx)?;
     }
+    let _ = tree::recheck_pending_conditions(ctx)?;
     let ready_advance_qids: Vec<i32> = ctx
         .quest_comp
         .info
@@ -3259,10 +3266,81 @@ pub fn heal_wiped_active_quest_progress<S: PushSink + ?Sized>(
                 .unwrap_or_default()
         );
     }
+    if heal_quest_121000038_skipped_orb_stage(ctx)? {
+        healed += 1;
+    }
     if healed > 0 {
         ctx.save_quest_dirty()?;
     }
     Ok(healed)
+}
+
+/// Rewinds legacy Quest `121000038` saves stuck directly on Node `188` ("Destroy Tidal Blight")
+/// before `Sequence 210 -> ParallelSelect 21 [185, 186, 187]` ("Get 3 Energy Orbs") was ever reached,
+/// as long as `LP 146850007` has not completed its 3-helmet orb stage (`170`).
+fn heal_quest_121000038_skipped_orb_stage<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) -> io::Result<bool> {
+    const QID: i32 = 121_000_038;
+    const LP_ID: i32 = 146_850_007;
+    const ORB_STAGE_NODES: [i32; 10] = [210, 211, 21, 184, 24, 181, 185, 186, 187, 188];
+    const HELMET_IDS: [i64; 3] = [143_850_488, 143_850_489, 143_850_491];
+
+    if ctx.quest_comp.info.completed_level_plays.contains(&LP_ID) {
+        return Ok(false);
+    }
+    if ctx
+        .progress_comp
+        .as_deref()
+        .is_some_and(|pc| pc.info.has_claim("lp_node:146850007:170"))
+    {
+        return Ok(false);
+    }
+    let Some(aq) = ctx.quest_comp.info.find_active_quest(QID) else {
+        return Ok(false);
+    };
+    if !aq.finished_nodes.contains(&20) || aq.active_nodes.as_slice() != [188] {
+        return Ok(false);
+    }
+    if [210, 21, 185, 186, 187]
+        .iter()
+        .any(|nid| aq.finished_nodes.contains(nid))
+    {
+        return Ok(false);
+    }
+    let all_helmets_active = HELMET_IDS.iter().all(|&eid| {
+        ctx.quest_comp
+            .info
+            .get_entity_state_in_map(8, eid, false)
+            == Some("关卡.Common.状态.激活")
+    });
+    if all_helmets_active {
+        return Ok(false);
+    }
+
+    ctx.quest_comp
+        .info
+        .finished_child_quests
+        .retain(|r| !(r.quest_id == QID && ORB_STAGE_NODES.contains(&r.node_id)));
+    if let Some(aq_mut) = ctx.quest_comp.info.find_active_quest_mut(QID) {
+        aq_mut
+            .finished_nodes
+            .retain(|nid| !ORB_STAGE_NODES.contains(nid));
+        aq_mut.active_nodes.clear();
+    }
+    let mut noop = crate::sink::NoopSink;
+    let mut noop_ctx = ctx.with_sink(&mut noop);
+    let _ = tree::advance_quest_tree(&mut noop_ctx, QID, false);
+    tracing::info!(
+        target: "quest_engine",
+        "healed Quest 121000038 skipped orb stage: rewound [188] -> active_nodes={:?}",
+        ctx.quest_comp
+            .info
+            .find_active_quest(QID)
+            .map(|aq| aq.active_nodes.clone())
+            .unwrap_or_default()
+    );
+    Ok(true)
 }
 
 pub fn cleanup_orphaned_quest_environment<S: PushSink + ?Sized>(

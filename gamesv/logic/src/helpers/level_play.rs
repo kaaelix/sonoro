@@ -9651,6 +9651,16 @@ pub fn step_entered_tree_by_id<S: PushSink + ?Sized>(
     if lp_id <= 0 || ctx.quest_comp.info.completed_level_plays.contains(&lp_id) {
         return Ok(());
     }
+    if ctx.scene.lp_post_load_sync_pending
+        || ctx
+            .quest_comp
+            .login_restore
+            .reenter_level_play_blocks
+            .iter()
+            .any(|(id, _, _)| *id == lp_id)
+    {
+        return Ok(());
+    }
     if !ctx.quest_comp.info.progress.entered_level_plays.contains(&lp_id) {
         return Ok(());
     }
@@ -10536,7 +10546,18 @@ fn evaluate_entered_level_play_trees<S: PushSink + ?Sized>(
     ctx: &mut LevelPlayContext<'_, S>,
     preferred_lp_id: i32,
 ) -> io::Result<()> {
+    if ctx.scene.lp_post_load_sync_pending {
+        return Ok(());
+    }
+    let pending_restore_lps: Vec<i32> = ctx
+        .quest_comp
+        .login_restore
+        .reenter_level_play_blocks
+        .iter()
+        .map(|(id, _, _)| *id)
+        .collect();
     if preferred_lp_id > 0
+        && !pending_restore_lps.contains(&preferred_lp_id)
         && ctx.quest_comp.info.progress.entered_level_plays.contains(&preferred_lp_id,)
         && !ctx.quest_comp.info.completed_level_plays.contains(&preferred_lp_id,)
         && let Ok(nodes) = ctx.assets.level_play_nodes.get_owner_nodes(preferred_lp_id)
@@ -10548,7 +10569,9 @@ fn evaluate_entered_level_play_trees<S: PushSink + ?Sized>(
     let map_id = ctx.assets.resolve_map_config_id(inst_id);
     let entered_snap = ctx.quest_comp.info.progress.entered_level_plays.clone();
     for lp_id in entered_snap {
-        if lp_id == preferred_lp_id || ctx.quest_comp.info.completed_level_plays.contains(&lp_id)
+        if lp_id == preferred_lp_id
+            || pending_restore_lps.contains(&lp_id)
+            || ctx.quest_comp.info.completed_level_plays.contains(&lp_id)
         {
             continue;
         }
