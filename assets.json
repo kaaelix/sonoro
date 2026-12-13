@@ -7,7 +7,7 @@
   "sha256": "5847d72c8a035211c6fe0ddf8e5d6e2e9caefb637241cb39dc087ebeeb4f8116",
   "url": "https://github.com/kaaelix/sonoroserver/releases/download/assets-db/assets.db",
   "server": {
-    "version": "4.0.0-20261213-3",
+    "version": "4.0.0-20261213-4",
     "exclude": [
       "assets/BinData/",
       "assets/assets.db"
@@ -486,7 +486,7 @@
       "gamesv/src/network/mod.rs": "e9cd8f465fa1d966cf2d69e3839cf243354db8a90c3dd5f29deea495ac9d7551",
       "gamesv/src/network/session_supervisor.rs": "6eca2379ea2287f348077b4c3eea4343e2391c30d3b9292c7fcd036a9467f202",
       "gamesv/src/network/state.rs": "a3aa3157aaa8278650f094c24975323e944ff8c66a1b1b70f04b7945e2afc48a",
-      "launch.bat": "3af3f5a130830b65fe2940e43f7ae20bb660fdd6e10f27c72fa30a4d5661fcc0",
+      "launch.bat": "9fbb94e6b9d14655f16a747a4afbe14302a810dc9b220e837f0ccfea1f539844",
       "loginsv/Cargo.toml": "0b26aa0f9c561558bbda2197da34d1d21409a1d811c02d343f59b229566340a6",
       "loginsv/src/account.rs": "9a87dcfe0b9e4df32973b55d6a38574d48ff5535c5d5977df9f577a2869bfc15",
       "loginsv/src/main.rs": "fa97dadcc6ff8fb07589ea2c1043086306f3879894d57d1a701fd50910fac4e9",
