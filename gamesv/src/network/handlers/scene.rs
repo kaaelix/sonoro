@@ -344,6 +344,7 @@ pub fn complete_scene_loading_finish(
         if plan.run_world_sync {
             if let Some(sc) = state.scene.as_mut() {
                 sc.synced_world_instance_id = Some(inst_id);
+                sc.lp_post_load_sync_pending = true;
             }
             {
                 let mut qctx = state.quest_context(events);

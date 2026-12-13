@@ -7,7 +7,7 @@
   "sha256": "5847d72c8a035211c6fe0ddf8e5d6e2e9caefb637241cb39dc087ebeeb4f8116",
   "url": "https://github.com/kaaelix/sonoroserver/releases/download/assets-db/assets.db",
   "server": {
-    "version": "4.0.0-20261214-1",
+    "version": "4.0.0-20261214-2",
     "exclude": [
       "assets/BinData/",
       "assets/assets.db"
@@ -372,7 +372,7 @@
       "gamesv/logic/src/helpers/prologue_quest.rs": "346d094ac14ed076cc059608dd3d2b9bac1dbc4ec449cbafdb8fa848714f8b43",
       "gamesv/logic/src/helpers/quest_actions.rs": "46dd14e35c3d7084d1d6c187babe261800a8abec0c5bf4d009536996349984bd",
       "gamesv/logic/src/helpers/quest_engine/events.rs": "e32647c3e0026efb014482b544078058671ae55d65feb5fc93e2526237213f5c",
-      "gamesv/logic/src/helpers/quest_engine/mod.rs": "07ad3e27d32e1181a9106bdea460bcb37559f2a1ef06c9d3b1b9c100dfba973e",
+      "gamesv/logic/src/helpers/quest_engine/mod.rs": "420889c32a9b570eaba29e3b34d5c3fd4b7532c73922778d645a0d81131287e0",
       "gamesv/logic/src/helpers/quest_engine/tree.rs": "afb7cc084d847cf3f123bd30ec5d49f23e7d809dccb859a336780cd4bc72bd30",
       "gamesv/logic/src/helpers/quest_engine/triggers.rs": "107c5adfe27b08f4885dd0e7a8ffc789a80e7d2d927311f2aae4502008db98e6",
       "gamesv/logic/src/helpers/quest_mode_actions.rs": "292cfba480305202261b6f7039031d908f24bf1583d4232cd442d59fbc8b7e79",
@@ -402,7 +402,7 @@
       "gamesv/logic/src/templates/role_entity_templates.rs": "746c46f5b72fe120a3c520370fc945dbca942bb34ed923e492ac59e8d8aae7ed",
       "gamesv/src/audit_tests/mod.rs": "dd80ebd1916073f69f57c5dc729286be632c050e7e767d1681d11375b878aeef",
       "gamesv/src/audit_tests/part1.rs": "722f059e46fa0a2a8d1e611c61b8c6634f111bf46f7d9d85938dee82ff4b1fea",
-      "gamesv/src/audit_tests/part2.rs": "14af3d48da86e60bc2c5b245d0251ef73eb38e02cd3a68afbacfc58fa755a132",
+      "gamesv/src/audit_tests/part2.rs": "16748b896d47f56c52ade5d6d958b1dc5efaae54fe1015016c257cdd1d68d0a7",
       "gamesv/src/data/zon/concerto_exceptions.zon": "23a9e3d5beedaa97952cfd36f3fdc854ea2d3c3998723a4261d1ada312c0e38c",
       "gamesv/src/data/zon/config.zon": "43635da6894c286350818d8fb26487a5825380fd3577689ef8b2564204718771",
       "gamesv/src/main.rs": "3a0221a934c40bf4af293cd160de5a9ff4ed3a0cfb7969770b6874fbf5949299",
@@ -469,7 +469,7 @@
       "gamesv/src/network/handlers/region_prog.rs": "25247161b2bdb600191cd726892df52b274ef612ff5ab64445bb1e5e1694710a",
       "gamesv/src/network/handlers/roguelike.rs": "b3bf04fadb8d22f857a5e909fe188093f293c12fdb2b2f9dd520045a0c4b961e",
       "gamesv/src/network/handlers/role.rs": "b0853079b9de29fca21585dcafc4ed259cc3ea57654d1e56529a13bece94fb17",
-      "gamesv/src/network/handlers/scene.rs": "0efd52a9326678b2a1a3926797dcfa75b6a2fb5c703ad12e93e7447604818d2f",
+      "gamesv/src/network/handlers/scene.rs": "e8abb4ee6e5b3f3e274b724e9afcc1932527c3061da33b386fabfdf3402436a0",
       "gamesv/src/network/handlers/settings.rs": "4e14450ac994246e2f6c0d6f7e9cf5dea5986e20eac9f44e09bf2c8f36a759f5",
       "gamesv/src/network/handlers/shop.rs": "dbe53e4c59a48bbdc9a861db5e0d300874ec1db3431b82f4c4bc96db2d3813dc",
       "gamesv/src/network/handlers/skill.rs": "d56dea26818d6226235c340fc2f62e74291fbc61255f58a75e3517fcaabbb657",

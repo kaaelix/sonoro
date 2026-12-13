@@ -1174,6 +1174,9 @@ pub fn resync_on_reconnect<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>) 
             .login_restore
             .reenter_quests
             .extend(missing_active);
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene.lp_post_load_sync_pending = true;
+        }
         reenter_save_blocks_after_login(ctx)?;
         ensure_active_quest_targets_spawned(ctx);
     }
@@ -3266,81 +3269,323 @@ pub fn heal_wiped_active_quest_progress<S: PushSink + ?Sized>(
                 .unwrap_or_default()
         );
     }
-    if heal_quest_121000038_skipped_orb_stage(ctx)? {
-        healed += 1;
-    }
+    healed += heal_skipped_sequence_stages(ctx)?;
     if healed > 0 {
         ctx.save_quest_dirty()?;
     }
     Ok(healed)
 }
 
-/// Rewinds legacy Quest `121000038` saves stuck directly on Node `188` ("Destroy Tidal Blight")
-/// before `Sequence 210 -> ParallelSelect 21 [185, 186, 187]` ("Get 3 Energy Orbs") was ever reached,
-/// as long as `LP 146850007` has not completed its 3-helmet orb stage (`170`).
-fn heal_quest_121000038_skipped_orb_stage<S: PushSink + ?Sized>(
-    ctx: &mut QuestContext<'_, S>,
-) -> io::Result<bool> {
-    const QID: i32 = 121_000_038;
-    const LP_ID: i32 = 146_850_007;
-    const ORB_STAGE_NODES: [i32; 10] = [210, 211, 21, 184, 24, 181, 185, 186, 187, 188];
-    const HELMET_IDS: [i64; 3] = [143_850_488, 143_850_489, 143_850_491];
-
-    if ctx.quest_comp.info.completed_level_plays.contains(&LP_ID) {
-        return Ok(false);
+fn collect_quest_subtree_ids(
+    nodes: &[NodeEntry],
+    root_id: i32,
+    out: &mut HashSet<i32>,
+) {
+    if root_id <= 0 || !out.insert(root_id) {
+        return;
     }
-    if ctx
-        .progress_comp
-        .as_deref()
-        .is_some_and(|pc| pc.info.has_claim("lp_node:146850007:170"))
-    {
-        return Ok(false);
-    }
-    let Some(aq) = ctx.quest_comp.info.find_active_quest(QID) else {
-        return Ok(false);
+    let Some(node) = nodes.iter().find(|n| n.id == root_id) else {
+        return;
     };
-    if !aq.finished_nodes.contains(&20) || aq.active_nodes.as_slice() != [188] {
-        return Ok(false);
-    }
-    if [210, 21, 185, 186, 187]
-        .iter()
-        .any(|nid| aq.finished_nodes.contains(nid))
+    if node.node_type == "ConditionSelector"
+        && let Some(Value::Array(slots)) = node.data.get("Slots")
     {
-        return Ok(false);
+        for slot in slots {
+            if let Some(cid) = slot
+                .get("Node")
+                .and_then(|sn| sn.get("Id"))
+                .and_then(|v| json_int(Some(v)))
+            {
+                collect_quest_subtree_ids(nodes, cid, out);
+            }
+        }
     }
-    let all_helmets_active = HELMET_IDS.iter().all(|&eid| {
+    for child in nodes.iter().filter(|c| c.parent_id == root_id) {
+        collect_quest_subtree_ids(nodes, child.id, out);
+    }
+}
+
+fn collect_quest_ancestor_sequences(
+    nodes: &[NodeEntry],
+    active_nodes: &[i32],
+) -> Vec<(usize, usize, i32)> {
+    let mut ancestor_seqs: Vec<(usize, usize, i32)> = Vec::new();
+    for &nid in active_nodes {
+        let mut chain = Vec::new();
+        let mut cur = nid;
+        for _ in 0..32 {
+            if cur <= 0 {
+                break;
+            }
+            let Some(n) = nodes.iter().find(|x| x.id == cur) else {
+                break;
+            };
+            chain.push(n.parent_id);
+            cur = n.parent_id;
+        }
+        chain.reverse();
+        let mut depth = 0usize;
+        for pid in chain {
+            if pid <= 0 {
+                continue;
+            }
+            if let Some((pos, pnode)) = nodes.iter().enumerate().find(|(_, x)| x.id == pid)
+                && pnode.node_type == "Sequence"
+            {
+                if !ancestor_seqs.iter().any(|&(_, _, id)| id == pid) {
+                    ancestor_seqs.push((depth, pos, pid));
+                }
+                depth += 1;
+            }
+        }
+    }
+    ancestor_seqs.sort_by_key(|&(depth, pos, _)| (depth, pos));
+    ancestor_seqs
+}
+
+fn subtree_has_completed_level_play<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    nodes: &[NodeEntry],
+    root_id: i32,
+) -> bool {
+    let mut sub = HashSet::new();
+    collect_quest_subtree_ids(nodes, root_id, &mut sub);
+    let mut lp_ids = HashSet::new();
+    for nid in sub {
+        if let Some(node) = nodes.iter().find(|n| n.id == nid)
+            && let Some(cond) = triggers::get_child_condition(&node.data)
+        {
+            collect_level_play_ids_from_condition(&Value::Object(cond.clone()), &mut lp_ids);
+        }
+    }
+    !lp_ids.is_empty()
+        && lp_ids
+            .iter()
+            .all(|lp_id| ctx.quest_comp.info.completed_level_plays.contains(lp_id))
+}
+
+/// Evaluates whether a skipped `Sequence` sibling contains unsatisfied blocking `ChildQuest` work.
+/// Returns `None` for non-blocking/fail-watcher/selector branches so only real skipped stages trigger.
+fn subtree_blocking_child_satisfied<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    quest_id: i32,
+    nodes: &[NodeEntry],
+    root_id: i32,
+    visited: &mut HashSet<i32>,
+) -> Option<bool> {
+    if root_id <= 0 || !visited.insert(root_id) {
+        return None;
+    }
+    let node = nodes.iter().find(|n| n.id == root_id)?;
+    match node.node_type.as_str() {
+        "QuestFailed" | "QuestSucceed" | "AlwaysFalse" | "ConditionSelector" | "Action"
+        | "ActionWithResult" | "Wait" | "Timer" => None,
+        "ChildQuest" => {
+            if let Some(cond) = triggers::get_child_condition(&node.data)
+                && matches!(
+                    json_str(cond.get("Type")),
+                    Some("Timer" | "WaitTime")
+                )
+            {
+                return None;
+            }
+            Some(triggers::eval_child_condition_auto(ctx, quest_id, node))
+        }
+        "Sequence" | "Parallel" => {
+            if nodes
+                .iter()
+                .any(|c| c.parent_id == root_id && c.node_type == "QuestFailed")
+            {
+                return None;
+            }
+            let mut any_blocking = false;
+            let mut all_ok = true;
+            for child in nodes.iter().filter(|c| c.parent_id == root_id) {
+                if let Some(ok) =
+                    subtree_blocking_child_satisfied(ctx, quest_id, nodes, child.id, visited)
+                {
+                    any_blocking = true;
+                    if !ok {
+                        all_ok = false;
+                    }
+                }
+            }
+            any_blocking.then_some(all_ok)
+        }
+        "ParallelSelect" | "Select" => {
+            let mut results = Vec::new();
+            for child in nodes.iter().filter(|c| c.parent_id == root_id) {
+                if let Some(ok) =
+                    subtree_blocking_child_satisfied(ctx, quest_id, nodes, child.id, visited)
+                {
+                    results.push(ok);
+                }
+            }
+            if results.is_empty() {
+                return None;
+            }
+            let done_cnt = results.iter().filter(|&&ok| ok).count();
+            let req_cnt = if node.node_type == "Select" {
+                1
+            } else {
+                let raw = json_int(node.data.get("Count")).unwrap_or(0);
+                if raw <= 0 {
+                    results.len()
+                } else {
+                    (raw as usize).min(results.len())
+                }
+            };
+            Some(done_cnt >= req_cnt)
+        }
+        _ => None,
+    }
+}
+
+/// Universally heals active story/side quests (`Type` `1 | 3 | 9 | 16`) where an older save
+/// progressed past a gap inside a `Sequence` — skipping an earlier mandatory sibling branch
+/// (e.g. Quest `121000038` jumping from `20` directly to `188` past `210 -> 21 [185,186,187]`).
+fn heal_skipped_sequence_stages<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+) -> io::Result<usize> {
+    let candidates: Vec<(i32, Vec<i32>, Vec<i32>)> = ctx
+        .quest_comp
+        .info
+        .active_quests
+        .iter()
+        .filter(|aq| !aq.active_nodes.is_empty() && !aq.finished_nodes.is_empty())
+        .map(|aq| {
+            (
+                aq.quest_id,
+                aq.active_nodes.clone(),
+                aq.finished_nodes.clone(),
+            )
+        })
+        .collect();
+    let mut healed = 0usize;
+
+    for (quest_id, active_nodes, finished_nodes) in candidates {
+        let qtype = ctx
+            .assets
+            .tables
+            .quest_data
+            .get_data_by_id(&quest_id)
+            .map_or(0, |q| q.Data.Type);
+        if !matches!(qtype, 1 | 3 | 9 | 16) {
+            continue;
+        }
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(quest_id) else {
+            continue;
+        };
+        let mut reached_nodes = finished_nodes;
+        reached_nodes.extend(active_nodes.iter().copied());
+        for rec in &ctx.quest_comp.info.finished_child_quests {
+            if rec.quest_id == quest_id && rec.node_id > 0 && !reached_nodes.contains(&rec.node_id) {
+                reached_nodes.push(rec.node_id);
+            }
+        }
+        let ancestor_seqs = collect_quest_ancestor_sequences(&nodes, &active_nodes);
+        let mut rewind_clear_ids: Option<(i32, HashSet<i32>)> = None;
+
+        'seq_walk: for &(_, _, seq_id) in &ancestor_seqs {
+            let seq_children: Vec<&NodeEntry> = nodes
+                .iter()
+                .filter(|c| {
+                    c.parent_id == seq_id
+                        && !matches!(
+                            c.node_type.as_str(),
+                            "QuestFailed" | "AlwaysFalse" | "QuestSucceed"
+                        )
+                })
+                .collect();
+            let Some(active_idx) = seq_children.iter().position(|c| {
+                subtree_contains_any_id(&nodes, c.id, &active_nodes, &mut HashSet::new())
+            }) else {
+                continue;
+            };
+            if active_idx == 0 {
+                continue;
+            }
+            if subtree_has_completed_level_play(ctx, &nodes, seq_children[active_idx].id) {
+                continue;
+            }
+            for sib_idx in 0..active_idx {
+                let sib = seq_children[sib_idx];
+                if subtree_contains_any_id(&nodes, sib.id, &reached_nodes, &mut HashSet::new()) {
+                    continue;
+                }
+                let has_prior_reached = seq_children[..sib_idx].iter().any(|prev| {
+                    subtree_contains_any_id(&nodes, prev.id, &reached_nodes, &mut HashSet::new())
+                }) || ancestor_seqs.iter().any(|&(_, _, anc_id)| {
+                    if anc_id == seq_id {
+                        return false;
+                    }
+                    let anc_children: Vec<&NodeEntry> = nodes
+                        .iter()
+                        .filter(|c| {
+                            c.parent_id == anc_id
+                                && !matches!(
+                                    c.node_type.as_str(),
+                                    "QuestFailed" | "AlwaysFalse" | "QuestSucceed"
+                                )
+                        })
+                        .collect();
+                    let Some(seq_branch_idx) = anc_children.iter().position(|c| {
+                        subtree_contains_any_id(&nodes, c.id, &[seq_id], &mut HashSet::new())
+                    }) else {
+                        return false;
+                    };
+                    anc_children[..seq_branch_idx].iter().any(|prev| {
+                        subtree_contains_any_id(&nodes, prev.id, &reached_nodes, &mut HashSet::new())
+                    })
+                });
+                if !has_prior_reached {
+                    continue;
+                }
+                if subtree_blocking_child_satisfied(
+                    ctx,
+                    quest_id,
+                    &nodes,
+                    sib.id,
+                    &mut HashSet::new(),
+                ) == Some(false)
+                {
+                    let mut clear_ids = HashSet::new();
+                    for rem in &seq_children[sib_idx..=active_idx] {
+                        collect_quest_subtree_ids(&nodes, rem.id, &mut clear_ids);
+                    }
+                    rewind_clear_ids = Some((sib.id, clear_ids));
+                    break 'seq_walk;
+                }
+            }
+        }
+
+        let Some((sib_id, clear_ids)) = rewind_clear_ids else {
+            continue;
+        };
         ctx.quest_comp
             .info
-            .get_entity_state_in_map(8, eid, false)
-            == Some("关卡.Common.状态.激活")
-    });
-    if all_helmets_active {
-        return Ok(false);
+            .finished_child_quests
+            .retain(|r| !(r.quest_id == quest_id && clear_ids.contains(&r.node_id)));
+        if let Some(aq_mut) = ctx.quest_comp.info.find_active_quest_mut(quest_id) {
+            aq_mut.finished_nodes.retain(|nid| !clear_ids.contains(nid));
+            aq_mut.active_nodes.retain(|nid| !clear_ids.contains(nid));
+        }
+        let mut noop = crate::sink::NoopSink;
+        let mut noop_ctx = ctx.with_sink(&mut noop);
+        let _ = tree::advance_quest_tree(&mut noop_ctx, quest_id, false);
+        healed += 1;
+        tracing::info!(
+            target: "quest_engine",
+            "healed skipped Sequence stage for quest {quest_id}: rewound to sibling {sib_id} -> active_nodes={:?}",
+            ctx.quest_comp
+                .info
+                .find_active_quest(quest_id)
+                .map(|aq| aq.active_nodes.clone())
+                .unwrap_or_default()
+        );
     }
 
-    ctx.quest_comp
-        .info
-        .finished_child_quests
-        .retain(|r| !(r.quest_id == QID && ORB_STAGE_NODES.contains(&r.node_id)));
-    if let Some(aq_mut) = ctx.quest_comp.info.find_active_quest_mut(QID) {
-        aq_mut
-            .finished_nodes
-            .retain(|nid| !ORB_STAGE_NODES.contains(nid));
-        aq_mut.active_nodes.clear();
-    }
-    let mut noop = crate::sink::NoopSink;
-    let mut noop_ctx = ctx.with_sink(&mut noop);
-    let _ = tree::advance_quest_tree(&mut noop_ctx, QID, false);
-    tracing::info!(
-        target: "quest_engine",
-        "healed Quest 121000038 skipped orb stage: rewound [188] -> active_nodes={:?}",
-        ctx.quest_comp
-            .info
-            .find_active_quest(QID)
-            .map(|aq| aq.active_nodes.clone())
-            .unwrap_or_default()
-    );
-    Ok(true)
+    Ok(healed)
 }
 
 pub fn cleanup_orphaned_quest_environment<S: PushSink + ?Sized>(

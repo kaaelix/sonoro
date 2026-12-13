@@ -49806,3 +49806,111 @@ fn audit_354_quest_121000038_heals_skipped_orb_stage_on_login() {
         aq.active_nodes
     );
 }
+
+#[test]
+fn audit_355_universal_sequence_heal_and_scene_load_lp_lock() {
+    let tmp = super::TempDirGuard::new("audit_355_universal_restore");
+    let assets = super::shared_assets();
+    let fs = Arc::new(sonoro_common::fs::FileSystem::open(&tmp.path).unwrap());
+    let pid = 990_355;
+    let mut events = EventQueue::default();
+    let (tx, _rx) = tokio::sync::mpsc::channel(16_384);
+    let conn = crate::network::connection::Connection::new(tx, Arc::new(tokio::sync::Notify::new()));
+    let pcs = crate::network::state::PlayerComponentStorage::init(&fs, &assets, pid).unwrap();
+    let mut state = crate::network::state::State::new(fs.clone(), conn, assets.clone(), pcs, pid);
+
+    {
+        let q = &mut state.player_components.quest.info;
+        q.unlock_system(10035);
+        if !q.finished_quests.contains(&sonoro_gamesv_logic::helpers::quest_engine::PROLOGUE_QUEST_ID) {
+            q.finished_quests.push(sonoro_gamesv_logic::helpers::quest_engine::PROLOGUE_QUEST_ID);
+        }
+        // 1) Companion quest 121000031 with a real mid-Sequence skip: finished [2], skipped [4, 5], active [7].
+        q.active_quests.push(sonoro_gamesv_fs::quest_info::ActiveQuest {
+            quest_id: 121_000_031,
+            active_nodes: vec![7],
+            finished_nodes: vec![2],
+            ..Default::default()
+        });
+        // 2) Minimal synthetic active seed without finished_nodes must NOT rewind (121000035 active [5], finished []).
+        q.active_quests.push(sonoro_gamesv_fs::quest_info::ActiveQuest {
+            quest_id: 121_000_035,
+            active_nodes: vec![5],
+            finished_nodes: Vec::new(),
+            ..Default::default()
+        });
+    }
+
+    {
+        let mut rt = state.as_runtime(&mut events, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(
+            &mut rt,
+            sonoro_gamesv_logic::events::Event::PushDataComplete { player_id: pid },
+        )
+        .unwrap();
+    }
+
+    let q31 = state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(121_000_031)
+        .expect("Quest 121000031 active");
+    assert_eq!(
+        q31.active_nodes,
+        vec![4],
+        "Any quest skipping a mandatory Sequence sibling after completed prior progress must rewind to the earliest skipped sibling: {q31:?}"
+    );
+    assert!(
+        q31.finished_nodes.contains(&2),
+        "Completed sibling prior to the skipped node must remain finished: {q31:?}"
+    );
+
+    let q35 = state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(121_000_035)
+        .expect("Quest 121000035 active");
+    assert_eq!(
+        q35.active_nodes,
+        vec![5],
+        "Quest without prior finished progress in the Sequence must not be rewound: {q35:?}"
+    );
+
+    // 3) SceneLoadingFinish clears lp_post_load_sync_pending after Quest+LP login sync finishes.
+    {
+        let mut rt = state.as_runtime(&mut events, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(
+            &mut rt,
+            sonoro_gamesv_logic::events::Event::InitialSceneJoin {
+                player_id: pid,
+                map_config_id: 8,
+                instance_id: 8,
+                location: Some([-35183.37, 112372.41, 798.0]),
+                rotation: None,
+                pending_flow: None,
+                transition_option: None,
+            },
+        )
+        .unwrap();
+    }
+    while let Some(ev) = events.dequeue() {
+        let mut rt = state.as_runtime(&mut events, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(&mut rt, ev).unwrap();
+    }
+    let _ = crate::network::handlers::scene::handle_scene_loading_finish_request(
+        &mut state,
+        &mut events,
+        sonoro_proto::pb::SceneLoadingFinishRequest::default(),
+    )
+    .unwrap();
+    assert!(
+        !state
+            .scene
+            .as_ref()
+            .expect("scene active")
+            .lp_post_load_sync_pending,
+        "lp_post_load_sync_pending must clear after SceneLoadingFinish completes"
+    );
+}
