@@ -26,7 +26,13 @@ Downloads server files, `assets.db`, MSVC Build Tools, Rust, and Python if missi
 
 ## Ports
 
-- `5500/tcp` login / config
+- `5500/tcp` login / config / GM panel
 - `8080/tcp` proxy
 - `13100/udp` game (KCP)
 - `1080/tcp+udp` SOCKS5 (optional)
+
+## GM Panel
+
+In-game, open `Notices` (`Announcements`) from the pause menu to open the GM panel signed in to your UID.
+To use a browser instead, click `Copy key` in the in-game panel, open `http://<IP>:5500/gm` (or `http://127.0.0.1:13101/gm` on the host), and enter your UID and key.
+Hosts can set `GM_ADMIN_PASSWORD` to sign in with `Admin`.

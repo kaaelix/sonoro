@@ -1556,6 +1556,7 @@ function Launch-GameClient {
         $env:HTTP_PROXY = $proxyUrl
         $env:HTTPS_PROXY = $proxyUrl
 
+        Write-Host "In-game Cheat / GM Panel: open Notices / Announcements menu (or http://${ProxyIp}:5500/gm in browser)"
         Write-Host "Launching Client-Win64-Shipping.exe -> ${ProxyIp}:8080"
         $proc = Start-Process -FilePath $exePath -ArgumentList "-httpproxy=$proxyUrl", "-NoLauncher" -WorkingDirectory $win64Dir -PassThru
         $proc.WaitForExit()
