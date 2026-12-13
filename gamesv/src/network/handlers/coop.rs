@@ -2,41 +2,44 @@ use std::collections::BTreeMap;
 
 use sonoro_gamesv_logic::component::comp_util;
 use sonoro_gamesv_logic::coop_service::{
-    self, AdviceContentEntry, AdviceRecord, CoopService,
+    self, AdviceContentEntry, AdviceRecord, CoopSceneEvent, CoopService,
 };
 use sonoro_gamesv_logic::event_queue::EventQueue;
+use sonoro_gamesv_logic::events::Event;
 use sonoro_gamesv_logic::helpers::{energy, entity_attributes, pb_kv, quest_engine, reward};
 use sonoro_proto::enums::{
     ActivityTaskState, EMatchAcceptInviteResult, EMatchPlayerUiState, EPlayerTeleportState,
-    ErrorCode, MatchPlayerLeaveReason, PbAdviceContentType, PbAdviceVoteType, PlayerAttrKey,
-    PlayerAttrType, WorldEnterPermission, WorldTeamLeaveReason,
+    ERemoveEntityType, ErrorCode, MatchPlayerLeaveReason, PbAdviceContentType, PbAdviceVoteType,
+    PlayerAttrKey, PlayerAttrType, SceneMode, WorldEnterPermission, WorldTeamLeaveReason,
 };
 use sonoro_proto::pb::{
     ActivityTask, AdviceCreateRequest, AdviceCreateResponse, AdviceDeleteRequest,
     AdviceDeleteResponse, AdviceModifyRequest, AdviceModifyResponse, AdviceRequest, AdviceResponse,
     AdviceVoteRequest, AdviceVoteResponse, AdviceVoteUpdateNotify, AgreeJoinResultRequest,
     AgreeJoinResultResponse, ApplyJoinWorldRequest, ApplyJoinWorldResponse, BlackboardParam,
-    BlackboardParamValueOneof, CancelMatchRequest, CancelMatchResponse, CombatReceivePackNotify,
-    CoopRoleInfo, CoopRoleInfoUpdateNotify, CoopRoleRewardRequest, CoopRoleRewardResponse,
-    CoopSpRewardRequest, CoopSpRewardResponse, EnterMatchInstRequest, EnterMatchInstResponse,
-    KickMatchTeamPlayerRequest, KickMatchTeamPlayerResponse, KickWorldTeamRequest,
-    KickWorldTeamResponse, LeaveMatchTeamNotify, LeaveMatchTeamRequest, LeaveMatchTeamResponse,
-    LeaveWorldTeamRequest, LeaveWorldTeamResponse, LobbyListRequest, LobbyListResponse,
-    LobbyQueryPlayersRequest, LobbyQueryPlayersResponse, MatchChangePlayerUiStateNotify,
-    MatchChangePlayerUiStateRequest, MatchChangePlayerUiStateResponse, MatchChangeReadyNotify,
-    MatchChangeReadyRequest, MatchChangeReadyResponse, MatchChangeRoleNotify,
-    MatchChangeRoleRequest, MatchChangeRoleResponse, MatchConfirmRequest, MatchConfirmResponse,
-    MatchRoleInfo, MutiplayerInfo, MutiplayerTeamRefreshNearListRequest,
-    MutiplayerTeamRefreshNearListResponse, PbAdvice, PbAdviceContent, PlayerAttr, PlayerAttrNotify,
-    PlayerAttrValueOneof, PlayerDetails, QueryOnlinePlayersAreaRequest,
-    QueryOnlinePlayersAreaResponse, SetMatchTeamMatchFlagRequest, SetMatchTeamMatchFlagResponse,
-    StartMatchRequest, StartMatchResponse, TeamChallengeRequest, TeamChallengeResponse,
-    TeamMatchAcceptInviteRequest, TeamMatchAcceptInviteResponse, TeamMatchInviteRequest,
-    TeamMatchInviteResponse, TeamParkourRewardRequest, TeamParkourRewardResponse,
-    TeamParkourTaskNotify, WorldBlackboardNotify, WorldBlackboardRequest,
-    WorldBlackboardResponse, WorldEnterPermissionsRequest, WorldEnterPermissionsResponse,
-    WorldLevelDownRequest, WorldLevelDownResponse, WorldLevelRegainRequest,
-    WorldLevelRegainResponse,
+    BlackboardParamValueOneof, CancelMatchRequest, CancelMatchResponse, ChangeSceneModeEndNotify,
+    ChangeSceneModeNotify, CombatReceivePackNotify, CoopRoleInfo, CoopRoleInfoUpdateNotify,
+    CoopRoleRewardRequest, CoopRoleRewardResponse, CoopSpRewardRequest, CoopSpRewardResponse,
+    EnterMatchInstRequest, EnterMatchInstResponse, EntityAddNotify, EntityRemoveInfo,
+    EntityRemoveNotify, KickMatchTeamPlayerRequest, KickMatchTeamPlayerResponse,
+    KickWorldTeamRequest, KickWorldTeamResponse, LeaveMatchTeamRequest,
+    LeaveMatchTeamResponse, LeaveSceneNotify, LeaveWorldTeamRequest, LeaveWorldTeamResponse,
+    LobbyListRequest, LobbyListResponse, LobbyQueryPlayersRequest, LobbyQueryPlayersResponse,
+    MatchChangePlayerUiStateNotify, MatchChangePlayerUiStateRequest,
+    MatchChangePlayerUiStateResponse, MatchChangeReadyNotify, MatchChangeReadyRequest,
+    MatchChangeReadyResponse, MatchChangeRoleNotify, MatchChangeRoleRequest,
+    MatchChangeRoleResponse, MatchConfirmRequest, MatchConfirmResponse, MatchRoleInfo,
+    MutiplayerInfo, MutiplayerTeamRefreshNearListRequest, MutiplayerTeamRefreshNearListResponse,
+    OtherJoinSceneNotify, PbAdvice, PbAdviceContent, PlayerAttr, PlayerAttrNotify,
+    PlayerAttrValueOneof, QueryOnlinePlayersAreaRequest,
+    QueryOnlinePlayersAreaResponse, Rotator, SceneLoadingFinishNotify, SetMatchTeamMatchFlagRequest,
+    SetMatchTeamMatchFlagResponse, StartMatchRequest, StartMatchResponse, TeamChallengeRequest,
+    TeamChallengeResponse, TeamMatchAcceptInviteRequest, TeamMatchAcceptInviteResponse,
+    TeamMatchFlagNotify, TeamMatchInviteRequest, TeamMatchInviteResponse, TeamParkourRewardRequest,
+    TeamParkourRewardResponse, TeamParkourTaskNotify, UpdateSceneGroupDataNotify, Vector,
+    WorldBlackboardNotify, WorldBlackboardRequest, WorldBlackboardResponse,
+    WorldEnterPermissionsRequest, WorldEnterPermissionsResponse, WorldLevelDownRequest,
+    WorldLevelDownResponse, WorldLevelRegainRequest, WorldLevelRegainResponse,
 };
 use sonoro_proto::wire::PbEnum;
 
@@ -91,6 +94,12 @@ pub fn handle_lobby_query_players_request(
     req: LobbyQueryPlayersRequest,
 ) -> Result<LobbyQueryPlayersResponse, String> {
     let target_id = req.PlayerId;
+    if target_id == state.player_id {
+        return Ok(LobbyQueryPlayersResponse {
+            ErrorCode: Some(ErrorCode::ErrLobbyTryQuerySelf),
+            Item: None,
+        });
+    }
     if let Some(coop) = state.coop_service.as_ref()
         && let Some(det) = coop.get_online_details(target_id)
     {
@@ -99,31 +108,15 @@ pub fn handle_lobby_query_players_request(
             Item: Some(det),
         });
     }
-    let Ok(rec) = CoopService::load_social(&state.fs, target_id) else {
+    let Some(det) = CoopService::resolve_offline_details(&state.fs, target_id) else {
         return Ok(LobbyQueryPlayersResponse {
-            ErrorCode: Some(ErrorCode::PlayerLoggedOut),
+            ErrorCode: Some(ErrorCode::ErrHostOffline),
             Item: None,
         });
     };
-    let name = if rec.name.is_empty() {
-        b"Rover".to_vec()
-    } else {
-        rec.name.into_bytes()
-    };
     Ok(LobbyQueryPlayersResponse {
         ErrorCode: Some(ErrorCode::Success),
-        Item: Some(PlayerDetails {
-            PlayerId: target_id,
-            Name: name,
-            Level: rec.level,
-            OriginWorldLevel: rec.origin_world_level,
-            CurWorldLevel: rec.cur_world_level,
-            HeadId: rec.head_id,
-            Signature: rec.signature.into_bytes(),
-            IsOnline: false,
-            IsCanLobbyOnline: false,
-            ..Default::default()
-        }),
+        Item: Some(det),
     })
 }
 
@@ -146,14 +139,25 @@ pub fn handle_world_enter_permissions_request(
 
 pub fn handle_apply_join_world_request(
     state: &mut State,
+    events: &mut EventQueue,
     req: ApplyJoinWorldRequest,
 ) -> Result<ApplyJoinWorldResponse, String> {
+    let mut joined_direct = false;
     let code = if let Some(coop) = state.coop_service.as_ref() {
-        coop.request_join_world(&state.fs, state.player_id, req.PlayerId)
-            .map_err(|e| e.to_string())?
+        let code = coop
+            .request_join_world(&state.fs, state.player_id, req.PlayerId)
+            .map_err(|e| e.to_string())?;
+        if code == ErrorCode::Success && coop.count_room_members(req.PlayerId) > 1 {
+            joined_direct = true;
+        }
+        code
     } else {
         ErrorCode::PlayerLoggedOut
     };
+    if joined_direct {
+        let mut qctx = state.quest_context(events);
+        let _ = quest_engine::on_switch_online_mode(&mut qctx);
+    }
     Ok(ApplyJoinWorldResponse {
         ErrorCode: Some(code),
         ErrorParams: Vec::new(),
@@ -379,16 +383,7 @@ pub fn handle_leave_match_team_request(
     _req: LeaveMatchTeamRequest,
 ) -> Result<LeaveMatchTeamResponse, String> {
     if let Some(coop) = state.coop_service.as_ref() {
-        coop.broadcast_match(
-            state.player_id,
-            0,
-            LeaveMatchTeamNotify::MSG_ID,
-            &LeaveMatchTeamNotify {
-                PlayerId: state.player_id,
-                LeaveReason: Some(MatchPlayerLeaveReason::Initiative),
-            },
-        );
-        coop.cancel_match(state.player_id);
+        coop.leave_match_team(state.player_id, MatchPlayerLeaveReason::Initiative);
     }
     Ok(LeaveMatchTeamResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -419,16 +414,7 @@ pub fn handle_kick_match_team_player_request(
             ErrorCode: Some(ErrorCode::ErrBeKickNotInMatchTeam),
         });
     }
-    coop.broadcast_match(
-        req.PlayerId,
-        0,
-        LeaveMatchTeamNotify::MSG_ID,
-        &LeaveMatchTeamNotify {
-            PlayerId: req.PlayerId,
-            LeaveReason: Some(MatchPlayerLeaveReason::BeKick),
-        },
-    );
-    coop.cancel_match(req.PlayerId);
+    coop.leave_match_team(req.PlayerId, MatchPlayerLeaveReason::BeKick);
     Ok(KickMatchTeamPlayerResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -446,9 +432,20 @@ pub fn handle_set_match_team_match_flag_request(
     )
     .map_err(|e| e.to_string())?;
     if let Some(coop) = state.coop_service.as_ref() {
+        let mut inst_id = 0;
         coop.with_online_player_mut(state.player_id, |me| {
-            me.match_confirm = req.IsMatch;
+            me.match_flag = req.IsMatch;
+            inst_id = me.match_inst_id;
         });
+        coop.broadcast_match(
+            state.player_id,
+            0,
+            TeamMatchFlagNotify::MSG_ID,
+            &TeamMatchFlagNotify {
+                MatchFlag: req.IsMatch,
+                InstId: inst_id,
+            },
+        );
     }
     Ok(SetMatchTeamMatchFlagResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -758,6 +755,9 @@ fn apply_world_level_change(
         )
     };
     state.dirty_saves.mark_basic_dirty();
+    if let Some(coop) = state.coop_service.as_ref() {
+        coop.update_player_profile(state.player_id, |p| p.cur_world_level = new_cur_wl);
+    }
 
     let _ = state.conn.push_msg(
         PlayerAttrNotify::MSG_ID,
@@ -922,6 +922,12 @@ pub fn handle_advice_request(
     let mut out = Vec::with_capacity(store.advices.len());
     let mut up_vote_ids = Vec::new();
     for a in store.advices {
+        if a.voter_ids.contains(&state.player_id) {
+            up_vote_ids.push(a.id);
+        }
+        if a.owner_id != state.player_id {
+            continue;
+        }
         let contents = a
             .contents
             .iter()
@@ -937,9 +943,6 @@ pub fn handle_advice_request(
             Contents: contents,
             UpVote: a.up_vote,
         });
-        if a.voter_ids.contains(&state.player_id) {
-            up_vote_ids.push(a.id);
-        }
     }
     Ok(AdviceResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -954,6 +957,18 @@ pub fn handle_advice_create_request(
 ) -> Result<AdviceCreateResponse, String> {
     let _guard = state.coop_service.as_ref().map(|c| c.advices_lock());
     let mut store = CoopService::load_advices(&state.fs).map_err(|e| e.to_string())?;
+    if store
+        .advices
+        .iter()
+        .filter(|a| a.owner_id == state.player_id)
+        .count()
+        >= 10
+    {
+        return Ok(AdviceCreateResponse {
+            ErrorCode: Some(ErrorCode::ErrAdviceCreateLimit),
+            Advice: None,
+        });
+    }
     let id = store.next_id;
     store.next_id += 1;
     let contents: Vec<AdviceContentEntry> = req
@@ -1094,4 +1109,279 @@ pub fn handle_advice_vote_request(
     Ok(AdviceVoteResponse {
         ErrorCode: Some(ErrorCode::ErrAdviceNotFound),
     })
+}
+
+pub fn flush_pending_coop_scene_events(state: &mut State) {
+    let Some(coop) = state.coop_service.clone() else {
+        return;
+    };
+    let pending = coop.take_pending_scene_events(state.player_id);
+    if pending.is_empty() {
+        return;
+    }
+
+    for ev in pending {
+        match ev {
+            CoopSceneEvent::EnterHostWorld { host_id } => {
+                let (cur_host, _) = coop.get_room_host_and_slot(state.player_id);
+                if cur_host != host_id || host_id == state.player_id {
+                    continue;
+                }
+                let Some(host_snap) = coop.get_player_snapshot(host_id) else {
+                    continue;
+                };
+                if state.coop_return_scene.is_none()
+                    && !state.scene.as_ref().is_some_and(|sc| sc.coop_guest_mode)
+                {
+                    let (solo_inst, solo_loc, solo_rot) = if let Some(sc) = state.scene.as_ref() {
+                        let p0 = sc.instance.players.first();
+                        (
+                            sc.instance_id,
+                            p0.map_or([-139333.3, 66243.8, 7550.0], |p| p.location),
+                            p0.map_or([0.0, 0.0, 30.0], |p| p.rotation),
+                        )
+                    } else {
+                        (
+                            state.player_components.scene.last_scene_info.instance_id,
+                            [-139333.3, 66243.8, 7550.0],
+                            [0.0, 0.0, 30.0],
+                        )
+                    };
+                    if let Some(sc) = state.scene.as_ref() {
+                        let _ = sc.save_persistent(&state.fs);
+                    }
+                    state.coop_return_scene = Some((solo_inst, solo_loc, solo_rot));
+                }
+
+                let _ = state.conn.push_msg(
+                    LeaveSceneNotify::MSG_ID,
+                    &LeaveSceneNotify {
+                        PlayerId: state.player_id,
+                        SceneId: Vec::new(),
+                        TransitionOption: Some(Default::default()),
+                    },
+                );
+                let guest_loc = [
+                    host_snap.location[0] + 150.0,
+                    host_snap.location[1],
+                    host_snap.location[2],
+                ];
+                let mut events = EventQueue::new();
+                events.enqueue(Event::InitialSceneJoin {
+                    player_id: state.player_id,
+                    map_config_id: state.assets.resolve_map_config_id(host_snap.instance_id),
+                    instance_id: host_snap.instance_id,
+                    location: Some(guest_loc),
+                    rotation: Some(host_snap.rotation),
+                    pending_flow: None,
+                    transition_option: None,
+                });
+                crate::network::connection::drain_event_queue_best_effort(&mut events, state);
+            }
+            CoopSceneEvent::LeaveHostWorld { old_host_id: _ } => {
+                if state.coop_return_scene.is_none()
+                    && !state.scene.as_ref().is_some_and(|sc| sc.coop_guest_mode)
+                {
+                    continue;
+                }
+                let (solo_inst, solo_loc, solo_rot) = state
+                    .coop_return_scene
+                    .take()
+                    .unwrap_or((8, [-139333.3, 66243.8, 7550.0], [0.0, 0.0, 30.0]));
+                state.player_components.scene.last_scene_info.instance_id = solo_inst;
+                state.dirty_saves.mark_last_scene_dirty();
+
+                let _ = state.conn.push_msg(
+                    LeaveSceneNotify::MSG_ID,
+                    &LeaveSceneNotify {
+                        PlayerId: state.player_id,
+                        SceneId: Vec::new(),
+                        TransitionOption: Some(Default::default()),
+                    },
+                );
+                let mut events = EventQueue::new();
+                events.enqueue(Event::InitialSceneJoin {
+                    player_id: state.player_id,
+                    map_config_id: state.assets.resolve_map_config_id(solo_inst),
+                    instance_id: solo_inst,
+                    location: Some(solo_loc),
+                    rotation: Some(solo_rot),
+                    pending_flow: None,
+                    transition_option: None,
+                });
+                crate::network::connection::drain_event_queue_best_effort(&mut events, state);
+            }
+            CoopSceneEvent::PeerEnteredScene { peer_id } => {
+                if peer_id == state.player_id {
+                    continue;
+                }
+                let (room_host_id, _) = coop.get_room_host_and_slot(state.player_id);
+                let (peer_host_id, _) = coop.get_room_host_and_slot(peer_id);
+                if room_host_id <= 0 || room_host_id != peer_host_id {
+                    continue;
+                }
+                let Some(peer_snap) = coop.get_player_snapshot(peer_id) else {
+                    continue;
+                };
+                if let Some(sc) = state.scene.as_mut()
+                    && !sc.coop_is_multi
+                {
+                    sc.coop_is_multi = true;
+                    let _ = state.conn.push_msg(
+                        ChangeSceneModeNotify::MSG_ID,
+                        &ChangeSceneModeNotify {
+                            Mode: Some(SceneMode::Multi),
+                            SceneId: Vec::new(),
+                        },
+                    );
+                    let _ = state
+                        .conn
+                        .push_msg(ChangeSceneModeEndNotify::MSG_ID, &ChangeSceneModeEndNotify::default());
+                }
+                let member_count = coop.count_room_members(room_host_id).max(1) as usize;
+                let _ = state.conn.push_msg(
+                    OtherJoinSceneNotify::MSG_ID,
+                    &OtherJoinSceneNotify {
+                        PlayerInfo: Some(CoopService::to_scene_player_information_with_cap(
+                            &peer_snap,
+                            room_host_id,
+                            member_count,
+                        )),
+                    },
+                );
+                let mut entity_pbs = Vec::new();
+                if let Some(mut pepb) = peer_snap.player_entity_pb.clone() {
+                    pepb.PlayerId = peer_snap.player_id;
+                    pepb.Pos = Some(Vector {
+                        X: peer_snap.location[0],
+                        Y: peer_snap.location[1],
+                        Z: peer_snap.location[2],
+                    });
+                    pepb.Rot = Some(Rotator {
+                        Roll: peer_snap.rotation[0],
+                        Pitch: peer_snap.rotation[1],
+                        Yaw: peer_snap.rotation[2],
+                    });
+                    entity_pbs.push(pepb);
+                }
+                for pr in CoopService::effective_roles_for_room(
+                    &peer_snap,
+                    room_host_id,
+                    member_count,
+                ) {
+                    if let Some(mut epb) = pr.entity_pb.clone() {
+                        epb.PlayerId = peer_snap.player_id;
+                        epb.Pos = Some(Vector {
+                            X: peer_snap.location[0],
+                            Y: peer_snap.location[1],
+                            Z: peer_snap.location[2],
+                        });
+                        epb.Rot = Some(Rotator {
+                            Roll: peer_snap.rotation[0],
+                            Pitch: peer_snap.rotation[1],
+                            Yaw: peer_snap.rotation[2],
+                        });
+                        let is_cur = pr.role_id == peer_snap.cur_role_id;
+                        epb.IsVisible = is_cur;
+                        epb.IsActorVisible = is_cur;
+                        entity_pbs.push(epb);
+                    }
+                }
+                if !entity_pbs.is_empty() {
+                    let _ = state.conn.push_msg(
+                        EntityAddNotify::MSG_ID,
+                        &EntityAddNotify {
+                            EntityPbs: entity_pbs,
+                            RemoveTagIds: false,
+                        },
+                    );
+                }
+                let group_list = coop.build_player_scene_group_list(room_host_id);
+                if !group_list.is_empty() {
+                    let _ = state.conn.push_msg(
+                        UpdateSceneGroupDataNotify::MSG_ID,
+                        &UpdateSceneGroupDataNotify {
+                            PlayerSceneGroupDataList: group_list,
+                        },
+                    );
+                }
+                if peer_snap.scene_loading_finished {
+                    let _ = state.conn.push_msg(
+                        SceneLoadingFinishNotify::MSG_ID,
+                        &SceneLoadingFinishNotify { PlayerId: peer_id },
+                    );
+                }
+            }
+            CoopSceneEvent::PeerLoadingFinished { peer_id } => {
+                if peer_id == state.player_id {
+                    continue;
+                }
+                let _ = state.conn.push_msg(
+                    SceneLoadingFinishNotify::MSG_ID,
+                    &SceneLoadingFinishNotify { PlayerId: peer_id },
+                );
+            }
+            CoopSceneEvent::PeerLeftScene {
+                peer_id,
+                peer_entity_ids,
+                now_solo,
+            } => {
+                if !peer_entity_ids.is_empty() {
+                    let remove_infos = peer_entity_ids
+                        .into_iter()
+                        .map(|id| EntityRemoveInfo {
+                            EntityId: id,
+                            Type: Some(ERemoveEntityType::RemoveTypeNormal),
+                        })
+                        .collect();
+                    let _ = state.conn.push_msg(
+                        EntityRemoveNotify::MSG_ID,
+                        &EntityRemoveNotify {
+                            RemoveInfos: remove_infos,
+                            IsRemove: true,
+                        },
+                    );
+                }
+                let _ = state.conn.push_msg(
+                    LeaveSceneNotify::MSG_ID,
+                    &LeaveSceneNotify {
+                        PlayerId: peer_id,
+                        SceneId: Vec::new(),
+                        TransitionOption: None,
+                    },
+                );
+                if now_solo
+                    && let Some(sc) = state.scene.as_mut()
+                    && sc.coop_is_multi
+                {
+                    sc.coop_is_multi = false;
+                    let _ = state.conn.push_msg(
+                        ChangeSceneModeNotify::MSG_ID,
+                        &ChangeSceneModeNotify {
+                            Mode: Some(SceneMode::Single),
+                            SceneId: Vec::new(),
+                        },
+                    );
+                    let _ = state
+                        .conn
+                        .push_msg(ChangeSceneModeEndNotify::MSG_ID, &ChangeSceneModeEndNotify::default());
+                }
+                let (room_host_id, _) = coop.get_room_host_and_slot(state.player_id);
+                let target_host = if room_host_id > 0 {
+                    room_host_id
+                } else {
+                    state.player_id
+                };
+                let group_list = coop.build_player_scene_group_list(target_host);
+                if !group_list.is_empty() {
+                    let _ = state.conn.push_msg(
+                        UpdateSceneGroupDataNotify::MSG_ID,
+                        &UpdateSceneGroupDataNotify {
+                            PlayerSceneGroupDataList: group_list,
+                        },
+                    );
+                }
+            }
+        }
+    }
 }

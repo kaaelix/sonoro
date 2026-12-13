@@ -193,6 +193,15 @@ impl Message {
     }
 }
 
+pub fn try_encode_alloc<M: PbMessage>(
+    header: Header,
+    message: &M,
+    key: Option<&[u8; 32]>,
+) -> Result<Vec<u8>, MessageError> {
+    let raw_payload = message.encode_to_vec();
+    try_encode_raw_alloc(header, &raw_payload, key)
+}
+
 pub fn encode_alloc<M: PbMessage>(header: Header, message: &M, key: Option<&[u8; 32]>) -> Vec<u8> {
     let raw_payload = message.encode_to_vec();
     encode_raw_alloc(header, &raw_payload, key)

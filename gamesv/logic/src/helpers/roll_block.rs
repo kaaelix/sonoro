@@ -344,6 +344,7 @@ fn laser_blocked_cells(session: &RollBlockSession, level: &RollBlockLevelConfig)
                 .iter()
                 .any(|b| b.occupied.contains(&(cx, cy)))
             {
+                blocked.insert((cx, cy));
                 break;
             }
             blocked.insert((cx, cy));
@@ -731,10 +732,33 @@ fn populate_board_entities<S: PushSink + ?Sized>(
                     )
                 } else {
                     let key = item.Key.unwrap_or(0);
-                    let link_points = trigger_world_pos
-                        .get(&key)
-                        .map(|&tp| vec![pb_vec(tp)])
+                    let mut link_points: Vec<Vector> = item
+                        .Path
+                        .as_ref()
+                        .map(|path| {
+                            path.Nodes
+                                .iter()
+                                .map(|n| {
+                                    pb_vec(cell_world_pos(
+                                        session.center_pos,
+                                        session.forward,
+                                        session.right,
+                                        session.width,
+                                        session.height,
+                                        session.cell_len,
+                                        n.X,
+                                        n.Y,
+                                        path.Height as f32,
+                                    ))
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default();
+                    if link_points.is_empty()
+                        && let Some(&tp) = trigger_world_pos.get(&key)
+                    {
+                        link_points.push(pb_vec(tp));
+                    }
                     session.obstacles.push(RollBlockObstacleState {
                         net_id,
                         config_id: cfg_id,
@@ -761,20 +785,20 @@ fn populate_board_entities<S: PushSink + ?Sized>(
                         OccupiedCellPositions: occ_pb,
                     });
                     if is_obs && is_quantum {
-                        ent.config.state = if q_active {
+                        ent.config.state = if !q_active {
                             EntityState::Default
                         } else {
                             EntityState::Sleep
                         };
-                        ent.visible = q_active;
-                        ent.actor_visible = q_active;
+                        ent.visible = !q_active;
+                        ent.actor_visible = !q_active;
                     }
                 }
                 if is_obs && is_quantum {
                     let state_name = if q_active {
                         "关卡.Common.状态.激活"
                     } else {
-                        "关卡.Common.状态.休眠"
+                        "关卡.Common.状态.常态"
                     };
                     let _ = scene.update_entity_state_tag(
                         &assets.tables.gameplay_tag_remap,
@@ -1476,6 +1500,7 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
                 });
             }
             // BreakTrigger handling
+            let mut broken_obstacles = Vec::new();
             for &(cx, cy) in &pending.target_occupied {
                 if let Some(cell) = grid_cell_at(&level_owned, cx, cy)
                     && cell.Type == "BreakTrigger"
@@ -1485,7 +1510,7 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
                     for obs in &mut session.obstacles {
                         if !obs.is_quantum && obs.key == key && !obs.broken {
                             obs.broken = true;
-                            removed_entities.push(obs.net_id);
+                            broken_obstacles.push(obs.net_id);
                         }
                     }
                 }
@@ -1561,6 +1586,15 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
                 let mut item_updates = Vec::new();
                 let mut state_tag_updates = Vec::new();
                 let mut combat_pack = Vec::new();
+                for obs_nid in broken_obstacles {
+                    if let Some(upd) = scene.update_entity_state_tag(
+                        &ctx.assets.tables.gameplay_tag_remap,
+                        obs_nid,
+                        "关卡.Common.状态.销毁",
+                    ) {
+                        state_tag_updates.push((obs_nid, upd));
+                    }
+                }
                 for (nid, pos, active, link_points) in quantum_toggled {
                     let comp = RbItemComponentPb {
                         Type: Some(RbItemComponentPbTypeOneof::BreakableObstacleType(
@@ -1573,7 +1607,7 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
                     };
                     if let Some(ent) = scene.entity_mut(nid) {
                         ent.world_item.rb_item = Some(comp.clone());
-                        ent.config.state = if active {
+                        ent.config.state = if !active {
                             EntityState::Default
                         } else {
                             EntityState::Sleep
@@ -1582,7 +1616,7 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
                     let state_name = if active {
                         "关卡.Common.状态.激活"
                     } else {
-                        "关卡.Common.状态.休眠"
+                        "关卡.Common.状态.常态"
                     };
                     if let Some(upd) = scene.update_entity_state_tag(
                         &ctx.assets.tables.gameplay_tag_remap,
@@ -1591,7 +1625,7 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
                     ) {
                         state_tag_updates.push((nid, upd));
                     }
-                    let _ = scene.set_entity_visibility(nid, active, &mut combat_pack);
+                    let _ = scene.set_entity_visibility(nid, !active, &mut combat_pack);
                     item_updates.push((nid, comp));
                 }
                 for l in &session.lasers {
@@ -1674,8 +1708,8 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
                 new_diff,
             );
             ctx.sink.push(
-                RollBlockUpdateGamePlayNotify::MSG_ID,
-                &RollBlockUpdateGamePlayNotify { Info: Some(info) },
+                RollBlockResetGamePlayNotify::MSG_ID,
+                &RollBlockResetGamePlayNotify { Info: Some(info) },
             );
         }
         FinishOutcome::CompletedAll {

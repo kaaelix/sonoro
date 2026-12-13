@@ -165,30 +165,37 @@ pub fn handle_lord_gym_info_request(
         })
         .collect();
 
-    let mut group_infos = Vec::new();
-    for ent in &state.assets.tables.lord_gym_entrance.items {
-        let mut max_diff = 0i32;
-        for cfg in &state.assets.tables.lord_gym.items {
-            if !ent.LordGymList.contains(&cfg.Id) {
-                continue;
-            }
-            if state
-                .player_components
-                .progress
-                .info
-                .has_passed_lord_gym(cfg.Id)
-                && cfg.Difficulty > max_diff
-            {
-                max_diff = cfg.Difficulty;
-            }
+    let mut max_by_filter: std::collections::BTreeMap<i32, i32> = std::collections::BTreeMap::new();
+    for cfg in &state.assets.tables.lord_gym.items {
+        if !state
+            .player_components
+            .progress
+            .info
+            .has_passed_lord_gym(cfg.Id)
+        {
+            continue;
         }
-        if max_diff > 0 {
-            group_infos.push(LordGymGroupInfo {
-                GroupId: ent.Id,
-                PassDiff: max_diff,
-            });
+        let group_key = if cfg.FilterType > 0 {
+            cfg.FilterType
+        } else {
+            state
+                .assets
+                .tables
+                .lord_gym_entrance
+                .items
+                .iter()
+                .find(|ent| ent.LordGymList.contains(&cfg.Id))
+                .map_or(cfg.Id, |ent| ent.Id)
+        };
+        let entry = max_by_filter.entry(group_key).or_insert(0);
+        if cfg.Difficulty > *entry {
+            *entry = cfg.Difficulty;
         }
     }
+    let group_infos: Vec<LordGymGroupInfo> = max_by_filter
+        .into_iter()
+        .map(|(GroupId, PassDiff)| LordGymGroupInfo { GroupId, PassDiff })
+        .collect();
 
     Ok(LordGymInfoResponse {
         UnlockLoadGymIds: unlock_ids,
@@ -244,6 +251,13 @@ pub fn handle_lord_gym_begin_request(
             ErrorCode: Some(ErrorCode::ErrLordGymLock),
         });
     }
+
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int("lord_gym:active_id", i64::from(gym.Id));
+    state.dirty_saves.mark_progress_dirty();
 
     let role_ids = current_formation_role_ids(state.scene.as_ref());
     if !role_ids.is_empty() {

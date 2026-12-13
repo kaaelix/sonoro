@@ -15,8 +15,8 @@ use sonoro_proto::pb::{
     ApplyRechallengeRequest, ApplyRechallengeResponse, ChangeDataLayerFinishRequest,
     ChangeDataLayerFinishResponse, EnterBigWorldInstRequest, EnterBigWorldInstResponse,
     EnterInstContextEnterCtxOneof, EnterInstRequest, EnterInstResponse, ExchangeRewardInfoNotify,
-    ExchangeRewardInfoRequest,
-    ExchangeRewardInfoResponse, FlowRestartRequest, FlowRestartResponse,
+    ExchangeRewardInfoRequest, ExchangeRewardInfoResponse, ExchangeSharedInfoNotify,
+    FlowRestartRequest, FlowRestartResponse,
     GetLevelPlayRewardsRequest, GetLevelPlayRewardsResponse, InstFightEndPush, LeaveInstRequest,
     LeaveInstResponse, LeaveSceneNotify, LevelPlayFastReturnPosRequest,
     LevelPlayFastReturnPosResponse, LevelPlayInfo, LevelPlayInfoNotify, LevelPlayOpenRequest,
@@ -279,6 +279,32 @@ pub fn handle_level_play_open_request(
 struct ExchangeRewardEntry {
     costs: Vec<CostItem>,
     drops_by_world_level: BTreeMap<i32, i32>,
+    max_count: i32,
+    shared_id: i32,
+}
+
+fn exchange_shared_max_count(assets: &Assets, shared_id: i32) -> i32 {
+    if shared_id <= 0 {
+        return 0;
+    }
+    static SHARED_CACHE: OnceLock<std::collections::HashMap<i32, i32>> = OnceLock::new();
+    let map = SHARED_CACHE.get_or_init(|| {
+        let mut out = std::collections::HashMap::new();
+        for entry in assets.read_raw_json_array("ExchangeShared") {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            if let (Some(id), Some(max_c)) = (
+                obj.get("Id").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()),
+                obj.get("MaxCount").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()),
+            ) && id > 0
+            {
+                out.insert(id, max_c);
+            }
+        }
+        out
+    });
+    map.get(&shared_id).copied().unwrap_or(0)
 }
 
 fn exchange_reward_entry(assets: &Assets, reward_id: i32) -> Option<ExchangeRewardEntry> {
@@ -295,6 +321,16 @@ fn exchange_reward_entry(assets: &Assets, reward_id: i32) -> Option<ExchangeRewa
             let Some(id) = obj.get("Id").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()) else {
                 continue;
             };
+            let max_count = obj
+                .get("MaxCount")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
+            let shared_id = obj
+                .get("SharedId")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(0);
             let mut costs = Vec::new();
             if let Some(cost_obj) = obj.get("Cost").and_then(Value::as_object) {
                 for (k, v) in cost_obj {
@@ -325,6 +361,8 @@ fn exchange_reward_entry(assets: &Assets, reward_id: i32) -> Option<ExchangeRewa
                 ExchangeRewardEntry {
                     costs,
                     drops_by_world_level,
+                    max_count,
+                    shared_id,
                 },
             );
         }
@@ -412,6 +450,36 @@ pub fn handle_level_play_reward_request(
     } else {
         None
     };
+
+    if let Some(ref ex) = ex_repeat {
+        if ex.max_count > 0 {
+            let cur_ex_cnt = state
+                .player_components
+                .progress
+                .info
+                .get_key_int(&format!("lp:ex_reward_cnt:{reward_id}"));
+            if cur_ex_cnt.saturating_add(i64::from(cnt)) > i64::from(ex.max_count) {
+                return Ok(LevelPlayRewardResponse {
+                    ErrorCode: Some(ErrorCode::RequestParamError),
+                });
+            }
+        }
+        if ex.shared_id > 0 {
+            let shared_max = exchange_shared_max_count(&state.assets, ex.shared_id);
+            if shared_max > 0 {
+                let cur_shared = state
+                    .player_components
+                    .progress
+                    .info
+                    .get_key_int(&format!("lp:ex_shared_cnt:{}", ex.shared_id));
+                if cur_shared.saturating_add(i64::from(cnt)) > i64::from(shared_max) {
+                    return Ok(LevelPlayRewardResponse {
+                        ErrorCode: Some(ErrorCode::RequestParamError),
+                    });
+                }
+            }
+        }
+    }
 
     let mut waveplate_cost = 0i32;
     let mut item_costs: Vec<CostItem> = Vec::new();
@@ -653,6 +721,11 @@ pub fn handle_level_play_reward_request(
             .set_key_int(&format!("lp_state:{matched_lp_id}"), 3);
         state.dirty_saves.mark_progress_dirty();
         if !was_completed {
+            let _ = state
+                .player_components
+                .progress
+                .info
+                .mark_claim(&format!("lp:first_pass:{matched_lp_id}"));
             if was_entered {
                 let _ = state.conn.push_msg(
                     sonoro_proto::pb::LevelPlayFirstNotify::MSG_ID,
@@ -675,14 +748,53 @@ pub fn handle_level_play_reward_request(
             }
             super::drain_event_queue_best_effort(&mut q_events, state);
         }
+        if let Some(lp) = state
+            .assets
+            .tables
+            .level_play_data
+            .get_data_by_id(&matched_lp_id)
+            && let Some(rc_val) = lp.Data.LevelPlayRefreshConfig.as_ref()
+            && let Some(due_ms) = level_play::compute_lp_awarded_refresh_due_ms(
+                rc_val,
+                sonoro_gamesv_logic::scene::now_millis(),
+            )
+        {
+            state
+                .player_components
+                .progress
+                .info
+                .set_key_int(&format!("lp_refresh_due:{matched_lp_id}"), due_ms);
+            state.dirty_saves.mark_progress_dirty();
+        }
+        let due_ms = state
+            .player_components
+            .progress
+            .info
+            .get_key_int(&format!("lp_refresh_due:{matched_lp_id}"));
+        let update_time_secs = if due_ms > 0 {
+            (due_ms / 1000).clamp(0, i64::from(i32::MAX)) as i32
+        } else {
+            0
+        };
+        let has_first_passed = state
+            .player_components
+            .progress
+            .info
+            .has_claim(&format!("lp:first_pass:{matched_lp_id}"))
+            || state
+                .player_components
+                .quest
+                .info
+                .completed_level_plays
+                .contains(&matched_lp_id);
         let _ = state.conn.push_msg(
             LevelPlayInfoNotify::MSG_ID,
             &LevelPlayInfoNotify {
                 LevelPlayInfo: vec![LevelPlayInfo {
                     Id: matched_lp_id,
-                    IsFirst: false,
+                    IsFirst: has_first_passed,
                     State: 3,
-                    UpdateTime: 0,
+                    UpdateTime: i64::from(update_time_secs),
                     GetRewardCount: total_reward_cnt,
                 }],
             },
@@ -696,6 +808,25 @@ pub fn handle_level_play_reward_request(
                 Count: ex_reward_cnt,
             },
         );
+        if let Some(ref ex) = ex_repeat
+            && ex.shared_id > 0
+        {
+            let next_shared = state
+                .player_components
+                .progress
+                .info
+                .add_key_int(&format!("lp:ex_shared_cnt:{}", ex.shared_id), i64::from(cnt))
+                .clamp(0, i64::from(i32::MAX)) as i32;
+            state.dirty_saves.mark_progress_dirty();
+            let mut shared_map = BTreeMap::new();
+            shared_map.insert(ex.shared_id, next_shared);
+            let _ = state.conn.push_msg(
+                ExchangeSharedInfoNotify::MSG_ID,
+                &ExchangeSharedInfoNotify {
+                    SharedUpdateDict: shared_map,
+                },
+            );
+        }
     }
 
     Ok(LevelPlayRewardResponse {
@@ -731,6 +862,15 @@ pub fn handle_exchange_reward_info_request(
             && entry.val > 0
         {
             exchange_dict.insert(eid, entry.val.clamp(0, i64::from(i32::MAX)) as i32);
+        } else if let Some(sid_str) = entry.key.strip_prefix("lp:ex_shared_cnt:")
+            && let Ok(sid) = sid_str.parse::<i32>()
+            && entry.val > 0
+        {
+            let cnt = entry.val.clamp(0, i64::from(i32::MAX)) as i32;
+            share_counts
+                .entry(sid)
+                .and_modify(|v| *v = (*v).max(cnt))
+                .or_insert(cnt);
         }
     }
     Ok(ExchangeRewardInfoResponse {
@@ -889,6 +1029,7 @@ pub fn handle_single_inst_rechallenge_request(
             );
         }
     } else {
+        let target_map_id = state.assets.resolve_map_config_id(inst_id);
         let _ = sonoro_gamesv_logic::helpers::level_play::leave_off_map_level_plays(
             &state.assets,
             &state.fs,
@@ -896,7 +1037,7 @@ pub fn handle_single_inst_rechallenge_request(
             state.scene.as_mut(),
             &mut state.player_components.quest,
             Some(&mut state.dirty_saves),
-            8,
+            inst_id,
         );
         let _ = state.conn.push_msg(
             LeaveSceneNotify::MSG_ID,
@@ -908,8 +1049,8 @@ pub fn handle_single_inst_rechallenge_request(
         );
         events.enqueue(Event::InitialSceneJoin {
             player_id: state.player_id,
-            map_config_id: 0,
-            instance_id: 0,
+            map_config_id: target_map_id,
+            instance_id: inst_id,
             pending_flow: None,
             location: None,
             rotation: None,

@@ -478,6 +478,11 @@ impl QuestInfo {
         multi_map: bool,
     ) {
         let effective_map = if multi_map && map_id > 0 { map_id } else { 0 };
+        if effective_map == 0 {
+            self.world
+                .entity_states
+                .retain(|r| !(r.entity_id == entity_id && r.map_id != 0));
+        }
         if let Some(rec) = self
             .world
             .entity_states
@@ -497,14 +502,16 @@ impl QuestInfo {
     /// Drops any persisted state override of `entity_id` for `map_id`, so the entity respawns
     /// with its configured default state. Returns true if a record was removed.
     pub fn clear_entity_state_in_map(&mut self, map_id: i32, entity_id: i64, multi_map: bool) -> bool {
-        let effective_map = if multi_map && map_id > 0 { map_id } else { 0 };
         let before = self.world.entity_states.len();
-        self.world.entity_states.retain(|r| {
-            !(r.entity_id == entity_id
-                && (r.map_id == effective_map
-                    || r.map_id == 0
-                    || (map_id > 0 && r.map_id == map_id)))
-        });
+        if multi_map && map_id > 0 {
+            self.world
+                .entity_states
+                .retain(|r| !(r.entity_id == entity_id && r.map_id == map_id));
+        } else {
+            self.world
+                .entity_states
+                .retain(|r| r.entity_id != entity_id);
+        }
         self.world.entity_states.len() != before
     }
 
@@ -521,7 +528,7 @@ impl QuestInfo {
         &self,
         map_id: i32,
         entity_id: i64,
-        _multi_map: bool,
+        multi_map: bool,
     ) -> Option<&str> {
         if map_id > 0
             && let Some(rec) = self
@@ -531,6 +538,9 @@ impl QuestInfo {
                 .find(|r| r.entity_id == entity_id && r.map_id == map_id)
         {
             return Some(rec.state_name.as_str());
+        }
+        if multi_map && map_id > 0 {
+            return None;
         }
         self.world
             .entity_states
@@ -550,6 +560,12 @@ impl QuestInfo {
             }
             self.world.scoped_hidden_entities.retain(|r| *r != rec);
         } else {
+            self.world
+                .scoped_shown_entities
+                .retain(|r| r.entity_id != entity_id);
+            self.world
+                .scoped_hidden_entities
+                .retain(|r| r.entity_id != entity_id);
             append_unique_int(&mut self.world.shown_entities, entity_id);
             remove_int_value(&mut self.world.hidden_entities, entity_id);
         }
@@ -566,6 +582,12 @@ impl QuestInfo {
             }
             self.world.scoped_shown_entities.retain(|r| *r != rec);
         } else {
+            self.world
+                .scoped_hidden_entities
+                .retain(|r| r.entity_id != entity_id);
+            self.world
+                .scoped_shown_entities
+                .retain(|r| r.entity_id != entity_id);
             append_unique_int(&mut self.world.hidden_entities, entity_id);
             remove_int_value(&mut self.world.shown_entities, entity_id);
         }
@@ -579,6 +601,9 @@ impl QuestInfo {
             let rec = ScopedEntityRecord { map_id, entity_id };
             self.world.scoped_hidden_entities.retain(|r| *r != rec);
         } else {
+            self.world
+                .scoped_hidden_entities
+                .retain(|r| r.entity_id != entity_id);
             remove_int_value(&mut self.world.hidden_entities, entity_id);
         }
     }
@@ -622,6 +647,12 @@ impl QuestInfo {
             self.world.scoped_shown_entities.retain(|r| *r != rec);
             self.world.scoped_hidden_entities.retain(|r| *r != rec);
         } else {
+            self.world
+                .scoped_shown_entities
+                .retain(|r| r.entity_id != entity_id);
+            self.world
+                .scoped_hidden_entities
+                .retain(|r| r.entity_id != entity_id);
             remove_int_value(&mut self.world.shown_entities, entity_id);
             remove_int_value(&mut self.world.hidden_entities, entity_id);
         }
@@ -682,10 +713,15 @@ impl QuestInfo {
             } else {
                 self.world.scoped_locked_entities.retain(|r| *r != rec);
             }
-        } else if locked {
-            append_unique_int(&mut self.world.locked_entities, entity_id);
         } else {
-            remove_int_value(&mut self.world.locked_entities, entity_id);
+            self.world
+                .scoped_locked_entities
+                .retain(|r| r.entity_id != entity_id);
+            if locked {
+                append_unique_int(&mut self.world.locked_entities, entity_id);
+            } else {
+                remove_int_value(&mut self.world.locked_entities, entity_id);
+            }
         }
     }
 

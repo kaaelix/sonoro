@@ -376,9 +376,7 @@ where
             let mut cur = by_id.get(&inner_id).map_or(0, |n| n.parent_id);
             while cur != 0 && cur != outer_id {
                 if let Some(node) = by_id.get(&cur) {
-                    if matches!(node.node_type.as_str(), "SaveConfig" | "SaveBlock")
-                        && is_temp_save_block(nodes, cur)
-                    {
+                    if is_temp_save_block(nodes, cur) {
                         top_temp = cur;
                     }
                     cur = node.parent_id;

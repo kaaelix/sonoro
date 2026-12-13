@@ -222,6 +222,9 @@ impl FightBuffComponent {
             if s.buff_handle_id == old_handle {
                 s.buff_handle_id = new_handle;
             }
+            if s.handle_id == old_handle {
+                s.handle_id = new_handle;
+            }
         }
     }
 

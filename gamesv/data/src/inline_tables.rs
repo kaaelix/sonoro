@@ -74,6 +74,8 @@ pub struct DragonPool {
     pub DropIds: Vec<i32>,
     #[serde(default, deserialize_with = "crate::tables::de_null_default")]
     pub DarkCoastDeliveryList: Vec<i32>,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub AutoTake: bool,
 }
 
 #[allow(non_snake_case)]
@@ -359,6 +361,10 @@ pub struct BuffItem {
     pub Buffs: Vec<i64>,
     #[serde(default, deserialize_with = "crate::tables::de_null_default")]
     pub Cd: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub PublicCdGroup: i32,
+    #[serde(default, deserialize_with = "crate::tables::de_null_default")]
+    pub Share: bool,
 }
 
 #[allow(non_snake_case)]

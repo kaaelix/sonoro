@@ -29,7 +29,10 @@ fn to_client_time(ts: i64) -> i32 {
 }
 
 pub fn sync_energy(basic_comp: &mut PlayerBasicComponent, now_sec: i64) -> bool {
-    let info = &mut basic_comp.info;
+    sync_energy_info(&mut basic_comp.info, now_sec)
+}
+
+pub fn sync_energy_info(info: &mut sonoro_gamesv_fs::basic_info::BasicInfo, now_sec: i64) -> bool {
     let mut changed = false;
 
     if info.last_renew_energy_time <= 0 {

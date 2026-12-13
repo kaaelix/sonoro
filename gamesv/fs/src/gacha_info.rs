@@ -7,6 +7,7 @@ pub struct Banner {
     pub selected_pool_id: i32,
     pub daily_pulls: i32,
     pub total_pulls: i32,
+    pub last_pull_day: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -58,6 +59,7 @@ impl GachaInfo {
             selected_pool_id,
             daily_pulls: 0,
             total_pulls: 0,
+            last_pull_day: 0,
         });
         self.banners.last_mut().expect("just pushed")
     }

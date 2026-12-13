@@ -67,19 +67,13 @@ pub fn hit_damage_with_skill(
     damage_type: Option<i32>,
     calculate_id: i64,
 ) -> i32 {
-    if weapon_damage.is_none()
-        && let Some(sd) = skill_damage
-        && let Some(dmg) = sd.ExploreVersion.or(sd.DefaultValue)
-        && dmg > 0
-    {
-        return dmg;
-    }
     if calculate_id > 0
         && let Some(sd) = skill_damage
     {
         let picked = match damage_type {
             None | Some(6) => sd.ExploreVersion.or(sd.DefaultValue),
-            Some(0) => sd.NormalSkill.or(sd.DefaultValue),
+            Some(0) => sd.NormalAttack.or(sd.NormalSkill).or(sd.DefaultValue),
+            Some(4) => sd.AccumulatorAttack.or(sd.FightVersion).or(sd.DefaultValue),
             Some(1 | 5) => sd.SuperSkill.or(sd.FightVersion).or(sd.DefaultValue),
             Some(7) => sd.QteAttack.or(sd.DefaultValue),
             Some(_) => sd.FightVersion.or(sd.ExploreVersion).or(sd.DefaultValue),
@@ -89,6 +83,13 @@ pub fn hit_damage_with_skill(
         {
             return dmg;
         }
+    }
+    if weapon_damage.is_none()
+        && let Some(sd) = skill_damage
+        && let Some(dmg) = sd.ExploreVersion.or(sd.DefaultValue)
+        && dmg > 0
+    {
+        return dmg;
     }
     hit_damage(weapon_damage, kind)
 }

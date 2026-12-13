@@ -274,6 +274,9 @@ pub fn handle_client_current_role_report_request_with_state(
             .mark_scene_persistent(sonoro_gamesv_logic::scene::now_millis());
         if let Some(coop) = state.coop_service.as_ref() {
             coop.update_active_role(state.player_id, role_id);
+            if coop.has_room_peers(state.player_id) {
+                super::role::broadcast_coop_switch_role(state, coop, state.player_id, role_id);
+            }
         }
         Some(role_id)
     } else {
@@ -422,6 +425,19 @@ pub fn handle_ts_anim_stop_request_with_state(
     }
 }
 
+pub(super) fn blackboard_param_value_to_i32(value: &BlackboardParamValueOneof) -> Option<i32> {
+    match value {
+        BlackboardParamValueOneof::IntValue(v) => Some(*v),
+        BlackboardParamValueOneof::LongValue(v) => Some(*v as i32),
+        BlackboardParamValueOneof::BooleanValue(v) => Some(i32::from(*v)),
+        BlackboardParamValueOneof::FloatValue(v) if v.is_finite() => {
+            let scaled = (*v * 1000.0).round() as i64;
+            Some(scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+        }
+        _ => None,
+    }
+}
+
 pub fn apply_ai_blackboard_params(
     state: &mut State,
     eid: i64,
@@ -478,12 +494,12 @@ pub fn apply_ai_blackboard_params(
                 }
             }
             Some(BlackboardParamValueOneof::FloatValue(f)) if f.is_finite() => {
-                let next = (*f * 1000.0) as i64;
+                let next = (*f * 1000.0).round() as i64;
                 if info.get_key_int(&full_k) != next {
                     info.set_key_int(&full_k, next);
                     dirty = true;
                 }
-                fsm_val = Some(next.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+                fsm_val = param.Value.as_ref().and_then(blackboard_param_value_to_i32);
             }
             _ => {}
         }

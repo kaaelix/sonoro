@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use sonoro_gamesv_data::data_tables::TableRef;
 
 use sonoro_gamesv_data::tables::entity_components::extra::{ExtraEntry, ExtraKind};
+use sonoro_gamesv_fs::echo_info::ZigDefaultPrng;
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::helpers::consume::CostItem;
 use sonoro_gamesv_logic::helpers::level_play::LevelPlayEventKind;
@@ -114,6 +115,98 @@ use super::super::connection::drain_event_queue_best_effort;
 
 use super::State;
 
+fn misc_resolve_raw_row(
+    assets: &sonoro_gamesv_data::Assets,
+    table: &str,
+    id: i32,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let resolved = sonoro_gamesv_data::reward_index::resolve_table_name(table);
+    let pk_col = match resolved {
+        "TravelTask" | "RoadBookTask" | "RealmBetweenTask" | "BossRushTaskConfig"
+        | "TurntableTask" | "FishingActivityLimitTask" | "PhantomBattleTask" => "TaskId",
+        "HonamiStoryItemCollection" => "ItemId",
+        _ => "Id",
+    };
+    assets.raw_json_cached(resolved).iter().find_map(|v| {
+        let obj = v.as_object()?;
+        let row_id = obj.get(pk_col).and_then(|x| x.as_i64()).unwrap_or(0);
+        if row_id == i64::from(id) {
+            Some(obj.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn misc_json_i32(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> i32 {
+    obj.get(key)
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+fn misc_extract_embedded_cg(obj: &serde_json::Map<String, serde_json::Value>) -> i32 {
+    for key in ["Title", "Desc", "TaskDes", "TargetName", "RewardName"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str())
+            && let Some(rest) = s.strip_prefix("ConditionGroup_")
+        {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(cg) = digits.parse::<i32>()
+                && cg > 0
+            {
+                return cg;
+            }
+        }
+    }
+    0
+}
+
+fn misc_check_row_eligible(state: &State, table: &str, id: i32) -> bool {
+    let cond_ctx = condition::EvalContext {
+        assets: Some(&state.assets),
+        basic_comp: &state.player_components.basic,
+        echo_comp: &state.player_components.echo,
+        inventory_comp: &state.player_components.inventory,
+        map_comp: &state.player_components.map,
+        progress_comp: Some(&state.player_components.progress),
+        quest_comp: &state.player_components.quest,
+        role_comp: Some(&state.player_components.role),
+        weapon_comp: Some(&state.player_components.weapon),
+        guide_comp: Some(&state.player_components.guide),
+        scene: state.scene.as_ref(),
+        owner_quest_id: 0,
+        owner_is_level_play: false,
+        target_role_id: 0,
+        self_entity_config_id: 0,
+    };
+    let Some(obj) = misc_resolve_raw_row(&state.assets, table, id) else {
+        return true;
+    };
+    let act_id = misc_json_i32(&obj, "ActivityId")
+        .max(misc_json_i32(&obj, "Activity"))
+        .max(misc_json_i32(&obj, "SeasonId"));
+    if act_id > 0
+        && state.assets.tables.activity.get_data_by_id(&act_id).is_some()
+        && (!super::activity::is_activity_unlocked(Some(&cond_ctx), &state.assets, act_id)
+            || !super::activity::resolve_activity_unlock_state(Some(&cond_ctx), &state.assets, act_id).0)
+    {
+        return false;
+    }
+    let cg = misc_json_i32(&obj, "ConditionGroup").max(misc_json_i32(&obj, "ConditionGroupId"));
+    if cg > 0 && !condition::eval_condition_group(&cond_ctx, cg) {
+        return false;
+    }
+    let emb_cg = misc_extract_embedded_cg(&obj);
+    if emb_cg > 0 && !condition::eval_condition_group(&cond_ctx, emb_cg) {
+        return false;
+    }
+    let qid = misc_json_i32(&obj, "QuestId");
+    if qid > 0 && !state.player_components.quest.info.has_finished_quest(qid) {
+        return false;
+    }
+    true
+}
+
 fn claim_id_list(
     state: &mut State,
     prefix: &str,
@@ -130,6 +223,9 @@ fn claim_id_list(
                 .get_row(table, i64::from(id))
                 .is_none()
         {
+            continue;
+        }
+        if !misc_check_row_eligible(state, table, id) {
             continue;
         }
         let key = format!("{prefix}:{id}");
@@ -241,79 +337,89 @@ pub fn handle_activity_pay_shop_buy_request(
     }
     let mut bought_out = Vec::with_capacity(req.BuyItems.len());
     for bi in req.BuyItems {
-        let shop_entry = state
+        let Some((limit_num, item_id, item_num, price)) = state
             .assets
             .tables
             .shop_fixed
             .get_data_by_id(&bi.Id)
-            .map(|cfg| (cfg.LimitNum, cfg.ItemId, cfg.ItemNum, cfg.Price.0.clone()));
-        if let Some((limit_num, item_id, item_num, price)) = shop_entry {
-            let prev = state
-                .player_components
-                .progress
-                .info
-                .get_key_int(&format!("act_shop:{}", bi.Id)) as i32;
-            if limit_num > 0 && prev.saturating_add(bi.Count) > limit_num {
-                return Ok(ActivityPayShopBuyResponse {
-                    ErrorCode: Some(ErrorCode::ErrItemCount),
-                    BuyItems: bought_out,
-                });
-            }
-            let mut costs = Vec::new();
-            for (cid, unit) in price {
-                if cid > 0 && unit > 0 {
-                    let Some(total) = unit.checked_mul(bi.Count) else {
-                        return Ok(ActivityPayShopBuyResponse {
-                            ErrorCode: Some(ErrorCode::RequestParamError),
-                            BuyItems: bought_out,
-                        });
-                    };
-                    costs.push(CostItem { id: cid, count: total });
-                }
-            }
-            let total_reward = match item_num.max(1).checked_mul(bi.Count) {
-                Some(v) => v,
-                None => {
+            .map(|cfg| (cfg.LimitNum, cfg.ItemId, cfg.ItemNum, cfg.Price.0.clone()))
+        else {
+            return Ok(ActivityPayShopBuyResponse {
+                ErrorCode: Some(ErrorCode::RequestParamError),
+                BuyItems: bought_out,
+            });
+        };
+        if bi.Count <= 0 {
+            return Ok(ActivityPayShopBuyResponse {
+                ErrorCode: Some(ErrorCode::ErrItemCount),
+                BuyItems: bought_out,
+            });
+        }
+        let prev = state
+            .player_components
+            .progress
+            .info
+            .get_key_int(&format!("act_shop:{}", bi.Id)) as i32;
+        if limit_num > 0 && prev.saturating_add(bi.Count) > limit_num {
+            return Ok(ActivityPayShopBuyResponse {
+                ErrorCode: Some(ErrorCode::ErrItemCount),
+                BuyItems: bought_out,
+            });
+        }
+        let mut costs = Vec::new();
+        for (cid, unit) in price {
+            if cid > 0 && unit > 0 {
+                let Some(total) = unit.checked_mul(bi.Count) else {
                     return Ok(ActivityPayShopBuyResponse {
                         ErrorCode: Some(ErrorCode::RequestParamError),
                         BuyItems: bought_out,
                     });
-                }
-            };
-            if item_id > 0 {
-                let outcome = {
-                    let mut ctx = state.craft_context();
-                    sonoro_gamesv_logic::helpers::craft::consume_and_grant(
-                        &mut ctx,
-                        &costs,
-                        item_id,
-                        total_reward,
-                        2,
-                    )
-                    .map_err(|e| e.to_string())?
                 };
-                if !outcome.ok {
-                    return Ok(ActivityPayShopBuyResponse {
-                        ErrorCode: Some(outcome.err),
-                        BuyItems: bought_out,
-                    });
-                }
-            } else if !costs.is_empty() {
-                let ok = consume::consume_costs(
-        &mut state.conn,
-        Some(&mut state.dirty_saves),
-        &state.fs,
-                    &mut state.player_components.basic,
-                    &mut state.player_components.inventory,
+                costs.push(CostItem { id: cid, count: total });
+            }
+        }
+        let total_reward = match item_num.max(1).checked_mul(bi.Count) {
+            Some(v) => v,
+            None => {
+                return Ok(ActivityPayShopBuyResponse {
+                    ErrorCode: Some(ErrorCode::RequestParamError),
+                    BuyItems: bought_out,
+                });
+            }
+        };
+        if item_id > 0 {
+            let outcome = {
+                let mut ctx = state.craft_context();
+                sonoro_gamesv_logic::helpers::craft::consume_and_grant(
+                    &mut ctx,
                     &costs,
+                    item_id,
+                    total_reward,
+                    2,
                 )
-                .map_err(|e| e.to_string())?;
-                if !ok {
-                    return Ok(ActivityPayShopBuyResponse {
-                        ErrorCode: Some(ErrorCode::ErrItemNotEnough),
-                        BuyItems: bought_out,
-                    });
-                }
+                .map_err(|e| e.to_string())?
+            };
+            if !outcome.ok {
+                return Ok(ActivityPayShopBuyResponse {
+                    ErrorCode: Some(outcome.err),
+                    BuyItems: bought_out,
+                });
+            }
+        } else if !costs.is_empty() {
+            let ok = consume::consume_costs(
+                &mut state.conn,
+                Some(&mut state.dirty_saves),
+                &state.fs,
+                &mut state.player_components.basic,
+                &mut state.player_components.inventory,
+                &costs,
+            )
+            .map_err(|e| e.to_string())?;
+            if !ok {
+                return Ok(ActivityPayShopBuyResponse {
+                    ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+                    BuyItems: bought_out,
+                });
             }
         }
         state
@@ -321,9 +427,9 @@ pub fn handle_activity_pay_shop_buy_request(
             .progress
             .info
             .add_key_int(&format!("act_shop:{}", bi.Id), i64::from(bi.Count));
+        state.dirty_saves.mark_progress_dirty();
         bought_out.push(bi);
     }
-    state.dirty_saves.mark_progress_dirty();
     Ok(ActivityPayShopBuyResponse {
         ErrorCode: Some(ErrorCode::Success),
         BuyItems: bought_out,
@@ -429,7 +535,26 @@ pub fn handle_sign_activity_free_drop_request(
     state: &mut State,
     req: SignActivityFreeDropRequest,
 ) -> Result<SignActivityFreeDropResponse, String> {
-    let _ = claim_one(state, "sign_free", "ActivitySign", req.ActivityId)?;
+    let free_drop_id = state
+        .assets
+        .raw_json_cached("ActivitySign")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| misc_json_i32(o, "Id") == req.ActivityId)
+        .map(|o| misc_json_i32(o, "FreeDropId"))
+        .unwrap_or(0);
+    if free_drop_id <= 0 || !misc_check_row_eligible(state, "ActivitySign", req.ActivityId) {
+        return Ok(SignActivityFreeDropResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
+    let key = format!("sign_free:{}", req.ActivityId);
+    if state.player_components.progress.info.mark_claim(&key) {
+        state.dirty_saves.mark_progress_dirty();
+        let mut rctx = state.reward_context();
+        reward::grant_drop_package_popup(&mut rctx, free_drop_id, 19500)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(SignActivityFreeDropResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -621,17 +746,103 @@ pub fn handle_wu_wu_kuji_gacha_request(
     state: &mut State,
     _req: WuWuKujiGachaRequest,
 ) -> Result<WuWuKujiGachaResponse, String> {
-    let spin = state
+    let (cost_id, cost_cnt) = state
+        .assets
+        .raw_json_cached("KujiActivity")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .next()
+        .map(|o| (misc_json_i32(o, "CostItemId").max(1), misc_json_i32(o, "CostItemCount").max(1)))
+        .unwrap_or((60, 1));
+    let mut pool: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for v in state.assets.raw_json_cached("KujiAwardsGroup").iter() {
+        let Some(obj) = v.as_object() else {
+            continue;
+        };
+        let aid = misc_json_i32(obj, "Id");
+        let gid = misc_json_i32(obj, "KujiId").max(1);
+        let amount = misc_json_i32(obj, "Amount").max(1);
+        let reward_id = misc_json_i32(obj, "RewardId");
+        if aid <= 0 || reward_id <= 0 {
+            continue;
+        }
+        let drawn = state
+            .player_components
+            .progress
+            .info
+            .get_key_int(&format!("wuwu:kuji_draw:{aid}"))
+            .max(0) as i32;
+        if drawn < amount {
+            pool.push((aid, gid, amount - drawn, reward_id));
+        }
+    }
+    if pool.is_empty() {
+        return Ok(WuWuKujiGachaResponse {
+            TrickType: 1,
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            Awards: Vec::new(),
+        });
+    }
+    let costs = [CostItem {
+        id: cost_id,
+        count: cost_cnt,
+    }];
+    let paid = consume::consume_costs(
+        &mut state.conn,
+        Some(&mut state.dirty_saves),
+        &state.fs,
+        &mut state.player_components.basic,
+        &mut state.player_components.inventory,
+        &costs,
+    )
+    .map_err(|e| e.to_string())?;
+    if !paid {
+        return Ok(WuWuKujiGachaResponse {
+            TrickType: 1,
+            ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+            Awards: Vec::new(),
+        });
+    }
+    let total_weight: usize = pool.iter().map(|e| e.2 as usize).sum();
+    let mut seed_bytes = [0u8; 8];
+    getrandom::fill(&mut seed_bytes).map_err(|e| format!("rng failed: {e}"))?;
+    let mut rng = ZigDefaultPrng::init(u64::from_le_bytes(seed_bytes));
+    let mut pick = rng.less_than_usize(total_weight.max(1));
+    let mut chosen = pool[0];
+    for entry in pool {
+        let w = entry.2 as usize;
+        if pick < w {
+            chosen = entry;
+            break;
+        }
+        pick -= w;
+    }
+    let (award_id, group_id, _, reward_id) = chosen;
+    state
         .player_components
         .progress
         .info
-        .add_key_int("wuwu:spin", 1) as i32;
-    let item_map = claim_one(state, "wuwu_gacha", "WuWuKuji", spin)?;
+        .add_key_int(&format!("wuwu:kuji_draw:{award_id}"), 1);
+    state
+        .player_components
+        .progress
+        .info
+        .add_key_int("wuwu:spin", 1);
+    state.dirty_saves.mark_progress_dirty();
+    let mut granted = Vec::new();
+    reward::collect_drop_items(&state.assets, reward_id, &mut granted);
+    let mut item_map = BTreeMap::new();
+    for it in &granted {
+        *item_map.entry(it.item_id).or_insert(0) += it.count;
+    }
+    let mut rctx = state.reward_context();
+    reward::grant_items(&mut rctx, reward_id, true, &granted, 19500)
+        .map_err(|e| e.to_string())?;
     Ok(WuWuKujiGachaResponse {
         TrickType: 1,
         ErrorCode: Some(ErrorCode::Success),
         Awards: vec![SingleGachaAwardPb {
-            GroupId: 1,
+            GroupId: group_id,
             Times: 1,
             ItemMap: item_map,
         }],
@@ -693,32 +904,43 @@ pub fn handle_consumptive_reward_request(
     state: &mut State,
     req: ConsumptiveRewardRequest,
 ) -> Result<ConsumptiveRewardResponse, String> {
-    let _ = claim_id_list(state, "cons_task", "ConsumptiveTask", &req.TaskIds)?;
-    let task_infos = req
-        .TaskIds
-        .into_iter()
-        .map(|tid| {
-            let cfg = state.assets.tables.consumptive_task.get_data_by_id(&tid);
-            let target = cfg.as_ref().map(|c| c.MaxFinishCount.max(1)).unwrap_or(1);
-            let ttype = match cfg.as_ref().map(|c| c.TaskTab) {
-                Some(2) => ConsumptiveTaskType::Cycle,
-                _ => ConsumptiveTaskType::Single,
-            };
-            ConsumptiveTaskInfo {
-                Id: tid,
-                Type: Some(ttype),
-                Process: Some(ConsumptiveTaskProcess {
-                    Current: target,
-                    Target: target,
-                }),
-                Reward: Some(ConsumptiveTaskReward {
-                    Rewarded: 1,
-                    WaitReward: 0,
-                    MaxReward: target,
-                }),
+    let mut dirty = false;
+    let mut task_infos = Vec::with_capacity(req.TaskIds.len());
+    for tid in req.TaskIds {
+        let cfg = state.assets.tables.consumptive_task.get_data_by_id(&tid).map(|c| c.into_owned());
+        let target = cfg.as_ref().map(|c| c.MaxFinishCount.max(1)).unwrap_or(1);
+        let ttype = match cfg.as_ref().map(|c| c.TaskTab) {
+            Some(2) => ConsumptiveTaskType::Cycle,
+            _ => ConsumptiveTaskType::Single,
+        };
+        let reward_score = cfg.as_ref().map(|c| c.RewardScore.max(0)).unwrap_or(0);
+        if cfg.is_some() && state.player_components.progress.info.mark_claim(&format!("cons_task:{tid}")) {
+            if reward_score > 0 {
+                state
+                    .player_components
+                    .progress
+                    .info
+                    .add_key_int("cons:score", i64::from(reward_score));
             }
-        })
-        .collect();
+            dirty = true;
+        }
+        task_infos.push(ConsumptiveTaskInfo {
+            Id: tid,
+            Type: Some(ttype),
+            Process: Some(ConsumptiveTaskProcess {
+                Current: target,
+                Target: target,
+            }),
+            Reward: Some(ConsumptiveTaskReward {
+                Rewarded: 1,
+                WaitReward: 0,
+                MaxReward: target,
+            }),
+        });
+    }
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(ConsumptiveRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
         TaskInfos: task_infos,
@@ -888,7 +1110,37 @@ pub fn handle_brochure_reward_request(
     state: &mut State,
     req: BrochureRewardRequest,
 ) -> Result<BrochureRewardResponse, String> {
-    let _ = claim_id_list(state, "brochure", "Brochure", &req.BookItems)?;
+    let mut dirty = false;
+    for id in req.BookItems {
+        if id <= 0 {
+            continue;
+        }
+        let drop_id = state
+            .assets
+            .raw_json_cached("BookItem")
+            .iter()
+            .filter_map(|v| v.as_object())
+            .find(|o| misc_json_i32(o, "Id") == id)
+            .map(|o| misc_json_i32(o, "DroptId"))
+            .unwrap_or(0);
+        if drop_id <= 0 || !misc_check_row_eligible(state, "BookItem", id) {
+            continue;
+        }
+        if state
+            .player_components
+            .progress
+            .info
+            .mark_claim(&format!("brochure:{id}"))
+        {
+            dirty = true;
+            let mut rctx = state.reward_context();
+            reward::grant_drop_package_popup(&mut rctx, drop_id, 19500)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(BrochureRewardResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -900,11 +1152,17 @@ pub fn handle_building_un_lock_request(
 ) -> Result<BuildingUnLockResponse, String> {
     let info = &mut state.player_components.progress.info;
     let key = format!("bld:lv:{}", req.BuildingId);
-    if info.get_key_int(&key) == 0 {
+    let mut dirty = false;
+    let like = if info.get_key_int(&key) == 0 {
         info.set_key_int(&key, 1);
+        dirty = true;
+        info.add_key_int("bld:like", 10) as i32
+    } else {
+        info.get_key_int("bld:like") as i32
+    };
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
     }
-    let like = info.add_key_int("bld:like", 10) as i32;
-    state.dirty_saves.mark_progress_dirty();
     Ok(BuildingUnLockResponse {
         ErrorCode: Some(ErrorCode::Success),
         PeopleLike: like,
@@ -934,7 +1192,35 @@ pub fn handle_certificate_level_reward_request(
     state: &mut State,
     _req: CertificateLevelRewardRequest,
 ) -> Result<CertificateLevelRewardResponse, String> {
-    let _ = claim_one(state, "cert_lv_rw", "CertificateReward", 1)?;
+    let cook_level = state.player_components.progress.info.craft.cook_level.max(1);
+    let mut drops = Vec::new();
+    for v in state.assets.raw_json_cached("CookLevel").iter() {
+        let Some(obj) = v.as_object() else {
+            continue;
+        };
+        let lv_id = misc_json_i32(obj, "Id");
+        let drop_id = misc_json_i32(obj, "DropIds");
+        if lv_id > 0 && lv_id <= cook_level && drop_id > 0 {
+            drops.push((lv_id, drop_id));
+        }
+    }
+    let mut dirty = false;
+    for (lv_id, drop_id) in drops {
+        if state
+            .player_components
+            .progress
+            .info
+            .mark_claim(&format!("cert_lv_rw:{lv_id}"))
+        {
+            dirty = true;
+            let mut rctx = state.reward_context();
+            reward::grant_drop_package_popup(&mut rctx, drop_id, 19500)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(CertificateLevelRewardResponse {
         Code: Some(ErrorCode::Success),
     })
@@ -990,22 +1276,13 @@ fn claim_cornice_meeting_scores(
     }
     if !new_indices.is_empty() {
         let mut rctx = state.reward_context();
-        let mut granted = Vec::new();
         for idx in new_indices {
-            if let Some(&drop_or_id) = usize::try_from(idx)
+            if let Some(&drop_id) = usize::try_from(idx)
                 .ok()
                 .and_then(|i| row_rewards.get(i))
+                && drop_id > 0
             {
-                let _ = reward::grant_table_reward(
-                    &mut rctx,
-                    "CorniceMeeting",
-                    i64::from(drop_or_id),
-                    true,
-                    true,
-                    19500,
-                    &[],
-                    Some(&mut granted),
-                );
+                let _ = reward::grant_drop_package_popup(&mut rctx, drop_id, 19500);
             }
         }
         state.dirty_saves.mark_progress_dirty();
@@ -1121,7 +1398,7 @@ pub fn handle_edge_runner_score_reward_request(
     state: &mut State,
     req: EdgeRunnerScoreRewardRequest,
 ) -> Result<EdgeRunnerScoreRewardResponse, String> {
-    let _ = claim_one(state, "er_score", "EdgeRunnerReward", req.ScoreId)?;
+    let _ = claim_one(state, "edge:rw", "EdgeRunnerReward", req.ScoreId)?;
     Ok(EdgeRunnerScoreRewardResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -1458,10 +1735,49 @@ pub fn handle_giant_stable_value_activity_request(
     state: &mut State,
     req: GiantStableValueActivityRequest,
 ) -> Result<GiantStableValueActivityResponse, String> {
-    let _ = claim_id_list(state, "giant:rw", "GiantActivity", &req.RewardIds)?;
+    let mut total = 0i64;
+    for eco_type in 0..3 {
+        total += state
+            .player_components
+            .progress
+            .info
+            .get_key_int(&format!("giant:stable:{eco_type}"))
+            .max(0);
+    }
+    let mut dirty = false;
+    let mut got = Vec::new();
+    for rid in req.RewardIds {
+        if rid <= 0 {
+            continue;
+        }
+        let Some((goal, drop_id)) = state
+            .assets
+            .raw_json_cached("GiantTotalProgress")
+            .iter()
+            .filter_map(|v| v.as_object())
+            .find(|o| misc_json_i32(o, "Id") == rid)
+            .map(|o| (misc_json_i32(o, "Goal"), misc_json_i32(o, "DropId")))
+        else {
+            continue;
+        };
+        if total < i64::from(goal) || drop_id <= 0 {
+            continue;
+        }
+        let claim_key = format!("giant:rw:{rid}");
+        if state.player_components.progress.info.mark_claim(&claim_key) {
+            dirty = true;
+            let mut rctx = state.reward_context();
+            reward::grant_drop_package_popup(&mut rctx, drop_id, 19500)
+                .map_err(|e| e.to_string())?;
+        }
+        got.push(rid);
+    }
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(GiantStableValueActivityResponse {
         ErrorCode: Some(ErrorCode::Success),
-        GotRewardIds: req.RewardIds,
+        GotRewardIds: got,
     })
 }
 
@@ -1589,7 +1905,7 @@ pub fn handle_theme_personal_score_request(
     state: &mut State,
     req: ThemePersonalScoreRequest,
 ) -> Result<ThemePersonalScoreResponse, String> {
-    let _ = claim_id_list(state, "theme_ps", "ThemeCelebration", &req.Ids)?;
+    let _ = claim_id_list(state, "blackcoast:rw", "ThemeCelebration", &req.Ids)?;
     Ok(ThemePersonalScoreResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1599,7 +1915,7 @@ pub fn handle_theme_world_score_request(
     state: &mut State,
     req: ThemeWorldScoreRequest,
 ) -> Result<ThemeWorldScoreResponse, String> {
-    let _ = claim_id_list(state, "theme_ws", "ThemeCelebration", &req.Ids)?;
+    let _ = claim_id_list(state, "blackcoast:rw", "ThemeCelebration", &req.Ids)?;
     Ok(ThemeWorldScoreResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -2122,7 +2438,38 @@ pub fn handle_farm_gold_level_play_repeated_request(
     state: &mut State,
     req: FarmGoldLevelPlayRepeatedRequest,
 ) -> Result<FarmGoldLevelPlayRepeatedResponse, String> {
-    let _ = claim_id_list(state, "farmgold:lv", "FarmGold", &req.InstIdList)?;
+    let mut dirty = false;
+    for inst_id in req.InstIdList {
+        if inst_id <= 0 {
+            continue;
+        }
+        let Some((row_id, reward_id)) = state
+            .assets
+            .raw_json_cached("FarmGoldActivity")
+            .iter()
+            .filter_map(|v| v.as_object())
+            .find(|o| misc_json_i32(o, "InstId") == inst_id)
+            .map(|o| (misc_json_i32(o, "Id"), misc_json_i32(o, "RewardId")))
+        else {
+            continue;
+        };
+        if row_id > 0
+            && reward_id > 0
+            && state
+                .player_components
+                .progress
+                .info
+                .mark_claim(&format!("farmgold:lv:{row_id}"))
+        {
+            dirty = true;
+            let mut rctx = state.reward_context();
+            reward::grant_drop_package_popup(&mut rctx, reward_id, 19500)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(FarmGoldLevelPlayRepeatedResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -3108,7 +3455,7 @@ pub fn handle_harvest_activity_level_request(
     state: &mut State,
     req: HarvestActivityLevelRequest,
 ) -> Result<HarvestActivityLevelResponse, String> {
-    let item_map = claim_one(state, "harvest_lv", "RiskHarvestInst", req.InstId)?;
+    let item_map = claim_one(state, "risk:inst", "RiskHarvestInst", req.InstId)?;
     Ok(HarvestActivityLevelResponse {
         ErrorCode: Some(ErrorCode::Success),
         ItemMap: item_map,
@@ -3119,7 +3466,7 @@ pub fn handle_harvest_activity_point_request(
     state: &mut State,
     req: HarvestActivityPointRequest,
 ) -> Result<HarvestActivityPointResponse, String> {
-    let item_map = claim_one(state, "harvest_pt", "RiskHarvestScoreReward", req.Id)?;
+    let item_map = claim_one(state, "risk:score", "RiskHarvestScoreReward", req.Id)?;
     Ok(HarvestActivityPointResponse {
         ErrorCode: Some(ErrorCode::Success),
         ItemMap: item_map,
@@ -3451,8 +3798,48 @@ pub fn handle_parkour_challenge_take_request(
     state: &mut State,
     req: ParkourChallengeTakeRequest,
 ) -> Result<ParkourChallengeTakeResponse, String> {
-    let pfx = format!("parkour:{}", req.ChallengeId);
-    let rws = claim_one(state, &pfx, "Parkour", req.ScoreIndex)?;
+    let Some(entry) = usize::try_from(req.ScoreIndex).ok().and_then(|idx| {
+        state
+            .assets
+            .raw_json_cached("ParkourChallenge")
+            .iter()
+            .filter_map(|v| v.as_object())
+            .find(|o| misc_json_i32(o, "Id") == req.ChallengeId)
+            .and_then(|o| o.get("RewardList").and_then(|v| v.as_array()))
+            .and_then(|arr| arr.get(idx))
+            .and_then(|el| el.as_object())
+            .map(|m| (misc_json_i32(m, "Item1"), misc_json_i32(m, "Item2")))
+    }) else {
+        return Ok(ParkourChallengeTakeResponse {
+            Rewards: BTreeMap::new(),
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    };
+    let (need_score, drop_id) = entry;
+    let best_score = state
+        .player_components
+        .progress
+        .info
+        .get_key_int(&format!("parkour:best:{}", req.ChallengeId));
+    if drop_id <= 0 || best_score < i64::from(need_score) {
+        return Ok(ParkourChallengeTakeResponse {
+            Rewards: BTreeMap::new(),
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
+    let claim_key = format!("parkour:{}:{}", req.ChallengeId, req.ScoreIndex);
+    let mut rws = BTreeMap::new();
+    if state.player_components.progress.info.mark_claim(&claim_key) {
+        state.dirty_saves.mark_progress_dirty();
+        let mut grants = Vec::new();
+        reward::collect_drop_items(&state.assets, drop_id, &mut grants);
+        for it in &grants {
+            *rws.entry(it.item_id).or_insert(0) += it.count;
+        }
+        let mut rctx = state.reward_context();
+        reward::grant_items(&mut rctx, drop_id, true, &grants, 19500)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(ParkourChallengeTakeResponse {
         Rewards: rws,
         ErrorCode: Some(ErrorCode::Success),
@@ -3686,8 +4073,31 @@ pub fn handle_risk_harvest_star_reward_request(
     state: &mut State,
     req: RiskHarvestStarRewardRequest,
 ) -> Result<RiskHarvestStarRewardResponse, String> {
-    let pfx = format!("rh_star:{}", req.Id);
-    let _ = claim_one(state, &pfx, "RiskHarvestInst", req.Index)?;
+    let drop_id = usize::try_from(req.Index).ok().and_then(|idx| {
+        state
+            .assets
+            .raw_json_cached("RiskHarvestInst")
+            .iter()
+            .filter_map(|v| v.as_object())
+            .find(|o| misc_json_i32(o, "Id") == req.Id)
+            .and_then(|o| o.get("StarRewardList").and_then(|v| v.as_array()))
+            .and_then(|arr| arr.get(idx))
+            .and_then(|el| el.as_object())
+            .map(|m| misc_json_i32(m, "Item2"))
+    });
+    if let Some(drop_id) = drop_id
+        && drop_id > 0
+        && state
+            .player_components
+            .progress
+            .info
+            .mark_claim(&format!("rh_star:{}:{}", req.Id, req.Index))
+    {
+        state.dirty_saves.mark_progress_dirty();
+        let mut rctx = state.reward_context();
+        reward::grant_drop_package_popup(&mut rctx, drop_id, 19500)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(RiskHarvestStarRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -3862,7 +4272,7 @@ pub fn handle_map_travel_soar_reward_request(
         .player_components
         .progress
         .info
-        .mark_claim(&format!("map_travel:soar:{}", req.TaskId))
+        .mark_claim(&format!("map_travel:task:{}", req.TaskId))
     {
         if state
             .assets
@@ -3946,12 +4356,7 @@ pub fn handle_farm_gold_point_request(
     state: &mut State,
     req: FarmGoldPointRequest,
 ) -> Result<FarmGoldPointResponse, String> {
-    let _ = claim_one(
-        state,
-        &format!("farm_gold:pt:{}", req.ActivityId),
-        "FarmGold",
-        req.Id,
-    )?;
+    let _ = claim_one(state, "farmgold:pt", "FarmGold", req.Id)?;
     super::world_puzzle::flush_quest_condition_changed(state);
     Ok(FarmGoldPointResponse {
         ErrorCode: Some(ErrorCode::Success),

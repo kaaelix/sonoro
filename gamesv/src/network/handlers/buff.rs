@@ -64,7 +64,9 @@ pub fn handle_attribute_changed_request(
         let Some(attr_type) = attr_pb.AttributeType else {
             continue;
         };
-        if attr_pb.BaseValue != 0 {
+        if attr_pb.BaseValue != 0
+            || attributes::get_related_attr(attr_type, attributes::RelatedAttrKind::Max).is_some()
+        {
             let ch_base = attributes::change_attr(
                 attr,
                 attr_type,
@@ -177,7 +179,7 @@ fn apply_buff_request_impl(
                 )),
             });
         }
-        buff_helper::execute_buff_effects_with_assets_and_level(
+        buff_helper::execute_buff_effects_with_assets_level_and_stacks(
             receive_data_pack,
             entity_id,
             instigator_id,
@@ -185,6 +187,7 @@ fn apply_buff_request_impl(
             scene,
             &state.assets,
             effective_level,
+            stack_count.max(1),
         );
         for killed_id in scene.take_pending_buff_kills() {
             let is_player_char = scene.entity(killed_id).is_some_and(|e| {
@@ -550,16 +553,21 @@ pub fn handle_order_remove_buff_request(
         .is_some_and(|cfg| cfg.StackingType == StackingType::None);
     let remove_count = req.StackCount;
 
-    if is_none_stacking && remove_count <= 0 {
+    if is_none_stacking {
         let handles: Vec<i32> = scene.entities[entity.index]
             .buffs
             .as_ref()
             .map(|b| {
-                b.buffs
+                let iter = b
+                    .buffs
                     .iter()
                     .filter(|info| info.BuffId == req.Id)
-                    .map(|info| info.HandleId)
-                    .collect()
+                    .map(|info| info.HandleId);
+                if remove_count <= 0 {
+                    iter.collect()
+                } else {
+                    iter.take(remove_count as usize).collect()
+                }
             })
             .unwrap_or_default();
         for hid in handles {
@@ -1392,6 +1400,7 @@ pub fn handle_passive_skill_remove_push(
 
 pub fn handle_apply_buff_s2c_response_push(
     state: &mut State,
+    events: &mut EventQueue,
     common: Option<&CombatCommon>,
     receive_data_pack: &mut Vec<CombatReceiveData>,
     push: ApplyBuffS2cResponsePush,
@@ -1406,19 +1415,31 @@ pub fn handle_apply_buff_s2c_response_push(
         );
         if entity_id > 0
             && let Some(scene) = state.scene.as_mut()
-            && let Some(storage) = scene.entity_mut(entity_id)
-            && let Some(bc) = storage.buffs.as_mut()
-            && let Some(pos) = bc.buffs.iter().position(|b| b.HandleId == push.Handle)
+            && let Some((buff_id, stack_count, instigator_id)) = scene
+                .entity(entity_id)
+                .and_then(|s| s.buffs.as_ref())
+                .and_then(|bc| bc.find_by_handle(push.Handle))
+                .map(|b| (b.BuffId, b.StackCount, b.InstigatorId))
         {
-            let removed = bc.buffs.swap_remove(pos);
+            remove_buff_handle_in_pack(
+                entity_id,
+                push.Handle,
+                instigator_id,
+                false,
+                scene,
+                &state.assets,
+                &mut state.buff_timers,
+                events,
+                receive_data_pack,
+            );
             super::combat::push_combat_notify(
                 receive_data_pack,
                 common.cloned(),
                 CombatNotifyDataMessageOneof::BroadcastAddBuffFailedNotify(
                     BroadcastAddBuffFailedNotify {
-                        BuffId: removed.BuffId,
-                        StackCount: removed.StackCount,
-                        InstigatorId: removed.InstigatorId,
+                        BuffId: buff_id,
+                        StackCount: stack_count,
+                        InstigatorId: instigator_id,
                         ..Default::default()
                     },
                 ),
@@ -1427,11 +1448,37 @@ pub fn handle_apply_buff_s2c_response_push(
     } else if entity_id > 0
         && push.Handle != 0
         && let Some(scene) = state.scene.as_mut()
-        && let Some(storage) = scene.entity_mut(entity_id)
-        && let Some(bc) = storage.buffs.as_mut()
-        && let Some(buff) = bc.buffs.iter_mut().find(|b| b.HandleId == push.Handle)
     {
-        buff.IsActive = push.IsActive;
+        let toggled = scene
+            .entity_mut(entity_id)
+            .and_then(|s| s.buffs.as_mut())
+            .and_then(|bc| bc.find_by_handle_mut(push.Handle))
+            .and_then(|buff| {
+                let prev = buff.IsActive;
+                buff.IsActive = push.IsActive;
+                (prev != push.IsActive).then(|| buff.clone())
+            });
+        if let Some(buff_snap) = toggled {
+            if let Some(buff_data) = state.assets.tables.buff.get_data_by_id(&buff_snap.BuffId) {
+                buff_helper::sync_buff_shield(
+                    receive_data_pack,
+                    scene,
+                    &state.assets,
+                    entity_id,
+                    &buff_snap,
+                    &buff_data,
+                );
+            }
+            if scene.entity(entity_id).is_some_and(|e| e.attribute.is_some()) {
+                buff_helper::sync_continuous_buff_modifiers(
+                    receive_data_pack,
+                    scene,
+                    entity_id,
+                    &state.assets,
+                );
+            }
+            scene.mark_fsm_dirty(entity_id, wake_reason::BUFF);
+        }
     }
 }
 

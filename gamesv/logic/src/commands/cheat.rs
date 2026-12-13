@@ -998,6 +998,10 @@ pub mod money {
             weapon_comp,
             echo_comp,
             progress_comp: None,
+            quest_comp: None,
+            map_comp: None,
+            role_comp: None,
+            guide_comp: None,
             dirty_saves: None,
         };
         let _ = reward::grant_items(&mut rctx, 0, true, ITEMS, 1)?;
@@ -1504,6 +1508,37 @@ pub mod damage_mult {
             scene.player_id,
             format!("damage_mult set to {next}x"),
         );
+        Ok(())
+    }
+}
+
+pub mod reset_cd {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn call<S: PushSink + ?Sized>(
+        events: &mut EventQueue,
+        fs: &FileSystem,
+        assets: &Assets,
+        sink: &mut S,
+        dirty_saves: &mut DirtySaveQueue,
+        scene: &mut Scene,
+        role_comp: &mut PlayerRoleComponent,
+        weapon_comp: &PlayerWeaponComponent,
+        echo_comp: &PlayerEchoComponent,
+    ) -> io::Result<()> {
+        let _ = crate::commands::js_patches::reset_cd::call(events, sink, scene.player_id);
+        sync_all_scene_roles(
+            events,
+            fs,
+            dirty_saves,
+            assets,
+            sink,
+            scene,
+            role_comp,
+            weapon_comp,
+            echo_comp,
+        )?;
         Ok(())
     }
 }

@@ -27,7 +27,11 @@ pub struct ItemInfo {
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub UseLevel: i32,
     #[serde(default, deserialize_with = "super::de_null_default")]
+    pub Destructible: bool,
+    #[serde(default, deserialize_with = "super::de_null_default")]
     pub Parameters: super::IntMap<i32, i32>,
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub ConvertItems: super::IntMap<i32, i32>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub DecomposeInfo: super::IntMap<i32, i32>,
 }

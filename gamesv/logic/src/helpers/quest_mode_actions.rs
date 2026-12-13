@@ -342,7 +342,7 @@ pub fn apply_dango_abyss_receive_reward<S: PushSink + ?Sized>(
     }
     record_progress_add(ctx, "abyss:reward_cnt", 1)?;
     record_progress_add(ctx, "abyss:gain_box", 1)?;
-    apply_destroy_self(ctx)?;
+    apply_destroy_self(ctx, 0)?;
     push_abyss_room_info_notify(ctx);
     Ok(())
 }
@@ -611,7 +611,7 @@ pub fn apply_honami_story_interact_pickup<S: PushSink + ?Sized>(
             }],
         },
     );
-    apply_destroy_self(ctx)?;
+    apply_destroy_self(ctx, 0)?;
     Ok(())
 }
 

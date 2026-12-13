@@ -407,7 +407,6 @@ pub struct Registry {
     issued_ids: HashSet<u32>,
     order: Vec<u32>,
     deadlines: DeadlineHeap,
-    next_conv_id: u32,
     inbound_cursor: usize,
     outbound_cursor: usize,
     next_action_class: ActionClass,
@@ -421,7 +420,6 @@ impl Registry {
             issued_ids: HashSet::new(),
             order: Vec::new(),
             deadlines: DeadlineHeap::default(),
-            next_conv_id: 1,
             inbound_cursor: 0,
             outbound_cursor: 0,
             next_action_class: ActionClass::Inbound,
@@ -429,20 +427,15 @@ impl Registry {
     }
 
     pub fn allocate_conv_id(&mut self) -> Result<u32, &'static str> {
-        let first = self.next_conv_id;
-        loop {
-            let candidate = self.next_conv_id;
-            self.next_conv_id = self.next_conv_id.wrapping_add(1);
-            if self.next_conv_id == 0 {
-                self.next_conv_id = 1;
-            }
-            if self.issued_ids.insert(candidate) {
+        for _ in 0..256 {
+            let mut raw = [0u8; 4];
+            getrandom::fill(&mut raw).map_err(|_| "rng failed allocating conversation ID")?;
+            let candidate = u32::from_le_bytes(raw);
+            if candidate != 0 && self.issued_ids.insert(candidate) {
                 return Ok(candidate);
             }
-            if self.next_conv_id == first {
-                return Err("conversation IDs exhausted");
-            }
         }
+        Err("conversation IDs exhausted")
     }
 
     pub fn create(
@@ -520,9 +513,8 @@ impl Registry {
         }
         let current_addr = session.handle.address();
         let addr_matched = registered_endpoint_matches(&current_addr, &from);
-        if !addr_matched
-            && is_loopback_endpoint(&current_addr) != is_loopback_endpoint(&from)
-        {
+        let ip_matched = current_addr.ip() == from.ip();
+        if !addr_matched && !ip_matched {
             return false;
         }
 
@@ -533,7 +525,7 @@ impl Registry {
             }
             return false;
         }
-        if !addr_matched {
+        if !addr_matched && ip_matched {
             session.handle.set_address(from);
         }
         session.last_receive_time_ms = now_ms;
@@ -973,13 +965,14 @@ mod tests {
     }
 
     #[test]
-    fn conversation_ids_are_monotonic_and_skip_active_values_after_wrap() {
+    fn conversation_ids_are_random_nonzero_and_skip_issued_values() {
         let mut registry = Registry::new();
-        assert_eq!(registry.allocate_conv_id().unwrap(), 1);
-        assert_eq!(registry.allocate_conv_id().unwrap(), 2);
-        registry.next_conv_id = u32::MAX;
-        assert_eq!(registry.allocate_conv_id().unwrap(), u32::MAX);
-        assert_eq!(registry.allocate_conv_id().unwrap(), 3);
+        let mut seen = HashSet::new();
+        for _ in 0..32 {
+            let cid = registry.allocate_conv_id().unwrap();
+            assert_ne!(cid, 0);
+            assert!(seen.insert(cid));
+        }
     }
 
     #[test]

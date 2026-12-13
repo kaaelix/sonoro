@@ -174,6 +174,7 @@ fn handle_live_scene_loading_finish(
     }
 
     flow::clear_client_black_screen_if_idle(state);
+    scene::notify_coop_scene_loading_finished(state);
     if let Some(plan) = plan {
         if plan.inst_id == 8
             && plan.deferred_flow.is_none()
@@ -3046,7 +3047,7 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             buff::handle_attribute_changed_request
         ),
         // quest
-        pb::QuestReviewInfoRequest::MSG_ID => req_noev!(
+        pb::QuestReviewInfoRequest::MSG_ID => req_ev!(
             state,
             rpc_id,
             msg_id,
@@ -5286,7 +5287,7 @@ pub fn dispatch_message(state: &mut State, message: &Message) -> Result<(), Disp
             pb::WorldEnterPermissionsResponse,
             coop::handle_world_enter_permissions_request
         ),
-        pb::ApplyJoinWorldRequest::MSG_ID => req_noev!(
+        pb::ApplyJoinWorldRequest::MSG_ID => req_ev!(
             state,
             rpc_id,
             msg_id,

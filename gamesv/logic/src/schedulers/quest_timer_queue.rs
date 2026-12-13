@@ -84,13 +84,16 @@ impl QuestTimerQueue {
     }
 
     pub fn cancel_quest_returning(&mut self, quest_id: i32) -> Vec<QuestTimerEntry> {
-        let mut removed = Vec::new();
-        let mut index = 0;
-        while index < self.heap.len() {
-            if self.heap[index].quest_id == quest_id {
+        let node_ids: Vec<i32> = self
+            .heap
+            .iter()
+            .filter(|e| e.quest_id == quest_id)
+            .map(|e| e.node_id)
+            .collect();
+        let mut removed = Vec::with_capacity(node_ids.len());
+        for node_id in node_ids {
+            if let Some(&index) = self.positions.get(&key(quest_id, node_id)) {
                 removed.push(self.remove_at(index));
-            } else {
-                index += 1;
             }
         }
         removed
@@ -105,6 +108,22 @@ impl QuestTimerQueue {
             return None;
         }
         Some(self.remove_at(0))
+    }
+
+    pub fn pop_due_unless<F>(&mut self, now_ms: i64, mut skip: F) -> Option<QuestTimerEntry>
+    where
+        F: FnMut(&QuestTimerEntry) -> bool,
+    {
+        if self.heap.first().is_none_or(|e| e.due_ms > now_ms) {
+            return None;
+        }
+        let (idx, _) = self
+            .heap
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.due_ms <= now_ms && !skip(e))
+            .min_by_key(|(_, e)| e.due_ms)?;
+        Some(self.remove_at(idx))
     }
 
     pub fn next_wake_delay_ms(&self, now_ms: i64) -> Option<i64> {

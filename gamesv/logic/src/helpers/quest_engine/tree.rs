@@ -615,7 +615,24 @@ pub fn refresh_daily_quests<S: PushSink + ?Sized>(
         .daily_quests
         .iter()
         .any(|&dq| !ctx.quest_comp.info.daily.claimed_daily_rewards.contains(&dq));
-    if !ctx.quest_comp.info.daily.daily_quests.is_empty() && active_or_unclaimed {
+    let cur_day = (crate::helpers::energy::now_seconds() - 4 * 3600).div_euclid(86_400);
+    let stored_day = ctx
+        .progress_comp
+        .as_deref()
+        .map_or(cur_day, |pc| pc.info.get_key_int("daily:reset_day"));
+    let mut day_rolled_over = false;
+    if stored_day != cur_day {
+        if stored_day > 0 {
+            ctx.quest_comp.info.daily.daily_quests.clear();
+            ctx.quest_comp.info.daily.claimed_daily_rewards.clear();
+            day_rolled_over = true;
+        }
+        if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            pc.info.set_key_int("daily:reset_day", cur_day);
+            let _ = ctx.save_progress_dirty();
+        }
+    }
+    if !day_rolled_over && !ctx.quest_comp.info.daily.daily_quests.is_empty() && active_or_unclaimed {
         let mut added_missing = false;
         let daily_snap = ctx.quest_comp.info.daily.daily_quests.clone();
         for dq in daily_snap {
@@ -627,6 +644,10 @@ pub fn refresh_daily_quests<S: PushSink + ?Sized>(
             }
         }
         return Ok(added_missing);
+    }
+    if day_rolled_over || !active_or_unclaimed {
+        ctx.quest_comp.info.daily.daily_quests.clear();
+        ctx.quest_comp.info.daily.claimed_daily_rewards.clear();
     }
 
     let mut seen_types = [0i32; 4];
@@ -2390,15 +2411,23 @@ pub fn ensure_active_quest_timers_scheduled<S: PushSink + ?Sized>(
                 {
                     let due_ms = now_ms + delay_ms;
                     let flow_due_ms = scene.wall_to_flow_timestamp(due_ms, now_ms);
+                    let ttype = child_quest_timer_type(cond);
                     scene.quest_timers.upsert(QuestTimerEntry {
                         quest_id: aq.quest_id,
                         node_id: nid,
                         due_ms,
                     });
+                    scene.upsert_bt_timer(
+                        aq.quest_id,
+                        i64::from(aq.quest_id),
+                        nid,
+                        ttype,
+                        due_ms,
+                    );
                     newly_scheduled.push((
                         aq.quest_id,
                         nid,
-                        child_quest_timer_type(cond).to_string(),
+                        ttype.to_string(),
                         flow_due_ms,
                     ));
                 }
@@ -2424,10 +2453,17 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
     let mut progressed = false;
 
     loop {
-        let due = ctx
-            .scene
-            .as_deref_mut()
-            .and_then(|s| s.quest_timers.pop_due(now_ms));
+        let due = ctx.scene.as_deref_mut().and_then(|s| {
+            let bt_timers = &s.bt_timers;
+            s.quest_timers.pop_due_unless(now_ms, |e| {
+                crate::scene::Scene::slice_has_paused_bt_timer(
+                    bt_timers,
+                    BtType::BtTypeQuest,
+                    e.quest_id,
+                    e.node_id,
+                )
+            })
+        });
         let Some(due) = due else {
             break;
         };
@@ -2448,10 +2484,17 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
     }
 
     loop {
-        let due = ctx
-            .scene
-            .as_deref_mut()
-            .and_then(|s| s.lp_timers.pop_due(now_ms));
+        let due = ctx.scene.as_deref_mut().and_then(|s| {
+            let bt_timers = &s.bt_timers;
+            s.lp_timers.pop_due_unless(now_ms, |e| {
+                crate::scene::Scene::slice_has_paused_bt_timer(
+                    bt_timers,
+                    BtType::BtTypeLevelPlay,
+                    e.quest_id,
+                    e.node_id,
+                )
+            })
+        });
         let Some(due) = due else {
             break;
         };
@@ -2463,10 +2506,17 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
     }
 
     loop {
-        let due = ctx
-            .scene
-            .as_deref_mut()
-            .and_then(|s| s.fail_timers.pop_due(now_ms));
+        let due = ctx.scene.as_deref_mut().and_then(|s| {
+            let bt_timers = &s.bt_timers;
+            s.fail_timers.pop_due_unless(now_ms, |e| {
+                crate::scene::Scene::slice_has_paused_bt_timer(
+                    bt_timers,
+                    BtType::BtTypeQuest,
+                    e.quest_id,
+                    e.node_id,
+                )
+            })
+        });
         let Some(due) = due else {
             break;
         };
@@ -2509,10 +2559,17 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
     }
 
     loop {
-        let due = ctx
-            .scene
-            .as_deref_mut()
-            .and_then(|s| s.lp_fail_timers.pop_due(now_ms));
+        let due = ctx.scene.as_deref_mut().and_then(|s| {
+            let bt_timers = &s.bt_timers;
+            s.lp_fail_timers.pop_due_unless(now_ms, |e| {
+                crate::scene::Scene::slice_has_paused_bt_timer(
+                    bt_timers,
+                    BtType::BtTypeLevelPlay,
+                    e.quest_id,
+                    e.node_id,
+                )
+            })
+        });
         let Some(due) = due else {
             break;
         };
@@ -2943,6 +3000,13 @@ fn on_enter_child_quest_special<S: PushSink + ?Sized>(
                 node_id: node.id,
                 due_ms,
             });
+            scene.upsert_bt_timer(
+                quest_id,
+                i64::from(quest_id),
+                node.id,
+                child_quest_timer_type(cond),
+                due_ms,
+            );
             new_due_ms = Some(scene.wall_to_flow_timestamp(due_ms, now_ms));
         }
         if push_updates && let Some(due_ms) = new_due_ms {
@@ -4169,22 +4233,31 @@ fn evaluate_quest_failed_node<S: PushSink + ?Sized>(
     };
     if fail_reason.is_none()
         && !had_fail_timer
-        && push_updates
-        && let Some(flow_due_ms) = ctx.scene.as_deref().and_then(|s| {
-            s.fail_timers
-                .get_due_ms(quest_id, node.id)
-                .map(|due| s.wall_to_flow_timestamp(due, now_millis()))
-        })
+        && let Some(raw_due) = ctx
+            .scene
+            .as_deref()
+            .and_then(|s| s.fail_timers.get_due_ms(quest_id, node.id))
     {
-        push_bt_node_activate(ctx.sink, BtType::BtTypeQuest, quest_id, node.id);
-        push_bt_timer_info(
-            ctx.sink,
-            BtType::BtTypeQuest,
-            quest_id,
-            node.id,
-            quest_failed_timer_type(&node.data),
-            flow_due_ms,
-        );
+        let ttype = quest_failed_timer_type(&node.data);
+        if let Some(scene) = ctx.scene.as_deref_mut() {
+            scene.upsert_bt_timer(quest_id, i64::from(quest_id), node.id, ttype, raw_due);
+        }
+        if push_updates
+            && let Some(flow_due_ms) = ctx
+                .scene
+                .as_deref()
+                .map(|s| s.wall_to_flow_timestamp(raw_due, now_millis()))
+        {
+            push_bt_node_activate(ctx.sink, BtType::BtTypeQuest, quest_id, node.id);
+            push_bt_timer_info(
+                ctx.sink,
+                BtType::BtTypeQuest,
+                quest_id,
+                node.id,
+                ttype,
+                flow_due_ms,
+            );
+        }
     }
     Ok(fail_reason)
 }
@@ -4304,6 +4377,17 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
     fail_node_id: i32,
     reason: FailReason,
     client_initiated: bool,
+) -> io::Result<()> {
+    rollback_quest_to_node_with_pos(ctx, quest_id, fail_node_id, reason, client_initiated, true)
+}
+
+pub fn rollback_quest_to_node_with_pos<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    quest_id: i32,
+    fail_node_id: i32,
+    reason: FailReason,
+    client_initiated: bool,
+    rollback_pos: bool,
 ) -> io::Result<()> {
     let Some(_rollback_guard) = QuestRollbackGuard::try_enter(quest_id) else {
         return Ok(());
@@ -4517,7 +4601,9 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
         }
         if let Some(pos) = tpos {
             revive_target = Some((pos, trot, tgrav));
-            let _ = quest_actions::apply_quest_rollback_teleport(ctx, pos, trot, tgrav);
+            if rollback_pos {
+                let _ = quest_actions::apply_quest_rollback_teleport(ctx, pos, trot, tgrav);
+            }
         }
     } else if ckpt_is_active_block
         && let Some(rb) = crate::helpers::save_block::pos_rollback_of(&nodes, latest_ckpt_id)
@@ -4536,11 +4622,15 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
             rb.gravity_flip,
         );
         revive_target = Some((pos, Some(rot), grav));
-        let _ = quest_actions::apply_quest_rollback_teleport(ctx, pos, Some(rot), grav);
+        if rollback_pos {
+            let _ = quest_actions::apply_quest_rollback_teleport(ctx, pos, Some(rot), grav);
+        }
     } else if let Some((fc_nid, pos, rot_opt)) = force_closed_target {
         force_closed_node_id = fc_nid;
         revive_target = Some((pos, rot_opt, None));
-        let _ = quest_actions::apply_quest_rollback_teleport(ctx, pos, rot_opt, None);
+        if rollback_pos {
+            let _ = quest_actions::apply_quest_rollback_teleport(ctx, pos, rot_opt, None);
+        }
     }
 
     if !client_initiated {
@@ -4550,7 +4640,7 @@ pub fn rollback_quest_to_node<S: PushSink + ?Sized>(
                 TreeOwnerId: quest_id,
                 TreeIncId: i64::from(quest_id),
                 IsRollbackSubLevel: false,
-                IsRollbackPos: has_pos_rollback,
+                IsRollbackPos: rollback_pos && has_pos_rollback,
             },
         );
         ctx.sink.push(
@@ -5028,9 +5118,11 @@ pub fn succeed_quest<S: PushSink + ?Sized>(
         || ctx.quest_comp.info.daily.daily_quests.contains(&quest_id);
     if let Some(ref q) = quest_opt
         && q.Data.RewardId > 0
-        && !is_daily_quest
     {
         let _ = reward::grant_drop_package(&mut ctx.make_reward_context(), q.Data.RewardId, 6003)?;
+    }
+    if is_daily_quest {
+        append_unique_int(&mut ctx.quest_comp.info.daily.claimed_daily_rewards, quest_id);
     }
 
     ctx.quest_comp.info.finish_quest(quest_id);

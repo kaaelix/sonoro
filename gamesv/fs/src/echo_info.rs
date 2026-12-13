@@ -387,9 +387,25 @@ pub fn build_default_echo(
     item: &PhantomItemConfig,
     fetter_group_id: i32,
 ) -> EchoInfo {
+    static SEED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = SEED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seed = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (item.ItemId as u64);
+    let mut rng = ZigDefaultPrng::init(seed.max(1));
+    build_default_echo_with_rng(assets, item, fetter_group_id, &mut rng)
+}
+
+pub fn build_default_echo_with_rng(
+    assets: &Assets,
+    item: &PhantomItemConfig,
+    fetter_group_id: i32,
+    rng: &mut ZigDefaultPrng,
+) -> EchoInfo {
     EchoInfo {
         id: item.ItemId,
-        main_prop: build_main_props(assets, item.MainProp.RandGroupId, 0),
+        main_prop: build_main_props_with_rng(assets, item.MainProp.RandGroupId, 0, rng),
         fetter_group_id,
         ..Default::default()
     }
@@ -400,6 +416,26 @@ fn build_main_props(assets: &Assets, rand_group_id: i32, level: i32) -> Vec<Prop
         return Vec::new();
     };
     build_main_props_from_group(assets, &main_property.PropGroup, level)
+}
+
+fn build_main_props_with_rng(
+    assets: &Assets,
+    rand_group_id: i32,
+    level: i32,
+    rng: &mut ZigDefaultPrng,
+) -> Vec<Prop> {
+    let candidates: Vec<&PhantomMainProperty> = assets
+        .tables
+        .phantom_main_property
+        .items
+        .iter()
+        .filter(|e| e.RandGroupId == rand_group_id)
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let idx = rng.less_than_usize(candidates.len());
+    build_main_props_from_group(assets, &candidates[idx].PropGroup, level)
 }
 
 pub fn build_main_props_from_group(assets: &Assets, prop_group: &[i32], level: i32) -> Vec<Prop> {

@@ -231,12 +231,17 @@ pub fn handle_slash_and_tower_info_request(
     for id in selected_ids {
         let s1 = pc.get_key_int(&format!("slash:s1:{id}")) as i32;
         let s2 = pc.get_key_int(&format!("slash:s2:{id}")) as i32;
+        let pass_score = raw_rows
+            .iter()
+            .find(|r| json_i32(r, "Id") == id)
+            .map_or(0, |r| json_i32(r, "PassScore").max(0));
+        let total = s1.saturating_add(s2);
         plays.push(SlashLevelPlayInfo {
             Id: id,
             IsLocked: false,
             FirstScore: s1,
             SecondScore: s2,
-            IsPassed: (s1 + s2) > 0,
+            IsPassed: total > 0 && total >= pass_score,
             ..Default::default()
         });
     }
@@ -373,7 +378,27 @@ pub fn handle_slash_and_tower_score_reward_request(
     state: &mut State,
     req: SlashAndTowerScoreRewardRequest,
 ) -> Result<SlashAndTowerScoreRewardResponse, String> {
-    let claimed = claim_reward_list(state, "slash:clm", "SlashAndTowerReward", &req.RewardIds)?;
+    let total_score = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("slash_tower:score")
+        .max(0);
+    let valid_ids: Vec<i32> = req
+        .RewardIds
+        .iter()
+        .copied()
+        .filter(|&rid| {
+            let need = state
+                .assets
+                .raw_json_cached("SlashAndTowerReward")
+                .iter()
+                .find(|r| json_i32(r, "Id") == rid)
+                .map_or(i64::MAX, |r| i64::from(json_i32(r, "SumScore").max(0)));
+            total_score >= need
+        })
+        .collect();
+    let claimed = claim_reward_list(state, "slash:clm", "SlashAndTowerReward", &valid_ids)?;
     Ok(SlashAndTowerScoreRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
         RewardIds: claimed,
@@ -986,12 +1011,40 @@ pub fn handle_role_tower_rank_reward_receive_request(
     state: &mut State,
     req: RoleTowerRankRewardReceiveRequest,
 ) -> Result<RoleTowerRankRewardReceiveResponse, String> {
-    let _ = claim_reward_list(
-        state,
-        "roletower:rank",
-        "RoleTowerRankReward",
-        &req.ChallengeIds,
-    )?;
+    let mut item_grants = Vec::new();
+    let mut dirty = false;
+    for cid in req.ChallengeIds {
+        if cid <= 0 {
+            continue;
+        }
+        let rank_item_id = state
+            .assets
+            .raw_json_cached("RoleTowerLevel")
+            .iter()
+            .find(|r| json_i32(r, "Id") == cid)
+            .map_or(0, |r| json_i32(r, "RoleTowerRankRewardItemId"));
+        if rank_item_id > 0
+            && state
+                .player_components
+                .progress
+                .info
+                .mark_claim(&format!("roletower:rank:{cid}"))
+        {
+            item_grants.push(reward::RewardItem {
+                item_id: rank_item_id,
+                count: 1,
+            });
+            dirty = true;
+        }
+    }
+    if !item_grants.is_empty() {
+        let mut rctx = state.reward_context();
+        reward::grant_items(&mut rctx, 0, true, &item_grants, 19500)
+            .map_err(|e| e.to_string())?;
+    }
+    if dirty {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(RoleTowerRankRewardReceiveResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1958,15 +2011,50 @@ pub fn handle_babel_tower_settlement_request(
         has_scene && !has_living_boss
     };
     let cur_star = info.get_key_int("babel:cur_star").max(0) as i32;
+    let selected_terms: Vec<i32> = if level_id > 0 {
+        info.get_key_str(&format!("babel:determs:{level_id}"))
+            .split(',')
+            .filter_map(|p| p.trim().parse::<i32>().ok())
+            .filter(|&id| id > 0)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let fixed_terms: Vec<i32> = level_row
+        .and_then(|row| row.get("FixBabelDeTermds").and_then(Value::as_array))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+                .filter(|&id| id > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut term_stars = 0i32;
+    if !selected_terms.is_empty() || !fixed_terms.is_empty() {
+        let determ_rows = state.assets.raw_json_cached("BabelTowerDeTerm");
+        for tid in selected_terms.into_iter().chain(fixed_terms.into_iter()) {
+            if let Some(trow) = determ_rows.iter().find(|r| json_i32(r, "Id") == tid) {
+                term_stars = term_stars.saturating_add(json_i32(trow, "Star").max(0));
+            }
+        }
+    }
     let stars = if !is_pass {
         0
+    } else if term_stars > 0 {
+        term_stars
     } else if cur_star > 0 {
         cur_star
     } else if cfg_pass_star > 0 {
         cfg_pass_star
     } else {
-        info.get_key_int("babel:determ_cnt").max(0) as i32
+        state
+            .player_components
+            .progress
+            .info
+            .get_key_int("babel:determ_cnt")
+            .max(0) as i32
     };
+    let info = &mut state.player_components.progress.info;
     let start_ms = info.get_key_int("babel:start_ms");
     let use_time = if start_ms > 0 {
         let now_s = energy::now_seconds();
@@ -2069,13 +2157,20 @@ pub fn handle_reset_babel_tower_level_request(
 
 pub fn handle_select_babel_activity_de_term_request(
     state: &mut State,
-    _req: SelectBabelActivityDeTermRequest,
+    req: SelectBabelActivityDeTermRequest,
 ) -> Result<SelectBabelActivityDeTermResponse, String> {
-    state
-        .player_components
-        .progress
-        .info
-        .add_key_int("babel:determ_cnt", 1);
+    let csv = req
+        .BabelDeTermId
+        .iter()
+        .filter(|&&id| id > 0)
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let info = &mut state.player_components.progress.info;
+    if req.BabelTowerLevelId > 0 {
+        info.set_key_str(&format!("babel:determs:{}", req.BabelTowerLevelId), &csv);
+    }
+    info.set_key_int("babel:determ_cnt", req.BabelDeTermId.len() as i64);
     state.dirty_saves.mark_progress_dirty();
     Ok(SelectBabelActivityDeTermResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -2088,8 +2183,16 @@ pub fn handle_end_less_history_request(
 ) -> Result<EndLessHistoryResponse, String> {
     let now_s = energy::now_seconds();
     let pc = &state.player_components.progress.info;
+    let endless_ids: HashSet<i32> = state
+        .assets
+        .raw_json_cached("SlashAndTowerCfg")
+        .iter()
+        .filter(|r| r.get("EndLess").and_then(Value::as_bool).unwrap_or(false))
+        .map(|r| json_i32(r, "Id"))
+        .filter(|&id| id > 0)
+        .collect();
     let mut best_pair = -1i64;
-    let mut best_id: i32 = 1;
+    let mut best_id: i32 = 0;
     let mut best_s1: i32 = 0;
     let mut best_s2: i32 = 0;
     for entry in &pc.dynamic.ints {
@@ -2099,6 +2202,9 @@ pub fn handle_end_less_history_request(
         let Ok(id) = rest.parse::<i32>() else {
             continue;
         };
+        if !endless_ids.is_empty() && !endless_ids.contains(&id) {
+            continue;
+        }
         let s1 = entry.val.max(0);
         let s2 = pc.get_key_int(&format!("slash:s2:{id}")).max(0);
         if s1 + s2 > best_pair {
@@ -2108,18 +2214,37 @@ pub fn handle_end_less_history_request(
             best_s2 = s2 as i32;
         }
     }
-    let best = pc.get_key_int("slash_tower:score").max(best_pair.max(0));
-    let rec = (best > 0).then(|| EndlessBattleRecord {
+    let best = best_pair.max(0);
+    let save_time = pc.get_key_int("slash:save_time");
+    let effective_time = if save_time > 0 { save_time } else { now_s };
+    let parse_form = |key: &str| -> Option<BattleFormation> {
+        let csv = pc.get_key_str(key);
+        if csv.is_empty() {
+            return None;
+        }
+        let roles: Vec<i32> = csv
+            .split(',')
+            .filter_map(|p| p.trim().parse::<i32>().ok())
+            .filter(|&r| r > 0)
+            .collect();
+        (!roles.is_empty()).then_some(BattleFormation {
+            SelectRoles: roles,
+            ..Default::default()
+        })
+    };
+    let rec = (best_id > 0 && best > 0).then(|| EndlessBattleRecord {
         Id: best_id,
         FirstRecord: (best_s1 > 0).then(|| HalfEndlessBattleRecord {
             MaxScore: best_s1,
+            BattleFormation: parse_form(&format!("slash:form1:{best_id}")),
             ..Default::default()
         }),
         SecondRecord: (best_s2 > 0).then(|| HalfEndlessBattleRecord {
             MaxScore: best_s2,
+            BattleFormation: parse_form(&format!("slash:form2:{best_id}")),
             ..Default::default()
         }),
-        SaveTime: now_s,
+        SaveTime: effective_time,
     });
     Ok(EndLessHistoryResponse {
         ErrorCode: Some(ErrorCode::Success),

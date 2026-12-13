@@ -69,6 +69,7 @@ pub struct PlayerRuntime<'a, S: PushSink + ?Sized> {
     pub mail_comp: &'a mut PlayerMailComponent,
     pub settings_comp: &'a mut PlayerSettingsComponent,
     pub progress_comp: &'a mut PlayerProgressComponent,
+    pub coop_service: Option<&'a crate::coop_service::CoopService>,
     pub activity_notify: Option<ActivityNotifyFn<S>>,
 }
 
@@ -163,6 +164,7 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                 rt.echo_comp,
                 rt.cosmetic_comp,
                 rt.inventory_comp,
+                rt.map_comp,
                 rt.quest_comp,
                 rt.progress_comp,
             );
@@ -241,7 +243,7 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
             ..
         } => {
             if let Some(active_scene) = rt.scene.as_mut() {
-                scene::notify_join_scene_with_dirty(
+                scene::notify_join_scene_with_coop(
                     pending_flow,
                     rt.events,
                     rt.fs,
@@ -261,6 +263,7 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                     active_scene,
                     rt.buff_timers,
                     Some(rt.dirty_saves),
+                    rt.coop_service,
                 )?;
             }
         }
@@ -367,6 +370,11 @@ pub fn dispatch_event<S: PushSink + ?Sized>(
                     entity,
                     buff_id,
                 );
+            }
+        }
+        Event::BuffHandleTimersCancel { entity, handle_ids } => {
+            for handle_id in handle_ids {
+                rt.buff_timers.cancel_handle(entity.net_id, handle_id);
             }
         }
         Event::BuffAddition {

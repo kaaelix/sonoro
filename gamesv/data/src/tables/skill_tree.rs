@@ -15,6 +15,8 @@ pub struct SkillTree {
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub NodeType: i32,
     #[serde(default, deserialize_with = "super::de_null_default")]
+    pub ParentNodes: Vec<i32>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
     pub Consume: super::IntMap<i32, i32>,
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub Condition: Vec<i32>,

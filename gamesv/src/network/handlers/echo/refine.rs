@@ -71,10 +71,7 @@ fn current_refine_week_index() -> i64 {
     (now_s - MON_0400_UTC_OFFSET).div_euclid(604_800)
 }
 
-pub fn handle_phantom_batch_direct_refining_request(
-    state: &mut State,
-    req: PhantomBatchDirectRefiningRequest,
-) -> Result<PhantomBatchDirectRefiningResponse, String> {
+pub(crate) fn sync_direct_refine_week_reset(state: &mut State) {
     let cur_week = current_refine_week_index();
     if state.player_components.echo.calabash_info.direct_refine_week != cur_week {
         state.player_components.echo.calabash_info.direct_refine_week = cur_week;
@@ -85,6 +82,13 @@ pub fn handle_phantom_batch_direct_refining_request(
             .direct_refine_week_times = 0;
         state.dirty_saves.mark_echo_calabash_dirty();
     }
+}
+
+pub fn handle_phantom_batch_direct_refining_request(
+    state: &mut State,
+    req: PhantomBatchDirectRefiningRequest,
+) -> Result<PhantomBatchDirectRefiningResponse, String> {
+    sync_direct_refine_week_reset(state);
     let week_times = state
         .player_components
         .echo
@@ -255,7 +259,11 @@ fn execute_refine(
 
     let refine_batches = (total_count / 5) as usize;
     for _ in 0..refine_batches {
-        let main_quality = roll_quality(calabash_cfg.as_ref(), &mut rng);
+        let main_quality = if target_fetter.is_some() {
+            5
+        } else {
+            roll_quality(calabash_cfg.as_ref(), &mut rng)
+        };
         let Some(produced) = pick_echo_candidate(
             &state.assets,
             &state.player_components.echo,
@@ -285,10 +293,10 @@ fn execute_refine(
         }
         bonus_union_exp += discovery.union_exp;
 
+        let merge_bonus_prob: u32 = if calabash_lvl >= 15 { 200 } else { 100 };
         if target_fetter.is_none()
             && let Some(cfg) = calabash_cfg.as_ref()
-            && cfg.TempCatchGain > 0
-            && rng.less_than_u32(1000) < cfg.TempCatchGain as u32
+            && rng.less_than_u32(1000) < merge_bonus_prob
         {
             let extra_quality = roll_quality(Some(cfg), &mut rng);
             if let Some(extra_cfg) = pick_echo_candidate(
@@ -396,7 +404,7 @@ fn grant_refined_echo(
     let fetter = forced_fetter
         .unwrap_or_else(|| cfg.FetterGroup[rng.less_than_usize(cfg.FetterGroup.len())]);
     let incr_id = special_item_incr::next(fs, echo_comp.player_id).map_err(|e| e.to_string())?;
-    let echo_item = echo_info::build_default_echo(assets, cfg, fetter);
+    let echo_item = echo_info::build_default_echo_with_rng(assets, cfg, fetter, rng);
     let proto = echo_item.to_proto(incr_id);
     echo_comp.echo_map.insert(incr_id, echo_item);
     dirty_saves.mark_echo_dirty(incr_id);
@@ -430,13 +438,20 @@ fn roll_quality(calabash_cfg: Option<&CalabashLevel>, rng: &mut ZigDefaultPrng) 
     2
 }
 
-fn has_fetter_candidate(assets: &Assets, fetter_id: i32) -> bool {
+fn is_allowed_direct_refine_cost(assets: &Assets, item: &PhantomItemConfig) -> bool {
     assets
         .tables
-        .phantom_item
-        .items
-        .iter()
-        .any(|item| echo_info::valid_default_owned_item(assets, item) && item.FetterGroup.contains(&fetter_id))
+        .phantom_rarity
+        .get_data_by_id(&item.Rarity)
+        .is_some_and(|r| (1..=3).contains(&r.Cost))
+}
+
+fn has_fetter_candidate(assets: &Assets, fetter_id: i32) -> bool {
+    assets.tables.phantom_item.items.iter().any(|item| {
+        echo_info::valid_default_owned_item(assets, item)
+            && is_allowed_direct_refine_cost(assets, item)
+            && item.FetterGroup.contains(&fetter_id)
+    })
 }
 
 fn pick_echo_candidate(
@@ -446,6 +461,9 @@ fn pick_echo_candidate(
     target_fetter: Option<i32>,
     rng: &mut ZigDefaultPrng,
 ) -> Option<PhantomItemConfig> {
+    let matches_direct = |item: &PhantomItemConfig| -> bool {
+        target_fetter.is_none_or(|f| item.FetterGroup.contains(&f) && is_allowed_direct_refine_cost(assets, item))
+    };
     let discovered: Vec<&PhantomItemConfig> = assets
         .tables
         .phantom_item
@@ -454,7 +472,7 @@ fn pick_echo_candidate(
         .filter(|item| {
             echo_info::valid_default_owned_item(assets, item)
                 && item.QualityId == quality
-                && target_fetter.is_none_or(|f| item.FetterGroup.contains(&f))
+                && matches_direct(item)
                 && calabash::discovered_max_quality(assets, echo_comp, item.MonsterId) > 0
         })
         .collect();
@@ -471,7 +489,7 @@ fn pick_echo_candidate(
         .filter(|item| {
             echo_info::valid_default_owned_item(assets, item)
                 && item.QualityId == quality
-                && target_fetter.is_none_or(|f| item.FetterGroup.contains(&f))
+                && matches_direct(item)
         })
         .collect();
     if fallback.is_empty() {

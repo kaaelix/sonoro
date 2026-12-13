@@ -545,14 +545,16 @@ fn listen_be_hit_matches(
         .iter()
         .any(|(k, _)| k == "be_hit:anim");
     let anim = custom_bb_int(comp, "be_hit:anim");
-    let has_hit_anim = has_anim_bb && anim > 0;
+    let has_hit_anim = has_anim_bb && anim >= 0;
     if has_hit_anim {
-        let matches_anim = (be_hit.SoftKnock && anim == 1)
-            || (be_hit.HeavyKnock && anim == 2)
-            || (be_hit.KnockUp && anim == 3)
-            || (be_hit.KnockDown && anim == 4);
-        let matches_parry = be_hit.Parry && custom_bb_int(comp, "be_hit:parry") > 0;
-        let matches_break = be_hit.BreakWeakness && custom_bb_int(comp, "be_hit:break_weakness") > 0;
+        let matches_anim = (be_hit.SoftKnock && matches!(anim, 0 | 1 | 8 | 9))
+            || (be_hit.HeavyKnock && matches!(anim, 2 | 3 | 6 | 10 | 11))
+            || (be_hit.KnockUp && anim == 4)
+            || (be_hit.KnockDown && anim == 5);
+        let matches_parry =
+            be_hit.Parry && (anim == 7 || custom_bb_int(comp, "be_hit:parry") > 0);
+        let matches_break = be_hit.BreakWeakness
+            && (anim == 12 || custom_bb_int(comp, "be_hit:break_weakness") > 0);
         matches_anim || matches_parry || matches_break
     } else if be_hit.Parry && custom_bb_int(comp, "be_hit:parry") > 0 {
         true

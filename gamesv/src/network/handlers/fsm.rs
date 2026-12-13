@@ -1530,12 +1530,12 @@ fn apply_ai_hate(
                     let Ok(key) = String::from_utf8(param.Key.clone()) else {
                         continue;
                     };
-                    let val = match &param.Value {
-                        Some(BlackboardParamValueOneof::IntValue(v)) => *v,
-                        Some(BlackboardParamValueOneof::LongValue(v)) => *v as i32,
-                        Some(BlackboardParamValueOneof::BooleanValue(v)) => i32::from(*v),
-                        Some(BlackboardParamValueOneof::FloatValue(v)) => *v as i32,
-                        _ => continue,
+                    let Some(val) = param
+                        .Value
+                        .as_ref()
+                        .and_then(super::combat_envelope_handlers::blackboard_param_value_to_i32)
+                    else {
+                        continue;
                     };
                     if let Some(existing) =
                         fsm.custom_blackboards.iter_mut().find(|(k, _)| k == &key)

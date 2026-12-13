@@ -1790,11 +1790,10 @@ pub fn handle_map_travel_full_reward_request(
     _req: MapTravelFullRewardRequest,
 ) -> Result<MapTravelFullRewardResponse, String> {
     let (max_lv, _, final_reward_id) = map_travel_config(&state.assets);
-    let cur_lv = state
-        .player_components
-        .progress
-        .info
-        .get_key_int("map_travel:level")
+    let info = &state.player_components.progress.info;
+    let cur_lv = info
+        .get_key_int("map_travel:lv")
+        .max(info.get_key_int("map_travel:lvl"))
         .max(0) as i32;
     if cur_lv < max_lv {
         return Ok(MapTravelFullRewardResponse {

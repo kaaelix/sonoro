@@ -7,11 +7,12 @@ use sonoro_gamesv_logic::sink::PushSink;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
     BatchSynthesisItemRequest, BatchSynthesisItemResponse, CookFoodRequest, CookFoodResponse,
-    CookFormulaRequest, CookFormulaResponse, CookingDataRequest, CookingDataResponse, CookingInfo,
-    CookingInfoUpdateNotify, ForgeFormulaUnlockRequest, ForgeFormulaUnlockResponse,
-    ForgeInfoRequest, ForgeInfoResponse, ForgeItemInfoUpdateNotify, ForgeItemRequest,
-    ForgeItemResponse, OneForgeConfig, OneForgeInfo, OneFormulaConfig, OneSynthesisConfig,
-    OneSynthesisInfo, SingleFoodFormulaInfo, SingleProcessedFoodFormulaInfo,
+    CookFormulaRequest, CookFormulaResponse, CookingDataRequest, CookingDataResponse,
+    CookingFormulaUpdateNotify, CookingInfo, CookingInfoUpdateNotify,
+    ForgeFormulaUnlockRequest, ForgeFormulaUnlockResponse, ForgeInfoRequest, ForgeInfoResponse,
+    ForgeItemInfoUpdateNotify, ForgeItemRequest, ForgeItemResponse, OneForgeConfig, OneForgeInfo,
+    OneFormulaConfig, OneSynthesisConfig, OneSynthesisInfo, SingleFoodFormulaInfo,
+    SingleProcessedFoodFormulaInfo,
     SynthesisFormulaUnlockRequest, SynthesisFormulaUnlockResponse, SynthesisInfoRequest,
     SynthesisInfoResponse, SynthesisInfoUpdateNotify, SynthesisItemRequest,
     SynthesisItemResponse, SynthesisLevelInfo, SynthesisLevelRewardRequest,
@@ -446,7 +447,7 @@ pub fn handle_synthesis_item_request(
         }
     }
 
-    if leveled {
+    if prof_gain > 0 || leveled {
         state.conn.push(
             SynthesisLevelUpdateNotify::MSG_ID,
             &SynthesisLevelUpdateNotify {
@@ -457,6 +458,17 @@ pub fn handle_synthesis_item_request(
             },
         );
     }
+    let rec = ProgressInfo::find_id_role_count(
+        &state.player_components.progress.info.craft.synth_counts,
+        row.Id,
+    );
+    state.conn.push(
+        SynthesisInfoUpdateNotify::MSG_ID,
+        &SynthesisInfoUpdateNotify {
+            HideSynthesisIdList: Vec::new(),
+            SynthesisInfoList: vec![build_synth_info_pb(row.Id, row.LimitCount, rec)],
+        },
+    );
 
     Ok(SynthesisItemResponse {
         Code: Some(ErrorCode::Success),
@@ -580,11 +592,44 @@ pub fn handle_batch_synthesis_item_request(
             0
         };
 
-        let costs = if !batch_entry.CostItems.is_empty() {
+        let Some(target_cfg) = state
+            .assets
+            .tables
+            .item_info
+            .get_data_by_id(&target_item_id)
+            .map(|r| r.into_owned())
+        else {
+            first_err.get_or_insert(ErrorCode::ErrSynthesisConfigNotFound);
+            continue;
+        };
+
+        let costs = if let Some(ref row) = row_opt {
+            if batch_entry
+                .CostItems
+                .iter()
+                .any(|ci| ci.ItemId == target_item_id)
+            {
+                first_err.get_or_insert(ErrorCode::RequestParamError);
+                continue;
+            }
+            let Ok(expected) = craft::build_scaled_costs(&row.ConsumeItems, batch_entry.Count)
+            else {
+                first_err.get_or_insert(ErrorCode::ErrItemCount);
+                continue;
+            };
+            expected
+        } else if !batch_entry.CostItems.is_empty() {
+            if target_cfg.MainTypeId != 4 || !target_cfg.ShowTypes.contains(&22) {
+                first_err.get_or_insert(ErrorCode::ErrSynthesisConfigNotFound);
+                continue;
+            }
             let mut merged: BTreeMap<i32, i32> = BTreeMap::new();
             let mut invalid_cost = false;
             for ci in &batch_entry.CostItems {
-                if !is_valid_craft_item_id(state, ci.ItemId) || ci.ItemNum <= 0 {
+                if !is_valid_craft_item_id(state, ci.ItemId)
+                    || ci.ItemNum <= 0
+                    || ci.ItemId == target_item_id
+                {
                     invalid_cost = true;
                     break;
                 }
@@ -603,100 +648,37 @@ pub fn handle_batch_synthesis_item_request(
                 first_err.get_or_insert(ErrorCode::RequestParamError);
                 continue;
             }
-            if let Some(ref row) = row_opt {
-                let Ok(expected) = craft::build_scaled_costs(&row.ConsumeItems, batch_entry.Count)
-                else {
-                    first_err.get_or_insert(ErrorCode::ErrItemCount);
-                    continue;
+            let mut total_supply = 0i32;
+            let mut valid_supply = true;
+            for (&id, &num) in &merged {
+                let Some(ci_cfg) = state.assets.tables.item_info.get_data_by_id(&id) else {
+                    valid_supply = false;
+                    break;
                 };
-                let mut valid_for_formula = true;
-                let mut total_input = 0i32;
-                for &id in merged.keys() {
-                    if id == target_item_id {
-                        valid_for_formula = false;
-                        break;
-                    }
-                    let Some(ci_cfg) = state.assets.tables.item_info.get_data_by_id(&id) else {
-                        valid_for_formula = false;
-                        break;
-                    };
-                    let direct_expected = expected.iter().any(|e| e.id == id);
-                    let same_material_family = ci_cfg.MainTypeId == 4
-                        && expected.iter().any(|e| {
-                            state
-                                .assets
-                                .tables
-                                .item_info
-                                .get_data_by_id(&e.id)
-                                .is_some_and(|ec| ec.MainTypeId == 4 && ec.ShowTypes == ci_cfg.ShowTypes)
-                        });
-                    if !direct_expected && !same_material_family {
-                        valid_for_formula = false;
-                        break;
-                    }
+                if ci_cfg.MainTypeId != 4
+                    || ci_cfg.ShowTypes != target_cfg.ShowTypes
+                    || ci_cfg.QualityId != target_cfg.QualityId
+                {
+                    valid_supply = false;
+                    break;
                 }
-                if valid_for_formula {
-                    let all_direct_match = expected
-                        .iter()
-                        .all(|e| merged.get(&e.id).copied().unwrap_or(0) >= e.count)
-                        && merged.len() == expected.len();
-                    if !all_direct_match {
-                        for (&id, &num) in &merged {
-                            if id == 2 {
-                                continue;
-                            }
-                            let Some(next) = total_input.checked_add(num) else {
-                                valid_for_formula = false;
-                                break;
-                            };
-                            total_input = next;
-                        }
-                        if total_input < batch_entry.Count {
-                            valid_for_formula = false;
-                        }
-                    }
-                }
-                if !valid_for_formula {
-                    first_err.get_or_insert(ErrorCode::RequestParamError);
-                    continue;
-                }
-            } else {
-                let mut total_supply = 0i32;
-                let mut valid_supply = true;
-                for (&id, &num) in &merged {
-                    let Some(ci_cfg) = state.assets.tables.item_info.get_data_by_id(&id) else {
-                        valid_supply = false;
-                        break;
-                    };
-                    if ci_cfg.MainTypeId != 4 || !ci_cfg.ShowTypes.contains(&22) {
-                        valid_supply = false;
-                        break;
-                    }
-                    let Some(next) = total_supply.checked_add(num) else {
-                        valid_supply = false;
-                        break;
-                    };
-                    total_supply = next;
-                }
-                if !valid_supply || total_supply < batch_entry.Count {
-                    first_err.get_or_insert(ErrorCode::RequestParamError);
-                    continue;
-                }
+                let Some(next) = total_supply.checked_add(num) else {
+                    valid_supply = false;
+                    break;
+                };
+                total_supply = next;
+            }
+            if !valid_supply || total_supply < batch_entry.Count {
+                first_err.get_or_insert(ErrorCode::RequestParamError);
+                continue;
             }
             merged
                 .into_iter()
                 .map(|(id, count)| consume::CostItem { id, count })
                 .collect()
         } else {
-            let Some(ref row) = row_opt else {
-                first_err.get_or_insert(ErrorCode::ErrSynthesisConfigNotFound);
-                continue;
-            };
-            let Ok(scaled) = craft::build_scaled_costs(&row.ConsumeItems, batch_entry.Count) else {
-                first_err.get_or_insert(ErrorCode::ErrItemCount);
-                continue;
-            };
-            scaled
+            first_err.get_or_insert(ErrorCode::ErrSynthesisConfigNotFound);
+            continue;
         };
 
         let outcome = {
@@ -740,6 +722,9 @@ pub fn handle_batch_synthesis_item_request(
                 ) {
                     leveled = true;
                 }
+            }
+            if prof_gain > 0 {
+                leveled = true;
             }
             if !updated_synth_ids.contains(&row.Id) {
                 updated_synth_ids.push(row.Id);
@@ -1040,7 +1025,7 @@ pub fn handle_cook_food_request(
                 ..Default::default()
             });
         }
-        (cp.FinalItemId, 10, 0, cp.ConsumeItemsId)
+        (cp.FinalItemId, 0, 0, cp.ConsumeItemsId)
     } else {
         return Ok(CookFoodResponse {
             Code: Some(ErrorCode::ErrCookingFormulaNotFound),
@@ -1081,7 +1066,8 @@ pub fn handle_cook_food_request(
         .iter()
         .map(|r| (r.Id, r.Completeness))
         .collect();
-    let (leveled, cook_level, cook_proficiency) = {
+    let is_cook_formula = state.assets.tables.cook_formula.get_data_by_id(&req.Id).is_some();
+    let (prof_gain, leveled, cook_level, cook_proficiency) = {
         let craft_state = &mut state.player_components.progress.info.craft;
         let prev_cnt = ProgressInfo::find_id_role_count(&craft_state.cook_counts, req.Id)
             .map_or(0, |r| r.count);
@@ -1092,7 +1078,7 @@ pub fn handle_cook_food_request(
         };
         let prof_cnt = count.min(prof_left);
         let prof_gain = if prof_per > 0 && prof_cnt > 0 {
-            prof_per * prof_cnt
+            prof_per.saturating_mul(prof_cnt)
         } else {
             0
         };
@@ -1103,7 +1089,12 @@ pub fn handle_cook_food_request(
             prof_gain,
             level_rows,
         );
-        (leveled, craft_state.cook_level, craft_state.cook_proficiency)
+        (
+            prof_gain,
+            leveled,
+            craft_state.cook_level,
+            craft_state.cook_proficiency,
+        )
     };
     state.dirty_saves.mark_progress_dirty();
     {
@@ -1113,7 +1104,7 @@ pub fn handle_cook_food_request(
         }
     }
 
-    if leveled {
+    if prof_gain > 0 || leveled {
         state.conn.push(
             CookingInfoUpdateNotify::MSG_ID,
             &CookingInfoUpdateNotify {
@@ -1121,6 +1112,25 @@ pub fn handle_cook_food_request(
                     CookingLevel: cook_level,
                     TotalProficiencys: cook_proficiency,
                 }),
+            },
+        );
+    }
+    if is_cook_formula
+        && let Some(rec) = ProgressInfo::find_id_role_count(
+            &state.player_components.progress.info.craft.cook_counts,
+            req.Id,
+        )
+    {
+        state.conn.push(
+            CookingFormulaUpdateNotify::MSG_ID,
+            &CookingFormulaUpdateNotify {
+                ProcessedFoodFormulaInfos: Vec::new(),
+                FoodFormulaInfos: vec![SingleFoodFormulaInfo {
+                    Id: req.Id,
+                    CookCount: rec.count,
+                    LastRoleId: rec.last_role_id,
+                    ..Default::default()
+                }],
             },
         );
     }
@@ -1162,9 +1172,10 @@ mod tests {
         let synth_4_resp = handle_synthesis_info_request(&mut h.state, SynthesisInfoRequest {}).unwrap();
         assert!(synth_4_resp.SynthesisConfigs.iter().any(|c| c.Id == 273));
 
-        // Pre-4.0 batch auto-supplement: output ItemId + client CostItems (formula & supply-box swap).
+        // Pre-4.0 batch auto-supplement: output ItemId + client CostItems (formula & same-quality supply-box swap).
         h.state.player_id = 998_101;
         h.state.player_components.inventory.info.add_normal_item(43020051, 6);
+        h.state.player_components.inventory.info.add_normal_item(36000004, 1);
         h.state.player_components.inventory.info.add_normal_item(36000003, 1);
         h.state.player_components.basic.info.attributes.coin = 50_000;
 
@@ -1181,10 +1192,10 @@ mod tests {
                         }],
                     },
                     BatchItem {
-                        Id: 36000004,
+                        Id: 44010028,
                         Count: 1,
                         CostItems: vec![SingleItemInfo {
-                            ItemId: 36000003,
+                            ItemId: 36000004,
                             ItemNum: 1,
                         }],
                     },
@@ -1195,10 +1206,28 @@ mod tests {
 
         assert_eq!(batch_resp.Code, Some(ErrorCode::Success));
         assert_eq!(batch_resp.Items.get(&43020052).copied(), Some(2));
-        assert_eq!(batch_resp.Items.get(&36000004).copied(), Some(1));
+        assert_eq!(batch_resp.Items.get(&44010028).copied(), Some(1));
         assert_eq!(h.state.player_components.inventory.info.normal_item_count(43020051), 0);
         assert_eq!(h.state.player_components.inventory.info.normal_item_count(43020052), 2);
-        assert_eq!(h.state.player_components.inventory.info.normal_item_count(36000003), 0);
-        assert_eq!(h.state.player_components.inventory.info.normal_item_count(36000004), 1);
+        assert_eq!(h.state.player_components.inventory.info.normal_item_count(36000004), 0);
+        assert_eq!(h.state.player_components.inventory.info.normal_item_count(44010028), 1);
+
+        // Cross-quality 1:1 conversion (Quality 4 -> 5) must be rejected.
+        let blocked_resp = handle_batch_synthesis_item_request(
+            &mut h.state,
+            BatchSynthesisItemRequest {
+                BatchItems: vec![BatchItem {
+                    Id: 36000004,
+                    Count: 1,
+                    CostItems: vec![SingleItemInfo {
+                        ItemId: 36000003,
+                        ItemNum: 1,
+                    }],
+                }],
+            },
+        )
+        .unwrap();
+        assert_ne!(blocked_resp.Code, Some(ErrorCode::Success));
+        assert_eq!(h.state.player_components.inventory.info.normal_item_count(36000004), 0);
     }
 }

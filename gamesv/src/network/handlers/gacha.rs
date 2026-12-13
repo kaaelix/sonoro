@@ -315,6 +315,20 @@ fn resources_id(vt: i32) -> &'static str {
     }
 }
 
+fn current_gacha_day_index() -> i32 {
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    ((now_s - 4 * 3_600).div_euclid(86_400)) as i32
+}
+
+fn sync_banner_daily_reset(banner: &mut Banner, today: i32) {
+    if banner.last_pull_day != today {
+        banner.last_pull_day = today;
+        banner.daily_pulls = 0;
+    }
+}
+
 fn build_gacha_info(
     assets: &Assets,
     gacha_comp: &mut PlayerGachaComponent,
@@ -328,7 +342,9 @@ fn build_gacha_info(
     if first_pool == 0 {
         return None;
     }
+    let today = current_gacha_day_index();
     let banner = gacha_comp.info.ensure_banner(gacha_id, first_pool);
+    sync_banner_daily_reset(banner, today);
     let view = selected_pool_view(assets, banner, pre_4_0)?;
     let daily_pulls = banner.daily_pulls;
     let total_pulls = banner.total_pulls;
@@ -685,6 +701,7 @@ fn append_fallback_quality_items(
                     && !exclude_b.contains(&role.Id)
                     && !list.contains(&role.Id)
                     && !role.IsTrial
+                    && !role_helper::is_main_role(assets, role.Id)
                     && is_item_allowed_for_client(role.Id, pre_4_0)
                     && item_quality(assets, role.Id) == quality
                     && has_gacha_texture(assets, role.Id)
@@ -1316,7 +1333,9 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
                 selected_pool_id: first_pool,
                 daily_pulls: 0,
                 total_pulls: 0,
+                last_pull_day: 0,
             });
+        sync_banner_daily_reset(&mut banner, current_gacha_day_index());
         if banner.selected_pool_id == 0 {
             banner.selected_pool_id = first_pool;
         }
@@ -1398,6 +1417,9 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
             Err(None) => return Err("gacha rng failed".to_string()),
         };
         update_pity(&mut next_bucket, &mut next_banner, rarity);
+        if rarity == 5 && (req.GachaId == 1 || req.GachaId == 4) && total_limit > 0 {
+            next_banner.total_pulls = total_limit;
+        }
         rolled.push(reward_id);
     }
 
@@ -1545,7 +1567,7 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
                     let dup_coral = if is_five_star { 15 } else { 3 };
                     grant_bonus_item(
                         &mut state.player_components.inventory,
-                        &mut gacha_result.TransformRewards,
+                        &mut gacha_result.ExtraRewards,
                         &mut added_items,
                         &mut updated_items,
                         ITEM_ID_AFTERGLOW_CORAL,
@@ -1555,7 +1577,7 @@ pub fn handle_gacha_request(state: &mut State, req: GachaRequest) -> Result<Gach
                     let overflow_coral = if is_five_star { 40 } else { 8 };
                     grant_bonus_item(
                         &mut state.player_components.inventory,
-                        &mut gacha_result.TransformRewards,
+                        &mut gacha_result.ExtraRewards,
                         &mut added_items,
                         &mut updated_items,
                         ITEM_ID_AFTERGLOW_CORAL,

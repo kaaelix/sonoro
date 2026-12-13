@@ -24,7 +24,19 @@ use sonoro_proto::pb::{
 use super::State;
 
 fn tower_season_matches(cfg_season: i32, rec_season: i32, active_season: i32) -> bool {
-    rec_season == 0 || cfg_season == 0 || rec_season == active_season
+    (cfg_season == 0 || cfg_season == active_season) && rec_season == active_season
+}
+
+fn parse_tower_formation(raw: &str) -> Vec<sonoro_proto::pb::TowerRolePb> {
+    raw.split(',')
+        .filter_map(|p| p.trim().parse::<i32>().ok())
+        .filter(|&rid| rid > 0)
+        .map(|rid| sonoro_proto::pb::TowerRolePb {
+            RoleId: rid,
+            LeaveSkillId: 0,
+            SkillBranchId: 0,
+        })
+        .collect()
 }
 
 fn build_difficulty_pb(state: &State, diff: i32) -> TowerDifficultyPb {
@@ -60,17 +72,20 @@ fn build_difficulty_pb(state: &State, diff: i32) -> TowerDifficultyPb {
                 continue;
             }
             let mut star_idx = Vec::new();
-            for bit_i in 1..=3 {
-                if (fl.star_mask & (1 << (bit_i - 1))) != 0 {
+            for bit_i in 0..3 {
+                if (fl.star_mask & (1 << bit_i)) != 0 {
                     star_idx.push(bit_i);
                 }
             }
+            let saved_form = parse_tower_formation(
+                progress.get_key_str(&format!("tower:form:{}", fl.config_id)),
+            );
             max_star += fl.star;
             floors.push(TowerFloorPb {
                 TowerConfigId: fl.config_id,
                 Star: fl.star,
                 StarIndex: star_idx,
-                Formation: Vec::new(),
+                Formation: saved_form,
                 IsQuickPass: false,
             });
         }
@@ -167,6 +182,40 @@ pub fn handle_tower_season_update_request(
     state: &mut State,
     _req: TowerSeasonUpdateRequest,
 ) -> Result<TowerSeasonUpdateResponse, String> {
+    const TOWER_EPOCH: i64 = 1_704_067_200;
+    const SEASON_SECS: i64 = 28 * 86_400;
+    let now_s = energy::now_seconds();
+    let saved_end = state
+        .player_components
+        .progress
+        .info
+        .get_key_int("tower:season_end_s");
+    let mut season_changed = false;
+    if saved_end <= 0 {
+        let cur_end = if now_s >= TOWER_EPOCH {
+            let idx = (now_s - TOWER_EPOCH) / SEASON_SECS;
+            TOWER_EPOCH + (idx + 1) * SEASON_SECS
+        } else {
+            now_s + SEASON_SECS
+        };
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int("tower:season_end_s", cur_end);
+        state.dirty_saves.mark_progress_dirty();
+    } else if now_s >= saved_end {
+        let elapsed_cycles = ((now_s - saved_end) / SEASON_SECS + 1).max(1);
+        let new_end = saved_end + elapsed_cycles * SEASON_SECS;
+        let pc = &mut state.player_components.progress.info;
+        pc.challenge.tower_season = pc.challenge.tower_season.saturating_add(elapsed_cycles as i32);
+        pc.set_key_int("tower:season_end_s", new_end);
+        pc.set_key_int("tower:last_floor_id", 0);
+        pc.set_key_int("tower:pending_cfg", 0);
+        state.dirty_saves.mark_progress_dirty();
+        season_changed = true;
+    }
+
     let unlock_diff = current_unlock_difficulty(state);
     let announced = state
         .player_components
@@ -184,9 +233,15 @@ pub fn handle_tower_season_update_request(
     } else {
         0
     };
-    let info = build_tower_info(state, energy::now_seconds());
+    let towers = if season_changed {
+        Some(TowerSeasonUpdateResponseTowersOneof::TowerInfo(
+            build_tower_info(state, now_s),
+        ))
+    } else {
+        None
+    };
     Ok(TowerSeasonUpdateResponse {
-        Towers: Some(TowerSeasonUpdateResponseTowersOneof::TowerInfo(info)),
+        Towers: towers,
         MaxUnlockDifficulty: newly_unlocked,
     })
 }
@@ -222,9 +277,98 @@ pub fn handle_tower_start_request(
             NeedUpdateSeason: false,
         });
     }
+    if cfg.Floor > 1 {
+        let prev_floor_cfg = state
+            .assets
+            .tables
+            .tower_config
+            .items
+            .iter()
+            .filter(|c| {
+                c.Difficulty == cfg.Difficulty
+                    && c.AreaNum == cfg.AreaNum
+                    && (c.Season == 0 || c.Season == season)
+                    && c.Floor < cfg.Floor
+            })
+            .max_by_key(|c| c.Floor);
+        if let Some(prev_cfg) = prev_floor_cfg {
+            let prev_cleared = state
+                .player_components
+                .progress
+                .info
+                .challenge
+                .tower_floors
+                .iter()
+                .any(|fl| fl.config_id == prev_cfg.Id && fl.season == season && fl.star > 0);
+            if !prev_cleared {
+                return Ok(TowerStartResponse {
+                    ErrorCode: Some(ErrorCode::ErrTowerDifficultyNotClear),
+                    NeedUpdateSeason: false,
+                });
+            }
+        }
+    }
+    if cfg.Cost > 0 && !req.Formation.is_empty() {
+        const MAX_ROLE_VIGOR: i32 = 10;
+        let pc_info = &state.player_components.progress.info;
+        for role_entry in &req.Formation {
+            let rid = role_entry.RoleId;
+            if rid <= 0 {
+                continue;
+            }
+            let mut used_vigor = 0i32;
+            for fl in &pc_info.challenge.tower_floors {
+                if fl.config_id == cfg.Id
+                    || fl.difficulty != cfg.Difficulty
+                    || fl.area_num != cfg.AreaNum
+                    || fl.season != season
+                {
+                    continue;
+                }
+                let form = parse_tower_formation(
+                    pc_info.get_key_str(&format!("tower:form:{}", fl.config_id)),
+                );
+                if form.iter().any(|r| r.RoleId == rid) {
+                    let fl_cost = state
+                        .assets
+                        .tables
+                        .tower_config
+                        .get_data_by_id(&fl.config_id)
+                        .map_or(0, |c| c.Cost.max(0));
+                    used_vigor = used_vigor.saturating_add(fl_cost);
+                }
+            }
+            if used_vigor.saturating_add(cfg.Cost) > MAX_ROLE_VIGOR {
+                return Ok(TowerStartResponse {
+                    ErrorCode: Some(ErrorCode::RequestParamError),
+                    NeedUpdateSeason: false,
+                });
+            }
+        }
+    }
     let pc = &mut state.player_components.progress;
+    pc.info.set_key_int("tower:last_floor_id", i64::from(cfg.Id));
+    pc.info.set_key_int("tower:last_diff", i64::from(cfg.Difficulty));
     pc.info
         .set_key_int("tower:start_ms", energy::now_seconds().saturating_mul(1000));
+    if !req.Formation.is_empty() {
+        let csv = req
+            .Formation
+            .iter()
+            .filter(|r| r.RoleId > 0)
+            .map(|r| r.RoleId.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        pc.info
+            .set_key_str(&format!("tower:pending_form:{}", cfg.Id), &csv);
+        if pc
+            .info
+            .get_key_str(&format!("tower:form:{}", cfg.Id))
+            .is_empty()
+        {
+            pc.info.set_key_str(&format!("tower:form:{}", cfg.Id), &csv);
+        }
+    }
     state.dirty_saves.mark_progress_dirty();
     if cfg.InstanceId > 0 {
         let mut qctx = state.quest_context(events);
@@ -293,13 +437,33 @@ pub fn handle_tower_reward_request(
     req: TowerRewardRequest,
 ) -> Result<TowerRewardResponse, String> {
     let diff = req.Difficulty;
-    let Some(diff_cfg) = state
+    let season = state.player_components.progress.info.challenge.tower_season;
+    let reward_group = state
+        .assets
+        .raw_json_cached("TowerSeason")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| o.get("Id").and_then(|v| v.as_i64()) == Some(i64::from(season)))
+        .and_then(|o| o.get("RewardGroup").and_then(|v| v.as_i64()))
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(1);
+    let reward_list = state
         .assets
         .tables
-        .tower_difficulty
-        .get_data_by_id(&diff)
-        .map(|c| c.into_owned())
-    else {
+        .tower_season_reward
+        .items
+        .iter()
+        .find(|sr| sr.Difficulty == diff && sr.RewardGroup == reward_group)
+        .map(|sr| sr.Reward.clone())
+        .or_else(|| {
+            state
+                .assets
+                .tables
+                .tower_difficulty
+                .get_data_by_id(&diff)
+                .map(|c| c.Reward.clone())
+        });
+    let Some(reward_list) = reward_list else {
         return Ok(TowerRewardResponse {
             ErrorCode: Some(ErrorCode::ErrTowerRewardNotFound),
             ..Default::default()
@@ -314,7 +478,6 @@ pub fn handle_tower_reward_request(
         Vec::new()
     };
 
-    let season = state.player_components.progress.info.challenge.tower_season;
     let stars: i32 = state
         .player_components
         .progress
@@ -322,7 +485,7 @@ pub fn handle_tower_reward_request(
         .challenge
         .tower_floors
         .iter()
-        .filter(|fl| fl.difficulty == diff && (fl.season == 0 || fl.season == season))
+        .filter(|fl| fl.difficulty == diff && fl.season == season)
         .map(|fl| fl.star)
         .sum();
 
@@ -331,10 +494,10 @@ pub fn handle_tower_reward_request(
     let mut changed = false;
 
     for ridx in indices {
-        if ridx < 0 || (ridx as usize) >= diff_cfg.Reward.len() {
+        if ridx < 0 || (ridx as usize) >= reward_list.len() {
             continue;
         }
-        let entry = &diff_cfg.Reward[ridx as usize];
+        let entry = &reward_list[ridx as usize];
         if stars < entry.Item1 {
             continue;
         }
@@ -375,20 +538,62 @@ pub fn handle_tower_apply_floor_data_request(
     state: &mut State,
     req: TowerApplyFloorDataRequest,
 ) -> Result<TowerApplyFloorDataResponse, String> {
-    if req.Apply {
-        let pc = &mut state.player_components.progress;
-        pc.info.set_key_int("tower:apply_floor", 1);
-        state.dirty_saves.mark_progress_dirty();
-        let last_diff = pc.info.get_key_int("tower:last_diff");
-        if last_diff > 0 {
-            let diff_pb = build_difficulty_pb(state, last_diff as i32);
-            let _ = state.conn.push_msg(
-                TowerDifficultyUpdateNotify::MSG_ID,
-                &TowerDifficultyUpdateNotify {
-                    TowerDifficulties: vec![diff_pb],
-                },
-            );
+    let pc = &mut state.player_components.progress.info;
+    let pending_cfg = pc.get_key_int("tower:pending_cfg") as i32;
+    let last_diff = pc.get_key_int("tower:last_diff") as i32;
+    let mut notify_diff = last_diff;
+    if pending_cfg > 0 {
+        let season = pc.challenge.tower_season;
+        if req.Apply {
+            let p_diff = pc.get_key_int("tower:pending_diff") as i32;
+            let p_area = pc.get_key_int("tower:pending_area") as i32;
+            let p_star = pc.get_key_int("tower:pending_star") as i32;
+            let p_mask = pc.get_key_int("tower:pending_mask") as i32;
+            let p_form = pc.get_key_str(&format!("tower:pending_form:{pending_cfg}")).to_string();
+            if p_star > 0 {
+                pc.record_tower_floor(pending_cfg, p_diff, p_area, p_star, p_mask);
+            }
+            if !p_form.is_empty() {
+                pc.set_key_str(&format!("tower:form:{pending_cfg}"), &p_form);
+            }
+            pc.set_key_int("tower:apply_floor", 1);
+            notify_diff = if p_diff > 0 { p_diff } else { notify_diff };
+        } else {
+            let prev_had = pc.get_key_int("tower:pending_prev_had") > 0;
+            let prev_star = pc.get_key_int("tower:pending_prev_star") as i32;
+            let prev_mask = pc.get_key_int("tower:pending_prev_mask") as i32;
+            if prev_had {
+                if let Some(rec) = pc
+                    .challenge
+                    .tower_floors
+                    .iter_mut()
+                    .find(|r| r.config_id == pending_cfg && r.season == season)
+                {
+                    rec.star = prev_star;
+                    rec.star_mask = prev_mask;
+                }
+            } else {
+                pc.challenge
+                    .tower_floors
+                    .retain(|r| !(r.config_id == pending_cfg && r.season == season));
+            }
         }
+        pc.set_key_int("tower:pending_cfg", 0);
+        pc.set_key_int("tower:pending_star", 0);
+        pc.set_key_int("tower:pending_mask", 0);
+        state.dirty_saves.mark_progress_dirty();
+    } else if req.Apply {
+        pc.set_key_int("tower:apply_floor", 1);
+        state.dirty_saves.mark_progress_dirty();
+    }
+    if notify_diff > 0 {
+        let diff_pb = build_difficulty_pb(state, notify_diff);
+        let _ = state.conn.push_msg(
+            TowerDifficultyUpdateNotify::MSG_ID,
+            &TowerDifficultyUpdateNotify {
+                TowerDifficulties: vec![diff_pb],
+            },
+        );
     }
     Ok(TowerApplyFloorDataResponse {
         ErrorCode: Some(ErrorCode::Success),

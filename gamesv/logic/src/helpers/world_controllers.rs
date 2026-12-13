@@ -559,6 +559,11 @@ fn tick_entity_batch_refreshes<S: crate::sink::PushSink + ?Sized>(
                 && prog.info.get_key_int(&active_key) != 0
             {
                 prog.info.set_key_int(&active_key, 0);
+                prog.info.set_key_int(&idx_key, 0);
+                for i in 0..batches.len() {
+                    prog.info
+                        .set_key_int(&format!("batch_refresh:spawned:{}:{}", ctrl.EntityId, i), 0);
+                }
                 changed = true;
             }
             continue;
@@ -583,6 +588,10 @@ fn tick_entity_batch_refreshes<S: crate::sink::PushSink + ?Sized>(
             if let Some(prog) = qctx.progress_comp.as_deref_mut() {
                 prog.info.set_key_int(&active_key, 1);
                 prog.info.set_key_int(&idx_key, 0);
+                for i in 0..batches.len() {
+                    prog.info
+                        .set_key_int(&format!("batch_refresh:spawned:{}:{}", ctrl.EntityId, i), 0);
+                }
                 changed = true;
             }
         }

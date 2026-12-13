@@ -60,16 +60,14 @@ impl MovementScheduler {
     }
 
     pub fn mark_client_driven(&mut self, net_id: i64) {
-        if let Some(m) = self.motions.get_mut(&net_id) {
-            m.client_driven = true;
-        }
+        self.motions.remove(&net_id);
     }
 
     pub fn next_wake_delay_ms(&self, now_ms: i64) -> Option<i64> {
         self.motions
             .values()
             .filter(|m| !m.client_driven)
-            .map(|m| (m.next_tick_ms - now_ms).max(0))
+            .map(|m| ((m.next_tick_ms as i128) - (now_ms as i128)).clamp(0, i64::MAX as i128) as i64)
             .min()
     }
 

@@ -201,11 +201,11 @@ impl RoleInfo {
     }
 
     pub fn reset_properties(&mut self, assets: &Assets, id: i32) {
-        let Some(bp) = assets.tables.base_property.get_data_by_id(&id) else {
-            return;
-        };
-        self.base_prop = base_property_to_props(&bp);
-        self.scale_properties(assets);
+        if let Some(scaled) =
+            Self::compute_scaled_base_props(assets, id, self.level.max(1), self.breakthrough)
+        {
+            self.base_prop = scaled;
+        }
     }
 
     pub fn compute_scaled_base_props(
@@ -275,6 +275,9 @@ impl RoleInfo {
     }
 
     pub fn scale_properties(&mut self, assets: &Assets) {
+        if self.base_prop.len() < EAttributeType::MAX as usize {
+            return;
+        }
         if self.level >= 1
             && let Some(rp_growth) = assets
                 .tables

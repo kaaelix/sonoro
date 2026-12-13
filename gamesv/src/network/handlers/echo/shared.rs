@@ -204,7 +204,7 @@ pub fn validate_equip_slots(
 ) -> Option<ErrorCode> {
     let max_cost = calabash::current_cost(assets, basic_comp, echo_comp);
     let mut total_cost = 0i32;
-    let mut seen_monsters = Vec::with_capacity(5);
+    let mut seen_incrs = Vec::with_capacity(5);
 
     for inc_id in slots {
         if inc_id == 0 {
@@ -216,10 +216,10 @@ pub fn validate_equip_slots(
         let Some(cfg) = assets.tables.phantom_item.get_data_by_id(&item.id) else {
             return Some(ErrorCode::ErrPhantomConfigNotFound);
         };
-        if seen_monsters.contains(&cfg.MonsterId) {
+        if seen_incrs.contains(&inc_id) {
             return Some(ErrorCode::ErrPhantomEquipDuplicate);
         }
-        seen_monsters.push(cfg.MonsterId);
+        seen_incrs.push(inc_id);
 
         let Some(rarity) = assets.tables.phantom_rarity.get_data_by_id(&cfg.Rarity) else {
             return Some(ErrorCode::ErrPhantomQaulityNotExist);

@@ -1818,6 +1818,7 @@ fn audit_106_storage_info_notify_activity_and_month_card_silent_grant() {
         &mut h.state.player_components.echo,
         &h.state.player_components.cosmetic,
         &h.state.player_components.inventory,
+        &h.state.player_components.map,
         &h.state.player_components.quest,
         &h.state.player_components.progress,
     );
@@ -2319,8 +2320,18 @@ fn audit_111_clock_weather_collect_lock_reset_point_and_filter_parity() {
     assert!(!eval_single_inline_condition(&h.state.eval_context(), &clock_day));
     assert!(eval_single_inline_condition(&h.state.eval_context(), &weather));
 
-    h.state.player_components.quest.info.set_entity_state(14_000_359, "关卡.时间回放.状态5");
-    h.state.player_components.quest.info.set_entity_state(14_000_360, "关卡.时间回放.状态7");
+    let mm_359 = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(&h.state.assets, 14_000_359);
+    let mm_360 = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(&h.state.assets, 14_000_360);
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_state_in_map(8, 14_000_359, "关卡.时间回放.状态5", mm_359);
+    h.state
+        .player_components
+        .quest
+        .info
+        .set_entity_state_in_map(8, 14_000_360, "关卡.时间回放.状态7", mm_360);
     let grp_cond: Value = serde_json::from_str(
         r#"{"Type":"CompareEntityGroupState","GroupCondition":{"Conditions":[{"EntityId":14000359,"State":"关卡.时间回放.状态5"},{"EntityId":14000360,"State":"关卡.时间回放.状态7"}],"Count":2,"Compare":"Eq"}}"#,
     )
@@ -3052,6 +3063,10 @@ fn audit_115_comprehensive_server_fixes() {
             weapon_comp: &mut pcs.weapon,
             echo_comp: &mut pcs.echo,
             progress_comp: Some(&mut pcs.progress),
+            quest_comp: None,
+            map_comp: None,
+            role_comp: None,
+            guide_comp: None,
             dirty_saves: None,
         };
         let res = reward::grant_treasure_box_reward(&mut rctx, 1, 1001, 0).expect("chest drop");
@@ -4563,6 +4578,8 @@ fn audit_119_rage_hardness_switch_guard_and_wavesline_gating() {
     boss_props[EAttributeType::Rage.to_i32() as usize] = 200;
     boss_props[EAttributeType::HardnessMax.to_i32() as usize] = 500;
     boss_props[EAttributeType::Hardness.to_i32() as usize] = 0;
+    boss_props[EAttributeType::HardnessReduce.to_i32() as usize] = 10_000;
+    boss_props[EAttributeType::RageReduce.to_i32() as usize] = 10_000;
 
     let mut boss_attr = AttributeComponent::create_with_modes(&boss_props, 101, 1);
     boss_attr.set_prop(EAttributeType::RageMax, 200);
@@ -4608,6 +4625,8 @@ fn audit_119_rage_hardness_switch_guard_and_wavesline_gating() {
         props[EAttributeType::Atk.to_i32() as usize] = 1000;
         props[EAttributeType::LifeMax.to_i32() as usize] = 10_000;
         props[EAttributeType::Life.to_i32() as usize] = 10_000;
+        props[EAttributeType::HardnessChange.to_i32() as usize] = 10_000;
+        props[EAttributeType::RageChange.to_i32() as usize] = 10_000;
         s.attribute = Some(AttributeComponent::create(&props));
         s.buffs = Some(FightBuffComponent::default());
         h.state.scene.as_mut().unwrap().spawn(s).net_id
@@ -5193,7 +5212,7 @@ fn audit_120_tune_break_elite_regen_and_active_flow_collectibles() {
     };
     let break_resp = net_damage::handle_damage_execute_request(&mut h.state, &mut events, &mut pack, req_break);
     assert_eq!(break_resp.ErrorCode, Some(ErrorCode::Success));
-    assert_eq!(break_resp.ChangeWeakness, 1, "IsBreakWeakness on FullTag target must return ChangeWeakness=1");
+    assert_eq!(break_resp.ChangeWeakness, 2, "IsBreakWeakness on FullTag target must return ChangeWeakness=2");
     assert!(break_resp.Damage > 0);
     {
         let st = h.state.scene.as_ref().unwrap().entity(elite_nid).unwrap();
@@ -8377,7 +8396,7 @@ fn audit_149_roll_block_grid_physics_and_progression() {
     }
 
     let updates =
-        h.drain_decoded::<RollBlockUpdateGamePlayNotify>(RollBlockUpdateGamePlayNotify::MSG_ID);
+        h.drain_decoded::<RollBlockResetGamePlayNotify>(RollBlockResetGamePlayNotify::MSG_ID);
     assert_eq!(
         updates.len(),
         1,
@@ -10419,6 +10438,78 @@ fn audit_153_activity_state_enum_destroy_quest_and_wait_level_event_guard() {
     }
 }
 
+async fn audit_kcp_negotiate_proto_key(
+    sock: &tokio::net::UdpSocket,
+    kcp: &mut crate::network::kcp::Kcp,
+    recv_buf: &mut Vec<u8>,
+    up_seq: &mut u32,
+    rpc_id: &mut u16,
+    is_login: bool,
+    n_be: &[u8],
+    d_be: &[u8],
+) -> [u8; 32] {
+    use sonoro_proto::PbMessage;
+    use sonoro_proto::pb::{ProtoKeyRequest, ProtoKeyResponse};
+
+    let mut pkts = Vec::new();
+    let frame = crate::network::message::encode_raw_alloc(
+        crate::network::message::Header::Request(crate::network::message::RequestHeader {
+            seq_no: *up_seq,
+            rpc_id: *rpc_id,
+            msg_id: ProtoKeyRequest::MSG_ID,
+        }),
+        &ProtoKeyRequest {
+            IsLogin: is_login,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+        None,
+    );
+    *up_seq += 1;
+    *rpc_id += 1;
+    kcp.send(&frame).unwrap();
+    let mut buf = [0u8; 8192];
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(5) {
+        kcp.update(start.elapsed().as_millis() as u32 + 20, &mut |p| {
+            pkts.push(p.to_vec())
+        });
+        for p in pkts.drain(..) {
+            let _ = sock.send(&p).await;
+        }
+        while let Ok(Ok(rlen)) = tokio::time::timeout(
+            std::time::Duration::from_millis(5),
+            sock.recv(&mut buf),
+        )
+        .await
+        {
+            let _ = kcp.input(&buf[..rlen]);
+            while let Ok(chunk) = kcp.recv_vec() {
+                recv_buf.extend_from_slice(&chunk);
+                while recv_buf.len() >= 3 {
+                    let flen =
+                        u32::from_le_bytes([recv_buf[0], recv_buf[1], recv_buf[2], 0]) as usize;
+                    if recv_buf.len() < 3 + flen {
+                        break;
+                    }
+                    let body = recv_buf[3..3 + flen].to_vec();
+                    recv_buf.drain(..3 + flen);
+                    let msg = crate::network::message::Message::decode(&body).unwrap();
+                    if msg.header.message_id() == ProtoKeyResponse::MSG_ID {
+                        let pk = ProtoKeyResponse::decode(&msg.payload).unwrap();
+                        let plain = crate::network::encryption::test_rsa_decrypt_pkcsv1_5(
+                            n_be, d_be, &pk.Key,
+                        )
+                        .expect("decrypt ProtoKeyResponse session key");
+                        return plain.try_into().expect("32-byte session key");
+                    }
+                }
+            }
+        }
+    }
+    panic!("timed out waiting for ProtoKeyResponse");
+}
+
 #[test]
 fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
     use std::time::{Duration, Instant};
@@ -10433,7 +10524,10 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
     let tmp = TempDirGuard::new("audit154");
     let fs = Arc::new(FileSystem::open(&tmp.path).expect("open tmp fs"));
     let assets = super::shared_assets();
+    let (pub_der, rsa_n, rsa_d) = crate::network::encryption::test_rsa_keypair_der();
     {
+        fs.write_file("gateway/client_public_key.der", &pub_der)
+            .expect("seed client_public_key.der");
         let mut pcs =
             super::PlayerComponentStorage::init(&fs, &assets, 154_000_001).expect("init 154000001");
         pcs.quest.info.finish_quest(quest_engine::PROLOGUE_QUEST_ID);
@@ -10466,7 +10560,7 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
         rx_shut,
     ));
 
-    let make_req = |seq: u32, rpc: u16, msg_id: u16, payload: &[u8]| -> Vec<u8> {
+    let make_req = |seq: u32, rpc: u16, msg_id: u16, payload: &[u8], key: &[u8; 32]| -> Vec<u8> {
         crate::network::message::encode_raw_alloc(
             crate::network::message::Header::Request(crate::network::message::RequestHeader {
                 seq_no: seq,
@@ -10474,17 +10568,17 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
                 msg_id,
             }),
             payload,
-            None,
+            Some(key),
         )
     };
-    let make_push = |seq: u32, msg_id: u16, payload: &[u8]| -> Vec<u8> {
+    let make_push = |seq: u32, msg_id: u16, payload: &[u8], key: &[u8; 32]| -> Vec<u8> {
         crate::network::message::encode_raw_alloc(
             crate::network::message::Header::Push(crate::network::message::PushHeader {
                 seq_no: seq,
                 msg_id,
             }),
             payload,
-            None,
+            Some(key),
         )
     };
 
@@ -10535,6 +10629,17 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
         let mut up_seq = 1u32;
         let mut rpc_id = 1u16;
         let mut recv_buf = Vec::<u8>::new();
+        let cli1_key = audit_kcp_negotiate_proto_key(
+            &cli1,
+            &mut kcp1,
+            &mut recv_buf,
+            &mut up_seq,
+            &mut rpc_id,
+            true,
+            &rsa_n,
+            &rsa_d,
+        )
+        .await;
         kcp1.send(&make_req(
             up_seq,
             rpc_id,
@@ -10546,6 +10651,7 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
                 ..Default::default()
             }
             .encode_to_vec(),
+            &cli1_key,
         ))
         .unwrap();
         up_seq += 1;
@@ -10578,7 +10684,8 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
                         }
                         let body = recv_buf[3..3 + flen].to_vec();
                         recv_buf.drain(..3 + flen);
-                        let msg = crate::network::message::Message::decode(&body).unwrap();
+                        let mut msg = crate::network::message::Message::decode(&body).unwrap();
+                        msg.decrypt(&cli1_key).unwrap();
                         let sn = msg.header.seq_no() as i32;
                         if sn > last_srv_seq {
                             last_srv_seq = sn;
@@ -10596,6 +10703,7 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
                                     ..Default::default()
                                 }
                                 .encode_to_vec(),
+                                &cli1_key,
                             ))
                             .unwrap();
                             up_seq += 1;
@@ -10607,6 +10715,7 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
                                 rpc_id,
                                 SceneLoadingFinishRequest::MSG_ID,
                                 &SceneLoadingFinishRequest::default().encode_to_vec(),
+                                &cli1_key,
                             ))
                             .unwrap();
                             up_seq += 1;
@@ -10644,6 +10753,17 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
         kcp2.set_wnd_size(256, 256);
 
         let mut recv_buf2 = Vec::<u8>::new();
+        let cli2_key = audit_kcp_negotiate_proto_key(
+            &cli2,
+            &mut kcp2,
+            &mut recv_buf2,
+            &mut up_seq,
+            &mut rpc_id,
+            false,
+            &rsa_n,
+            &rsa_d,
+        )
+        .await;
         let mut got_reconn = false;
         let mut lpsl_count = 0usize;
         let mut got_hb2 = false;
@@ -10658,6 +10778,7 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
                 ReconnectTraceId: b"r154".to_vec(),
             }
             .encode_to_vec(),
+            &cli2_key,
         ))
         .unwrap();
         up_seq += 1;
@@ -10685,7 +10806,8 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
                         }
                         let body = recv_buf2[3..3 + flen].to_vec();
                         recv_buf2.drain(..3 + flen);
-                        let msg = crate::network::message::Message::decode(&body).unwrap();
+                        let mut msg = crate::network::message::Message::decode(&body).unwrap();
+                        msg.decrypt(&cli2_key).unwrap();
                         let mid = msg.header.message_id();
                         if mid == ReconnectResponse::MSG_ID && !got_reconn {
                             let rr = ReconnectResponse::decode(&msg.payload).unwrap();
@@ -10713,18 +10835,30 @@ fn audit_154_kcp_stream_window_reconnect_and_nonblocking_syn_under_load() {
                                     rpc_id,
                                     LevelPlayStateListRequest::MSG_ID,
                                     &lp_req,
+                                    &cli2_key,
                                 ))
                                 .unwrap();
                                 up_seq += 1;
                                 rpc_id += 1;
                                 if j < 55 {
-                                    kcp2.send(&make_push(up_seq, MovePackagePush::MSG_ID, &mv))
-                                        .unwrap();
+                                    kcp2.send(&make_push(
+                                        up_seq,
+                                        MovePackagePush::MSG_ID,
+                                        &mv,
+                                        &cli2_key,
+                                    ))
+                                    .unwrap();
                                     up_seq += 1;
                                 }
                             }
-                            kcp2.send(&make_req(up_seq, rpc_id, HeartbeatRequest::MSG_ID, &[]))
-                                .unwrap();
+                            kcp2.send(&make_req(
+                                up_seq,
+                                rpc_id,
+                                HeartbeatRequest::MSG_ID,
+                                &[],
+                                &cli2_key,
+                            ))
+                            .unwrap();
                             up_seq += 1;
                             rpc_id += 1;
                         } else if mid == LevelPlayStateListResponse::MSG_ID {
@@ -11591,6 +11725,7 @@ fn audit_trial_role_excluded_from_role_list_and_vision_has_common_passive_skills
         &mut h.state.player_components.echo,
         &h.state.player_components.cosmetic,
         &h.state.player_components.inventory,
+        &h.state.player_components.map,
         &h.state.player_components.quest,
         &h.state.player_components.progress,
     );
@@ -16749,9 +16884,14 @@ fn audit_246_pool_of_rising_double_phaom_trial_leave_and_quest_fixes() {
         .calabash_develop_reward
         .items
         .iter()
-        .find(|r| phantom_projector::is_unlocked_monster(&h.state.assets, r.MonsterId))
+        .find(|r| phantom_projector::is_valid_projector_monster(&h.state.assets, r.MonsterId))
         .map(|r| r.MonsterId)
         .expect("at least one unlocked projector monster");
+    h.state
+        .player_components
+        .echo
+        .calabash_info
+        .upsert_discovery(monster_id, 5, false);
     for (sid, vis) in [(900_000_001_i64, false), (900_000_002_i64, true)] {
         let resp = crate::network::handlers::explore::handle_summon3_request(
             &mut h.state,
@@ -17630,7 +17770,11 @@ fn audit_260_client_compat_and_permanent_events() {
             .iter()
             .find(|a| a.Id == perm_id)
             .unwrap_or_else(|| panic!("permanent activity {perm_id} missing from 3.8 list"));
-        assert_eq!(entry.ActivityOpenType, Some(ActivityOpenType::Permanent));
+        let expected_open_type = match h.state.assets.tables.activity.get_data_by_id(&perm_id).map_or(1, |d| d.OpenType) {
+            2 => ActivityOpenType::LimitToPermanent,
+            _ => ActivityOpenType::Permanent,
+        };
+        assert_eq!(entry.ActivityOpenType, Some(expected_open_type));
     }
 
     // Check critical minigame sub-payloads
@@ -18438,8 +18582,8 @@ fn audit_121_overworld_eviction_hidegroup_and_blackcoast_activity() {
         .iter()
         .find(|a| a.Id == 109_400_001)
         .expect("permanent RoverRogue 109400001 retained");
-    assert!(rover.IsUnlock);
-    assert_eq!(rover.ActivityOpenType, Some(ActivityOpenType::Permanent));
+    assert!(!rover.IsUnlock);
+    assert_eq!(rover.ActivityOpenType, Some(ActivityOpenType::LimitToPermanent));
 }
 
 #[test]
@@ -18749,7 +18893,7 @@ fn audit_122_vehicle_finish_train_distance_gacha_pre40_and_lp_rollback_dedupe() 
         },
     )
     .expect("deduped LP bt rollback");
-    assert_eq!(rb_resp.ErrorId, Some(ErrorCode::Success));
+    assert_eq!(rb_resp.ErrorId, Some(ErrorCode::ErrSaveNewNotRollback));
     assert!(
         h.drain_decoded::<BtRollbackNotify>(BtRollbackNotify::MSG_ID)
             .is_empty(),
@@ -21049,12 +21193,16 @@ fn world_puzzle_gears_buffs_casket_and_area_mechanics() {
         },
     )
     .expect("complete BuffConsumer");
+    let bc_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h8.state.assets,
+        106_003_277,
+    );
     assert_eq!(
         h8.state
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(8, 106_003_277, true),
+            .get_entity_state_in_map(8, 106_003_277, bc_multi),
         Some("关卡.Common.状态.完成")
     );
 
@@ -21067,12 +21215,16 @@ fn world_puzzle_gears_buffs_casket_and_area_mechanics() {
     )
     .expect("progress bar finish");
     assert_eq!(pb_resp.ErrorCode, Some(ErrorCode::Success));
+    let pb_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h8.state.assets,
+        111_900_130,
+    );
     assert_eq!(
         h8.state
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(8, 111_900_130, true),
+            .get_entity_state_in_map(8, 111_900_130, pb_multi),
         Some("关卡.Common.状态.完成")
     );
 
@@ -21217,12 +21369,16 @@ fn world_puzzle_gears_buffs_casket_and_area_mechanics() {
         .iter()
         .any(|n| n.FromFoundationEntityId == 13_850_174 && n.FoundationCoreInfo.is_some())
     );
+    let fcore_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h100.state.assets,
+        13_850_174,
+    );
     assert_eq!(
         h100.state
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(100, 13_850_174, true),
+            .get_entity_state_in_map(100, 13_850_174, fcore_multi),
         Some("关卡.Common.状态.激活")
     );
     events_misc::handle_foundation_core_operate_request(
@@ -21238,7 +21394,7 @@ fn world_puzzle_gears_buffs_casket_and_area_mechanics() {
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(100, 13_850_174, true),
+            .get_entity_state_in_map(100, 13_850_174, fcore_multi),
         Some("关卡.Common.状态.常态")
     );
 
@@ -21252,12 +21408,16 @@ fn world_puzzle_gears_buffs_casket_and_area_mechanics() {
         },
     )
     .expect("enter elemental casket");
+    let elem_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h100.state.assets,
+        40_850_037,
+    );
     assert_eq!(
         h100.state
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(100, 40_850_037, true),
+            .get_entity_state_in_map(100, 40_850_037, elem_multi),
         Some("关卡.Common.状态.激活")
     );
     explore::handle_player_access_casket_request(
@@ -21274,7 +21434,7 @@ fn world_puzzle_gears_buffs_casket_and_area_mechanics() {
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(100, 40_850_037, true),
+            .get_entity_state_in_map(100, 40_850_037, elem_multi),
         Some("关卡.Common.状态.常态")
     );
 
@@ -21345,7 +21505,7 @@ fn world_puzzle_gears_buffs_casket_and_area_mechanics() {
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(100, 17_850_157, true),
+            .get_entity_state_in_map(100, 17_850_157, conn_multi),
         Some("关卡.Common.状态.完成")
     );
 
@@ -21675,12 +21835,16 @@ fn world_puzzle_complete_mechanics_and_respawn_audit() {
         Some("关卡.Common.状态.常态"),
         "MovePlacementRequest leaving matched cell must execute UnmatchedActions"
     );
+    let b2_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h8.state.assets,
+        111_901_226,
+    );
     assert_eq!(
         h8.state
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(8, 111_901_226, true),
+            .get_entity_state_in_map(8, 111_901_226, b2_multi),
         Some("关卡.Common.状态.激活")
     );
     events_misc::handle_place_item_on_board_request(
@@ -21703,7 +21867,7 @@ fn world_puzzle_complete_mechanics_and_respawn_audit() {
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(8, 111_901_226, true),
+            .get_entity_state_in_map(8, 111_901_226, b2_multi),
         Some("关卡.Common.状态.常态"),
         "PlaceItemOnBoard(ToPlace=0) must execute UnmatchedActions"
     );
@@ -21730,12 +21894,16 @@ fn world_puzzle_complete_mechanics_and_respawn_audit() {
             .any(|(id, p)| *id == CommitBoardResponse::MSG_ID
                 && CommitBoardResponse::decode(p).is_ok())
     );
+    let c_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h8.state.assets,
+        134_000_920,
+    );
     assert_eq!(
         h8.state
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(8, 134_000_920, true),
+            .get_entity_state_in_map(8, 134_000_920, c_multi),
         Some("关卡.Common.状态.激活"),
         "CommitBoardRequest must run StateChangeBehaviors for 激活"
     );
@@ -21879,12 +22047,16 @@ fn world_puzzle_complete_mechanics_and_respawn_audit() {
                 && ExploreSkillActionResponse::decode(p)
                     .is_ok_and(|r| r.Code == Some(ErrorCode::Success)))
     );
+    let floater_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h100.state.assets,
+        36_000_422,
+    );
     assert_eq!(
         h100.state
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(100, 36_000_422, true),
+            .get_entity_state_in_map(100, 36_000_422, floater_multi),
         Some("关卡.Common.状态.激活"),
         "ExploreSkillInteractGroupComponent ArrivedConditionActions must activate 36000422"
     );
@@ -21941,12 +22113,16 @@ fn world_puzzle_complete_mechanics_and_respawn_audit() {
     );
     assert!(f2.iter().any(|(id, p)| *id == GravityGearResponse::MSG_ID
         && GravityGearResponse::decode(p).is_ok_and(|r| r.ErrorCode == Some(ErrorCode::Success))));
+    let gg_multi = sonoro_gamesv_logic::helpers::quest_actions::is_multi_map_entity(
+        &h8.state.assets,
+        106_002_504,
+    );
     assert_eq!(
         h8.state
             .player_components
             .quest
             .info
-            .get_entity_state_in_map(8, 106_002_504, true),
+            .get_entity_state_in_map(8, 106_002_504, gg_multi),
         Some("关卡.Common.状态.激活")
     );
 
@@ -29934,7 +30110,10 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
         let fs = Arc::new(FileSystem::open(&tmp.path).expect("open tmp fs"));
         let assets = super::shared_assets();
         let player_id = 264_000_001i32;
+        let (pub_der, rsa_n, rsa_d) = crate::network::encryption::test_rsa_keypair_der();
         {
+            fs.write_file("gateway/client_public_key.der", &pub_der)
+                .expect("seed client_public_key.der");
             let mut pcs = super::PlayerComponentStorage::init(&fs, &assets, player_id)
                 .expect("init 264000001");
             pcs.quest.info.finish_quest(quest_engine::PROLOGUE_QUEST_ID);
@@ -29967,17 +30146,20 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
             rx_shut,
         ));
 
-        let make_req = |seq: u32, rpc: u16, msg_id: u16, payload: &[u8]| -> Vec<u8> {
-            crate::network::message::encode_raw_alloc(
-                crate::network::message::Header::Request(crate::network::message::RequestHeader {
-                    seq_no: seq,
-                    rpc_id: rpc,
-                    msg_id,
-                }),
-                payload,
-                None,
-            )
-        };
+        let make_req =
+            |seq: u32, rpc: u16, msg_id: u16, payload: &[u8], key: &[u8; 32]| -> Vec<u8> {
+                crate::network::message::encode_raw_alloc(
+                    crate::network::message::Header::Request(
+                        crate::network::message::RequestHeader {
+                            seq_no: seq,
+                            rpc_id: rpc,
+                            msg_id,
+                        },
+                    ),
+                    payload,
+                    Some(key),
+                )
+            };
 
         rt.block_on(async {
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -30004,6 +30186,17 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
             let mut up_seq = 1u32;
             let mut rpc_id = 1u16;
             let mut recv_buf = Vec::<u8>::new();
+            let cli1_key = audit_kcp_negotiate_proto_key(
+                &cli1,
+                &mut kcp1,
+                &mut recv_buf,
+                &mut up_seq,
+                &mut rpc_id,
+                true,
+                &rsa_n,
+                &rsa_d,
+            )
+            .await;
             kcp1.send(&make_req(
                 up_seq,
                 rpc_id,
@@ -30015,6 +30208,7 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
                     ..Default::default()
                 }
                 .encode_to_vec(),
+                &cli1_key,
             ))
             .unwrap();
             up_seq += 1;
@@ -30050,7 +30244,8 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
                             }
                             let body = recv_buf[3..3 + flen].to_vec();
                             recv_buf.drain(..3 + flen);
-                            let msg = crate::network::message::Message::decode(&body).unwrap();
+                            let mut msg = crate::network::message::Message::decode(&body).unwrap();
+                            msg.decrypt(&cli1_key).unwrap();
                             let sn = msg.header.seq_no() as i32;
                             if sn > last_srv_seq {
                                 last_srv_seq = sn;
@@ -30068,6 +30263,7 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
                                         ..Default::default()
                                     }
                                     .encode_to_vec(),
+                                    &cli1_key,
                                 ))
                                 .unwrap();
                                 up_seq += 1;
@@ -30079,6 +30275,7 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
                                     rpc_id,
                                     SceneLoadingFinishRequest::MSG_ID,
                                     &SceneLoadingFinishRequest::default().encode_to_vec(),
+                                    &cli1_key,
                                 ))
                                 .unwrap();
                                 up_seq += 1;
@@ -30123,7 +30320,8 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
                             }
                             let body = recv_buf[3..3 + flen].to_vec();
                             recv_buf.drain(..3 + flen);
-                            let msg = crate::network::message::Message::decode(&body).unwrap();
+                            let mut msg = crate::network::message::Message::decode(&body).unwrap();
+                            msg.decrypt(&cli1_key).unwrap();
                             let sn = msg.header.seq_no() as i32;
                             if sn > last_srv_seq {
                                 last_srv_seq = sn;
@@ -30145,6 +30343,7 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
                     ..Default::default()
                 }
                 .encode_to_vec(),
+                &cli1_key,
             ))
             .unwrap();
             up_seq += 1;
@@ -30175,6 +30374,17 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
             kcp2.set_wnd_size(256, 256);
 
             let mut recv_buf2 = Vec::<u8>::new();
+            let cli2_key = audit_kcp_negotiate_proto_key(
+                &cli2,
+                &mut kcp2,
+                &mut recv_buf2,
+                &mut up_seq,
+                &mut rpc_id,
+                false,
+                &rsa_n,
+                &rsa_d,
+            )
+            .await;
             let mut got_reconn_seq0 = false;
             let mut expected_seq = last_srv_seq as u32 + 1;
             let mut replayed_weekcard_seq = 0u32;
@@ -30189,6 +30399,7 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
                     ReconnectTraceId: b"r264".to_vec(),
                 }
                 .encode_to_vec(),
+                &cli2_key,
             ))
             .unwrap();
             up_seq += 1;
@@ -30222,7 +30433,8 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
                             }
                             let body = recv_buf2[3..3 + flen].to_vec();
                             recv_buf2.drain(..3 + flen);
-                            let msg = crate::network::message::Message::decode(&body).unwrap();
+                            let mut msg = crate::network::message::Message::decode(&body).unwrap();
+                            msg.decrypt(&cli2_key).unwrap();
                             let sn = msg.header.seq_no();
                             let mid = msg.header.message_id();
                             if mid == ReconnectResponse::MSG_ID && !got_reconn_seq0 {
@@ -30265,7 +30477,13 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
 
             // Ping cli2 once so gameplay task finishes init_task cleanly before cli3 replacement.
             let mut got_hb_cli2 = false;
-            kcp2.send(&make_req(up_seq, rpc_id, HeartbeatRequest::MSG_ID, &[]))
+            kcp2.send(&make_req(
+                up_seq,
+                rpc_id,
+                HeartbeatRequest::MSG_ID,
+                &[],
+                &cli2_key,
+            ))
                 .unwrap();
             up_seq += 1;
             rpc_id += 1;
@@ -30295,7 +30513,8 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
                             }
                             let body = recv_buf2[3..3 + flen].to_vec();
                             recv_buf2.drain(..3 + flen);
-                            let msg = crate::network::message::Message::decode(&body).unwrap();
+                            let mut msg = crate::network::message::Message::decode(&body).unwrap();
+                            msg.decrypt(&cli2_key).unwrap();
                             let sn = msg.header.seq_no();
                             if sn > 0 {
                                 assert_eq!(
@@ -30331,6 +30550,17 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
             kcp3.set_wnd_size(256, 256);
 
             let mut recv_buf3 = Vec::<u8>::new();
+            let cli3_key = audit_kcp_negotiate_proto_key(
+                &cli3,
+                &mut kcp3,
+                &mut recv_buf3,
+                &mut up_seq,
+                &mut rpc_id,
+                false,
+                &rsa_n,
+                &rsa_d,
+            )
+            .await;
             let mut got_reject = false;
             kcp3.send(&make_req(
                 up_seq,
@@ -30343,6 +30573,7 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
                     ReconnectTraceId: b"r264_oob".to_vec(),
                 }
                 .encode_to_vec(),
+                &cli3_key,
             ))
             .unwrap();
             let s3 = Instant::now();
@@ -30371,7 +30602,8 @@ fn audit_264_silent_reconnect_downlink_replay_vision_weekcard_bp_and_trial_rover
                             }
                             let body = recv_buf3[3..3 + flen].to_vec();
                             recv_buf3.drain(..3 + flen);
-                            let msg = crate::network::message::Message::decode(&body).unwrap();
+                            let mut msg = crate::network::message::Message::decode(&body).unwrap();
+                            msg.decrypt(&cli3_key).unwrap();
                             if msg.header.message_id() == ReconnectResponse::MSG_ID {
                                 assert_eq!(
                                     msg.header.seq_no(),
@@ -42688,8 +42920,13 @@ fn audit_294_lp_wait_repeater_flow_order_and_quest_rollback_suppression() {
 
     // 6. Hot-path RPCs defer persistence via DirtySaveQueue instead of blocking on disk writes.
     let _ = h.state.dirty_saves.take_progress_dirty();
-    quest::handle_quest_review_info_request(&mut h.state, QuestReviewInfoRequest {})
-        .expect("QuestReviewInfoRequest");
+    let mut review_ev = EventQueue::new();
+    quest::handle_quest_review_info_request(
+        &mut h.state,
+        &mut review_ev,
+        QuestReviewInfoRequest {},
+    )
+    .expect("QuestReviewInfoRequest");
     assert!(
         h.state.dirty_saves.take_progress_dirty(),
         "QuestReviewInfoRequest must mark DirtySaveQueue progress dirty"
@@ -48326,4 +48563,652 @@ fn audit_287_steps_1_to_5_requests_coop_notifies_and_conditions() {
             "condition {ty} ({lp})"
         );
     }
+}
+
+#[test]
+fn coop_scene_sync_joins_host_world_spawns_peers_and_delivers_private_msg() {
+    use sonoro_gamesv_logic::coop_service::{CoopService, OnlinePlayer, COOP_ENTITY_SLOT_STRIDE};
+    use sonoro_proto::enums::{SceneMode, WorldEnterPermission, WorldEnterWay, WorldTeamLeaveReason};
+    use sonoro_proto::pb::{
+        ApplyJoinWorldRequest, ChangeSceneModeEndNotify, ChangeSceneModeNotify, EntityActiveRequest,
+        EntityAddNotify, EntityRemoveNotify, JoinSceneNotify, JoinWorldTeamNotify,
+        LeaveSceneNotify, LeaveWorldTeamRequest, OtherJoinSceneNotify, PrivateChatRequest,
+        PrivateMessageNotify, SceneLoadingFinishNotify, SceneLoadingFinishRequest,
+        UpdateSceneGroupDataNotify,
+    };
+
+    let coop = Arc::new(CoopService::new());
+
+    // Host player 1
+    let mut h_host = TestHarness::new("audit_coop_scene_sync", Some(8));
+    h_host.state.coop_service = Some(Arc::clone(&coop));
+    coop.register_online(OnlinePlayer {
+        player_id: 1,
+        sender: Arc::new(h_host.state.conn.clone()),
+        name: "HostPlayer".to_string(),
+        enter_permission: WorldEnterPermission::DirectJoin,
+        room_host_id: 1,
+        ..OnlinePlayer::new(1, Arc::new(h_host.state.conn.clone()), "HostPlayer")
+    });
+    h_host.state.player_components.basic.info.attributes.sex = 1;
+    h_host.state.player_components.basic.info.attributes.cur_world_level = 1;
+    {
+        let mut ev = EventQueue::new();
+        sonoro_gamesv_logic::handlers::phase::notify_push_data_complete(
+            &mut h_host.state.quest_context(&mut ev),
+        )
+        .expect("host push data complete");
+        let mut rt = h_host.state.as_runtime(&mut ev, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(
+            &mut rt,
+            Event::InitialSceneJoin {
+                player_id: 1,
+                map_config_id: 8,
+                instance_id: 8,
+                location: Some([-120_000.0, 50_000.0, 4_000.0]),
+                rotation: Some([0.0, 0.0, 45.0]),
+                pending_flow: None,
+                transition_option: None,
+            },
+        )
+        .expect("host initial join");
+        crate::network::connection::drain_event_queue_best_effort(&mut ev, &mut h_host.state);
+    }
+    let _ = h_host.drain_count();
+
+    // Guest player 2 sharing Host's filesystem & CoopService
+    let (tx2, rx2) = tokio::sync::mpsc::channel(16_384);
+    let conn2 = crate::network::connection::Connection::new(tx2, Arc::new(tokio::sync::Notify::new()));
+    let pcs2 = crate::network::state::PlayerComponentStorage::init(
+        &h_host.state.fs,
+        &h_host.state.assets,
+        2,
+    )
+    .expect("init guest pcs");
+    let mut g_state = crate::network::state::State::new(
+        Arc::clone(&h_host.state.fs),
+        conn2.clone(),
+        Arc::clone(&h_host.state.assets),
+        pcs2,
+        2,
+    );
+    g_state.coop_service = Some(Arc::clone(&coop));
+    coop.register_online(OnlinePlayer {
+        player_id: 2,
+        sender: Arc::new(conn2),
+        name: "GuestPlayer".to_string(),
+        room_host_id: 2,
+        ..OnlinePlayer::new(2, Arc::new(g_state.conn.clone()), "GuestPlayer")
+    });
+    g_state.player_components.basic.info.attributes.sex = 1;
+    g_state.player_components.basic.info.attributes.cur_world_level = 1;
+    {
+        let mut ev = EventQueue::new();
+        sonoro_gamesv_logic::handlers::phase::notify_push_data_complete(
+            &mut g_state.quest_context(&mut ev),
+        )
+        .expect("guest push data complete");
+        let mut rt = g_state.as_runtime(&mut ev, None);
+        sonoro_gamesv_logic::handlers::dispatch_event(
+            &mut rt,
+            Event::InitialSceneJoin {
+                player_id: 2,
+                map_config_id: 8,
+                instance_id: 8,
+                location: Some([10_000.0, 20_000.0, 1_000.0]),
+                rotation: None,
+                pending_flow: None,
+                transition_option: None,
+            },
+        )
+        .expect("guest solo initial join");
+        crate::network::connection::drain_event_queue_best_effort(&mut ev, &mut g_state);
+    }
+    let mut h_guest = TestHarness {
+        tmp: TempDirGuard::new("audit_coop_guest_rx"),
+        rx: rx2,
+        state: g_state,
+    };
+    let _ = h_guest.drain_count();
+
+    // 1. Guest sends PrivateChatRequest -> Host receives PrivateMessageNotify with non-empty MsgId
+    chat::handle_private_chat_request(
+        &mut h_guest.state,
+        PrivateChatRequest {
+            TargetUid: 1,
+            Content: b"halo host".to_vec(),
+            ..Default::default()
+        },
+    )
+    .expect("private chat request");
+    let pms: Vec<PrivateMessageNotify> = h_host.drain_decoded(PrivateMessageNotify::MSG_ID);
+    assert_eq!(pms.len(), 1, "host must receive PrivateMessageNotify");
+    let pm_content = pms[0].ChatContent.as_ref().expect("ChatContent");
+    assert_eq!(pm_content.SenderUid, 2);
+    assert_eq!(pm_content.Content, b"halo host");
+    assert!(!pm_content.MsgId.is_empty());
+
+    // 2. Guest applies to Host's DirectJoin world -> Guest transitions into Host's world with disjoint Entity IDs
+    let apply_resp = crate::network::handlers::coop::handle_apply_join_world_request(
+        &mut h_guest.state,
+        &mut EventQueue::new(),
+        ApplyJoinWorldRequest {
+            PlayerId: 1,
+            Ways: Some(WorldEnterWay::LobbyJoin),
+        },
+    )
+    .expect("apply join");
+    assert_eq!(apply_resp.ErrorCode, Some(ErrorCode::Success));
+
+    let drain_all_packets =
+        |rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>| -> Vec<(u16, Vec<u8>)> {
+            use crate::network::message::{Header, Message};
+            let mut out = Vec::new();
+            while let Ok(frame) = rx.try_recv() {
+                if frame.len() >= 3
+                    && let Ok(msg) = Message::decode(&frame[3..])
+                    && matches!(msg.header, Header::Push(_))
+                {
+                    out.push((msg.header.message_id(), msg.payload));
+                }
+            }
+            out
+        };
+
+    use sonoro_proto::PbMessage as _;
+    crate::network::handlers::coop::flush_pending_coop_scene_events(&mut h_guest.state);
+    let g_pkts = drain_all_packets(&mut h_guest.rx);
+    let guest_leaves: Vec<LeaveSceneNotify> = g_pkts
+        .iter()
+        .filter(|(id, _)| *id == LeaveSceneNotify::MSG_ID)
+        .filter_map(|(_, p)| LeaveSceneNotify::decode(p).ok())
+        .collect();
+    assert!(
+        guest_leaves.iter().any(|l| l.PlayerId == 2),
+        "guest must leave solo scene first"
+    );
+    let guest_joins: Vec<JoinSceneNotify> = g_pkts
+        .iter()
+        .filter(|(id, _)| *id == JoinSceneNotify::MSG_ID)
+        .filter_map(|(_, p)| JoinSceneNotify::decode(p).ok())
+        .collect();
+    assert_eq!(guest_joins.len(), 1, "guest must join host scene");
+    let g_sc = guest_joins[0].SceneInfo.as_ref().expect("SceneInfo");
+    assert_eq!(g_sc.OwnerId, 1);
+    assert_eq!(g_sc.Mode, Some(SceneMode::Multi));
+    assert!(
+        g_sc.PlayerInfos.iter().any(|p| p.PlayerId == 1)
+            && g_sc.PlayerInfos.iter().any(|p| p.PlayerId == 2),
+        "guest JoinSceneNotify must include both Host and Guest PlayerInfos"
+    );
+    let guest_pinfo = g_sc.PlayerInfos.iter().find(|p| p.PlayerId == 2).unwrap();
+    let guest_role_eid = guest_pinfo.FightRoleInfos[0].FightRoleInfos[0].EntityId;
+    assert!(
+        guest_role_eid >= COOP_ENTITY_SLOT_STRIDE,
+        "guest entity ID ({guest_role_eid}) must use disjoint co-op slot stride"
+    );
+
+    // 3. Host receives JoinWorldTeamNotify(Host + Guest) BEFORE PeerEnteredScene ->
+    // ChangeSceneMode(Multi), OtherJoinSceneNotify, EntityAddNotify, UpdateSceneGroupDataNotify
+    let host_team_notifies: Vec<JoinWorldTeamNotify> =
+        h_host.drain_decoded(JoinWorldTeamNotify::MSG_ID);
+    assert_eq!(
+        host_team_notifies.len(),
+        1,
+        "solo host must receive JoinWorldTeamNotify so OnlineModel.GetAllWorldTeamPlayer includes host"
+    );
+    assert_eq!(host_team_notifies[0].OwnerId, 1);
+    assert!(
+        host_team_notifies[0].PlayerInfos.iter().any(|p| p.PlayerId == 1)
+            && host_team_notifies[0].PlayerInfos.iter().any(|p| p.PlayerId == 2),
+        "host JoinWorldTeamNotify must contain both Host and Guest"
+    );
+    let g_team_info = host_team_notifies[0]
+        .PlayerInfos
+        .iter()
+        .find(|p| p.PlayerId == 2)
+        .unwrap();
+    assert!(
+        g_team_info
+            .FightInfo
+            .as_ref()
+            .is_some_and(|fi| fi.RoleInfos.iter().all(|r| r.RoleSkinId > 0)),
+        "WorldTeamRoleInfo.RoleSkinId must be populated so FormationItem doesn't fail GetRoleSkinConfig(0)"
+    );
+
+    crate::network::handlers::coop::flush_pending_coop_scene_events(&mut h_host.state);
+    let host_ids = h_host.drain_push_msg_ids();
+    assert!(host_ids.contains(&ChangeSceneModeNotify::MSG_ID));
+    assert!(host_ids.contains(&ChangeSceneModeEndNotify::MSG_ID));
+    assert!(host_ids.contains(&OtherJoinSceneNotify::MSG_ID));
+    assert!(host_ids.contains(&EntityAddNotify::MSG_ID));
+    assert!(host_ids.contains(&UpdateSceneGroupDataNotify::MSG_ID));
+
+    // Host EntityActiveRequest for Guest's role & player entity succeeds cleanly
+    let guest_pe_eid = coop
+        .get_player_snapshot(2)
+        .and_then(|s| s.player_entity_pb.map(|e| e.Id))
+        .expect("guest player_entity_pb");
+    let pe_resp = crate::network::handlers::scene::handle_entity_active_request(
+        &mut h_host.state,
+        EntityActiveRequest {
+            EntityId: guest_pe_eid,
+        },
+    )
+    .expect("host activate peer PlayerEntity");
+    assert_eq!(pe_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(pe_resp.AiControlPlayerId, 2);
+
+    let active_resp = crate::network::handlers::scene::handle_entity_active_request(
+        &mut h_host.state,
+        EntityActiveRequest {
+            EntityId: guest_role_eid,
+        },
+    )
+    .expect("host activate peer entity");
+    assert_eq!(active_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(active_resp.AiControlPlayerId, 2);
+    assert!(!active_resp.ComponentPbs.is_empty());
+
+    // Guest CombatSendPackRequest (UseSkillRequest + EndSkillPush) broadcasts ONLY Notifies (never CombatResponseData)
+    let mut combat_ev = EventQueue::new();
+    let cc1 = sonoro_proto::pb::CombatCommon {
+        MessageId: 1001,
+        Originator: guest_role_eid,
+        EntityId: guest_role_eid,
+        TimeStamp: 1.0,
+        ..Default::default()
+    };
+    let cc2 = sonoro_proto::pb::CombatCommon {
+        PreMessageId: 1001,
+        MessageId: 1002,
+        Originator: guest_role_eid,
+        EntityId: guest_role_eid,
+        TimeStamp: 1.1,
+        ..Default::default()
+    };
+    let combat_req = sonoro_proto::pb::CombatSendPackRequest {
+        HostPlayerId: 1,
+        Data: vec![
+            sonoro_proto::pb::CombatSendData {
+                Message: Some(sonoro_proto::pb::CombatSendDataMessageOneof::Request(
+                    sonoro_proto::pb::CombatRequestData {
+                        CombatCommon: Some(cc1.clone()),
+                        RequestId: 77,
+                        Message: Some(
+                            sonoro_proto::pb::CombatRequestDataMessageOneof::UseSkillRequest(
+                                sonoro_proto::pb::UseSkillRequest {
+                                    CombatCommon: Some(cc1),
+                                    SkillSingleId: 100_001,
+                                    UseSkillInfo: Some(sonoro_proto::pb::UseSkillInformation {
+                                        Id: guest_role_eid,
+                                        SkillId: 100_001,
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                },
+                            ),
+                        ),
+                    },
+                )),
+            },
+            sonoro_proto::pb::CombatSendData {
+                Message: Some(sonoro_proto::pb::CombatSendDataMessageOneof::Push(
+                    sonoro_proto::pb::CombatPushData {
+                        CombatCommon: Some(cc2.clone()),
+                        Message: Some(sonoro_proto::pb::CombatPushDataMessageOneof::EndSkillPush(
+                            sonoro_proto::pb::EndSkillPush {
+                                CombatCommon: Some(cc2),
+                                SkillSingleId: 100_001,
+                                ..Default::default()
+                            },
+                        )),
+                    },
+                )),
+            },
+        ],
+    };
+    crate::network::handlers::combat::handle_combat_send_pack_request(
+        &mut h_guest.state,
+        &mut combat_ev,
+        combat_req,
+    )
+    .expect("guest combat send pack");
+    let host_combat_packs: Vec<sonoro_proto::pb::CombatReceivePackNotify> =
+        h_host.drain_decoded(sonoro_proto::pb::CombatReceivePackNotify::MSG_ID);
+    assert!(
+        !host_combat_packs.is_empty(),
+        "host must receive peer CombatReceivePackNotify"
+    );
+    for pack in &host_combat_packs {
+        for item in &pack.Data {
+            assert!(
+                matches!(
+                    item.Message,
+                    Some(sonoro_proto::pb::CombatReceiveDataMessageOneof::CombatNotifyData(_))
+                ),
+                "peer CombatReceivePackNotify must NEVER contain CombatResponseData (RequestId=77)"
+            );
+            if let Some(sonoro_proto::pb::CombatReceiveDataMessageOneof::CombatNotifyData(n)) =
+                &item.Message
+                && let Some(sonoro_proto::pb::CombatNotifyDataMessageOneof::EndSkillNotify(end)) =
+                    &n.Message
+            {
+                assert!(
+                    end.UseSkillInfo.is_some(),
+                    "EndSkillNotify must always carry UseSkillInfo"
+                );
+            }
+        }
+    }
+
+    // 4. Guest finishes loading -> Host receives SceneLoadingFinishNotify { PlayerId: 2 }
+    let mut fin_ev = EventQueue::new();
+    crate::network::handlers::scene::handle_scene_loading_finish_request(
+        &mut h_guest.state,
+        &mut fin_ev,
+        SceneLoadingFinishRequest::default(),
+    )
+    .expect("guest finish loading");
+    crate::network::connection::drain_event_queue_best_effort(&mut fin_ev, &mut h_guest.state);
+    crate::network::handlers::coop::flush_pending_coop_scene_events(&mut h_host.state);
+    let fin_notifies: Vec<SceneLoadingFinishNotify> =
+        h_host.drain_decoded(SceneLoadingFinishNotify::MSG_ID);
+    assert!(
+        fin_notifies.iter().any(|n| n.PlayerId == 2),
+        "host must receive SceneLoadingFinishNotify for guest"
+    );
+
+    // 4b. Co-op SkillNotify, GameplayCueNotify, AiControlSwitchNotify, PlayerTeleportStateNotify(Default),
+    //     PlayerNetStateNotify, UpdateFormation -> EntityAdd/UpdateSceneGroupDataNotify, and ClientCurrentRoleReport -> SwitchRoleNotify
+    let _ = h_host.drain_count();
+    {
+        let mut sc_ev = EventQueue::new();
+        let sc_cc = sonoro_proto::pb::CombatCommon {
+            MessageId: 2001,
+            PreMessageId: 1001,
+            Originator: guest_role_eid,
+            EntityId: guest_role_eid,
+            TimeStamp: 2.0,
+            ..Default::default()
+        };
+        crate::network::handlers::combat::handle_combat_send_pack_request(
+            &mut h_guest.state,
+            &mut sc_ev,
+            sonoro_proto::pb::CombatSendPackRequest {
+                HostPlayerId: 1,
+                Data: vec![
+                    sonoro_proto::pb::CombatSendData {
+                        Message: Some(sonoro_proto::pb::CombatSendDataMessageOneof::Request(
+                            sonoro_proto::pb::CombatRequestData {
+                                CombatCommon: Some(sc_cc.clone()),
+                                RequestId: 78,
+                                Message: Some(
+                                    sonoro_proto::pb::CombatRequestDataMessageOneof::SkillRequest(
+                                        sonoro_proto::pb::SkillRequest {
+                                            UseSkillInfo: Some(
+                                                sonoro_proto::pb::UseSkillInformation {
+                                                    Id: guest_role_eid,
+                                                    SkillId: 1501001,
+                                                    ..Default::default()
+                                                },
+                                            ),
+                                            SkillNodeInfos: Some(sonoro_proto::pb::SkillNodeInfo {
+                                                SubProtocol: 1,
+                                                MontageIndex: 0,
+                                                SpeedRatio: 1.0,
+                                                ..Default::default()
+                                            }),
+                                        },
+                                    ),
+                                ),
+                            },
+                        )),
+                    },
+                    sonoro_proto::pb::CombatSendData {
+                        Message: Some(sonoro_proto::pb::CombatSendDataMessageOneof::Push(
+                            sonoro_proto::pb::CombatPushData {
+                                CombatCommon: Some(sc_cc),
+                                Message: Some(
+                                    sonoro_proto::pb::CombatPushDataMessageOneof::GameplayCuePush(
+                                        sonoro_proto::pb::GameplayCuePush {
+                                            GameplayCueId: 9001,
+                                        },
+                                    ),
+                                ),
+                            },
+                        )),
+                    },
+                ],
+            },
+        )
+        .expect("guest SkillRequest + GameplayCuePush");
+
+        let skill_packs: Vec<sonoro_proto::pb::CombatReceivePackNotify> =
+            h_host.drain_decoded(sonoro_proto::pb::CombatReceivePackNotify::MSG_ID);
+        let mut saw_skill = false;
+        let mut saw_cue = false;
+        for pack in &skill_packs {
+            for item in &pack.Data {
+                if let Some(sonoro_proto::pb::CombatReceiveDataMessageOneof::CombatNotifyData(n)) =
+                    &item.Message
+                {
+                    match &n.Message {
+                        Some(sonoro_proto::pb::CombatNotifyDataMessageOneof::SkillNotify(sn)) => {
+                            if sn.UseSkillInfo.as_ref().is_some_and(|u| u.SkillId == 1501001)
+                                && sn
+                                    .SkillNodeInfos
+                                    .as_ref()
+                                    .is_some_and(|node| node.SubProtocol == 1)
+                            {
+                                saw_skill = true;
+                            }
+                        }
+                        Some(sonoro_proto::pb::CombatNotifyDataMessageOneof::GameplayCueNotify(
+                            gc,
+                        )) => {
+                            if gc.GameplayCueId == 9001 {
+                                saw_cue = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(saw_skill, "host must receive SkillNotify for guest SkillRequest");
+        assert!(saw_cue, "host must receive GameplayCueNotify for guest GameplayCuePush");
+    }
+
+    {
+        crate::network::handlers::time::handle_ai_control_switch_request(
+            &mut h_guest.state,
+            sonoro_proto::pb::AiControlSwitchRequest {
+                EntityId: guest_role_eid,
+            },
+        )
+        .expect("ai control switch");
+        let ai_notifies: Vec<sonoro_proto::pb::AiControlSwitchNotify> =
+            h_host.drain_decoded(sonoro_proto::pb::AiControlSwitchNotify::MSG_ID);
+        assert!(
+            ai_notifies.iter().any(|n| n
+                .AiControlSwitchInfos
+                .iter()
+                .any(|info| info.EntityId == guest_role_eid && info.PlayerId == 2)),
+            "host must receive AiControlSwitchNotify from guest"
+        );
+    }
+
+    {
+        let mut tp_ev = EventQueue::new();
+        crate::network::handlers::teleport::handle_teleport_finish_request(
+            &mut h_guest.state,
+            &mut tp_ev,
+            sonoro_proto::pb::TeleportFinishRequest::default(),
+        )
+        .expect("teleport finish");
+        let tp_states: Vec<sonoro_proto::pb::PlayerTeleportStateNotify> =
+            h_host.drain_decoded(sonoro_proto::pb::PlayerTeleportStateNotify::MSG_ID);
+        assert!(
+            tp_states.iter().any(|n| n.PlayerId == 2
+                && n.TeleportState == Some(sonoro_proto::enums::EPlayerTeleportState::Default)
+                && n.CurRolePosInfo.as_ref().is_some_and(|p| p.EntityId == guest_role_eid)),
+            "host must receive PlayerTeleportStateNotify::Default with guest role pos"
+        );
+    }
+
+    {
+        crate::network::handlers::minimal::handle_player_net_state_push(
+            &mut h_guest.state,
+            sonoro_proto::pb::PlayerNetStatePush { RttMs: 42 },
+        )
+        .expect("net state push");
+        let ping_notifies: Vec<sonoro_proto::pb::PlayerNetStateNotify> =
+            h_host.drain_decoded(sonoro_proto::pb::PlayerNetStateNotify::MSG_ID);
+        assert!(
+            ping_notifies.iter().any(|n| n.PlayerId == 2
+                && n.PingState == Some(sonoro_proto::enums::ENetPingState::Great)),
+            "host must receive PlayerNetStateNotify(Great) for guest"
+        );
+    }
+
+    {
+        let props_1402 = sonoro_gamesv_fs::role_info::RoleInfo::compute_scaled_base_props(
+            &h_guest.state.assets,
+            1402,
+            1,
+            0,
+        )
+        .unwrap_or_default();
+        h_guest.state.player_components.role.role_map.insert(
+            1402,
+            sonoro_gamesv_fs::role_info::RoleInfo {
+                level: 1,
+                base_prop: props_1402,
+                ..Default::default()
+            },
+        );
+        let _ = sonoro_gamesv_logic::helpers::role::ensure_role_weapon(
+            &h_guest.state.fs,
+            &h_guest.state.assets,
+            &mut h_guest.state.player_components.role,
+            &mut h_guest.state.player_components.weapon,
+            1402,
+        );
+        let cur_role = guest_pinfo.FightRoleInfos[0].CurRole;
+        let other_role = if cur_role == 1402 { 1501 } else { 1402 };
+        let mut fm_ev = EventQueue::new();
+        crate::network::handlers::formation::handle_update_formation_request(
+            &mut h_guest.state,
+            &mut fm_ev,
+            sonoro_proto::pb::UpdateFormationRequest {
+                Formations: vec![sonoro_proto::pb::FightFormation {
+                    FormationId: 1,
+                    RoleIds: vec![cur_role, other_role],
+                    CurRole: cur_role,
+                    IsCurrent: true,
+                    Name: Vec::new(),
+                }],
+            },
+        )
+        .expect("update formation");
+        let mut add_notifies = Vec::new();
+        let mut grp_notifies = Vec::new();
+        while let Ok(frame) = h_host.rx.try_recv() {
+            if frame.len() < 3 {
+                continue;
+            }
+            if let Ok(msg) = crate::network::message::Message::decode(&frame[3..]) {
+                let mid = msg.header.message_id();
+                if mid == EntityAddNotify::MSG_ID
+                    && let Ok(n) = EntityAddNotify::decode(&msg.payload)
+                {
+                    add_notifies.push(n);
+                } else if mid == UpdateSceneGroupDataNotify::MSG_ID
+                    && let Ok(n) = UpdateSceneGroupDataNotify::decode(&msg.payload)
+                {
+                    grp_notifies.push(n);
+                }
+            }
+        }
+        assert!(
+            add_notifies
+                .iter()
+                .any(|n| n.EntityPbs.iter().any(|e| e.ConfigId == other_role && e.PlayerId == 2)),
+            "host must receive EntityAddNotify for newly added guest formation role"
+        );
+        assert!(
+            grp_notifies.iter().any(|n| n
+                .PlayerSceneGroupDataList
+                .iter()
+                .any(|g| g.PlayerId == 2
+                    && g.PlayerSceneGroupData
+                        .iter()
+                        .any(|d| d.FightRoleInfos.len() == 2))),
+            "host must receive UpdateSceneGroupDataNotify with 2 guest roles"
+        );
+
+        let other_eid = h_guest
+            .state
+            .scene
+            .as_ref()
+            .and_then(|s| s.formation_info.formations[0].roles.iter().flatten().find(|r| r.role_id == other_role))
+            .map_or(0, |r| r.entity_id);
+        assert!(other_eid > 0);
+        crate::network::handlers::combat_envelope_handlers::handle_client_current_role_report_request_with_state(
+            &mut h_guest.state,
+            sonoro_proto::pb::ClientCurrentRoleReportRequest {
+                PlayerId: 2,
+                CurrentRoleId: other_role,
+                CurrentEntityId: other_eid,
+            },
+        );
+        let switch_notifies: Vec<sonoro_proto::pb::SwitchRoleNotify> =
+            h_host.drain_decoded(sonoro_proto::pb::SwitchRoleNotify::MSG_ID);
+        assert!(
+            switch_notifies
+                .iter()
+                .any(|n| n.PlayerId == 2 && n.UpEntityId == other_eid),
+            "host must receive SwitchRoleNotify on guest ClientCurrentRoleReportRequest"
+        );
+    }
+
+    // 5. Guest leaves -> Guest returns to solo scene coords; Host removes guest entity & reverts to Single
+    let mut lv_ev = EventQueue::new();
+    crate::network::handlers::coop::handle_leave_world_team_request(
+        &mut h_guest.state,
+        &mut lv_ev,
+        LeaveWorldTeamRequest {
+            PlayerId: 2,
+            Reason: Some(WorldTeamLeaveReason::Initiative),
+        },
+    )
+    .expect("leave world");
+    crate::network::handlers::coop::flush_pending_coop_scene_events(&mut h_guest.state);
+    let return_joins: Vec<JoinSceneNotify> = h_guest.drain_decoded(JoinSceneNotify::MSG_ID);
+    assert_eq!(return_joins.len(), 1);
+    let ret_sc = return_joins[0].SceneInfo.as_ref().unwrap();
+    assert_eq!(ret_sc.OwnerId, 2);
+    assert_eq!(ret_sc.Mode, Some(SceneMode::Single));
+
+    crate::network::handlers::coop::flush_pending_coop_scene_events(&mut h_host.state);
+    let host_leave_ids = h_host.drain_push_msg_ids();
+    assert!(host_leave_ids.contains(&EntityRemoveNotify::MSG_ID));
+    assert!(host_leave_ids.contains(&LeaveSceneNotify::MSG_ID));
+    let pos_mode = host_leave_ids
+        .iter()
+        .position(|id| *id == ChangeSceneModeNotify::MSG_ID)
+        .expect("ChangeSceneModeNotify(Single)");
+    let pos_end = host_leave_ids
+        .iter()
+        .position(|id| *id == ChangeSceneModeEndNotify::MSG_ID)
+        .expect("ChangeSceneModeEndNotify");
+    let pos_grp = host_leave_ids
+        .iter()
+        .rposition(|id| *id == UpdateSceneGroupDataNotify::MSG_ID)
+        .expect("UpdateSceneGroupDataNotify after leaving");
+    assert!(
+        pos_mode < pos_end && pos_end < pos_grp,
+        "PeerLeftScene must send ChangeSceneMode(Single)+End BEFORE UpdateSceneGroupDataNotify so SceneTeamModel finishes LoadTeamPromise: {host_leave_ids:?}"
+    );
 }

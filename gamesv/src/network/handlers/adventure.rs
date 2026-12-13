@@ -693,7 +693,7 @@ pub fn handle_adventure_manual_request(
             dungeon_unlocks.push(dd.Id);
         }
         targets.push(DetectionTarget {
-            Id: dd.DungeonId,
+            Id: dd.Id,
             Type: Some(DetectionType::Dungeon),
             UnlockState: unlocked,
             DetectionId: dd.Id,
@@ -774,13 +774,13 @@ pub fn handle_weekly_framework_info_request(
     state: &mut State,
     _req: WeeklyFrameworkInfoRequest,
 ) -> Result<WeeklyFrameworkInfoResponse, String> {
-    let now_ms = quest_engine::tree::now_ms_pub();
+    let now_s = sonoro_gamesv_logic::helpers::energy::now_seconds();
     let progress_comp = &state.player_components.progress;
     let rows = state.assets.reward_index.get_rows("WeeklyFrameAward");
     let score_tasks: Vec<i32> = if rows.is_empty() {
         [1000, 2000, 3000, 4000, 5000, 6000]
             .into_iter()
-            .filter(|tid| !progress_comp.info.has_claim(&format!("weekly_fw:{tid}")))
+            .filter(|tid| progress_comp.info.has_claim(&format!("weekly_fw:{tid}")))
             .collect()
     } else {
         rows.iter()
@@ -792,7 +792,7 @@ pub fn handle_weekly_framework_info_request(
                         && progress_comp
                             .info
                             .has_claim(&format!("weekly_fw:{threshold}")));
-                (!claimed).then_some(if id > 0 { id } else { threshold })
+                claimed.then_some(if id > 0 { id } else { threshold })
             })
             .collect()
     };
@@ -800,8 +800,8 @@ pub fn handle_weekly_framework_info_request(
         ErrorCode: Some(ErrorCode::Success),
         FrameworkInfo: Some(WeeklyFrameworkInfo {
             ConfigId: 1,
-            BeginTime: now_ms - 86_400_000,
-            EndTime: now_ms + 604_800_000,
+            BeginTime: now_s.saturating_sub(86_400),
+            EndTime: now_s.saturating_add(604_800),
             ScoreTasks: score_tasks,
             WorldLevel: state.player_components.basic.info.attributes.cur_world_level.max(1),
             ..Default::default()
@@ -888,12 +888,17 @@ pub fn handle_get_adventure_reward_request(
     state: &mut State,
     req: GetAdventureRewardRequest,
 ) -> Result<GetAdventureRewardResponse, String> {
-    if claim_single_adventure_task(state, req.Id)? {
+    let ok = claim_single_adventure_task(state, req.Id)?;
+    if ok {
         state.dirty_saves.mark_progress_dirty();
     }
     Ok(GetAdventureRewardResponse {
         Id: req.Id,
-        Code: Some(ErrorCode::Success),
+        Code: Some(if ok {
+            ErrorCode::Success
+        } else {
+            ErrorCode::RequestParamError
+        }),
     })
 }
 
@@ -1179,6 +1184,7 @@ pub fn handle_normal_monster_manual_info_request(
     state: &mut State,
     req: NormalMonsterManualInfoRequest,
 ) -> Result<NormalMonsterManualInfoResponse, String> {
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
     let eval_ctx = state.eval_context();
     let monster_gates = load_detection_gates(&state.assets, "MonsterDetection");
     let targets = state
@@ -1187,7 +1193,10 @@ pub fn handle_normal_monster_manual_info_request(
         .monster_detection
         .items
         .iter()
-        .filter(|md| req.DetectionId <= 0 || md.Id == req.DetectionId)
+        .filter(|md| {
+            !(pre_4_0 && client_compat::is_v4_only_monster_detection(md.Id))
+                && (req.DetectionId <= 0 || md.Id == req.DetectionId)
+        })
         .map(|md| {
             let unlocked = is_detection_unlocked(&eval_ctx, &monster_gates, md.Id, false)
                 || (md.MonsterInfoId > 0
@@ -1196,10 +1205,16 @@ pub fn handle_normal_monster_manual_info_request(
                         .progress
                         .info
                         .has_claim(&format!("det_unlock:{}", md.Id)));
+            let refresher = state
+                .player_components
+                .progress
+                .info
+                .get_key_int(&format!("det_cd:m:{}", md.Id));
             DetectionTarget {
                 Id: md.Id,
                 Type: Some(DetectionType::NormalMonster),
                 UnlockState: unlocked,
+                RefresherTime: refresher,
                 DetectionId: md.Id,
                 ..Default::default()
             }
@@ -1263,27 +1278,31 @@ pub fn handle_weekly_framework_score_reward_request(
             continue;
         }
         dirty = true;
-        let mut rctx = state.reward_context();
-        reward::grant_table_reward(
-            &mut rctx,
-            "WeeklyFrameAward",
-            matched.key,
-            false,
-            true,
-            19500,
-            &[
-                reward::RewardItem {
-                    item_id: 3,
-                    count: 80,
-                },
-                reward::RewardItem {
-                    item_id: 2,
-                    count: 20000,
-                },
-            ],
-            None,
+        let drop_or_ex_id = matched.drop_id;
+        let world_lv = state.player_components.basic.info.attributes.cur_world_level.max(1);
+        let resolved_drop = reward::resolve_exchange_reward_drop_id(
+            &state.assets,
+            drop_or_ex_id,
+            world_lv,
         )
-        .map_err(|e| e.to_string())?;
+        .unwrap_or(drop_or_ex_id);
+        let mut grants = Vec::new();
+        if resolved_drop > 0 {
+            reward::collect_drop_items(&state.assets, resolved_drop, &mut grants);
+        }
+        if grants.is_empty() {
+            grants.push(reward::RewardItem {
+                item_id: 3,
+                count: 80,
+            });
+            grants.push(reward::RewardItem {
+                item_id: 2,
+                count: 20000,
+            });
+        }
+        let mut rctx = state.reward_context();
+        reward::grant_items(&mut rctx, resolved_drop, true, &grants, 19500)
+            .map_err(|e| e.to_string())?;
     }
     if dirty {
         state.dirty_saves.mark_progress_dirty();

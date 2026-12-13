@@ -159,14 +159,20 @@ impl Account {
                 continue;
             }
             let account_path = format!("account/{}", entry.basename());
-            let Some(mut login) = file_util::load_zon::<LoginAccount>(fs, &account_path)? else {
+            let changed = fs.modify_file(&account_path, |existing| {
+                let Some(bytes) = existing else {
+                    return Ok((None, false));
+                };
+                let mut login: LoginAccount = file_util::parse_zon(bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                login.sex = sex;
+                let data = file_util::serialize_zon(&login)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                Ok((Some(data), true))
+            })?;
+            if changed {
                 return Ok(());
-            };
-            login.sex = sex;
-            let data = file_util::serialize_zon(&login)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-            fs.write_file(&account_path, &data)?;
-            return Ok(());
+            }
         }
         Ok(())
     }

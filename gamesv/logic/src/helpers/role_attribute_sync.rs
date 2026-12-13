@@ -55,7 +55,11 @@ pub fn refresh_role_with_dirty<S: PushSink + ?Sized>(
 ) -> io::Result<()> {
     let mut target_idx = None;
     for idx in 0..scene.entities.len() {
-        if scene.entities[idx].config.config_id != role_id {
+        let cfg = &scene.entities[idx].config;
+        if cfg.entity_type != crate::component::entity::small::EntityType::Player
+            || cfg.config_type != crate::component::entity::small::ConfigType::Character
+            || cfg.config_id != role_id
+        {
             continue;
         }
         if scene.entities[idx].attribute.is_none() {

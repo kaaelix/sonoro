@@ -13,8 +13,8 @@ use sonoro_gamesv_logic::helpers::{
     reward, role as role_helper,
 };
 use sonoro_proto::enums::{
-    DetectionTargetChangeReason, DetectionType, EAttributeType, ErrorCode, LivingStatus,
-    PhBaCostType, PhantomFuncValue, PhantomSettingType, TeleportReason,
+    DetectionTargetChangeReason, DetectionType, EAttributeType, ENetPingState, ErrorCode,
+    LivingStatus, PhBaCostType, PhantomFuncValue, PhantomSettingType, TeleportReason,
 };
 use sonoro_proto::wire::PbEnum;
 use sonoro_proto::pb::{
@@ -48,7 +48,7 @@ use sonoro_proto::pb::{
     PhantomManageConfigRequest, PhantomManageConfigResponse, PhantomManageConfigUpdateRequest,
     PhantomManageConfigUpdateResponse, PhantomSettingBatchUpdateRequest,
     PhantomSettingBatchUpdateResponse, PhotoMemoryRequest, PhotoMemoryResponse,
-    PlayerGameTokenRequest, PlayerGameTokenResponse, PlayerNetStatePush,
+    PlayerGameTokenRequest, PlayerGameTokenResponse, PlayerNetStateNotify, PlayerNetStatePush,
     PlayerNetStateS2cNotify, PlayerXboxBlockListRequest, PlayerXboxBlockListResponse,
     TeamRecommendInfo, TeamRecommendRole,
     TeamRecommendRoleInfo, TeamRecommendTeammate,
@@ -490,7 +490,7 @@ pub fn handle_phantom_manage_config_request(
     let pc = &state.player_components.progress;
     let mut auto_lock = Vec::new();
     let mut auto_disuse = Vec::new();
-    for i in 0..5 {
+    for i in 0..25 {
         if let Some(cfg) = pb_kv::load_msg::<PhantomManageConfig>(pc, &format!("phantom_mgr:lock:{i}")) {
             auto_lock.push(cfg);
         }
@@ -1055,6 +1055,22 @@ pub fn handle_item_exchange_info_request(
     state: &mut State,
     _req: ItemExchangeInfoRequest,
 ) -> Result<ItemExchangeInfoResponse, String> {
+    let cur_day = (sonoro_gamesv_logic::helpers::energy::now_seconds() - 4 * 3_600).div_euclid(86_400);
+    if state.player_components.progress.info.get_key_int("shop:ex_reset_day") != cur_day {
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int("shop:ex_reset_day", cur_day);
+        state
+            .player_components
+            .progress
+            .info
+            .shop
+            .item_exchange_counts
+            .clear();
+        state.dirty_saves.mark_progress_dirty();
+    }
     let counts = &state.player_components.progress.info.shop.item_exchange_counts;
     let infos: Vec<ItemExchangeInfo> = if !state.assets.tables.item_exchange_content.items.is_empty()
     {
@@ -1240,7 +1256,7 @@ pub fn handle_level_play_state_request(
         dict.entry(lpid).or_insert_with(|| LevelPlayStateMsg {
             LevelPlayEntityId: lpid,
             ExploratoryType: resolve_level_play_exploratory_type(state, &mark_subtypes, lpid),
-            StateType: 2,
+            StateType: 3,
             CompleteNumber: 1,
             IsUnlocked: true,
             LevelPlayMarkUnlock: true,
@@ -1935,13 +1951,34 @@ pub fn handle_character_death_push(
 
 pub fn handle_player_net_state_push(
     state: &mut State,
-    _push: PlayerNetStatePush,
+    push: PlayerNetStatePush,
 ) -> Result<(), String> {
     let uid = i64::from(state.player_id);
     let _ = state.conn.push_msg(
         PlayerNetStateS2cNotify::MSG_ID,
         &PlayerNetStateS2cNotify { Uid: uid },
     );
+    if let Some(coop) = state.coop_service.as_ref()
+        && coop.has_room_peers(state.player_id)
+    {
+        let ping_state = if push.RttMs < 0 {
+            ENetPingState::Unknown
+        } else if push.RttMs <= 80 {
+            ENetPingState::Great
+        } else if push.RttMs <= 200 {
+            ENetPingState::Good
+        } else {
+            ENetPingState::Poor
+        };
+        coop.broadcast_room_except(
+            state.player_id,
+            PlayerNetStateNotify::MSG_ID,
+            &PlayerNetStateNotify {
+                PlayerId: state.player_id,
+                PingState: Some(ping_state),
+            },
+        );
+    }
     Ok(())
 }
 

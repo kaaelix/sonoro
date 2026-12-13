@@ -363,6 +363,7 @@ pub struct Scene {
     pub plot_saved_slot_entity_id: i64,
     /// Role entities of the Echo (Phantom) group while ChangePhantomFormation is in effect.
     pub phantom_role_entity_ids: Vec<i64>,
+    pub phantom_formation_id: i32,
     /// Role of the Echo group the client switched to (SwitchRoleRequest); 0 = the battle role.
     pub phantom_cur_role: i32,
     pub pending_flows: Vec<ScenePendingFlow>,
@@ -446,6 +447,9 @@ pub struct Scene {
     pub cheat_speed_mult: i32,
     pub cheat_atk_speed: i32,
     pub cheat_stat_boost: u8,
+    pub coop_guest_mode: bool,
+    pub coop_is_multi: bool,
+    pub coop_role_entity_base: i64,
 }
 
 impl Scene {
@@ -544,6 +548,7 @@ impl Scene {
             plot_saved_slot_role_id: 0,
             plot_saved_slot_entity_id: -1,
             phantom_role_entity_ids: Vec::new(),
+            phantom_formation_id: 0,
             phantom_cur_role: 0,
             pending_flows: Vec::new(),
             pending_deferred_actions: Vec::new(),
@@ -626,6 +631,9 @@ impl Scene {
             cheat_speed_mult: 100,
             cheat_atk_speed: 100,
             cheat_stat_boost: 0,
+            coop_guest_mode: false,
+            coop_is_multi: false,
+            coop_role_entity_base: 0,
         }
     }
 
@@ -2192,14 +2200,24 @@ impl Scene {
             })
             .collect();
         for combine_entity_id in affected {
-            if let Some(relation) = self.combine_relations.remove(&combine_entity_id)
-                && relation.target_entity_id == entity_id
-                && combine_entity_id != entity_id
-            {
-                self.pending_combine_detaches.push(CombineDetach {
-                    combine_entity_id,
-                    target_entity_id: relation.target_entity_id,
-                });
+            if let Some(relation) = self.combine_relations.remove(&combine_entity_id) {
+                if let Some(ent) = self.entity_mut(combine_entity_id)
+                    && let Some(ca) = ent.character_attach.as_mut()
+                {
+                    ca.pb_combine_target_server_id = 0;
+                }
+                if let Some(target) = self.entity_mut(relation.target_entity_id)
+                    && let Some(ca) = target.character_attach.as_mut()
+                {
+                    ca.pb_combine_part_info_list
+                        .retain(|info| info.EntityId != combine_entity_id);
+                }
+                if relation.target_entity_id == entity_id && combine_entity_id != entity_id {
+                    self.pending_combine_detaches.push(CombineDetach {
+                        combine_entity_id,
+                        target_entity_id: relation.target_entity_id,
+                    });
+                }
             }
         }
     }
@@ -2236,11 +2254,7 @@ impl Scene {
     }
 
     pub fn record_buff_kill(&mut self, eid: i64) {
-        if self
-            .entity(eid)
-            .is_some_and(|e| e.config.entity_type != EntityType::Player)
-            && !self.pending_buff_kills.contains(&eid)
-        {
+        if self.entity(eid).is_some() && !self.pending_buff_kills.contains(&eid) {
             self.pending_buff_kills.push(eid);
         }
     }
@@ -2844,6 +2858,26 @@ impl Scene {
                     && (timer_type.is_empty() || t.timer_type == timer_type)
             })
             .map(|t| t.node_id)
+    }
+
+    pub fn is_bt_timer_paused(&self, bt_type: BtType, owner_id: i32, node_id: i32) -> bool {
+        Self::slice_has_paused_bt_timer(&self.bt_timers, bt_type, owner_id, node_id)
+    }
+
+    pub fn slice_has_paused_bt_timer(
+        bt_timers: &[ActiveBtTimer],
+        bt_type: BtType,
+        owner_id: i32,
+        node_id: i32,
+    ) -> bool {
+        let want_lp = bt_type == BtType::BtTypeLevelPlay;
+        bt_timers.iter().any(|t| {
+            t.paused
+                && t.owner_id == owner_id
+                && t.node_id == node_id
+                && (t.inc_id == 0
+                    || crate::helpers::quest_types::decode_tree_inc_id(t.inc_id).0 == want_lp)
+        })
     }
 
     pub fn remove_bt_timers_for_owner(&mut self, owner_id: i32) {

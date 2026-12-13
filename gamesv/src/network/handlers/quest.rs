@@ -15,11 +15,13 @@ use sonoro_proto::pb::{
     FocusQuestSetNotify, QuestActionRequest, QuestActionResponse, QuestBranchRequest,
     QuestBranchResponse, QuestBranchSelectRequest, QuestBranchSelectResponse,
     QuestFinishActionEndRequest, QuestFinishActionEndResponse, QuestFinishActionRequest,
-    QuestFinishActionResponse, QuestRedDotRequest, QuestRedDotResponse, QuestReviewInfoRequest,
-    QuestFocusInfoNotify, QuestReviewInfoResponse, QuestTreeInfoRequest, QuestTreeInfoResponse,
-    RoleFavorAcceptQuestRequest, RoleFavorAcceptQuestResponse, RoleQuestAcceptRequest,
-    RoleQuestAcceptResponse, SetFocusModeDeterCondRequest, SetFocusModeDeterCondResponse,
-    SetQuestFocusModeRequest, SetQuestFocusModeResponse, SubmitAwakeAndLoadEntityNodeRequest,
+    QuestFinishActionResponse, QuestFocusInfoNotify, QuestRedDotRequest, QuestRedDotResponse,
+    QuestReviewEntryInfo, QuestReviewInfoNotify, QuestReviewInfoRequest,
+    QuestReviewInfoResponse, QuestReviewLineInfo, QuestReviewNodeInfo, QuestReviewTabInfo,
+    QuestTreeInfoRequest, QuestTreeInfoResponse, RoleFavorAcceptQuestRequest,
+    RoleFavorAcceptQuestResponse, RoleQuestAcceptRequest, RoleQuestAcceptResponse,
+    SetFocusModeDeterCondRequest, SetFocusModeDeterCondResponse, SetQuestFocusModeRequest,
+    SetQuestFocusModeResponse, SubmitAwakeAndLoadEntityNodeRequest,
     SubmitAwakeAndLoadEntityNodeResponse, SubmitNodeRequest, SubmitNodeResponse,
     SubmitPhotoNodeRequest, SubmitPhotoNodeResponse, TimerEndRequest, TimerEndResponse,
     TraceQuestNotify, TraceQuestRequest, TraceQuestResponse,
@@ -29,10 +31,134 @@ use super::State;
 
 pub fn handle_quest_review_info_request(
     state: &mut State,
+    _events: &mut EventQueue,
     _req: QuestReviewInfoRequest,
 ) -> Result<QuestReviewInfoResponse, String> {
-    let finished_cnt = i64::try_from(state.player_components.quest.info.finished_quests.len())
-        .unwrap_or(i64::MAX);
+    let qinfo = &state.player_components.quest.info;
+    let finished_cnt = i64::try_from(qinfo.finished_quests.len()).unwrap_or(i64::MAX);
+    let mut entry_infos = Vec::new();
+    let mut tab_infos = Vec::new();
+    let mut line_infos = Vec::new();
+    let mut node_infos = Vec::new();
+
+    if let Some(db) = state.assets.tables.assets_db() {
+        let parse_rows = |name: &str| -> Vec<serde_json::Value> {
+            db.read_raw_file(name)
+                .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(&s).ok())
+                .unwrap_or_default()
+        };
+        let has_quest = |qid: i32| qinfo.has_finished_quest(qid) || qinfo.has_active_quest(qid);
+        let ch1_unlocked = qinfo.has_finished_quest(quest_engine::PROLOGUE_QUEST_ID)
+            || !qinfo.finished_quests.is_empty();
+        let ch2_unlocked = has_quest(125000126)
+            || qinfo
+                .finished_quests
+                .iter()
+                .chain(qinfo.active_quests.iter().map(|q| &q.quest_id))
+                .any(|&qid| (125_000_000..=125_999_999).contains(&qid));
+        let ch3_unlocked = has_quest(121000038)
+            || qinfo
+                .finished_quests
+                .iter()
+                .chain(qinfo.active_quests.iter().map(|q| &q.quest_id))
+                .any(|&qid| (121_000_000..=121_999_999).contains(&qid));
+
+        for row in parse_rows("QuestReviewEntry") {
+            let entry_id = row.get("Id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if entry_id <= 0 {
+                continue;
+            }
+            let related = row
+                .get("RelatedQuest")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_i64().map(|x| x as i32))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let show = if related.is_empty() {
+                ch1_unlocked
+            } else {
+                related.iter().any(|&qid| has_quest(qid))
+            };
+            entry_infos.push(QuestReviewEntryInfo {
+                EntryId: entry_id,
+                ShowCondition: show,
+                HideCondition: false,
+            });
+        }
+        for row in parse_rows("QuestReviewTab") {
+            let tab_id = row.get("Id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if tab_id <= 0 {
+                continue;
+            }
+            let unlocked = match tab_id {
+                1 => ch1_unlocked,
+                2 => ch2_unlocked,
+                3 => ch3_unlocked,
+                _ => ch2_unlocked,
+            };
+            tab_infos.push(QuestReviewTabInfo {
+                TabId: tab_id,
+                UnlockCondition: unlocked,
+            });
+        }
+        for row in parse_rows("QuestReviewLine") {
+            let line_id = row.get("Id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if line_id <= 0 {
+                continue;
+            }
+            let show = match line_id / 1000 {
+                1 => ch1_unlocked,
+                2 => ch2_unlocked,
+                3 => ch3_unlocked,
+                _ => ch2_unlocked,
+            };
+            line_infos.push(QuestReviewLineInfo {
+                LineId: line_id,
+                ShowCondition: show,
+                DestroyCondition: false,
+            });
+        }
+        for row in parse_rows("QuestReviewNode") {
+            let node_id = row.get("Id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let qline = row.get("QuestLine").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if node_id <= 0 {
+                continue;
+            }
+            let (unlocked, in_prog, finished) = match qline / 1000 {
+                1 => (ch1_unlocked, false, qinfo.has_finished_quest(quest_engine::PROLOGUE_QUEST_ID)),
+                2 => (
+                    ch2_unlocked,
+                    qinfo.has_active_quest(125000126),
+                    qinfo.has_finished_quest(125000126),
+                ),
+                3 => (
+                    ch3_unlocked,
+                    qinfo.has_active_quest(121000038),
+                    qinfo.has_finished_quest(121000038),
+                ),
+                _ => (ch2_unlocked, false, false),
+            };
+            node_infos.push(QuestReviewNodeInfo {
+                NodeId: node_id,
+                UnlockCondition: unlocked,
+                InProgressCondition: in_prog,
+                FinishCondition: finished,
+            });
+        }
+    }
+
+    state.conn.push_msg(
+        QuestReviewInfoNotify::MSG_ID,
+        &QuestReviewInfoNotify {
+            EntryInfos: entry_infos,
+            TabInfos: tab_infos,
+            NodeInfos: node_infos,
+            LineInfos: line_infos,
+        },
+    );
     state
         .player_components
         .progress
@@ -529,10 +655,15 @@ pub fn handle_bt_rollback_request(
     req: BtRollbackRequest,
 ) -> Result<BtRollbackResponse, String> {
     let mut qctx = state.quest_context(events);
-    quest_engine::events::on_client_bt_rollback(&mut qctx, req.TreeOwnerId, req.TreeIncId, req.Select)
-        .map_err(|e| e.to_string())?;
+    let err_id = quest_engine::events::on_client_bt_rollback(
+        &mut qctx,
+        req.TreeOwnerId,
+        req.TreeIncId,
+        req.Select,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(BtRollbackResponse {
-        ErrorId: Some(ErrorCode::Success),
+        ErrorId: Some(err_id),
     })
 }
 
@@ -744,26 +875,28 @@ pub fn handle_submit_awake_and_load_entity_node_request(
             cond,
         );
     }
-    if is_lp {
+    let err_code = if is_lp {
         if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(&mut qctx) {
-            let _ = level_play::on_submit_level_play_node(
+            if level_play::on_submit_level_play_node(
                 &mut lp_ctx,
                 req.TreeOwnerId,
                 req.TreeIncId,
                 req.NodeId,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            {
+                ErrorCode::Success
+            } else {
+                ErrorCode::ErrTreeNodeNotActive
+            }
+        } else {
+            ErrorCode::ErrTreeNodeNotActive
         }
     } else {
-        let _ = quest_engine::events::on_submit_node(
-            &mut qctx,
-            req.TreeOwnerId,
-            req.TreeIncId,
-            req.NodeId,
-        )
-        .map_err(|e| e.to_string())?;
-    }
+        quest_engine::events::on_submit_node(&mut qctx, req.TreeOwnerId, req.TreeIncId, req.NodeId)
+            .map_err(|e| e.to_string())?
+    };
     Ok(SubmitAwakeAndLoadEntityNodeResponse {
-        ErrorCode: Some(ErrorCode::Success),
+        ErrorCode: Some(err_code),
     })
 }

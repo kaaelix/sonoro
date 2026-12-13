@@ -307,10 +307,26 @@ pub fn handle_phantom_level_up_request(
         }
     }
 
-    if item_exp_total > 0 {
-        let exp_coin = ((i64::from(item_exp_total) * 10) / 100).max(1) as i32;
-        add_consume(&mut consumes, 2, exp_coin);
+    let applied_exp = exp_total.saturating_sub(excess_exp).max(0);
+    if applied_exp > 0 {
+        let exp_coin = ((i64::from(applied_exp) * 100) / 1000).min(i64::from(i32::MAX)) as i32;
+        if exp_coin > 0 {
+            add_consume(&mut consumes, 2, exp_coin);
+        }
     }
+
+    for (item_id, req_cnt) in consumes.iter_mut() {
+        if let Some(ref_cnt) = refund_map.get_mut(item_id)
+            && *ref_cnt > 0
+            && *req_cnt > 0
+        {
+            let netted = (*req_cnt).min(*ref_cnt);
+            *req_cnt -= netted;
+            *ref_cnt -= netted;
+        }
+    }
+    consumes.retain(|_, cnt| *cnt > 0);
+    refund_map.retain(|_, cnt| *cnt > 0);
 
     let mut cost_items = Vec::new();
     consume::append_int_map(&mut cost_items, &consumes);
@@ -376,10 +392,14 @@ pub fn handle_phantom_level_up_request(
         });
     }
 
+    let mut overflow_item_map = BTreeMap::new();
     if !refund_map.is_empty() {
         let refunds: Vec<reward::RewardItem> = refund_map
             .into_iter()
-            .map(|(item_id, count)| reward::RewardItem { item_id, count })
+            .map(|(item_id, count)| {
+                *overflow_item_map.entry(item_id).or_insert(0) += count;
+                reward::RewardItem { item_id, count }
+            })
             .collect();
         let mut rctx = state.reward_context();
         reward::grant_items(&mut rctx, 0, false, &refunds, 0).map_err(|e| e.to_string())?;
@@ -424,7 +444,6 @@ pub fn handle_phantom_level_up_request(
         shared::refresh_role_entities(state, &changed_roles)?;
     }
 
-    let mut overflow_item_map = BTreeMap::new();
     if excess_exp > 0 {
         let mut rem = excess_exp;
         let echo_pots = [
@@ -653,6 +672,12 @@ pub fn handle_phantom_polish_request(
             ..Default::default()
         });
     };
+    if item_config.QualityId < 5 {
+        return Ok(PhantomPolishResponse {
+            ErrorCode: Some(ErrorCode::ErrPhantomBatchPolishNoValidItem),
+            ..Default::default()
+        });
+    }
     let Some(rarity_cfg) = state
         .assets
         .tables
@@ -944,6 +969,12 @@ pub fn handle_phantom_vice_polish_request(
             ..Default::default()
         });
     };
+    if item_config.QualityId < 5 {
+        return Ok(PhantomVicePolishResponse {
+            ErrorCode: Some(ErrorCode::ErrPhantomVicePolishItemPropLimit),
+            ..Default::default()
+        });
+    }
     let Some(max_sub_props) =
         echo_info::max_unlocked_sub_prop_count(&state.assets, item_config.QualityId)
     else {
@@ -1099,6 +1130,9 @@ fn validate_main_prop_polish(
     item_config: &PhantomItemConfig,
     prop_item_id: i32,
 ) -> Option<ErrorCode> {
+    if item.level != 0 || item.exp != 0 {
+        return Some(ErrorCode::ErrPhantomRefiningDeveloped);
+    }
     find_main_property_with_prop(assets, item_config.MainProp.RandGroupId, prop_item_id)
         .ok_or(ErrorCode::ErrPhantomBatchPolishPropNotMatch)
         .err()

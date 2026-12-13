@@ -1515,7 +1515,7 @@ pub fn push_role_metadata_notifies<S: PushSink + ?Sized>(
         RoleChangeUnlockNotify::MSG_ID,
         &RoleChangeUnlockNotify {
             UnlockRoleIds: main_role_unlock_list(assets, basic_comp.info.attributes.sex),
-            NextAllowChangeTime: 0,
+            NextAllowChangeTime: basic_comp.info.next_sex_change_time,
         },
     );
 

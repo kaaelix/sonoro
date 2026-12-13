@@ -76,7 +76,7 @@ pub fn handle_get_music_info_request(
         .player_components
         .progress
         .info
-        .get_key_int("music:cur_id") as i32;
+        .get_key_int("phantom_music:cur") as i32;
     let cur_music_id = if stored_cur > 0 && unlocked_music_ids.contains(&stored_cur) {
         stored_cur
     } else {
@@ -108,14 +108,6 @@ pub fn handle_favorite_music_motorcycle_update_request(
         .info
         .replace_favorite_music_ids(favorites);
     state.dirty_saves.mark_music_dirty();
-    if let Some(&first_fav) = state.player_components.music.info.favorite_music_ids.first() {
-        let _ = pb_kv::persist_int(
-            &mut state.dirty_saves,
-            &mut state.player_components.progress,
-            "music:cur_id",
-            i64::from(first_fav),
-        );
-    }
     Ok(FavoriteMusicMotorCycleUpdateResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

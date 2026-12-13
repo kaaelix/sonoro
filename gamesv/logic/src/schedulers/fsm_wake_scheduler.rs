@@ -81,13 +81,14 @@ impl FsmWakeScheduler {
 
     pub fn cancel_entity(&mut self, entity_id: i64) {
         self.dirty_set.remove(&entity_id);
-        let mut index = 0;
-        while index < self.heap.len() {
-            if self.heap[index].entity_id == entity_id {
-                let _ = self.remove_at(index);
-            } else {
-                index += 1;
-            }
+        let targets: Vec<(i32, WakeKind)> = self
+            .heap
+            .iter()
+            .filter(|e| e.entity_id == entity_id)
+            .map(|e| (e.fsm_id, e.kind))
+            .collect();
+        for (fsm_id, kind) in targets {
+            self.cancel(entity_id, fsm_id, kind);
         }
     }
 

@@ -183,12 +183,14 @@ pub fn handle_role_update_develop_target_request(
     state: &mut State,
     req: RoleUpdateDevelopTargetRequest,
 ) -> Result<RoleUpdateDevelopTargetResponse, String> {
-    let k = format!("role_dev_target:{}", req.RoleId);
-    state
-        .player_components
-        .progress
-        .info
-        .set_key_int(&k, i64::from(req.PlanId));
+    let info = &mut state.player_components.progress.info;
+    info.set_key_int("dev:target_role", i64::from(req.RoleId));
+    info.set_key_int("dev:target_plan", i64::from(req.PlanId));
+    info.set_key_int("dev:target_phantom", i64::from(req.FirstPhantomId));
+    info.set_key_int(
+        &format!("role_dev_target:{}", req.RoleId),
+        i64::from(req.PlanId),
+    );
     state.dirty_saves.mark_progress_dirty();
     Ok(RoleUpdateDevelopTargetResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -219,14 +221,23 @@ pub fn build_short_message_infos(
         let saved_last = progress_comp.info.get_key_int(&format!("sm:last:{cid}"));
         let last_cid = if saved_last > 0 { saved_last as i32 } else { cid };
         let unlock_time = progress_comp.info.get_key_int(&format!("sm:time:{cid}"));
+        let opt_prefix = format!("sm:opt:{cid}:");
+        let mut options = BTreeMap::new();
+        for entry in &progress_comp.info.dynamic.ints {
+            if let Some(opt_str) = entry.key.strip_prefix(&opt_prefix)
+                && let Ok(opt_id) = opt_str.parse::<i32>()
+            {
+                options.insert(opt_id, entry.val as i32);
+            }
+        }
         infos.push(ShortMessageInfo {
             ConfigId: cid,
             LastConfigId: last_cid,
             IsRead: progress_comp.info.has_claim(&format!("sm:read:{cid}")),
             IsReceived: progress_comp.info.has_claim(&format!("sm:recv:{cid}")),
+            Options: options,
             IsFinish: progress_comp.info.has_claim(&format!("sm:fin:{cid}")),
             UnlockTime: if unlock_time > 0 { unlock_time } else { 1 },
-            ..Default::default()
         });
     }
     infos
@@ -547,6 +558,7 @@ pub fn handle_battle_pass_request(
     let pc = &state.player_components.progress;
     let lvl = (pc.info.get_key_int("bp:level") as i32).max(1);
     let exp = pc.info.get_key_int("bp:exp").max(0) as i32;
+    let weekly_exp = pc.info.get_key_int("bp:weekly_exp").max(0) as i32;
     let paid_raw = pc.info.get_key_int("bp:paid");
     let pay_status = if paid_raw >= 2 {
         BattlePassPayStatus::Advanced
@@ -581,7 +593,7 @@ pub fn handle_battle_pass_request(
             Id: bp_id,
             Level: lvl,
             Exp: exp,
-            WeeklyTotalExp: exp,
+            WeeklyTotalExp: weekly_exp,
             PayStatus: Some(pay_status),
             TakenRewards: taken,
             BeginTime: now_s - 86_400,
@@ -987,7 +999,7 @@ pub fn handle_battle_pass_task_take_request(
             &BattlePassExpUpdateNotify {
                 Level: cur_lvl,
                 Exp: cur_exp,
-                WeeklyTotalExp: weekly_exp.max(cur_lvl * step_exp + cur_exp),
+                WeeklyTotalExp: weekly_exp,
                 RecurringRewards: Vec::new(),
             },
         );
@@ -2068,19 +2080,53 @@ pub fn handle_total_top_up_score_info_request(
     state: &mut State,
     _req: TotalTopUpScoreInfoRequest,
 ) -> Result<TotalTopUpScoreInfoResponse, String> {
-    let score = state
-        .player_components
-        .progress
-        .info
-        .get_key_int("topup:score")
-        .max(0) as i32;
+    let pre_4_0 = client_compat::is_player_pre_4_0(state.player_id);
+    let mut infos = Vec::new();
+    let mut pay_items: Vec<_> = state.assets.tables.pay_item.items.iter().collect();
+    pay_items.sort_by_key(|cfg| cfg.Id);
+    for cfg in pay_items {
+        let prev_count = state
+            .player_components
+            .progress
+            .info
+            .get_key_int(&format!("payitem:{}", cfg.Id));
+        let bonus = if prev_count == 0 && cfg.SpecialBonusItemCount > 0 {
+            cfg.SpecialBonusItemCount
+        } else {
+            cfg.BonusItemCount
+        };
+        infos.push(TotalTopUpScoreInfo {
+            Id: cfg.Id,
+            GoodsId: cfg.Id,
+            Type: 0,
+            Score: (cfg.ItemCount + bonus).max(1),
+        });
+    }
+    let mut pay_gifts: Vec<_> = state
+        .assets
+        .tables
+        .pay_gift
+        .items
+        .iter()
+        .filter(|cfg| !pre_4_0 || !client_compat::is_v4_only_pay_gift(cfg.Id))
+        .collect();
+    pay_gifts.sort_by_key(|cfg| cfg.Id);
+    for cfg in pay_gifts {
+        let meta = classify_pay_gift(&state.assets, cfg);
+        if !meta.is_active {
+            continue;
+        }
+        let score = pay_gift_topup_score(&state.assets, &meta).max(0) as i32;
+        infos.push(TotalTopUpScoreInfo {
+            Id: cfg.Id,
+            GoodsId: cfg.Id,
+            Type: 1,
+            Score: score,
+        });
+    }
     Ok(TotalTopUpScoreInfoResponse {
         ErrorCode: Some(ErrorCode::Success),
-        Infos: vec![TotalTopUpScoreInfo {
-            Id: 1,
-            Score: score,
-            ..Default::default()
-        }],
+        Infos: infos,
     })
 }
 

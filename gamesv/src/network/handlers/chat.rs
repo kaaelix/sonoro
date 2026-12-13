@@ -124,6 +124,7 @@ pub fn handle_private_chat_request(
         ChatContentType: req.ChatContentType,
         Content: req.Content.clone(),
         UtcTime: (now_millis() / 1000) as i64,
+        MsgId: format!("{sender_uid}-{}", now_millis()).into_bytes(),
         ..Default::default()
     };
     let mut history = load_private_chat_history(state, req.TargetUid);

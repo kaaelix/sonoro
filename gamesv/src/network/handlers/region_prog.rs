@@ -4,7 +4,7 @@ use sonoro_gamesv_logic::component::player::PlayerProgressComponent;
 use sonoro_gamesv_logic::helpers::condition::EvalContext as CondEvalContext;
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::helpers::reward::RewardItem;
-use sonoro_gamesv_logic::helpers::{condition as cond_helper, pb_kv, reward};
+use sonoro_gamesv_logic::helpers::{condition as cond_helper, pb_kv, reward, role as role_helper, role_stats};
 use sonoro_proto::enums::{ErrorCode, RecallQuestStatus, TeleportReason};
 use sonoro_proto::pb::{
     ArrayIntInt, BuildingInfo, EntrustInfo, EntrustRoleInfo, InfrArchiveReadRequest,
@@ -573,12 +573,28 @@ pub fn handle_track_moon_activity_reward_request(
     state: &mut State,
     req: TrackMoonActivityRewardRequest,
 ) -> Result<TrackMoonActivityRewardResponse, String> {
-    claim_ids(
-        state,
-        "trackmoon:act_rw",
-        "TrackMoonActivityReward",
-        &[req.Id],
-    )?;
+    let json_i32 = |o: &serde_json::Map<String, serde_json::Value>, k: &str| {
+        o.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32
+    };
+    let reward_id = state
+        .assets
+        .raw_json_cached("TrackMoonHandbookReward")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| json_i32(o, "Id") == req.Id)
+        .map_or(0, |o| json_i32(o, "RewardInfo"));
+    if reward_id > 0
+        && state
+            .player_components
+            .progress
+            .info
+            .mark_claim(&format!("trackmoon:act_rw:{}", req.Id))
+    {
+        state.dirty_saves.mark_progress_dirty();
+        let mut rctx = state.reward_context();
+        reward::grant_drop_package_popup(&mut rctx, reward_id, 19500)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(TrackMoonActivityRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -1563,7 +1579,77 @@ pub fn handle_newbie_adventure_role_reward_request(
     state: &mut State,
     req: NewbieAdventureRoleRewardRequest,
 ) -> Result<NewbieAdventureRoleRewardResponse, String> {
-    claim_ids(state, "newbie:adv_role", "AdventureRole", &[req.RoleId])?;
+    let valid_role = state
+        .assets
+        .raw_json_cached("AdventureRole")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .any(|o| o.get("RoleId").and_then(|v| v.as_i64()) == Some(i64::from(req.RoleId)))
+        && state
+            .assets
+            .tables
+            .role_info
+            .get_data_by_id(&req.RoleId)
+            .is_some();
+    if !valid_role {
+        return Ok(NewbieAdventureRoleRewardResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
+    if state
+        .player_components
+        .progress
+        .info
+        .mark_claim(&format!("newbie:adv_role:{}", req.RoleId))
+    {
+        state.dirty_saves.mark_progress_dirty();
+        if !state.player_components.role.role_map.contains_key(&req.RoleId) {
+            let new_role =
+                RoleInfo::create_default(&state.assets, req.RoleId).map_err(|e| e.to_string())?;
+            state
+                .player_components
+                .role
+                .role_map
+                .insert(req.RoleId, new_role.clone());
+            state.dirty_saves.mark_role_dirty(req.RoleId);
+            if role_helper::ensure_role_weapon_with_dirty(
+                &state.fs,
+                &state.assets,
+                &mut state.player_components.role,
+                &mut state.player_components.weapon,
+                req.RoleId,
+                Some(&mut state.dirty_saves),
+            )
+            .unwrap_or(false)
+                && let Some(rinfo) = state.player_components.role.role_map.get(&req.RoleId)
+                && let Some(witem) = state.player_components.weapon.weapon_map.get(&rinfo.weapon)
+            {
+                let _ = state.conn.push_msg(
+                    sonoro_proto::pb::WeaponItemAddNotify::MSG_ID,
+                    &sonoro_proto::pb::WeaponItemAddNotify {
+                        WeaponItemList: vec![witem.to_proto(rinfo.weapon)],
+                        Reason: 19500,
+                        ..Default::default()
+                    },
+                );
+            }
+            if let Ok(pb_role) = role_stats::to_client_role_info(
+                &state.assets,
+                &mut state.player_components.role,
+                req.RoleId,
+                &new_role,
+                &state.player_components.weapon,
+                &state.player_components.echo,
+            ) {
+                let _ = state.conn.push_msg(
+                    sonoro_proto::pb::PbGetRoleListNotify::MSG_ID,
+                    &sonoro_proto::pb::PbGetRoleListNotify {
+                        RoleList: vec![pb_role],
+                    },
+                );
+            }
+        }
+    }
     Ok(NewbieAdventureRoleRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

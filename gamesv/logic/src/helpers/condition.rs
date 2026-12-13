@@ -273,7 +273,11 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             let Some(inst_id) = get_param_int(lp, "InstanceId") else {
                 return false;
             };
-            ctx.quest_comp.info.completed_dungeons.contains(&inst_id)
+            let clears = ctx
+                .progress_comp
+                .map_or(0, |pc| pc.info.get_key_int(&format!("inst:clear_cnt:{inst_id}")))
+                .max(i64::from(ctx.quest_comp.info.completed_dungeons.contains(&inst_id)));
+            clears >= i64::from(cond.NeedNum.max(1))
         }
         "LevelPlayComplete" => {
             let Some(raw) = get_param_str(lp, "LevelPlayId") else {
@@ -358,15 +362,103 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             let expected = get_param_int(lp, "VDValueInt").unwrap_or(0);
             ctx.quest_comp.info.get_var_int(vd_name) == expected
         }
-        "CheckClientQuestNodeStatus" | "CheckClientQuest" | "CheckClientQuestNode" => {
+        "CheckClientQuestNode" => {
+            let Some(qid) = get_param_int(lp, "任务Id") else {
+                return false;
+            };
+            let Some(nid) = get_param_int(lp, "步骤Id") else {
+                return false;
+            };
+            // EQuestStepState: 0 = Inactive, 1 = Executing, 2 = Finish
+            let st = get_param_int(lp, "状态")
+                .or_else(|| get_param_int(lp, "State"))
+                .unwrap_or(2);
+            let cur = if ctx.quest_comp.info.has_finished_quest(qid)
+                || ctx.quest_comp.info.has_finished_child_quest(qid, nid)
+                || ctx
+                    .quest_comp
+                    .info
+                    .find_active_quest(qid)
+                    .is_some_and(|aq| aq.is_node_finished(nid))
+            {
+                2
+            } else if ctx
+                .quest_comp
+                .info
+                .find_active_quest(qid)
+                .is_some_and(|aq| aq.is_node_active(nid))
+            {
+                1
+            } else {
+                0
+            };
+            if let Some(op) = get_ope_str(cond.LimitParamsOpe.as_ref(), "Status") {
+                compare_ints(cur, st, op)
+            } else {
+                cur == st
+            }
+        }
+        "CheckClientQuest" => {
+            let Some(qid) = get_param_int(lp, "任务Id") else {
+                return false;
+            };
+            let st = get_param_int(lp, "状态")
+                .or_else(|| get_param_int(lp, "State"))
+                .unwrap_or(3);
+            if let Some(nid) = get_param_int(lp, "步骤Id") {
+                let done = ctx.quest_comp.info.has_finished_quest(qid)
+                    || ctx.quest_comp.info.has_finished_child_quest(qid, nid)
+                    || ctx
+                        .quest_comp
+                        .info
+                        .find_active_quest(qid)
+                        .is_some_and(|aq| aq.is_node_finished(nid));
+                let active = ctx
+                    .quest_comp
+                    .info
+                    .find_active_quest(qid)
+                    .is_some_and(|aq| aq.is_node_active(nid));
+                if let Some(op) = get_ope_str(cond.LimitParamsOpe.as_ref(), "Status") {
+                    let cur = if done {
+                        3
+                    } else if active {
+                        1
+                    } else {
+                        0
+                    };
+                    compare_ints(cur, st, op)
+                } else {
+                    match st {
+                        0 => !done && !active,
+                        1 | 2 => active,
+                        3 | 4 => done,
+                        _ => false,
+                    }
+                }
+            } else {
+                eval_quest_state(ctx, qid, st)
+            }
+        }
+        "CheckClientQuestNodeStatus" => {
             let Some(qid) = get_param_int(lp, "任务Id") else {
                 return false;
             };
             let nid_opt = get_param_int(lp, "步骤Id");
-            let st = get_param_int(lp, "状态").unwrap_or(3);
+            let st = get_param_int(lp, "状态")
+                .or_else(|| get_param_int(lp, "State"))
+                .unwrap_or(4);
             if let Some(nid) = nid_opt {
                 if let Some(op) = get_ope_str(cond.LimitParamsOpe.as_ref(), "Status") {
-                    compare_ints(quest_node_state_value(ctx, qid, nid), st, op)
+                    let cur = quest_node_state_value(ctx, qid, nid);
+                    let adj_cur = if (op == "Eq" || op == "==" || op == "=")
+                        && st == 4
+                        && cur == 3
+                    {
+                        4
+                    } else {
+                        cur
+                    };
+                    compare_ints(adj_cur, st, op)
                 } else {
                     eval_quest_node_status(ctx, qid, nid, st)
                 }
@@ -437,7 +529,22 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
         "RoleLevel" | "CheckRoleLevel" | "RoleLevelAdd" => {
             let req = get_param_int(lp, "Level").unwrap_or(1);
             let op = resolve_limit_op(cond, lp, "Level", "Ge");
-            eval_role_threshold(ctx, lp, RoleThresholdField::Level, req, op)
+            let need = if cond.Type == "RoleLevelAdd" {
+                cond.NeedNum.max(1)
+            } else {
+                1
+            };
+            if need > 1 && get_param_int(lp, "RoleId").is_none() && ctx.target_role_id == 0 {
+                ctx.role_comp.is_some_and(|rc| {
+                    (rc.role_map
+                        .values()
+                        .filter(|role| role_meets_threshold(role, RoleThresholdField::Level, req, op))
+                        .count() as i32)
+                        >= need
+                })
+            } else {
+                eval_role_threshold(ctx, lp, RoleThresholdField::Level, req, op)
+            }
         }
         "RoleFavorLevel" => {
             let req = get_param_int(lp, "Level").unwrap_or(1);
@@ -467,7 +574,22 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
                 return false;
             };
             if gym_id < 0 {
-                (pc.info.challenge.passed_lord_gyms.len() as i32) >= cond.NeedNum.max(1)
+                let req_diff = get_param_int(lp, "Difficulty").unwrap_or(0);
+                let cnt = if req_diff > 0 {
+                    pc.info
+                        .challenge
+                        .passed_lord_gyms
+                        .iter()
+                        .filter(|pass| {
+                            ctx.assets
+                                .and_then(|a| a.tables.lord_gym.get_data_by_id(&pass.gym_id))
+                                .is_some_and(|lg| lg.Difficulty >= req_diff)
+                        })
+                        .count() as i32
+                } else {
+                    pc.info.challenge.passed_lord_gyms.len() as i32
+                };
+                cnt >= cond.NeedNum.max(1)
             } else {
                 pc.info.has_passed_lord_gym(gym_id)
             }
@@ -531,9 +653,9 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             let Some(gid) = get_param_int(lp, "GuideGroupId") else {
                 return false;
             };
-            let target_status = get_param_int(lp, "Status").unwrap_or(2);
+            let target_status = get_param_int(lp, "Status").unwrap_or(4);
             let finished = ctx.guide_comp.is_some_and(|gc| gc.info.has_finished(gid));
-            let cur_status = if finished { 2 } else { 0 };
+            let cur_status = if finished { 4 } else { 0 };
             let ope_opt = get_ope_str(cond.LimitParamsOpe.as_ref(), "Status");
             compare_ints(cur_status, target_status, ope_opt.unwrap_or("Eq"))
         }
@@ -575,16 +697,37 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             false
         }
         "CheckDungeonId" => {
-            let Some(did) = get_param_int(lp, "Id") else {
+            let Some(did) = get_param_int(lp, "Id").or_else(|| get_param_int(lp, "DungeonId")) else {
                 return false;
             };
-            ctx.quest_comp.info.completed_dungeons.contains(&did)
+            ctx.scene.is_some_and(|s| s.instance_id == did)
         }
         "CheckInstPlayNodeState" => {
             let Some(iid) = get_param_int(lp, "InstanceId") else {
                 return false;
             };
-            ctx.quest_comp.info.completed_dungeons.contains(&iid)
+            let nid = get_param_int(lp, "NodeId").unwrap_or(0);
+            let want_st = get_param_int(lp, "State").unwrap_or(3);
+            if nid > 0 {
+                let lp_finished = ctx.progress_comp.is_some_and(|pc| {
+                    let key = format!("lp_node:{iid}:{nid}");
+                    pc.info.has_claim(&key) || pc.info.get_key_int(&key) != 0
+                }) || ctx.quest_comp.info.completed_level_plays.contains(&iid);
+                let lp_active = ctx
+                    .progress_comp
+                    .is_some_and(|pc| pc.info.get_key_int(&format!("lp_act:{iid}:{nid}")) != 0);
+                let cur_st = if lp_finished {
+                    3
+                } else if lp_active {
+                    2
+                } else {
+                    0
+                };
+                let op = resolve_limit_op(cond, lp, "State", "Eq");
+                compare_ints(cur_st, want_st, op)
+            } else {
+                ctx.quest_comp.info.completed_dungeons.contains(&iid)
+            }
         }
         "LevelPlaysDoneCount" | "ExploreLevelPlayComplete" => {
             let raw = get_param_str(lp, "LevelPlayId").unwrap_or("");
@@ -627,7 +770,22 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             let passed = if gid > 0 {
                 pc.info.has_passed_lord_gym(gid)
             } else {
-                (pc.info.challenge.passed_lord_gyms.len() as i32) >= cond.NeedNum.max(1)
+                let req_diff = get_param_int(lp, "Difficulty").unwrap_or(0);
+                let cnt = if req_diff > 0 {
+                    pc.info
+                        .challenge
+                        .passed_lord_gyms
+                        .iter()
+                        .filter(|pass| {
+                            ctx.assets
+                                .and_then(|a| a.tables.lord_gym.get_data_by_id(&pass.gym_id))
+                                .is_some_and(|lg| lg.Difficulty >= req_diff)
+                        })
+                        .count() as i32
+                } else {
+                    pc.info.challenge.passed_lord_gyms.len() as i32
+                };
+                cnt >= cond.NeedNum.max(1)
             };
             if !passed {
                 return false;
@@ -662,10 +820,14 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
         }
         "SkillLevelAdd" => {
             let req = get_param_int(lp, "Level").unwrap_or(1);
+            let need = cond.NeedNum.max(1);
             ctx.role_comp.is_some_and(|rc| {
-                rc.role_map
+                (rc.role_map
                     .values()
-                    .any(|role| role.skills.iter().any(|&(_, lv)| lv >= req))
+                    .flat_map(|role| role.skills.iter())
+                    .filter(|&&(_, lv)| lv >= req)
+                    .count() as i32)
+                    >= need
             })
         }
         "RoleSkillAllNodeMax" => ctx.role_comp.is_some_and(|rc| {
@@ -685,10 +847,15 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
                 get_param_int(lp, "Level")
             }
             .unwrap_or(1);
-            wc.weapon_map.values().any(|w| {
-                let val = if is_breach { w.breach } else { w.level };
-                val >= req
-            })
+            let need = cond.NeedNum.max(1);
+            (wc.weapon_map
+                .values()
+                .filter(|w| {
+                    let val = if is_breach { w.breach } else { w.level };
+                    val >= req
+                })
+                .count() as i32)
+                >= need
         }
         "CapturePhantom"
         | "NewCapturePhantom"
@@ -698,24 +865,34 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
         | "PhantomIdentify" => {
             let need = cond.NeedNum.max(get_param_int(lp, "Count").unwrap_or(1));
             let quality_req = get_param_int(lp, "Quality").unwrap_or(0);
-            let level_req = if cond.Type == "StrengthenPhantomMax" {
-                get_param_int(lp, "Level").unwrap_or(1).max(need)
-            } else {
-                0
-            };
+            let explicit_lv = get_param_int(lp, "Level").unwrap_or(0);
             let matches_echo = |e: &sonoro_gamesv_fs::echo_info::EchoInfo| {
+                let pi_opt = ctx
+                    .assets
+                    .and_then(|a| a.tables.phantom_item.get_data_by_id(&e.id));
                 let ok_q = quality_req <= 0
-                    || ctx.assets.is_some_and(|a| {
-                        a.tables
-                            .phantom_item
-                            .get_data_by_id(&e.id)
-                            .is_some_and(|pi| pi.QualityId >= quality_req)
-                    });
-                let ok_lv = level_req <= 0 || e.level >= level_req;
+                    || pi_opt
+                        .as_ref()
+                        .is_some_and(|pi| pi.QualityId >= quality_req);
+                let ok_lv = if cond.Type == "StrengthenPhantomMax" {
+                    let cap = pi_opt
+                        .as_ref()
+                        .and_then(|pi| {
+                            ctx.assets.and_then(|a| {
+                                a.tables.phantom_quality.get_data_by_id(&pi.QualityId)
+                            })
+                        })
+                        .map_or(25, |q| q.LevelLimit)
+                        .max(explicit_lv);
+                    e.level >= cap && cap > 0
+                } else {
+                    explicit_lv <= 0 || e.level >= explicit_lv
+                };
                 ok_q && ok_lv
             };
             if cond.Type == "StrengthenPhantomMax" {
-                ctx.echo_comp.echo_map.values().any(matches_echo)
+                (ctx.echo_comp.echo_map.values().filter(|e| matches_echo(e)).count() as i32)
+                    >= need.max(1)
             } else {
                 (ctx.echo_comp.echo_map.values().filter(|e| matches_echo(e)).count() as i32)
                     >= need
@@ -823,9 +1000,23 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             pc.info.get_key_int("role_tower:stage") >= i64::from(sid.max(cond.NeedNum))
         }
         "AbyssLittleRoleLevel" => {
-            let req = get_param_int(lp, "Level").unwrap_or(1).max(cond.NeedNum);
-            ctx.progress_comp
-                .is_some_and(|pc| pc.info.get_key_int("abyss:lrole_max_lv") >= i64::from(req))
+            let req = i64::from(get_param_int(lp, "Level").unwrap_or(1).max(cond.NeedNum));
+            ctx.progress_comp.is_some_and(|pc| {
+                let max_role_lv = pc
+                    .info
+                    .dynamic
+                    .ints
+                    .iter()
+                    .filter(|e| {
+                        e.key
+                            .strip_prefix("abyss:lrole:")
+                            .is_some_and(|id| id.chars().all(|c| c.is_ascii_digit()))
+                    })
+                    .map(|e| e.val)
+                    .max()
+                    .unwrap_or(0);
+                max_role_lv.max(pc.info.get_key_int("abyss:lrole_max_lv")) >= req
+            })
         }
         "BossPilingLevelBossHpNum" => {
             let Some(pc) = ctx.progress_comp else {
@@ -842,7 +1033,13 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
                 return false;
             };
             let lid = get_param_int(lp, "Id").unwrap_or(0);
-            if lid > 0 && pc.info.get_key_int(&format!("parkour:score:{lid}")) >= i64::from(cond.NeedNum) {
+            if lid > 0
+                && pc
+                    .info
+                    .get_key_int(&format!("parkour:best:{lid}"))
+                    .max(pc.info.get_key_int(&format!("parkour:score:{lid}")))
+                    >= i64::from(cond.NeedNum)
+            {
                 return true;
             }
             pc.info.get_key_int("parkour:best") >= i64::from(cond.NeedNum)
@@ -868,7 +1065,11 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             let Some(pc) = ctx.progress_comp else {
                 return false;
             };
-            if lv_id > 0 && pc.info.has_claim(&format!("kurotato:done:{lv_id}")) {
+            if lv_id > 0
+                && (pc.info.get_key_int(&format!("kurotato:lv:{lv_id}")) > 0
+                    || pc.info.get_key_int(&format!("kurotato:lvl:{lv_id}")) > 0
+                    || pc.info.has_claim(&format!("kurotato:done:{lv_id}")))
+            {
                 return true;
             }
             pc.info.get_key_int("kurotato:finish_cnt") >= i64::from(cond.NeedNum.max(1))
@@ -978,23 +1179,43 @@ fn eval_server_spec_condition(
             .or_else(|| get_param_int(lp, "Level"))
             .unwrap_or(1),
     );
+    let ope_from_map = cond
+        .LimitParamsOpe
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|m| {
+            m.get("Count")
+                .or_else(|| m.get("Num"))
+                .or_else(|| m.get("Level"))
+                .or_else(|| m.get("Id"))
+                .and_then(Value::as_str)
+                .or_else(|| m.values().find_map(Value::as_str))
+        });
+    let op = get_param_str(lp, "Op")
+        .or_else(|| get_param_str(lp, "Compare"))
+        .or(ope_from_map)
+        .unwrap_or("Ge");
 
     if !spec.param_id_key.is_empty()
         && let Some(pid) = get_param_int(lp, spec.param_id_key)
         && pid > 0
     {
-        if !spec.claim_prefix.is_empty() && pc.info.has_claim(&format!("{}{}", spec.claim_prefix, pid)) {
-            return true;
-        }
-        let val = pc
+        let mut val = pc
             .info
             .get_key_int(&format!("{}:{}", spec.prog_key, pid))
             .clamp(0, i64::from(i32::MAX)) as i32;
-        return val >= target;
+        if !spec.claim_prefix.is_empty() && pc.info.has_claim(&format!("{}{}", spec.claim_prefix, pid))
+        {
+            val = val.max(1);
+        }
+        return compare_ints(val, target, op);
     }
 
-    if !spec.claim_prefix.is_empty() && pc.info.count_claims_prefix(spec.claim_prefix) >= target {
-        return true;
+    if !spec.claim_prefix.is_empty() {
+        let claimed = pc.info.count_claims_prefix(spec.claim_prefix);
+        if claimed > 0 {
+            return compare_ints(claimed, target, op);
+        }
     }
 
     let direct_val = pc
@@ -1005,7 +1226,7 @@ fn eval_server_spec_condition(
         .info
         .get_key_int(&format!("cond_cnt:{}", cond.Type))
         .clamp(0, i64::from(i32::MAX)) as i32;
-    direct_val.max(cond_val) >= target
+    compare_ints(direct_val.max(cond_val), target, op)
 }
 
 fn lookup_server_cond_spec(cond_type: &str) -> Option<ServerCondSpec> {
@@ -1035,7 +1256,6 @@ fn lookup_server_cond_spec(cond_type: &str) -> Option<ServerCondSpec> {
         "CheckTetrisFinish" => ServerCondSpec::with_param("tetris:best", "Id"),
         "CiacconaActivityResult" => ServerCondSpec::new("ciaccona:res"),
         "CompareActorVar" => ServerCondSpec::new("actor_var:done"),
-        "CookingLevelUp" => ServerCondSpec::new("cook:level"),
         "CorniceMeetingFinish" => ServerCondSpec::with_claim("cornice:finish", "cornice_rw:"),
         "CreateAdvice" => ServerCondSpec::new("advice:created"),
         "CrossSceneSyncKillMonster" => ServerCondSpec::new("simple_combat:kills"),
@@ -1076,7 +1296,6 @@ fn lookup_server_cond_spec(cond_type: &str) -> Option<ServerCondSpec> {
         "FishingFish" => ServerCondSpec::new("fish:catch_cnt"),
         "FishingIllustrated" => ServerCondSpec::with_claim("fish:ill_cnt", "fish_ill:"),
         "FishingQuickSell" => ServerCondSpec::new("fish:sell_cnt"),
-        "FishingReputationLevel" => ServerCondSpec::new("fish:rep_lv"),
         "FishingSkillUse" => ServerCondSpec::with_param("fish:skill_use", "Id"),
         "FishingTargetEntrustCount" => ServerCondSpec::with_param("fish:target_entrust", "Id"),
         "FlagChallengePassLevel" => ServerCondSpec::full("flag:pass_lv", "flag_rw:", "Id"),
@@ -1099,7 +1318,7 @@ fn lookup_server_cond_spec(cond_type: &str) -> Option<ServerCondSpec> {
         "HonamiStoryWareHouseNoFull" => ServerCondSpec::new("honami:wh_ok"),
         "InfrLevelUp" => ServerCondSpec::with_claim("infr:lv", "infr_lv:"),
         "InfrRoadComplete" => ServerCondSpec::full("infr:road", "infr_road:", "InfrRoadId"),
-        "InfrV2LevelUp" => ServerCondSpec::with_claim("infr2:lv", "infr2_lv:"),
+        "InfrV2LevelUp" => ServerCondSpec::with_claim("infr2:lvl", "infr2_lv:"),
         "InstACE" => ServerCondSpec::new("inst:ace_cnt"),
         "KillWithBossRushBuff" => ServerCondSpec::with_param("bossrush:buff_kill", "Id"),
         "KurotatoRoleFinishWave" => ServerCondSpec::new("kurotato:wave"),
@@ -1211,7 +1430,6 @@ fn lookup_server_cond_spec(cond_type: &str) -> Option<ServerCondSpec> {
         "SurvivorsUnlockWeapon" => ServerCondSpec::new("surv:wp_cnt"),
         "SurvivorsWeaponEvolve" => ServerCondSpec::new("surv:wp_evo"),
         "Synthesis" => ServerCondSpec::new("craft:synthesis_cnt"),
-        "SynthesisLevelUp" => ServerCondSpec::new("craft:synthesis_lv"),
         "SynthesisOrCookingCounter" => ServerCondSpec::new("craft:total_cnt"),
         "TakeChallenge" => ServerCondSpec::with_param("challenge:take", "Id"),
         "TakeLordGymChallenge" => ServerCondSpec::new("challenge:lord_gym"),
@@ -1219,7 +1437,6 @@ fn lookup_server_cond_spec(cond_type: &str) -> Option<ServerCondSpec> {
         "TotalFinishInstTimesWithMulti" => ServerCondSpec::new("inst:multi_cnt"),
         "TowerDefenceLevelScore" => ServerCondSpec::with_param("td:level_score", "Id"),
         "TowerDefenceScore" => ServerCondSpec::with_claim("td:total_score", "td_score:"),
-        "TowerLimitedPass" => ServerCondSpec::new("tower:limited_pass"),
         "TowerNoHarmPass" => ServerCondSpec::new("tower:no_harm_pass"),
         "TowerPassMaxDifficultCount" => ServerCondSpec::new("tower:max_diff_cnt"),
         "TowerPerfectPass" => ServerCondSpec::new("tower:perfect_cnt"),
@@ -1308,8 +1525,10 @@ fn resolve_limit_op<'a>(
 }
 
 fn quest_node_state_value(ctx: &EvalContext<'_>, qid: i32, nid: i32) -> i32 {
-    if ctx.quest_comp.info.has_finished_child_quest(qid, nid) {
-        return 3;
+    if ctx.quest_comp.info.has_finished_quest(qid)
+        || ctx.quest_comp.info.has_finished_child_quest(qid, nid)
+    {
+        return 4;
     }
     if let Some(aq) = ctx.quest_comp.info.find_active_quest(qid) {
         if aq.is_node_finished(nid) {
@@ -1318,6 +1537,7 @@ fn quest_node_state_value(ctx: &EvalContext<'_>, qid: i32, nid: i32) -> i32 {
         if aq.is_node_active(nid) {
             return 2;
         }
+        return 1;
     }
     0
 }
@@ -1469,7 +1689,7 @@ fn eval_extra_condition_types(
                 compare_ints(max_lv, req_lv, op)
             }
         }
-        "EntityDie" | "EntityDieByTemplate" | "EntityDieByType" => {
+        "EntityDie" | "EntityDieByTemplate" => {
             let cid = get_param_int(lp, "EntityConfigId")
                 .or_else(|| get_param_int(lp, "Id"))
                 .unwrap_or(0);
@@ -1489,6 +1709,21 @@ fn eval_extra_condition_types(
                 pc.is_some_and(|p| p.info.get_key_int("simple_combat:kills") >= i64::from(need))
             }
         }
+        "EntityDieByType" => {
+            let need = i64::from(cond.NeedNum.max(1));
+            let Some(p) = pc else {
+                return Some(false);
+            };
+            if let Some(bp) = get_param_str(lp, "BpType").filter(|s| !s.is_empty()) {
+                p.info.get_key_int(&format!("kill_bp:{bp}")) >= need
+            } else if let Some(mt) = get_param_str(lp, "EntityMainType").filter(|s| !s.is_empty()) {
+                p.info.get_key_int(&format!("kill_main:{mt}")) >= need
+            } else if let Some(ct) = get_param_str(lp, "CollectType").filter(|s| !s.is_empty()) {
+                p.info.get_key_int(&format!("kill_collect:{ct}")) >= need
+            } else {
+                p.info.get_key_int("simple_combat:kills") >= need
+            }
+        }
         "SceneStepState" => {
             let gid = get_param_int(lp, "StepGroupId").unwrap_or(0);
             let sid = get_param_int(lp, "StepID").unwrap_or(0);
@@ -1506,12 +1741,58 @@ fn eval_extra_condition_types(
             let qkey = get_param_str(lp, "QuestID").unwrap_or("");
             let sid = get_param_int(lp, "StepID").unwrap_or(0);
             let want = get_param_int(lp, "State").unwrap_or(2);
+            let ope_opt = get_ope_str(cond.LimitParamsOpe.as_ref(), "State");
             if let Ok(qid) = qkey.parse::<i32>() {
-                eval_quest_node_status(ctx, qid, sid, want)
+                if let Some(op) = ope_opt {
+                    compare_ints(quest_node_state_value(ctx, qid, sid), want, op)
+                } else {
+                    eval_quest_node_status(ctx, qid, sid, want)
+                }
             } else {
-                pc.is_some_and(|p| {
-                    p.info.get_key_int(&format!("quest_step:{qkey}:{sid}")) == i64::from(want)
-                })
+                let cur = pc.map_or(0, |p| p.info.get_key_int(&format!("quest_step:{qkey}:{sid}")) as i32);
+                compare_ints(cur, want, ope_opt.unwrap_or("Eq"))
+            }
+        }
+        "CookingLevelUp" => pc.is_some_and(|p| {
+            let req = get_param_int(lp, "Level").unwrap_or(cond.NeedNum.max(1));
+            compare_ints(p.info.craft.cook_level, req, resolve_limit_op(cond, lp, "Level", "Ge"))
+        }),
+        "SynthesisLevelUp" => pc.is_some_and(|p| {
+            let req = get_param_int(lp, "Level").unwrap_or(cond.NeedNum.max(1));
+            compare_ints(p.info.craft.synth_level, req, resolve_limit_op(cond, lp, "Level", "Ge"))
+        }),
+        "FishingReputationLevel" => {
+            let Some(a) = ctx.assets else {
+                return Some(false);
+            };
+            let lv = fishing_prestige_level(a, item_count(ctx, 35));
+            let req = get_param_int(lp, "Level").unwrap_or(cond.NeedNum.max(1));
+            compare_ints(lv, req, resolve_limit_op(cond, lp, "Level", "Ge"))
+        }
+        "TowerLimitedPass" => {
+            let Some(p) = pc else {
+                return Some(false);
+            };
+            let diff = get_param_int(lp, "Difficulty").unwrap_or(0);
+            let area = get_param_int(lp, "AreaId").unwrap_or(0);
+            let floor = get_param_int(lp, "Floor").unwrap_or(0);
+            let req_sec = get_param_int(lp, "Second").unwrap_or(cond.NeedNum.max(1));
+            let op = resolve_limit_op(cond, lp, "Second", "Le");
+            if let Some(fl) = p.info.challenge.tower_floors.iter().find(|fl| {
+                (diff <= 0 || fl.difficulty == diff)
+                    && (area <= 0 || fl.area_num == area)
+                    && (floor <= 0 || fl.config_id == floor || fl.config_id % 100 == floor)
+            }) {
+                let elapsed = p.info.get_key_int(&format!("tower:floor_sec:{}", fl.config_id));
+                if elapsed > 0 {
+                    compare_ints(elapsed.clamp(0, i64::from(i32::MAX)) as i32, req_sec, op)
+                } else {
+                    fl.star >= 3
+                }
+            } else {
+                p.info.get_key_int("tower:limited_pass") > 0
+                    && get_param_int(lp, "Second").is_none()
+                    && p.info.get_key_int("tower:limited_pass") >= i64::from(cond.NeedNum.max(1))
             }
         }
         "TowerUnlockDifficulty" => {
@@ -1541,7 +1822,9 @@ fn eval_extra_condition_types(
             let did = get_param_int(lp, "Id").unwrap_or(1);
             let lv = pc.map_or(0, |p| {
                 p.info
-                    .get_key_int(&format!("dragon_pool:lv:{did}"))
+                    .get_key_int(&format!("mingsu:lvl:{did}"))
+                    .max(p.info.get_key_int("mingsu:lvl"))
+                    .max(p.info.get_key_int(&format!("dragon_pool:lv:{did}")))
                     .max(p.info.get_key_int("dragon_pool:lv"))
             });
             lv >= i64::from(cond.NeedNum.max(1))
@@ -1673,11 +1956,21 @@ fn eval_extra_condition_types(
             let want_eq = get_param_int(lp, "是否装备").unwrap_or(1) != 0;
             let pos_raw = get_param_int(lp, "声骸位置").unwrap_or(1);
             let slot_idx = pos_raw.saturating_sub(1).clamp(0, 4) as usize;
-            let has_eq = ctx.role_comp.is_some_and(|rc| {
-                rc.role_map
-                    .keys()
-                    .any(|&rid| ctx.echo_comp.role_equip(rid).slots[slot_idx] > 0)
-            });
+            let active_rid = ctx
+                .scene
+                .and_then(|s| {
+                    if s.phantom_cur_role > 0 {
+                        Some(s.phantom_cur_role)
+                    } else {
+                        usize::try_from(s.formation_info.cur_formation)
+                            .ok()
+                            .and_then(|idx| s.formation_info.formations.get(idx))
+                            .map(|f| f.cur_role)
+                            .filter(|&r| r > 0)
+                    }
+                })
+                .or_else(|| (ctx.target_role_id > 0).then_some(ctx.target_role_id));
+            let has_eq = active_rid.is_some_and(|rid| ctx.echo_comp.role_equip(rid).slots[slot_idx] > 0);
             has_eq == want_eq
         }
         "CheckDrop" => {
@@ -1687,32 +1980,68 @@ fn eval_extra_condition_types(
             pc.is_some_and(|p| p.info.has_claim(&format!("drop:got:{did}")))
         }
         "TargetTagCheck" | "CheckCreatureTag" => {
-            let eid = get_param_int(lp, "EntityConfigId")
-                .or_else(|| get_param_int(lp, "CreatureGen"))
-                .unwrap_or(ctx.self_entity_config_id);
-            let want_tag_name = get_param_str(lp, "CheckTag")
+            let eid_i32 = get_param_int(lp, "EntityConfigId");
+            let cgen_i64 = get_param_i64(lp, "CreatureGen");
+            let want_tag_raw = get_param_str(lp, "CheckTag")
                 .or_else(|| get_param_str(lp, "Tag"))
                 .unwrap_or("");
+            let negative = lp.get("Negative").and_then(Value::as_bool).unwrap_or(false)
+                || get_param_int(lp, "Negative").unwrap_or(0) != 0;
+            let match_all = lp.get("MatchAll").and_then(Value::as_bool).unwrap_or(true);
             let Some(scene) = ctx.scene else {
                 return Some(false);
             };
             let Some(a) = ctx.assets else {
                 return Some(false);
             };
-            let Some(nid) = scene.find_entity_net_id_by_config_id(eid) else {
+            let nid_opt = eid_i32
+                .filter(|&c| c > 0)
+                .and_then(|c| scene.find_entity_net_id_by_config_id(c))
+                .or_else(|| {
+                    cgen_i64.and_then(|cg| {
+                        if scene.entity(cg).is_some() {
+                            Some(cg)
+                        } else {
+                            i32::try_from(cg)
+                                .ok()
+                                .and_then(|c| scene.find_entity_net_id_by_config_id(c))
+                        }
+                    })
+                })
+                .or_else(|| {
+                    (ctx.self_entity_config_id > 0)
+                        .then(|| scene.find_entity_net_id_by_config_id(ctx.self_entity_config_id))
+                        .flatten()
+                });
+            let Some(nid) = nid_opt else {
                 return Some(false);
             };
             let Some(st) = scene.entity(nid) else {
                 return Some(false);
             };
-            if let Some(tid) = gameplay_tags::id_from_name(&a.tables.gameplay_tag_remap, want_tag_name)
-            {
-                st.tag
-                    .as_ref()
-                    .is_some_and(|tag| tag.has_tag(&a.tables.gameplay_tag_parent, tid))
+            let eid_for_state = st.config.config_id;
+            let tag_names: Vec<&str> = want_tag_raw
+                .split([',', '|'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let has_tag_name = |tname: &str| {
+                if let Some(tid) = gameplay_tags::id_from_name(&a.tables.gameplay_tag_remap, tname) {
+                    st.tag
+                        .as_ref()
+                        .is_some_and(|tag| tag.has_tag(&a.tables.gameplay_tag_parent, tid))
+                } else {
+                    resolve_current_entity_state_cow(ctx, eid_for_state).as_ref() == tname
+                }
+            };
+            let matched = if tag_names.is_empty() {
+                false
+            } else if match_all {
+                tag_names.iter().all(|t| has_tag_name(t))
             } else {
-                resolve_current_entity_state_cow(ctx, eid).as_ref() == want_tag_name
-            }
+                tag_names.iter().any(|t| has_tag_name(t))
+            };
+            if negative { !matched } else { matched }
         }
         "QuestNodeSpecificStatus" => {
             let Some(qid) = get_param_int(lp, "NewQuestId") else {
@@ -1749,12 +2078,14 @@ fn eval_extra_condition_types(
         "CheckRoomTypeFinishCount" => {
             let op = resolve_limit_op(cond, lp, "Count", "Ge");
             let val = pc.map_or(0, |p| p.info.get_key_int("rogue:layer") as i32);
-            compare_ints(val, cond.NeedNum, op)
+            let req = get_param_int(lp, "Count").unwrap_or(cond.NeedNum);
+            compare_ints(val, req, op)
         }
         "CheckSkillTypeKills" => {
             let op = resolve_limit_op(cond, lp, "Count", "Ge");
             let val = pc.map_or(0, |p| p.info.get_key_int("simple_combat:kills") as i32);
-            compare_ints(val, cond.NeedNum, op)
+            let req = get_param_int(lp, "Count").unwrap_or(cond.NeedNum);
+            compare_ints(val, req, op)
         }
         "EdgeRunnerLordGymSuccess" | "EdgeRunnerLordGymComplete" => {
             pc.is_some_and(|p| !p.info.challenge.passed_lord_gyms.is_empty())
@@ -1779,7 +2110,10 @@ fn eval_extra_condition_types(
             compare_ints(val, req, op)
         }
         "CheckTetrisScore" => {
-            pc.is_some_and(|p| p.info.get_key_int("tetris:best") >= i64::from(cond.NeedNum))
+            let req = get_param_int(lp, "Score")
+                .or_else(|| get_param_int(lp, "TargetScore"))
+                .unwrap_or(cond.NeedNum);
+            pc.is_some_and(|p| p.info.get_key_int("tetris:best") >= i64::from(req))
         }
         "SelfTagCheck" => {
             let Some(scene) = ctx.scene else {
@@ -1941,7 +2275,7 @@ fn eval_extra_condition_types(
             acid > 0 && eval_activity_condition(ctx, acid)
         }
         "LevelConditionCheckBuff" => {
-            let Some(buff_id) = get_param_int(lp, "BuffId") else {
+            let Some(buff_id) = get_param_i64(lp, "BuffId") else {
                 return Some(false);
             };
             let is_player = get_param_int(lp, "IsPlayer").unwrap_or(0) != 0;
@@ -1950,33 +2284,33 @@ fn eval_extra_condition_types(
                 return Some(false);
             };
             if is_player {
-                entity_has_buff(scene, scene.current_role_entity_id(), i64::from(buff_id))
+                entity_has_buff(scene, scene.current_role_entity_id(), buff_id)
             } else if pb_id > 0 {
                 scene
                     .find_entity_net_id_by_config_id(pb_id)
-                    .is_some_and(|nid| entity_has_buff(scene, nid, i64::from(buff_id)))
+                    .is_some_and(|nid| entity_has_buff(scene, nid, buff_id))
             } else {
-                any_enemy_has_buff(scene, i64::from(buff_id))
+                any_enemy_has_buff(scene, buff_id)
             }
         }
         "CheckEnemyBuff" => {
-            let Some(buff_id) = get_param_int(lp, "BuffId") else {
+            let Some(buff_id) = get_param_i64(lp, "BuffId") else {
                 return Some(false);
             };
             ctx.scene
-                .is_some_and(|scene| any_enemy_has_buff(scene, i64::from(buff_id)))
+                .is_some_and(|scene| any_enemy_has_buff(scene, buff_id))
         }
         "RoleAddBuff" => {
-            let Some(buff_id) = get_param_int(lp, "BuffId") else {
+            let Some(buff_id) = get_param_i64(lp, "BuffId") else {
                 return Some(false);
             };
             let in_scene = ctx.scene.is_some_and(|scene| {
-                entity_has_buff(scene, scene.current_role_entity_id(), i64::from(buff_id))
+                entity_has_buff(scene, scene.current_role_entity_id(), buff_id)
                     || scene.entities.iter().any(|e| {
                         e.config.entity_type == EntityType::Player
                             && e.buffs
                                 .as_ref()
-                                .is_some_and(|b| b.get_by_buff_id(i64::from(buff_id)).is_some())
+                                .is_some_and(|b| b.get_by_buff_id(buff_id).is_some())
                     })
             });
             in_scene || pc.is_some_and(|p| p.info.has_claim(&format!("combat:buff:{buff_id}")))
@@ -2026,7 +2360,7 @@ fn eval_extra_condition_types(
             let max_idx = EAttributeType::LifeMax.to_i32() as usize;
             let life_max = attr.attributes.get(max_idx).map_or(0, |a| a.current);
             let life = attr.attributes.get(life_idx).map_or(0, |a| a.current);
-            life_max > 0 && life <= hp_thresh
+            life_max > 0 && i64::from(life) * 10_000 < i64::from(life_max) * i64::from(hp_thresh)
         }
         "AlwaysFalse" => false,
         _ => return None,
@@ -3004,6 +3338,8 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
         "CheckIsTrackingCurrentQuest" => {
             if let Some(qid) = json_int(obj.get("QuestId")) {
                 ctx.quest_comp.info.tracked_quest_id == qid
+            } else if ctx.owner_quest_id > 0 && !ctx.owner_is_level_play {
+                ctx.quest_comp.info.tracked_quest_id == ctx.owner_quest_id
             } else {
                 ctx.quest_comp.info.tracked_quest_id > 0
             }
@@ -3258,7 +3594,7 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
             };
             let cmp = obj.get("Compare").and_then(Value::as_str).unwrap_or("Eq");
             let is_ne = cmp == "Ne" || cmp == "NotEq";
-            let open = sid == 10053 || is_function_open(ctx, sid);
+            let open = is_function_open(ctx, sid);
             if is_ne { !open } else { open }
         }
         "CompareWeather" | "Weather" => {
@@ -3365,7 +3701,7 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
         }
         "CheckPlayerSkillReady" => eval_player_skill_ready(ctx, obj),
         "CheckEntityHasBuff" | "HasBuff" => {
-            let Some(buff_id) = json_int(obj.get("BuffId")) else {
+            let Some(buff_id) = json_i64(obj.get("BuffId")) else {
                 return false;
             };
             let want_has_buff = match obj.get("HasBuff") {
@@ -3929,7 +4265,8 @@ pub fn eval_single_inline_condition_obj(ctx: &EvalContext<'_>, obj: &Map<String,
             let cmp = get_param_str(obj, "Compare").unwrap_or("Ge");
             let score = ctx.progress_comp.map_or(0, |pc| {
                 pc.info
-                    .get_key_int(&format!("tetris:score:{did}"))
+                    .get_key_int("tetris:best")
+                    .max(pc.info.get_key_int(&format!("tetris:score:{did}")))
                     .clamp(0, i64::from(i32::MAX)) as i32
             });
             compare_ints(score, target, cmp)
@@ -4469,7 +4806,7 @@ fn eval_extra_inline_condition(
         }
         "CheckEntityBuffStack" => {
             let scene = ctx.scene?;
-            let buff_id = json_int(obj.get("BuffId"))?;
+            let buff_id = json_i64(obj.get("BuffId"))?;
             let want_stack = json_int(obj.get("Stack")).unwrap_or(1);
             let cmp = get_param_str(obj, "Compare").unwrap_or("Ge");
             let target_nid = resolve_target_net_id(scene, obj.get("Target")).or_else(|| {
@@ -4482,7 +4819,7 @@ fn eval_extra_inline_condition(
                 .entities
                 .get(idx)
                 .and_then(|e| e.buffs.as_ref())
-                .map_or(0, |b| b.stack_count_of(i64::from(buff_id)));
+                .map_or(0, |b| b.stack_count_of(buff_id));
             compare_ints(cur_stack, want_stack, cmp)
         }
         "CheckEntitySelfDirection" => {
@@ -5315,20 +5652,18 @@ fn eval_quest_state(ctx: &EvalContext<'_>, qid: i32, st: i32) -> bool {
 }
 
 fn eval_quest_node_status(ctx: &EvalContext<'_>, qid: i32, nid: i32, st: i32) -> bool {
+    let finished = ctx.quest_comp.info.has_finished_quest(qid)
+        || ctx.quest_comp.info.has_finished_child_quest(qid, nid)
+        || ctx
+            .quest_comp
+            .info
+            .find_active_quest(qid)
+            .is_some_and(|q| q.is_node_finished(nid));
     let aq = ctx.quest_comp.info.find_active_quest(qid);
     match st {
-        0 => {
-            if let Some(q) = aq {
-                !q.is_node_active(nid) && !q.is_node_finished(nid)
-            } else {
-                !ctx.quest_comp.info.has_finished_child_quest(qid, nid)
-            }
-        }
+        0 => !finished && aq.is_some_and(|q| !q.is_node_active(nid)) || (!finished && aq.is_none()),
         1 | 2 => aq.is_some_and(|q| q.is_node_active(nid)),
-        3 | 4 => {
-            ctx.quest_comp.info.has_finished_child_quest(qid, nid)
-                || aq.is_some_and(|q| q.is_node_finished(nid))
-        }
+        3 | 4 => finished,
         _ => false,
     }
 }
@@ -5792,7 +6127,7 @@ pub fn resolve_role_base_id(assets: Option<&Assets>, role_id: i32) -> i32 {
 
 fn compare_ints(a: i32, b: i32, cmp: &str) -> bool {
     match cmp {
-        "Eq" | "==" => a == b,
+        "Eq" | "==" | "=" => a == b,
         "Ne" | "NotEq" | "!=" => a != b,
         "Gt" | "Great" | ">" => a > b,
         "Ge" | "GtEq" | "GreatEq" | ">=" => a >= b,
@@ -5804,7 +6139,7 @@ fn compare_ints(a: i32, b: i32, cmp: &str) -> bool {
 
 fn compare_floats(a: f64, b: f64, cmp: &str) -> bool {
     match cmp {
-        "Eq" | "==" => a == b,
+        "Eq" | "==" | "=" => a == b,
         "Ne" | "NotEq" | "!=" => a != b,
         "Gt" | "Great" | ">" => a > b,
         "Ge" | "GtEq" | "GreatEq" | ">=" => a >= b,
@@ -6997,6 +7332,21 @@ fn get_param_int(obj: &Map<String, Value>, key: &str) -> Option<i32> {
     json_int(obj.get(key))
 }
 
+fn get_param_i64(obj: &Map<String, Value>, key: &str) -> Option<i64> {
+    json_i64(obj.get(key))
+}
+
+fn json_i64(v_opt: Option<&Value>) -> Option<i64> {
+    match v_opt? {
+        Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64()
+                .and_then(|f| f.is_finite().then_some(f as i64))
+        }),
+        Value::String(s) => s.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
 fn json_int(v_opt: Option<&Value>) -> Option<i32> {
     match v_opt? {
         Value::Number(n) => n
@@ -7688,7 +8038,7 @@ mod tests {
                     LimitParams: Some(serde_json::json!({
                         "任务Id": "915000004",
                         "步骤Id": "172",
-                        "状态": "3"
+                        "状态": "2"
                     })),
                     ..Default::default()
                 },

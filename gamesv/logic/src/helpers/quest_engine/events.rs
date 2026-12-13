@@ -7,21 +7,18 @@ use serde_json::{Map, Value};
 use sonoro_gamesv_data::asset_indexes::MapEntityKey;
 use sonoro_gamesv_fs::quest_info::append_unique_int;
 use sonoro_proto::enums::{
-    BtType, ChildQuestNodeStatus, ErrorCode, FailReason, GameCtxType, QuestFocusReason,
-    QuestState, TimerSetType,
+    BtType, ChildQuestNodeStatus, ErrorCode, FailReason, GameCtxType, QuestState, TimerSetType,
 };
 use sonoro_proto::pb::{
-    BtRollbackStartNotify, FlowEndNotify, FlowOptionInfoList, FocusQuestSetNotify,
-    GameCtxPbCtxInfoOneof, LordGymLevelPlayResultNotify, NormalInteractCtxPb,
-    QuestGiveUpNotify, QuestInfo as PbQuestInfo, QuestListNotify, TimerInfoPb, TowerEndNotify,
-    TowerFloorPb, TowerFloorUpdateNotify, TowerRolePb, UpdateChildQuestNodeStatusNotify,
-    UpdateTimerInfoNotify,
+    BtRollbackStartNotify, FlowEndNotify, FlowOptionInfoList, GameCtxPbCtxInfoOneof,
+    LordGymLevelPlayResultNotify, NormalInteractCtxPb, QuestGiveUpNotify, TimerInfoPb,
+    TowerEndNotify, TowerFloorPb, TowerFloorUpdateNotify, TowerRolePb,
+    UpdateChildQuestNodeStatusNotify, UpdateTimerInfoNotify,
 };
 
 use crate::helpers::condition;
 use crate::helpers::level_play::{self, LevelPlayContext};
 use crate::helpers::morale::{self, DEFAULT_KEEP_ITEM_ID, DEFAULT_TEMP_ITEM_ID};
-use crate::helpers::prologue_quest;
 use crate::helpers::quest_actions;
 use crate::helpers::quest_types::{
     QuestContext, json_bool, json_float, json_i64, json_int, json_str, parse_int_list,
@@ -381,72 +378,6 @@ pub fn on_interact_handled<S: PushSink + ?Sized>(
     entity_id: i64,
     option_index: i32,
 ) -> io::Result<bool> {
-    if ctx
-        .quest_comp
-        .info
-        .find_active_quest(PROLOGUE_QUEST_ID)
-        .is_some_and(|aq| aq.is_node_active(184))
-    {
-        let cfg_id = resolve_config_id(ctx.scene.as_deref(), entity_id);
-        if cfg_id == 100001055 && ctx.scene.is_some() {
-            if let Some(scene) = ctx.scene.as_deref_mut() {
-                prologue_quest::transition_node(ctx.sink, scene, 184, 0);
-            }
-            ctx.quest_comp.info.unlock_system(10003);
-            ctx.quest_comp.info.unlock_system(10023);
-            ctx.quest_comp.info.finish_quest(PROLOGUE_QUEST_ID);
-            if let Some(scene) = ctx.scene.as_deref_mut() {
-                prologue_quest::finish_prologue_quest(ctx.sink, scene);
-            }
-            ctx.sink.push(
-                QuestListNotify::MSG_ID,
-                &QuestListNotify {
-                    Quests: vec![PbQuestInfo {
-                        QuestId: PROLOGUE_QUEST_ID,
-                        Status: Some(QuestState::Finish),
-                    }],
-                },
-            );
-            let _ = refresh_available_quests(ctx, true)?;
-            if !ctx
-                .quest_comp
-                .info
-                .has_active_quest(prologue_quest::ACT2_QUEST_ID)
-                && !ctx
-                    .quest_comp
-                    .info
-                    .has_finished_quest(prologue_quest::ACT2_QUEST_ID)
-            {
-                let _ = activate_quest(ctx, prologue_quest::ACT2_QUEST_ID, true)?;
-            }
-            if ctx
-                .quest_comp
-                .info
-                .has_active_quest(prologue_quest::ACT2_QUEST_ID)
-            {
-                if ctx.quest_comp.info.tracked_quest_id == 0
-                    || ctx.quest_comp.info.tracked_quest_id == PROLOGUE_QUEST_ID
-                {
-                    ctx.quest_comp.info.tracked_quest_id = prologue_quest::ACT2_QUEST_ID;
-                }
-                if ctx.quest_comp.info.focus_quest_id == 0
-                    || ctx.quest_comp.info.focus_quest_id == PROLOGUE_QUEST_ID
-                {
-                    ctx.quest_comp.info.focus_quest_id = prologue_quest::ACT2_QUEST_ID;
-                    ctx.sink.push(
-                        FocusQuestSetNotify::MSG_ID,
-                        &FocusQuestSetNotify {
-                            FocusQuestId: prologue_quest::ACT2_QUEST_ID,
-                            Reason: Some(QuestFocusReason::Inherit),
-                        },
-                    );
-                }
-            }
-            finalize_progression(ctx)?;
-            return Ok(true);
-        }
-    }
-
     let cfg_id = resolve_config_id(ctx.scene.as_deref(), entity_id);
     if crate::helpers::roll_block::try_launch_for_trigger(ctx, "Interact", cfg_id)? {
         finalize_progression(ctx)?;
@@ -2450,12 +2381,28 @@ fn record_challenge_dungeon_finish<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     dungeon_id: i32,
 ) -> io::Result<()> {
-    let mut lord_gym_passes = Vec::new();
-    for lg in &ctx.assets.tables.lord_gym.items {
-        if lg.PlayId == dungeon_id {
-            lord_gym_passes.push(lg.Id);
-        }
-    }
+    let active_lg_id = ctx
+        .progress_comp
+        .as_deref()
+        .map_or(0, |pc| pc.info.get_key_int("lord_gym:active_id") as i32);
+    let matched_lg = if active_lg_id > 0 {
+        ctx.assets
+            .tables
+            .lord_gym
+            .items
+            .iter()
+            .find(|lg| lg.Id == active_lg_id && lg.PlayId == dungeon_id)
+            .cloned()
+    } else {
+        ctx.assets
+            .tables
+            .lord_gym
+            .items
+            .iter()
+            .find(|lg| lg.PlayId == dungeon_id)
+            .cloned()
+    };
+    let lord_gym_passes: Vec<i32> = matched_lg.iter().map(|lg| lg.Id).collect();
     let preferred_tower_id = ctx
         .progress_comp
         .as_deref()
@@ -2478,11 +2425,41 @@ fn record_challenge_dungeon_finish<S: PushSink + ?Sized>(
         .cloned();
 
     let mut changed = false;
-    for lg_id in lord_gym_passes {
+    if let Some(lg_id) = lord_gym_passes.into_iter().next() {
         let mut is_new_record = false;
+        let mut first_clear = false;
+        let mut role_ids = Vec::new();
         if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            first_clear = !pc.info.has_passed_lord_gym(lg_id);
             is_new_record = pc.info.record_lord_gym_pass(lg_id, 60);
+            pc.info.set_key_int("lord_gym:active_id", 0);
+            role_ids = pc
+                .info
+                .get_key_str(&format!("lord_gym:roles:{lg_id}"))
+                .split(',')
+                .filter_map(|p| p.trim().parse::<i32>().ok())
+                .filter(|&r| r > 0)
+                .map(|r| sonoro_proto::pb::RoleBrief { RoleId: r, Level: 1 })
+                .collect();
             changed = true;
+        }
+        let mut item_datas = Vec::new();
+        if first_clear
+            && let Some(reward_id) = matched_lg.as_ref().map(|lg| lg.RewardId).filter(|&r| r > 0)
+        {
+            let mut grants = Vec::new();
+            crate::helpers::reward::collect_drop_items(ctx.assets, reward_id, &mut grants);
+            for it in &grants {
+                item_datas.push(sonoro_proto::pb::ItemData {
+                    ItemId: it.item_id,
+                    ItemIncId: 0,
+                    Count: it.count,
+                });
+            }
+            if !grants.is_empty() {
+                let mut rctx = ctx.make_reward_context();
+                let _ = crate::helpers::reward::grant_items(&mut rctx, reward_id, true, &grants, 19500);
+            }
         }
         ctx.sink.push(
             LordGymLevelPlayResultNotify::MSG_ID,
@@ -2493,11 +2470,11 @@ fn record_challenge_dungeon_finish<S: PushSink + ?Sized>(
                 LordGymPassRecord: Some(sonoro_proto::pb::LordGymPassRecord {
                     LoadGymId: lg_id,
                     PassTime: 60,
-                    RoleIds: Vec::new(),
+                    RoleIds: role_ids,
                 }),
                 IsNewRecord: is_new_record,
                 IsPkgFull: false,
-                ItemDatas: Vec::new(),
+                ItemDatas: item_datas,
             },
         );
     }
@@ -2534,15 +2511,39 @@ fn record_challenge_dungeon_finish<S: PushSink + ?Sized>(
             if start_ms <= 0 || remaining_s >= i64::from(target_s) {
                 star_count += 1;
                 star_mask |= 1 << ti;
-                star_index.push((ti as i32) + 1);
+                star_index.push(ti as i32);
             }
         }
         if star_count == 0 {
             star_count = 1;
             star_mask = 1;
-            star_index.push(1);
+            star_index.push(0);
         }
         if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            let season = pc.info.challenge.tower_season;
+            let prev = pc
+                .info
+                .challenge
+                .tower_floors
+                .iter()
+                .find(|r| r.config_id == tc.Id && r.season == season)
+                .map(|r| (r.star, r.star_mask));
+            pc.info
+                .set_key_int("tower:pending_cfg", i64::from(tc.Id));
+            pc.info
+                .set_key_int("tower:pending_diff", i64::from(tc.Difficulty));
+            pc.info
+                .set_key_int("tower:pending_area", i64::from(tc.AreaNum));
+            pc.info
+                .set_key_int("tower:pending_star", i64::from(star_count));
+            pc.info
+                .set_key_int("tower:pending_mask", i64::from(star_mask));
+            pc.info
+                .set_key_int("tower:pending_prev_had", i64::from(prev.is_some()));
+            pc.info
+                .set_key_int("tower:pending_prev_star", i64::from(prev.map_or(0, |p| p.0)));
+            pc.info
+                .set_key_int("tower:pending_prev_mask", i64::from(prev.map_or(0, |p| p.1)));
             pc.info
                 .record_tower_floor(tc.Id, tc.Difficulty, tc.AreaNum, star_count, star_mask);
             pc.info.set_key_int("tower:last_floor_id", i64::from(tc.Id));
@@ -3311,17 +3312,49 @@ pub fn execute_level_play_dynamic_interact<S: PushSink + ?Sized>(
 }
 
 pub(crate) fn hand_in_items_needs_items(cond: &Map<String, Value>) -> bool {
-    let Some(Value::Array(items)) = cond
-        .get("HandInItems")
-        .and_then(|v| v.get("Items"))
-    else {
+    let Some(hand_in) = cond.get("HandInItems").and_then(Value::as_object) else {
         return false;
     };
-    items.iter().any(|item| {
-        item.as_object()
-            .and_then(|obj| json_int(obj.get("Count")).or(Some(1)))
-            .is_some_and(|count| count > 0)
-    })
+    let has_items = hand_in
+        .get("Items")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.as_object()
+                    .and_then(|obj| json_int(obj.get("Count")).or(Some(1)))
+                    .is_some_and(|count| count > 0)
+            })
+        });
+    if has_items {
+        return true;
+    }
+    let group_entry_needs = |obj: &Map<String, Value>| -> bool {
+        let count = json_int(obj.get("Count"))
+            .or_else(|| json_int(obj.get("NeedNum")))
+            .unwrap_or(1);
+        count > 0
+            && (obj
+                .get("ItemIds")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+                || obj
+                    .get("Items")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                || obj
+                    .get("ChoiceRange")
+                    .and_then(|c| c.get("ItemIds"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty()))
+    };
+    match hand_in.get("GroupConfig") {
+        Some(Value::Object(obj)) => group_entry_needs(obj),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_object)
+            .any(group_entry_needs),
+        _ => false,
+    }
 }
 
 fn resolve_active_hand_in_quest_node<S: PushSink + ?Sized>(
@@ -3357,6 +3390,99 @@ fn resolve_active_hand_in_quest_node<S: PushSink + ?Sized>(
     }
     let needs_items = hand_in_items_needs_items(cond);
     Some((quest_id, nodes, node, needs_items))
+}
+
+pub(crate) fn hand_in_items_requirements(cond: &Map<String, Value>) -> Vec<(Vec<i32>, i32)> {
+    let mut out = Vec::new();
+    let Some(hand_in) = cond.get("HandInItems").and_then(Value::as_object) else {
+        return out;
+    };
+    let collect_ids = |obj: &Map<String, Value>| -> Vec<i32> {
+        let mut ids = Vec::new();
+        for key in ["ItemIds", "Items"] {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(id) = json_int(Some(v)).or_else(|| {
+                        v.as_object()
+                            .and_then(|o| json_int(o.get("ItemId")).or_else(|| json_int(o.get("Id"))))
+                    }) && id > 0
+                        && !ids.contains(&id)
+                    {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        if let Some(id) = json_int(obj.get("ItemId"))
+            && id > 0
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+        if let Some(arr) = obj
+            .get("ChoiceRange")
+            .and_then(|c| c.get("ItemIds"))
+            .and_then(Value::as_array)
+        {
+            for v in arr {
+                if let Some(id) = json_int(Some(v))
+                    && id > 0
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    };
+    if let Some(items) = hand_in.get("Items").and_then(Value::as_array) {
+        for item in items {
+            if let Some(obj) = item.as_object() {
+                let ids = collect_ids(obj);
+                let count = json_int(obj.get("Count"))
+                    .or_else(|| json_int(obj.get("NeedNum")))
+                    .unwrap_or(1);
+                if !ids.is_empty() && count > 0 {
+                    out.push((ids, count));
+                }
+            }
+        }
+    }
+    let push_group = |obj: &Map<String, Value>, dst: &mut Vec<(Vec<i32>, i32)>| {
+        let ids = collect_ids(obj);
+        let count = json_int(obj.get("Count"))
+            .or_else(|| json_int(obj.get("NeedNum")))
+            .unwrap_or(1);
+        if !ids.is_empty() && count > 0 {
+            dst.push((ids, count));
+        }
+    };
+    match hand_in.get("GroupConfig") {
+        Some(Value::Object(obj)) => push_group(obj, &mut out),
+        Some(Value::Array(arr)) => {
+            for obj in arr.iter().filter_map(Value::as_object) {
+                push_group(obj, &mut out);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Checks whether `(owner_id, tree_inc_id, node_id)` identifies an active quest `HandInItems`
+/// `ChildQuest` node, returning `Some((needs_items, requirements))`.
+pub fn active_hand_in_items_node_requirements<S: PushSink + ?Sized>(
+    ctx: &QuestContext<'_, S>,
+    owner_id: i32,
+    tree_inc_id: i64,
+    node_id: i32,
+) -> Option<(bool, Vec<(Vec<i32>, i32)>)> {
+    let (_, _, node, needs_items) =
+        resolve_active_hand_in_quest_node(ctx, owner_id, tree_inc_id, node_id)?;
+    let reqs = get_child_condition(&node.data)
+        .map(hand_in_items_requirements)
+        .unwrap_or_default();
+    Some((needs_items, reqs))
 }
 
 /// Checks whether `(owner_id, tree_inc_id, node_id)` identifies an active quest `HandInItems`
@@ -3494,7 +3620,7 @@ fn submit_node_inner<S: PushSink + ?Sized>(
 ) -> io::Result<ErrorCode> {
     let (is_lp_inc, inc_owner) = crate::helpers::quest_types::decode_tree_inc_id(tree_inc_id);
     if is_lp_inc {
-        return Ok(ErrorCode::Success);
+        return Ok(ErrorCode::ErrTreeNodeNotActive);
     }
     let quest_id = if owner_id > 0 {
         owner_id
@@ -3502,7 +3628,7 @@ fn submit_node_inner<S: PushSink + ?Sized>(
         inc_owner
     };
     if quest_id <= 0 || node_id <= 0 {
-        return Ok(ErrorCode::Success);
+        return Ok(ErrorCode::ErrTreeNodeNotActive);
     }
     if !ctx
         .quest_comp
@@ -3510,18 +3636,18 @@ fn submit_node_inner<S: PushSink + ?Sized>(
         .find_active_quest(quest_id)
         .is_some_and(|aq| aq.is_node_active(node_id))
     {
-        return Ok(ErrorCode::Success);
+        return Ok(ErrorCode::ErrTreeNodeNotActive);
     }
     let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(quest_id) else {
-        return Ok(ErrorCode::Success);
+        return Ok(ErrorCode::ErrTreeNodeNotActive);
     };
     let Some(node) = find_node_by_id(&nodes, node_id).cloned() else {
-        return Ok(ErrorCode::Success);
+        return Ok(ErrorCode::ErrTreeNodeNotActive);
     };
     if node.node_type != "ChildQuest"
         || (!bypass_client_guard && !allows_client_submit_node(&node.data))
     {
-        return Ok(ErrorCode::Success);
+        return Ok(ErrorCode::ErrTreeNodeNotActive);
     }
     if !bypass_client_guard {
         let eval_ctx = ctx.make_eval_context_for_quest(quest_id);
@@ -4792,6 +4918,8 @@ pub fn on_flow_end_with_options<S: PushSink + ?Sized>(
             }
             return Ok(());
         }
+        quest_actions::cleanup_unawakened_flow_deferred_entities(ctx);
+        super::triggers::restore_plot_main_role(ctx);
         return finish_ended_flow_and_advance(
             ctx,
             af.inc_id,
@@ -4939,13 +5067,10 @@ pub fn on_give_up_quest<S: PushSink + ?Sized>(
     } else {
         0
     };
-    let mut flow_ids = Vec::new();
     if let Some(scene) = ctx.scene.as_deref_mut() {
         let _ = scene.remove_bt_timer(quest_id, eff_inc, "");
     }
-    if let Some(ended_inc) = super::interrupt_active_flow_for_bt(ctx, bt_type, quest_id) {
-        flow_ids.push(ended_inc);
-    }
+    let mut flow_ids = super::interrupt_all_flows_for_bt(ctx, bt_type, quest_id);
     if !is_lp_inc
         && quest_id > 0
         && node_id > 0
@@ -5001,7 +5126,7 @@ pub fn on_client_bt_rollback<S: PushSink + ?Sized>(
     owner_id: i32,
     tree_inc_id: i64,
     select: i32,
-) -> io::Result<()> {
+) -> io::Result<ErrorCode> {
     let (is_lp_inc, inc_owner) = crate::helpers::quest_types::decode_tree_inc_id(tree_inc_id);
     let target_qid = if owner_id > 0 { owner_id } else { inc_owner };
     let bt_type = if is_lp_inc {
@@ -5019,12 +5144,12 @@ pub fn on_client_bt_rollback<S: PushSink + ?Sized>(
     if let Some(scene) = ctx.scene.as_deref_mut() {
         let _ = scene.remove_bt_timer(target_qid, eff_inc, "");
     }
+    let rollback_pos = select != 2;
     if !is_lp_inc && target_qid > 0 && ctx.quest_comp.info.has_active_quest(target_qid) {
         // The client automatically echoes `BtRollbackRequest` right after receiving a
-        // server-initiated rollback (including foreground quests with Select=1). Dedupe
-        // everything except explicit player give-up (`Select=2`) within 1500ms.
-        if select != 2
-            && let Some(scene) = ctx.scene.as_deref_mut()
+        // server-initiated rollback. Dedupe within 1500ms and return ErrSaveNewNotRollback
+        // so the client closes the rollback loading screen instead of hanging or rolling back twice.
+        if let Some(scene) = ctx.scene.as_deref_mut()
             && (scene.last_server_rollback_quest_id == target_qid
                 || scene.last_server_rollback_dedupe_quest_id == target_qid)
             && scene.last_server_rollback_ms > 0
@@ -5032,7 +5157,7 @@ pub fn on_client_bt_rollback<S: PushSink + ?Sized>(
         {
             scene.last_server_rollback_ms = 0;
             scene.last_server_rollback_dedupe_quest_id = 0;
-            return Ok(());
+            return Ok(ErrorCode::ErrSaveNewNotRollback);
         }
         if select == 1 {
             ctx.sink.push(
@@ -5041,11 +5166,18 @@ pub fn on_client_bt_rollback<S: PushSink + ?Sized>(
                     TreeOwnerId: target_qid,
                     TreeIncId: i64::from(target_qid),
                     IsRollbackSubLevel: false,
-                    IsRollbackPos: true,
+                    IsRollbackPos: rollback_pos,
                 },
             );
         }
-        rollback_quest_to_node(ctx, target_qid, 0, FailReason::DefaultFail, true)?;
+        super::tree::rollback_quest_to_node_with_pos(
+            ctx,
+            target_qid,
+            0,
+            FailReason::DefaultFail,
+            true,
+            rollback_pos,
+        )?;
         finalize_progression(ctx)?;
     } else if (is_lp_inc || !ctx.quest_comp.info.has_active_quest(target_qid))
         && target_qid > 0
@@ -5062,7 +5194,7 @@ pub fn on_client_bt_rollback<S: PushSink + ?Sized>(
             && scene.last_lp_rollback.2 > 0
             && now_millis().saturating_sub(scene.last_lp_rollback.2) < 2_000
         {
-            return Ok(());
+            return Ok(ErrorCode::ErrSaveNewNotRollback);
         }
         if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
             level_play::on_bt_rollback_with_select(
@@ -5074,7 +5206,7 @@ pub fn on_client_bt_rollback<S: PushSink + ?Sized>(
             )?;
         }
     }
-    Ok(())
+    Ok(ErrorCode::Success)
 }
 
 pub fn on_level_sequence_mark_reached<S: PushSink + ?Sized>(
@@ -5331,11 +5463,55 @@ pub fn on_bt_set_timer_info<S: PushSink + ?Sized>(
         return Ok(());
     };
     let now_ms = now_millis();
-    let bt = scene.adjust_bt_timer(owner_id, inc_id, node_id, timer_type, now_ms, second, set_type);
+    let (is_lp, inc_owner) = crate::helpers::quest_types::decode_tree_inc_id(inc_id);
+    let eff_owner = if owner_id > 0 { owner_id } else { inc_owner };
+    let eff_inc = if inc_id != 0 {
+        inc_id
+    } else if eff_owner > 0 {
+        crate::helpers::quest_types::bt_tree_inc_id(
+            if is_lp {
+                BtType::BtTypeLevelPlay
+            } else {
+                BtType::BtTypeQuest
+            },
+            eff_owner,
+        )
+    } else {
+        0
+    };
+    let has_bt = scene.bt_timers.iter().any(|t| {
+        t.owner_id == eff_owner
+            && t.inc_id == eff_inc
+            && (timer_type.is_empty() || t.timer_type == timer_type)
+    });
+    if !has_bt && eff_owner > 0 && node_id > 0 {
+        let existing_due = if is_lp {
+            scene
+                .lp_timers
+                .get_due_ms(eff_owner, node_id)
+                .or_else(|| scene.lp_fail_timers.get_due_ms(eff_owner, node_id))
+        } else {
+            scene
+                .quest_timers
+                .get_due_ms(eff_owner, node_id)
+                .or_else(|| scene.fail_timers.get_due_ms(eff_owner, node_id))
+        };
+        if let Some(due_ms) = existing_due {
+            scene.upsert_bt_timer(eff_owner, eff_inc, node_id, timer_type, due_ms);
+        }
+    }
+    let bt = scene.adjust_bt_timer(
+        eff_owner,
+        eff_inc,
+        node_id,
+        timer_type,
+        now_ms,
+        second,
+        set_type,
+    );
     if bt.node_id > 0 {
         let delta_ms = bt.end_time_ms.saturating_sub(now_ms);
         let _ = delta_ms;
-        let (is_lp, _) = crate::helpers::quest_types::decode_tree_inc_id(inc_id);
         let target_due_ms = if bt.paused && bt.pause_time_ms > 0 {
             bt.end_time_ms
                 .saturating_add(now_ms.saturating_sub(bt.pause_time_ms).max(0))
@@ -5343,26 +5519,26 @@ pub fn on_bt_set_timer_info<S: PushSink + ?Sized>(
             bt.end_time_ms
         };
         if is_lp {
-            if let Some(prev) = scene.lp_timers.get_due_ms(owner_id, bt.node_id) {
+            if let Some(prev) = scene.lp_timers.get_due_ms(eff_owner, bt.node_id) {
                 let _ = scene
                     .lp_timers
-                    .shift_due_ms_for(owner_id, bt.node_id, target_due_ms.saturating_sub(prev));
+                    .shift_due_ms_for(eff_owner, bt.node_id, target_due_ms.saturating_sub(prev));
             }
-            if let Some(prev) = scene.lp_fail_timers.get_due_ms(owner_id, bt.node_id) {
+            if let Some(prev) = scene.lp_fail_timers.get_due_ms(eff_owner, bt.node_id) {
                 let _ = scene
                     .lp_fail_timers
-                    .shift_due_ms_for(owner_id, bt.node_id, target_due_ms.saturating_sub(prev));
+                    .shift_due_ms_for(eff_owner, bt.node_id, target_due_ms.saturating_sub(prev));
             }
         } else {
-            if let Some(prev) = scene.quest_timers.get_due_ms(owner_id, bt.node_id) {
+            if let Some(prev) = scene.quest_timers.get_due_ms(eff_owner, bt.node_id) {
                 let _ = scene
                     .quest_timers
-                    .shift_due_ms_for(owner_id, bt.node_id, target_due_ms.saturating_sub(prev));
+                    .shift_due_ms_for(eff_owner, bt.node_id, target_due_ms.saturating_sub(prev));
             }
-            if let Some(prev) = scene.fail_timers.get_due_ms(owner_id, bt.node_id) {
+            if let Some(prev) = scene.fail_timers.get_due_ms(eff_owner, bt.node_id) {
                 let _ = scene
                     .fail_timers
-                    .shift_due_ms_for(owner_id, bt.node_id, target_due_ms.saturating_sub(prev));
+                    .shift_due_ms_for(eff_owner, bt.node_id, target_due_ms.saturating_sub(prev));
             }
         }
     }

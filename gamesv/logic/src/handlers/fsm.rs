@@ -772,7 +772,16 @@ fn reset_status_attributes<S: PushSink + ?Sized>(
             continue;
         }
         let cur = attr.attributes[index];
-        let desired_i64 = i64::from(cur.base) + i64::from(cur.increment);
+        let desired_i64 = if attr_type == EAttributeType::Tough {
+            let tough_max = attributes::get_attr_value(attr, EAttributeType::ToughMax);
+            if tough_max > 0 {
+                i64::from(tough_max)
+            } else {
+                i64::from(cur.base) + i64::from(cur.increment)
+            }
+        } else {
+            i64::from(cur.base) + i64::from(cur.increment)
+        };
         let desired = desired_i64.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         if cur.current == desired {
             continue;

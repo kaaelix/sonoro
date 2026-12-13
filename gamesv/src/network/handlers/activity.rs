@@ -202,13 +202,14 @@ pub fn resolve_activity_unlock_state(
     if already_pre_opened || already_has_guide_quest || cond_met {
         return (true, false);
     }
-    if (def.OpenType == 1 || def.OpenType == 2) && !guide_quests.is_empty() {
-        if pre_open_cond > 0 && condition::eval_condition_group(cond_ctx, pre_open_cond) {
-            return (false, true);
-        }
-        return (false, false);
+    if (def.OpenType == 1 || def.OpenType == 2)
+        && !guide_quests.is_empty()
+        && pre_open_cond > 0
+        && condition::eval_condition_group(cond_ctx, pre_open_cond)
+    {
+        return (false, true);
     }
-    (true, false)
+    (false, false)
 }
 
 pub fn activate_activity_guide_quests(
@@ -615,6 +616,74 @@ fn supports_base_only(act_type: ActivityType) -> bool {
     )
 }
 
+pub fn spring_festival_atmosphere(
+    assets: &Assets,
+    progress_comp: &PlayerProgressComponent,
+    act_id: i32,
+) -> (i32, i32) {
+    let mut computed_atm = 0i32;
+    for area in &assets.spring_festival_areas {
+        if area.ActivityId != act_id {
+            continue;
+        }
+        let key = format!("diy_slots:{act_id}:{}", area.Id);
+        if let Some(saved) = pb_kv::load_msg::<AreaInfo>(progress_comp, &key) {
+            computed_atm = computed_atm.saturating_add(saved.Atmosphere);
+        } else {
+            for &slot_id in &area.SlotEntityIds {
+                let root_furn = progress_comp
+                    .info
+                    .get_key_int(&format!("furn_slot:{slot_id}"))
+                    .max(0) as i32;
+                let root_furn = if root_furn > 0 {
+                    root_furn
+                } else {
+                    area.DefaultFurnitures
+                        .get(&slot_id.to_string())
+                        .and_then(|d| d.ArrayInt.first().copied())
+                        .unwrap_or(0)
+                };
+                if root_furn > 0
+                    && let Some(fc) = assets.furniture_configs.get(&root_furn)
+                {
+                    computed_atm = computed_atm.saturating_add(fc.Atmosphere);
+                }
+            }
+        }
+    }
+    let saved_atm_score = progress_comp.info.get_key_int("spring:atmosphere_score") as i32;
+    let atmosphere = saved_atm_score.max(computed_atm).max(0);
+    let mut atmosphere_level = 0i32;
+    for v in assets.raw_json_cached("AtmosphereLevel").iter() {
+        let Some(obj) = v.as_object() else {
+            continue;
+        };
+        let row_act = obj
+            .get("ActivityId")
+            .and_then(|x| x.as_i64())
+            .and_then(|x| i32::try_from(x).ok())
+            .unwrap_or(0);
+        if row_act != 0 && row_act != act_id {
+            continue;
+        }
+        let need = obj
+            .get("AtmosphereNeed")
+            .and_then(|x| x.as_i64())
+            .and_then(|x| i32::try_from(x).ok())
+            .unwrap_or(0);
+        let lv = obj
+            .get("Level")
+            .or_else(|| obj.get("Id"))
+            .and_then(|x| x.as_i64())
+            .and_then(|x| i32::try_from(x).ok())
+            .unwrap_or(0);
+        if atmosphere >= need {
+            atmosphere_level = atmosphere_level.max(lv);
+        }
+    }
+    (atmosphere, atmosphere_level)
+}
+
 fn build_spring_festival_activity(
     assets: &Assets,
     progress_comp: &PlayerProgressComponent,
@@ -683,10 +752,7 @@ fn build_spring_festival_activity(
     let mut reward_level_ids = Vec::new();
     append_int_claim_suffixes(claims, "sf_atm:", &mut reward_level_ids);
 
-    let saved_atm_score = progress_comp.info.get_key_int("spring:atmosphere_score") as i32;
-    let atmosphere = saved_atm_score.max(computed_atm);
-    let atmosphere_level = (progress_comp.info.get_key_int("spring:atmosphere") as i32)
-        .max(if atmosphere > 0 { (atmosphere / 1000).max(1) } else { 0 });
+    let (atmosphere, atmosphere_level) = spring_festival_atmosphere(assets, progress_comp, act_id);
 
     let condition_tasks = assets
         .spring_festival_rewards
@@ -846,10 +912,10 @@ pub fn build_activity_list(
         if !is_activity_unlocked(cond_ctx, assets, def.Id) {
             continue;
         }
-        let open_type = if def.OpenType == 1 || def.OpenType == 2 {
-            ActivityOpenType::Permanent
-        } else {
-            ActivityOpenType::TimeLimited
+        let open_type = match def.OpenType {
+            1 => ActivityOpenType::Permanent,
+            2 => ActivityOpenType::LimitToPermanent,
+            _ => ActivityOpenType::TimeLimited,
         };
         let (is_unlock, is_pre_open) = resolve_activity_unlock_state(cond_ctx, assets, def.Id);
         if let Some(mut entry) = build_activity_entry_with_open_type(
@@ -878,13 +944,12 @@ pub fn normalize_activity_list(
         let (is_unlock, is_pre_open) = resolve_activity_unlock_state(Some(cond_ctx), assets, act.Id);
         act.IsUnlock = is_unlock;
         act.IsPreOpen = is_pre_open;
-        if assets
-            .tables
-            .activity
-            .get_data_by_id(&act.Id)
-            .is_some_and(|def| def.OpenType == 1 || def.OpenType == 2)
-        {
-            act.ActivityOpenType = Some(ActivityOpenType::Permanent);
+        if let Some(def) = assets.tables.activity.get_data_by_id(&act.Id) {
+            match def.OpenType {
+                1 => act.ActivityOpenType = Some(ActivityOpenType::Permanent),
+                2 => act.ActivityOpenType = Some(ActivityOpenType::LimitToPermanent),
+                _ => {}
+            }
         }
     }
 }

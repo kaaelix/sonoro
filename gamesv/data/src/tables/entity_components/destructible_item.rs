@@ -26,6 +26,10 @@ pub struct SkillDamageConfig {
     #[serde(default)]
     pub ExploreVersion: Option<i32>,
     #[serde(default)]
+    pub NormalAttack: Option<i32>,
+    #[serde(default)]
+    pub AccumulatorAttack: Option<i32>,
+    #[serde(default)]
     pub NormalSkill: Option<i32>,
     #[serde(default)]
     pub QteAttack: Option<i32>,

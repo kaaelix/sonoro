@@ -11,7 +11,13 @@ pub fn normalize_birthday_mmdd(raw: i32) -> i32 {
     let mmdd = if raw >= 10_000 { raw % 10_000 } else { raw };
     let month = mmdd / 100;
     let day = mmdd % 100;
-    if (1..=12).contains(&month) && (1..=31).contains(&day) {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 29,
+        _ => return 0,
+    };
+    if (1..=max_day).contains(&day) {
         mmdd
     } else {
         0
@@ -110,6 +116,8 @@ pub struct BasicInfo {
     pub last_renew_energy_time: i64,
     pub store_energy_count: i32,
     pub last_store_energy_time: i64,
+    pub next_sex_change_time: i64,
+    pub unlocked_cards: Vec<i32>,
 }
 
 impl Default for BasicInfo {
@@ -127,6 +135,8 @@ impl Default for BasicInfo {
             last_renew_energy_time: 0,
             store_energy_count: 0,
             last_store_energy_time: 0,
+            next_sex_change_time: 0,
+            unlocked_cards: vec![DEFAULT_BACKGROUND_CARD_ID],
         }
     }
 }

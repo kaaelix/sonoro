@@ -299,6 +299,9 @@ pub fn handle_weapon_level_up_request(
                     ..Default::default()
                 });
             };
+            if fodder_cfg.QualityId >= 5 {
+                return Ok(err_invalid());
+            }
             let (q_exp, q_cost) = weapon_quality_info(&state.assets, fodder_cfg.QualityId);
             let base_exp = i64::from(q_exp);
             let invested =
@@ -677,6 +680,8 @@ pub fn handle_weapon_breach_request(
         formation_id: 0,
         role_ids: Vec::new(),
     });
+    let mut qctx = state.quest_context(events);
+    quest_engine::on_condition_state_changed(&mut qctx).map_err(|e| e.to_string())?;
     Ok(WeaponBreachResponse {
         ErrorCode: Some(ErrorCode::Success),
         IncId: req.IncId,
@@ -742,23 +747,26 @@ pub fn handle_weapon_reson_up_request(
         };
         if consumed.id != weapon_snapshot.id
             || consumed.role_id.is_some()
-            || consumed.func_value != 0
+            || (consumed.func_value & 1) != 0
         {
             continue;
         }
+        let fodder_ranks = consumed.reson_level.max(1).min(max_gain - gained_ranks);
         fodder_ids.push(consume_id);
-        if let Some(rcfg) = state
-            .assets
-            .tables
-            .get_weapon_reson(config.ResonId, old_reson_level + gained_ranks)
-            && rcfg.GoldConsume > 0
-        {
-            costs.push(consume::CostItem {
-                id: 2,
-                count: rcfg.GoldConsume,
-            });
+        for step in 0..fodder_ranks {
+            if let Some(rcfg) = state
+                .assets
+                .tables
+                .get_weapon_reson(config.ResonId, old_reson_level + gained_ranks + step)
+                && rcfg.GoldConsume > 0
+            {
+                costs.push(consume::CostItem {
+                    id: 2,
+                    count: rcfg.GoldConsume,
+                });
+            }
         }
-        gained_ranks += 1;
+        gained_ranks += fodder_ranks;
     }
 
     for item in &req.ConsumeItemList {
@@ -775,23 +783,26 @@ pub fn handle_weapon_reson_up_request(
             };
             if consumed.id != weapon_snapshot.id
                 || consumed.role_id.is_some()
-                || consumed.func_value != 0
+                || (consumed.func_value & 1) != 0
             {
                 continue;
             }
+            let fodder_ranks = consumed.reson_level.max(1).min(max_gain - gained_ranks);
             fodder_ids.push(consume_id);
-            if let Some(rcfg) = state
-                .assets
-                .tables
-                .get_weapon_reson(config.ResonId, old_reson_level + gained_ranks)
-                && rcfg.GoldConsume > 0
-            {
-                costs.push(consume::CostItem {
-                    id: 2,
-                    count: rcfg.GoldConsume,
-                });
+            for step in 0..fodder_ranks {
+                if let Some(rcfg) = state
+                    .assets
+                    .tables
+                    .get_weapon_reson(config.ResonId, old_reson_level + gained_ranks + step)
+                    && rcfg.GoldConsume > 0
+                {
+                    costs.push(consume::CostItem {
+                        id: 2,
+                        count: rcfg.GoldConsume,
+                    });
+                }
             }
-            gained_ranks += 1;
+            gained_ranks += fodder_ranks;
         } else if item.ItemId > 0 && item.Count > 0 {
             let mut remaining_mat = item.Count;
             while remaining_mat > 0 && gained_ranks < max_gain {
@@ -947,6 +958,8 @@ pub fn handle_weapon_reson_up_request(
         }
     }
 
+    let mut qctx = state.quest_context(events);
+    quest_engine::on_condition_state_changed(&mut qctx).map_err(|e| e.to_string())?;
     Ok(WeaponResonUpResponse {
         ErrorCode: Some(ErrorCode::Success),
         IncId: req.IncId,
@@ -1092,6 +1105,11 @@ pub fn handle_equip_take_on_request(
             if let Some(old_role) = state.player_components.role.role_map.get_mut(&old_role_id) {
                 old_role.weapon = current_role_weapon;
             }
+            send_data.push(RoleLoadEquipData {
+                RoleId: 0,
+                Pos: Some(EquipPos::Weapon),
+                EquipIncId: data.EquipIncId,
+            });
             send_data.push(RoleLoadEquipData {
                 RoleId: old_role_id,
                 Pos: Some(EquipPos::Weapon),

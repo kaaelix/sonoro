@@ -335,7 +335,7 @@ pub fn handle_phantom_batch_oper_request(
     state: &mut State,
     req: PhantomBatchOperRequest,
 ) -> Result<PhantomBatchOperResponse, String> {
-    let oper = req.Oper.unwrap_or(PhantomBatchOper::Reset);
+    let oper = req.Oper.unwrap_or(PhantomBatchOper::Lock);
     let mut changed = false;
     for incr_id in req.IncrId {
         if let Some(item) = state.player_components.echo.echo_map.get_mut(&incr_id) {

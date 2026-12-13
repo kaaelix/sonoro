@@ -391,7 +391,53 @@ pub fn rescale_scene_monsters_for_world_level(
         }
 
         if let Some(attr_slot) = entity.attribute.as_mut() {
-            *attr_slot = new_attr;
+            let max_limit = attr_slot.attributes.len().min(new_attr.attributes.len());
+            for idx in 1..max_limit {
+                let attr_t = EAttributeType::from_i32_or_default(idx as i32);
+                if matches!(
+                    attr_t,
+                    EAttributeType::Hardness
+                        | EAttributeType::Rage
+                        | EAttributeType::Tough
+                        | EAttributeType::WeaknessBuildUp
+                        | EAttributeType::ParalysisTime
+                        | EAttributeType::StatusBuildUp1
+                        | EAttributeType::StatusBuildUp2
+                        | EAttributeType::StatusBuildUp3
+                        | EAttributeType::StatusBuildUp4
+                        | EAttributeType::StatusBuildUp5
+                ) {
+                    if let Some(max_attr) = crate::helpers::attributes::get_related_attr(
+                        attr_t,
+                        crate::helpers::attributes::RelatedAttrKind::Max,
+                    ) {
+                        let new_max = new_attr.get_current(max_attr).max(0);
+                        let cur = attr_slot.attributes[idx].current.clamp(0, new_max);
+                        attr_slot.attributes[idx].base = cur;
+                        attr_slot.attributes[idx].increment = 0;
+                        attr_slot.attributes[idx].current = cur;
+                    }
+                    continue;
+                }
+                let new_base = if idx == life_idx {
+                    scaled_life
+                } else {
+                    new_attr.attributes[idx].base
+                };
+                let inc = attr_slot.attributes[idx].increment;
+                let max_cap = crate::helpers::attributes::get_related_attr(
+                    attr_t,
+                    crate::helpers::attributes::RelatedAttrKind::Max,
+                )
+                .map(|m| new_attr.get_current(m).max(0));
+                let cur = if let Some(cap) = max_cap {
+                    (new_base + inc).clamp(0, cap)
+                } else {
+                    (new_base + inc).max(0)
+                };
+                attr_slot.attributes[idx].base = new_base;
+                attr_slot.attributes[idx].current = cur;
+            }
             crate::helpers::attributes::generate_attr_messages(
                 &mut combat_pack,
                 entity.net_id,

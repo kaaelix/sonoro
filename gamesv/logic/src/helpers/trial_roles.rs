@@ -68,12 +68,14 @@ fn cleanup_trial_data_for_role(
     trial_id: i32,
 ) {
     role_comp.remove_equipment_cache(trial_id);
+    if !role_comp.trial_roles.remove(&trial_id) {
+        return;
+    }
     if let Some(role_val) = role_comp.role_map.remove(&trial_id)
         && role_val.weapon >= TRIAL_INCR_MIN
     {
         weapon_comp.weapon_map.remove(&role_val.weapon);
     }
-    role_comp.trial_roles.remove(&trial_id);
 
     let echo_keys: Vec<i32> = echo_comp
         .echo_map
@@ -662,7 +664,7 @@ fn canonical_role_family(assets: &Assets, role_id: i32) -> i32 {
         .filter(|t| t.ParentId > 0)
         .map_or(role_id, |t| t.ParentId);
     match base_id {
-        1406 | 1408 | 1501 | 1502 | 1604 | 1605 => 1501,
+        1309 | 1310 | 1406 | 1408 | 1501 | 1502 | 1604 | 1605 => 1501,
         _ => base_id,
     }
 }
@@ -1285,9 +1287,22 @@ fn setup_phantom_formation_group<S: PushSink + ?Sized>(
             return Ok(());
         }
         if scene.phantom_cur_role != 0 {
-            return Ok(());
+            if scene.phantom_formation_id == formation_id {
+                return Ok(());
+            }
+            cleanup_phantom_role_entities(
+                scene,
+                fs,
+                sink,
+                role_comp,
+                weapon_comp,
+                echo_comp,
+                &[],
+                !switch_to_phantom,
+            );
+        } else {
+            unload_phantom_formation(scene, fs, sink, role_comp, weapon_comp, echo_comp, &[]);
         }
-        unload_phantom_formation(scene, fs, sink, role_comp, weapon_comp, echo_comp, &[]);
     }
     let instance_dungeon = assets
         .tables
@@ -1367,6 +1382,7 @@ fn setup_phantom_formation_group<S: PushSink + ?Sized>(
     let preloaded_entity_ids = entity_ids.clone();
     attach_battle_phantom_role_links(scene, cur_phantom_eid);
     scene.phantom_role_entity_ids = entity_ids;
+    scene.phantom_formation_id = formation_id;
 
     scene.push_entity_add(sink, add_role_pbs, false);
     scene.push_entity_add(sink, add_concom_pbs, false);
@@ -1399,7 +1415,10 @@ pub fn change_phantom_formation<S: PushSink + ?Sized>(
     formation_id: i32,
     append_buff_ids: &[i64],
 ) -> Result<(), &'static str> {
-    if !scene.phantom_role_entity_ids.is_empty() && scene.phantom_cur_role != 0 {
+    if !scene.phantom_role_entity_ids.is_empty()
+        && scene.phantom_cur_role != 0
+        && scene.phantom_formation_id == formation_id
+    {
         return Ok(());
     }
     setup_phantom_formation_group(
@@ -1533,6 +1552,7 @@ fn cleanup_phantom_role_entities<S: PushSink + ?Sized>(
     switch_to_battle: bool,
 ) {
     let entity_ids = std::mem::take(&mut scene.phantom_role_entity_ids);
+    scene.phantom_formation_id = 0;
     if entity_ids.is_empty() {
         return;
     }

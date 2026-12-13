@@ -238,10 +238,14 @@ fn delete_file_locked(db: &Db, rel_path: &str) {
 }
 
 fn delete_tree_locked(db: &Db, rel_prefix: &str) {
-    let pattern = format!("{rel_prefix}/%");
+    let escaped = rel_prefix
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("{escaped}/%");
     if let Ok(mut stmt) = db
         .connection()
-        .prepare_cached("DELETE FROM state_files WHERE path = ?1 OR path LIKE ?2")
+        .prepare_cached("DELETE FROM state_files WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'")
     {
         let _ = stmt.execute(params![rel_prefix, pattern]);
     }

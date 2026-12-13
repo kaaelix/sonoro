@@ -149,6 +149,26 @@ impl<'de> Deserializer<'de> for ZonDe {
         }
     }
 
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            ZonValue::Struct(fields) if fields.is_empty() => visitor.visit_unit(),
+            ZonValue::Null => visitor.visit_unit(),
+            other => ZonDe(other).deserialize_any(visitor),
+        }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self)
+    }
+
     fn deserialize_enum<V: Visitor<'de>>(
         self,
         _name: &'static str,
@@ -157,14 +177,17 @@ impl<'de> Deserializer<'de> for ZonDe {
     ) -> Result<V::Value, Self::Error> {
         match self.0 {
             ZonValue::EnumLiteral(s) | ZonValue::Str(s) => visitor.visit_enum(KeyEnumAccess(s)),
+            ZonValue::Struct(mut fields) if fields.len() == 1 => {
+                let (variant, value) = fields.pop().expect("len 1");
+                visitor.visit_enum(VariantEnumAccess { variant, value })
+            }
             other => ZonDe(other).deserialize_any(visitor),
         }
     }
 
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 char str string
-        bytes byte_buf unit unit_struct newtype_struct map identifier
-        ignored_any
+        bytes byte_buf unit map identifier ignored_any
     }
 }
 
@@ -346,6 +369,62 @@ impl<'de> de::VariantAccess<'de> for UnitVariantOnly {
         Err(ZonCodecError::Custom(
             "map enum key cannot be a struct variant".into(),
         ))
+    }
+}
+
+struct VariantEnumAccess {
+    variant: String,
+    value: ZonValue,
+}
+
+impl<'de> de::EnumAccess<'de> for VariantEnumAccess {
+    type Error = ZonCodecError;
+    type Variant = VariantPayload;
+
+    fn variant_seed<V: de::DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let val = seed.deserialize(MapKeyDe(self.variant))?;
+        Ok((val, VariantPayload(self.value)))
+    }
+}
+
+struct VariantPayload(ZonValue);
+
+impl<'de> de::VariantAccess<'de> for VariantPayload {
+    type Error = ZonCodecError;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        match self.0 {
+            ZonValue::Null => Ok(()),
+            ZonValue::Struct(f) if f.is_empty() => Ok(()),
+            ZonValue::Array(a) if a.is_empty() => Ok(()),
+            _ => Err(ZonCodecError::Custom("expected unit variant payload".into())),
+        }
+    }
+
+    fn newtype_variant_seed<T: de::DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, Self::Error> {
+        seed.deserialize(ZonDe(self.0))
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        ZonDe(self.0).deserialize_tuple(len, visitor)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        ZonDe(self.0).deserialize_struct("", fields, visitor)
     }
 }
 

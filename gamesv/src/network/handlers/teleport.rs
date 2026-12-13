@@ -197,6 +197,27 @@ pub fn handle_teleport_finish_request(
         false
     };
     super::flow::clear_client_black_screen_if_idle(state);
+    if let Some(coop) = state.coop_service.as_ref()
+        && coop.has_room_peers(state.player_id)
+        && let Some(scene) = state.scene.as_ref()
+    {
+        let role_nid = scene.current_role_entity_id();
+        let (pos, rot) = scene
+            .instance
+            .players
+            .iter()
+            .find(|p| p.id == state.player_id)
+            .or_else(|| scene.instance.players.first())
+            .map_or(([0.0; 3], [0.0; 3]), |p| (p.location, p.rotation));
+        coop.update_player_scene_location(state.player_id, pos, rot, None);
+        coop.notify_teleport_state(
+            state.player_id,
+            EPlayerTeleportState::Default,
+            role_nid,
+            pos,
+            rot,
+        );
+    }
     if has_post_tp {
         let now_ms = sonoro_gamesv_logic::scene::now_millis();
         let mut qctx = state.quest_context(events);
@@ -235,6 +256,7 @@ pub(crate) fn teleport_player_to_spawn(
     if cur_inst_id == target_inst_id {
         let mut need_gravity_notify = spawn.has_gravity_config;
         if let Some(scene) = state.scene.as_mut() {
+            scene.login_rollback_gravity = None;
             scene.player_reported_range_state.clear();
             scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
             let prev_grav = scene
@@ -497,7 +519,11 @@ pub fn handle_teleport_to_target_request(
     let yaw = req.Rot.map_or(tp.rot_yaw, |r| r.Yaw);
     let cur_inst_id = state.player_components.scene.last_scene_info.instance_id;
     let cur_map_id = state.assets.resolve_map_config_id(cur_inst_id);
-    let tp_map_id = state.assets.resolve_map_config_id(tp.map_id);
+    let tp_map_id = if tp.map_id > 0 {
+        tp.map_id
+    } else {
+        state.assets.resolve_map_config_id(tp.map_id)
+    };
     {
         let mut qctx = state.quest_context(events);
         let _ = quest_actions::clear_active_air_passages(&mut qctx, None);
@@ -646,6 +672,9 @@ pub fn gm_teleport_to_coords(
     y: f32,
     z: f32,
 ) -> Result<String, String> {
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return Err("teleport coordinates must be finite numbers".to_string());
+    }
     let cur_inst_id = state.player_components.scene.last_scene_info.instance_id;
     let cur_map_id = state.assets.resolve_map_config_id(cur_inst_id);
     let yaw = state

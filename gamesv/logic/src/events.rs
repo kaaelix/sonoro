@@ -157,6 +157,10 @@ pub enum Event {
         entity: EntityHandle,
         buff_id: i64,
     },
+    BuffHandleTimersCancel {
+        entity: EntityHandle,
+        handle_ids: Vec<i32>,
+    },
     BuffAddition {
         target: EntityHandle,
         instigator: EntityHandle,

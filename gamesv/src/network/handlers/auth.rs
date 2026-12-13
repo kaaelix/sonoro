@@ -21,6 +21,7 @@ use sonoro_proto::registry::msg_id::{
 use super::super::connection::Connection;
 use super::super::encryption;
 use super::super::message::{Header, Message};
+use super::super::mod_state::SessionManager;
 
 const PROTO_KEY_TYPE: i32 = 2;
 const RECONNECT_TOKEN_BYTES: usize = 32;
@@ -55,6 +56,7 @@ pub fn handle_auth_group_request(
     message: &Message,
     conn: &mut Connection,
     fs: &FileSystem,
+    session_manager: &SessionManager,
     auth: &mut AuthSessionState,
 ) -> Result<(), String> {
     let Header::Request(req_hdr) = message.header else {
@@ -62,6 +64,14 @@ pub fn handle_auth_group_request(
     };
     let rpc_id = req_hdr.rpc_id;
     let msg_id = req_hdr.msg_id;
+
+    if matches!(
+        msg_id,
+        LOGIN_REQUEST | CREATE_CHARACTER_REQUEST | RECONNECT_REQUEST | ENTER_GAME_REQUEST
+    ) && conn.session_key().is_none()
+    {
+        return Err("session encryption key not established before auth request".to_string());
+    }
 
     match msg_id {
         PROTO_KEY_REQUEST => {
@@ -72,7 +82,7 @@ pub fn handle_auth_group_request(
         LOGIN_REQUEST => {
             let req = LoginRequest::decode(&message.payload)
                 .map_err(|e| format!("decode LoginRequest: {e}"))?;
-            handle_login(rpc_id, req, conn, fs, auth)?;
+            handle_login(rpc_id, req, conn, fs, session_manager, auth)?;
         }
         CREATE_CHARACTER_REQUEST => {
             let req = CreateCharacterRequest::decode(&message.payload)
@@ -82,7 +92,7 @@ pub fn handle_auth_group_request(
         RECONNECT_REQUEST => {
             let req = ReconnectRequest::decode(&message.payload)
                 .map_err(|e| format!("decode ReconnectRequest: {e}"))?;
-            handle_reconnect(rpc_id, req, conn, fs, auth)?;
+            handle_reconnect(rpc_id, req, conn, fs, session_manager, auth)?;
         }
         HEARTBEAT_REQUEST => {
             let _ = HeartbeatRequest::decode(&message.payload)
@@ -143,6 +153,7 @@ fn handle_login(
     req: LoginRequest,
     conn: &Connection,
     fs: &FileSystem,
+    session_manager: &SessionManager,
     auth: &mut AuthSessionState,
 ) -> Result<(), String> {
     let account_str = String::from_utf8_lossy(&req.Account);
@@ -165,6 +176,9 @@ fn handle_login(
     }
 
     let acc = Account::load_or_create(fs, &account_str).map_err(|e| e.to_string())?;
+    if session_manager.is_in_maintenance(acc.player_id) {
+        return Err("player account maintenance in progress".to_string());
+    }
     auth.player_id = Some(acc.player_id);
     if let Some(pre_4_0) = client_compat::parse_is_pre_4_0(&req.AppVersion, &req.ResourceVersion) {
         client_compat::set_player_pre_4_0(acc.player_id, pre_4_0);
@@ -331,6 +345,7 @@ fn handle_reconnect(
     req: ReconnectRequest,
     conn: &Connection,
     fs: &FileSystem,
+    session_manager: &SessionManager,
     auth: &mut AuthSessionState,
 ) -> Result<(), String> {
     let token_str = String::from_utf8_lossy(&req.ReconnectToken);
@@ -343,7 +358,7 @@ fn handle_reconnect(
         resolved_player_id = known_pid;
     }
 
-    if resolved_player_id <= 0 {
+    if resolved_player_id <= 0 || session_manager.is_in_maintenance(resolved_player_id) {
         conn.respond_seq0(
             rpc_id,
             &ReconnectResponse {

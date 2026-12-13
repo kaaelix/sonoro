@@ -246,21 +246,7 @@ fn compute_formula_raw(
             let val2 = t_life - (t_max * (p4 / 10_000.0) + p5);
             val.min(val2).max(0.0)
         }
-        9 => {
-            if rate_bp > 0 {
-                return calculate_hurt_core(
-                    rate_scaled,
-                    attacker_attr,
-                    target_attr,
-                    damage,
-                    is_crit,
-                    weakness_mult,
-                );
-            }
-            let lv = attributes::get_attr_value(attacker_attr, EAttributeType::Lv).max(1);
-            f64::from(lv * 25 + 100)
-        }
-        1001 => {
+        9 | 1001 => {
             let attacker_lv =
                 attributes::get_attr_value(attacker_attr, EAttributeType::Lv).max(1);
             let ab_base = assets
@@ -275,7 +261,7 @@ fn compute_formula_raw(
                     5 => f64::from(ab.Abnormal1005),
                     _ => f64::from(ab.Abnormal1006),
                 });
-            let rate = p0 / 10_000.0;
+            let rate = if p0 == 0.0 { 1.0 } else { p0 / 10_000.0 };
             let dmg_reduce =
                 (f64::from(attributes::get_attr_value(target_attr, EAttributeType::DamageReduce))
                     / 10_000.0)
@@ -320,14 +306,38 @@ fn compute_formula_raw(
                 * (1.0 + special_change.max(-1.0)))
             .max(0.0)
         }
-        _ => calculate_hurt_core(
-            rate_scaled,
-            attacker_attr,
-            target_attr,
-            damage,
-            is_crit,
-            weakness_mult,
-        ),
+        16 => {
+            let cure_base = level_slice_value(&damage.CureBaseValue, skill_level, 0);
+            let pct_heal = f64::from(base_stat) * (p0 / 10_000.0);
+            let raw_heal = (pct_heal + f64::from(cure_base.max(0))).max(0.0);
+            if damage.CalculateType == 1 {
+                raw_heal
+            } else {
+                calculate_hurt_core(
+                    raw_heal,
+                    attacker_attr,
+                    target_attr,
+                    damage,
+                    is_crit,
+                    weakness_mult,
+                )
+            }
+        }
+        _ => {
+            if damage.CalculateType == 1 {
+                let cure_base = level_slice_value(&damage.CureBaseValue, skill_level, 0);
+                (rate_scaled + f64::from(cure_base.max(0))).max(0.0)
+            } else {
+                calculate_hurt_core(
+                    rate_scaled,
+                    attacker_attr,
+                    target_attr,
+                    damage,
+                    is_crit,
+                    weakness_mult,
+                )
+            }
+        }
     }
 }
 
@@ -380,6 +390,9 @@ fn apply_attacker_energy(
     attacker_id: i64,
     scene: &mut Scene,
 ) {
+    if !request.IsAddEnergy {
+        return;
+    }
     let Some(&idx) = scene.net_id_map.get(&attacker_id) else {
         return;
     };
@@ -418,34 +431,32 @@ fn apply_attacker_energy(
         }
     }
 
-    if request.IsAddEnergy {
-        let base_energy = level_slice_value(&damage.Energy, request.SkillLevel, 0);
-        if base_energy > 0 {
-            let raw_energy_eff =
-                attributes::get_attr_value(attacker_attr, EAttributeType::EnergyEfficiency);
-            let energy_eff = if raw_energy_eff > 0 {
-                raw_energy_eff
-            } else {
-                10_000
-            };
-            let energy_gain = (i64::from(base_energy) * i64::from(energy_eff) / 10_000) as i32;
-            if energy_gain > 0 {
-                let change = attributes::change_attr(
+    let base_energy = level_slice_value(&damage.Energy, request.SkillLevel, 0);
+    if base_energy > 0 {
+        let raw_energy_eff =
+            attributes::get_attr_value(attacker_attr, EAttributeType::EnergyEfficiency);
+        let energy_eff = if raw_energy_eff > 0 {
+            raw_energy_eff
+        } else {
+            10_000
+        };
+        let energy_gain = (i64::from(base_energy) * i64::from(energy_eff) / 10_000) as i32;
+        if energy_gain > 0 {
+            let change = attributes::change_attr(
+                attacker_attr,
+                EAttributeType::Energy,
+                AttributeChangeType::Delta,
+                AttributeValueType::Current,
+                energy_gain,
+            );
+            if !change.is_empty() {
+                woke = true;
+                attributes::generate_attr_messages(
+                    combat_receive_pack,
+                    request.AttackerEntityId,
                     attacker_attr,
-                    EAttributeType::Energy,
-                    AttributeChangeType::Delta,
-                    AttributeValueType::Current,
-                    energy_gain,
+                    &change,
                 );
-                if !change.is_empty() {
-                    woke = true;
-                    attributes::generate_attr_messages(
-                        combat_receive_pack,
-                        request.AttackerEntityId,
-                        attacker_attr,
-                        &change,
-                    );
-                }
             }
         }
     }
@@ -468,6 +479,8 @@ fn default_attacker_attributes() -> AttributeComponent {
     set(&mut comp, EAttributeType::Atk, 100);
     set(&mut comp, EAttributeType::CritDamage, 15_000);
     set(&mut comp, EAttributeType::BreakWeaknessRatio, 10_000);
+    set(&mut comp, EAttributeType::HardnessChange, 10_000);
+    set(&mut comp, EAttributeType::RageChange, 10_000);
     comp
 }
 
@@ -591,13 +604,11 @@ fn apply_hardness_and_rage_on_hit(
         }
         let mode_mult =
             hardness_mode_multiplier(assets, target_attr.rage_mode_id, damage.Type, 1.0);
-        let atk_chg = (1.0
-            + f64::from(attributes::get_attr_value(attacker_attr, EAttributeType::RageChange))
-                / 10_000.0)
+        let atk_chg = (f64::from(attributes::get_attr_value(attacker_attr, EAttributeType::RageChange))
+            / 10_000.0)
             .max(0.0);
-        let tgt_red = (1.0
-            + f64::from(attributes::get_attr_value(target_attr, EAttributeType::RageReduce))
-                / 10_000.0)
+        let tgt_red = (f64::from(attributes::get_attr_value(target_attr, EAttributeType::RageReduce))
+            / 10_000.0)
             .max(0.0);
         let amount = ((hardness_lv * mode_mult * atk_chg * tgt_red).round() as i32).max(0);
         let actual = -(amount.min(cur_rage));
@@ -613,17 +624,15 @@ fn apply_hardness_and_rage_on_hit(
         }
         let mode_mult =
             hardness_mode_multiplier(assets, target_attr.hardness_mode_id, damage.Type, 0.0);
-        let atk_chg = (1.0
-            + f64::from(attributes::get_attr_value(
-                attacker_attr,
-                EAttributeType::HardnessChange,
-            )) / 10_000.0)
+        let atk_chg = (f64::from(attributes::get_attr_value(
+            attacker_attr,
+            EAttributeType::HardnessChange,
+        )) / 10_000.0)
             .max(0.0);
-        let tgt_red = (1.0
-            + f64::from(attributes::get_attr_value(
-                target_attr,
-                EAttributeType::HardnessReduce,
-            )) / 10_000.0)
+        let tgt_red = (f64::from(attributes::get_attr_value(
+            target_attr,
+            EAttributeType::HardnessReduce,
+        )) / 10_000.0)
             .max(0.0);
         let amount = ((hardness_lv * mode_mult * atk_chg * tgt_red).round() as i32).max(0);
         let actual = amount.min(hardness_max - cur_hardness);
@@ -752,7 +761,7 @@ fn apply_weakness_on_hit(
                 &change,
             );
         }
-        return 1;
+        return 2;
     }
 
     if has_full || has_break || has_cd || has_lock {
@@ -971,7 +980,7 @@ pub fn damage_entity(
         .clone();
 
     let crit_rate = attributes::get_attr_value(&attacker_attr, EAttributeType::Crit);
-    let is_crit = if damage.CalculateType == 0 && damage.FormulaType != 1001 {
+    let is_crit = if damage.CalculateType == 0 && matches!(damage.FormulaType, 0 | 1) {
         roll_is_crit(request, crit_rate)
     } else {
         false

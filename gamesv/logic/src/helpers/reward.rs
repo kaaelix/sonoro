@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 
 use sonoro_common::fs::FileSystem;
@@ -45,6 +45,10 @@ pub struct RewardContext<'a, S: PushSink + ?Sized> {
     pub weapon_comp: &'a mut PlayerWeaponComponent,
     pub echo_comp: &'a mut PlayerEchoComponent,
     pub progress_comp: Option<&'a mut PlayerProgressComponent>,
+    pub quest_comp: Option<&'a crate::component::player::PlayerQuestComponent>,
+    pub map_comp: Option<&'a crate::component::player::PlayerMapComponent>,
+    pub role_comp: Option<&'a crate::component::player::PlayerRoleComponent>,
+    pub guide_comp: Option<&'a crate::component::player::PlayerGuideComponent>,
     pub dirty_saves: Option<&'a mut DirtySaveQueue>,
 }
 
@@ -140,6 +144,55 @@ pub fn grant_drop_package_popup<S: PushSink + ?Sized>(
     reason: i32,
 ) -> io::Result<GrantResult> {
     grant_drop_package_internal(ctx, drop_id, reason, Some(true))
+}
+
+pub fn resolve_exchange_reward_drop_id(
+    assets: &Assets,
+    reward_id: i32,
+    world_level: i32,
+) -> Option<i32> {
+    if reward_id <= 0 {
+        return None;
+    }
+    static CACHE: std::sync::OnceLock<HashMap<i32, std::collections::BTreeMap<i32, i32>>> =
+        std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(|| {
+        let mut out = HashMap::new();
+        for entry in assets.read_raw_json_array("ExchangeReward") {
+            let Some(obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(id) = obj
+                .get("Id")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok())
+            else {
+                continue;
+            };
+            let mut drops = std::collections::BTreeMap::new();
+            if let Some(rew_obj) = obj.get("RewardId").and_then(|v| v.as_object()) {
+                for (k, v) in rew_obj {
+                    if let (Ok(wl), Some(did)) = (k.parse::<i32>(), v.as_i64())
+                        && did > 0
+                    {
+                        drops.insert(wl, did.clamp(0, i64::from(i32::MAX)) as i32);
+                    }
+                }
+            }
+            if !drops.is_empty() {
+                out.insert(id, drops);
+            }
+        }
+        out
+    });
+    let drops = map.get(&reward_id)?;
+    if let Some(&d) = drops.get(&world_level) {
+        return Some(d);
+    }
+    if let Some((_, &d)) = drops.range(..=world_level).next_back() {
+        return Some(d);
+    }
+    drops.values().next().copied()
 }
 
 fn chest_drop_override_items(drop_id: i32) -> Option<&'static [RewardItem]> {
@@ -243,15 +296,11 @@ fn quest_drop_override_items(drop_id: i32) -> Option<&'static [RewardItem]> {
     }
 }
 
-fn preview_item_count(_drop_id: i32, item_id: i32, raw_count: i32) -> i32 {
+fn preview_item_count(_drop_id: i32, _item_id: i32, raw_count: i32) -> i32 {
     if raw_count > 0 {
         return raw_count;
     }
-    if matches!(item_id, 1 | 2 | 3) {
-        0
-    } else {
-        1
-    }
+    1
 }
 
 pub fn preview_drop_items(assets: &Assets, drop_id: i32) -> Vec<RewardItem> {
@@ -272,6 +321,18 @@ pub fn preview_drop_items(assets: &Assets, drop_id: i32) -> Vec<RewardItem> {
         let count = preview_item_count(drop_id, item_id, raw_count);
         if count > 0 {
             grants.push(RewardItem { item_id, count });
+        }
+    }
+    if grants.is_empty()
+        && let Some(row) = assets.reward_index.get_row("DropGroup", i64::from(drop_id))
+    {
+        for p in &row.items {
+            if p.item_id > 0 && p.count > 0 {
+                grants.push(RewardItem {
+                    item_id: p.item_id,
+                    count: p.count,
+                });
+            }
         }
     }
     grants
@@ -770,6 +831,21 @@ pub fn grant_items<S: PushSink + ?Sized>(
             .is_some()
         {
             result.granted_count += 1;
+            if !ctx
+                .basic_comp
+                .info
+                .unlocked_cards
+                .contains(&entry.item_id)
+            {
+                ctx.basic_comp.info.unlocked_cards.push(entry.item_id);
+                basic_dirty = true;
+                ctx.sink.push(
+                    sonoro_proto::pb::UnlockCardNotify::MSG_ID,
+                    &sonoro_proto::pb::UnlockCardNotify {
+                        CardId: entry.item_id,
+                    },
+                );
+            }
             reward_infos.push(RewardItemInfo {
                 ShowPlanId: 0,
                 ItemId: entry.item_id,
@@ -785,8 +861,32 @@ pub fn grant_items<S: PushSink + ?Sized>(
         basic_dirty = true;
     }
     if result.leveled_up {
-        let target_wl =
-            compute_unlocked_world_level(ctx.assets, ctx.basic_comp.info.attributes.level, None);
+        let target_wl = if let (Some(qc), Some(mc)) = (ctx.quest_comp, ctx.map_comp) {
+            let ectx = crate::helpers::condition::EvalContext {
+                assets: Some(ctx.assets),
+                basic_comp: ctx.basic_comp,
+                echo_comp: ctx.echo_comp,
+                inventory_comp: ctx.inventory_comp,
+                map_comp: mc,
+                quest_comp: qc,
+                role_comp: ctx.role_comp,
+                weapon_comp: Some(&*ctx.weapon_comp),
+                guide_comp: ctx.guide_comp,
+                progress_comp: ctx.progress_comp.as_deref(),
+                scene: None,
+                owner_quest_id: 0,
+                owner_is_level_play: false,
+                target_role_id: 0,
+                self_entity_config_id: 0,
+            };
+            compute_unlocked_world_level(
+                ctx.assets,
+                ctx.basic_comp.info.attributes.level,
+                Some(&ectx),
+            )
+        } else {
+            compute_unlocked_world_level(ctx.assets, ctx.basic_comp.info.attributes.level, None)
+        };
         world_level_promoted = apply_world_level_promotion(ctx.basic_comp, target_wl);
         basic_dirty = true;
     }

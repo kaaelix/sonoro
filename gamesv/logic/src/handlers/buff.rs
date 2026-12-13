@@ -116,6 +116,7 @@ pub fn remove_buffs_by_ids_immediate<S: PushSink + ?Sized>(
     assets: &Assets,
     sink: &mut S,
     events: &mut EventQueue,
+    mut buff_timers: Option<&mut BuffTimerScheduler>,
 ) -> Vec<i64> {
     let Some(handle) = scene.entity_handle(entity.net_id) else {
         return Vec::new();
@@ -134,7 +135,22 @@ pub fn remove_buffs_by_ids_immediate<S: PushSink + ?Sized>(
         }
     }
     if !handles.is_empty() {
-        remove_buff_handles_inner(entity, &handles, Some(scene), Some(assets), sink, events, None);
+        let cancel_via_event = buff_timers.is_none();
+        remove_buff_handles_inner(
+            entity,
+            &handles,
+            Some(scene),
+            Some(assets),
+            sink,
+            events,
+            buff_timers.as_deref_mut(),
+        );
+        if cancel_via_event {
+            events.enqueue(Event::BuffHandleTimersCancel {
+                entity,
+                handle_ids: handles,
+            });
+        }
     }
     removed_ids
 }

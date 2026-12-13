@@ -274,7 +274,12 @@ pub fn build_msg_notify(
     let levels = (1..=summary.level).collect();
     let mut catch_gain = BTreeMap::new();
     for cfg in &assets.tables.calabash_level.items {
-        catch_gain.insert(cfg.Level, cfg.TempCatchGain);
+        let base_catch = match cfg.Level {
+            ..=2 => 100,
+            ..=7 => 150,
+            _ => 200,
+        };
+        catch_gain.insert(cfg.Level, base_catch);
     }
 
     CalabashMsgNotify {

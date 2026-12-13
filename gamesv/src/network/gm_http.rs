@@ -81,25 +81,50 @@ pub async fn serve(
         .await;
 }
 
+fn is_loopback_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    for prefix in [
+        "http://localhost",
+        "http://127.0.0.1",
+        "http://[::1]",
+        "https://localhost",
+        "https://127.0.0.1",
+        "https://[::1]",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(':'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 async fn cors_layer(
     req: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Result<Response, Infallible> {
+    let allowed_origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|o| is_loopback_origin(o))
+        .and_then(|o| HeaderValue::from_str(o).ok());
     if req.method() == Method::OPTIONS {
         let mut resp = (StatusCode::NO_CONTENT, "").into_response();
-        add_cors_headers(resp.headers_mut());
+        add_cors_headers(resp.headers_mut(), allowed_origin.as_ref());
         return Ok(resp);
     }
     let mut resp = next.run(req).await;
-    add_cors_headers(resp.headers_mut());
+    add_cors_headers(resp.headers_mut(), allowed_origin.as_ref());
     Ok(resp)
 }
 
-fn add_cors_headers(headers: &mut HeaderMap) {
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
+fn add_cors_headers(headers: &mut HeaderMap, allowed_origin: Option<&HeaderValue>) {
+    if let Some(origin) = allowed_origin {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("GET, POST, OPTIONS"),
@@ -434,6 +459,12 @@ async fn handle_exec(
 
     if action == GmAction::ResetPlayer {
         let target_id = parsed.role_id;
+        let Some(_maint_guard) = app.session_manager.try_begin_maintenance(target_id) else {
+            return json_resp(
+                StatusCode::CONFLICT,
+                r#"{"ok":false,"message":"Player reset already in progress; please wait."}"#.to_string(),
+            );
+        };
         app.session_manager.kick_player(target_id);
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.session_manager.has_session(target_id) {
@@ -580,10 +611,31 @@ fn parse_gm_action(s: &str) -> Option<GmAction> {
 }
 
 fn admin_secret() -> String {
-    env::var("GM_ADMIN_PASSWORD")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "admin".to_string())
+    static EPHEMERAL_SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Ok(val) = env::var("GM_ADMIN_PASSWORD")
+        && !val.is_empty()
+    {
+        return val;
+    }
+    EPHEMERAL_SECRET
+        .get_or_init(|| {
+            let mut buf = [0u8; 24];
+            if getrandom::fill(&mut buf).is_ok() {
+                let hex: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+                tracing::warn!(
+                    target: "gm_http",
+                    "GM_ADMIN_PASSWORD not set; generated ephemeral startup admin secret"
+                );
+                hex
+            } else {
+                tracing::error!(
+                    target: "gm_http",
+                    "GM_ADMIN_PASSWORD not set and CSPRNG failed; GM admin endpoint locked"
+                );
+                String::new()
+            }
+        })
+        .clone()
 }
 
 fn timing_safe_equal(a: &[u8], b: &[u8]) -> bool {
@@ -1484,7 +1536,7 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     .scene
                     .as_mut()
                     .ok_or_else(|| "player has no active scene".to_string())?;
-                cheat::no_cd::call(
+                cheat::reset_cd::call(
                     &mut events,
                     &state.fs,
                     &state.assets,
@@ -1494,7 +1546,6 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                     &mut state.player_components.role,
                     &state.player_components.weapon,
                     &state.player_components.echo,
-                    Some(true),
                 )
                 .map_err(|e| e.to_string())?;
                 cheat::full_energy::call(
@@ -1819,6 +1870,9 @@ pub fn execute_session_job(state: &mut State, session_manager: &SessionManager, 
                 } else {
                     (job.int_a as f32, job.int_b as f32, job.int_c as f32)
                 };
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err("teleport coordinates must be finite numbers".to_string());
+                }
                 let msg =
                     super::handlers::teleport::gm_teleport_to_coords(state, &mut events, x, y, z)?;
                 if !state.gm_output.output.is_empty() {

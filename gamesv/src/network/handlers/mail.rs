@@ -139,7 +139,7 @@ pub fn handle_mail_get_attachment_request(
                 });
             }
         }
-        success_map.insert(raw_id.clone(), 0);
+        success_map.insert(raw_id.clone(), entry.wire_state());
         changed = true;
     }
 
@@ -223,11 +223,42 @@ pub fn handle_mail_favorite_request(
         });
     };
 
+    if req.IsFavorite && !entry.is_favorite() {
+        drop(entry);
+        let fav_cnt = state
+            .player_components
+            .mail
+            .info
+            .mails
+            .iter()
+            .filter(|m| m.is_favorite())
+            .count();
+        if fav_cnt >= 100 {
+            return Ok(MailFavoriteResponse {
+                ErrorCode: Some(ErrorCode::ErrMailFavoriteFull),
+                ..Default::default()
+            });
+        }
+    }
+
+    let entry = state
+        .player_components
+        .mail
+        .info
+        .mails
+        .iter_mut()
+        .find(|m| m.id == req_id.as_ref())
+        .expect("checked above");
     entry.is_favorite = req.IsFavorite;
     if req.IsFavorite {
         entry.state |= mail_state::FAVORITE;
+        entry.expiry_time = 0;
     } else {
         entry.state &= !mail_state::FAVORITE;
+        if entry.expiry_time == 0 {
+            let now_s = energy::now_seconds();
+            entry.expiry_time = now_s + i64::from(entry.valid_time.max(86_400));
+        }
     }
     let id_bytes = entry.id.as_bytes().to_vec();
     let wire_state = entry.wire_state();
@@ -281,23 +312,8 @@ pub fn handle_mail_bind_reward_request(
     state.player_components.mail.info.bind_rewarded = true;
     state.dirty_saves.mark_mail_dirty();
     let mut rctx = state.reward_context();
-    let _ = reward::grant_items(
-        &mut rctx,
-        0,
-        true,
-        &[
-            RewardItem {
-                item_id: 3,
-                count: 100,
-            },
-            RewardItem {
-                item_id: 2,
-                count: 10_000,
-            },
-        ],
-        7000,
-    )
-    .map_err(|e| e.to_string())?;
+    let _ = reward::grant_drop_package_popup(&mut rctx, 5_070_010, 7000)
+        .map_err(|e| e.to_string())?;
     Ok(MailBindRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

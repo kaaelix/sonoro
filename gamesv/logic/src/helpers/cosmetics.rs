@@ -27,7 +27,7 @@ pub fn is_weapon_skin_compatible(assets: &Assets, role_id: i32, skin_id: i32) ->
     let Some(skin) = assets.tables.weapon_skin.get_data_by_id(&skin_id) else {
         return false;
     };
-    skin.IsShow && !skin.HideInSkinView && skin.WeaponSkinType == role.WeaponType
+    skin.IsShow && skin.WeaponSkinType == role.WeaponType
 }
 
 pub fn build_weapon_skin_current_equip_list(
@@ -42,7 +42,7 @@ pub fn build_weapon_skin_current_equip_list(
         let skin_id = if is_weapon_skin_compatible(assets, role_id, role_info.weapon_skin_id) {
             role_info.weapon_skin_id
         } else {
-            tracing::warn!("invalid weapon skin, {}, for {}", 0, role_id);
+            tracing::warn!("invalid weapon skin, {}, for {}", role_info.weapon_skin_id, role_id);
             continue;
         };
         if !list
@@ -116,9 +116,6 @@ pub fn build_ornament_buffs_for_ids(
         for &buff_id in &ornament.OrnamentBuff {
             append_buff_entry(&mut list, buff_id);
         }
-        for &buff_id in &ornament.OrnamentUiBuff {
-            append_buff_entry(&mut list, buff_id);
-        }
     }
     list
 }
@@ -130,12 +127,7 @@ pub fn build_ornament_born_buff_ids_for_ids(assets: &Assets, ornament_ids: &[i32
             continue;
         };
         for &buff_id in &ornament.OrnamentBuff {
-            if buff_id != 0 {
-                ids.push(buff_id);
-            }
-        }
-        for &buff_id in &ornament.OrnamentUiBuff {
-            if buff_id != 0 {
+            if buff_id != 0 && !ids.contains(&buff_id) {
                 ids.push(buff_id);
             }
         }

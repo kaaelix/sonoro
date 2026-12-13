@@ -335,6 +335,7 @@ impl DirtySaveQueue {
         assets: &Assets,
         now_ms: i64,
     ) -> io::Result<()> {
+        let flushed_scene = scene.is_some();
         if let Err(err) = self.flush_pending(
             fs,
             role_comp,
@@ -347,7 +348,11 @@ impl DirtySaveQueue {
             self.schedule_retry(now_ms);
             return Err(err);
         }
-        self.clear_scene_roles_weapons_only();
+        if flushed_scene {
+            self.clear_scene_roles_weapons_only();
+        } else {
+            self.clear_roles_weapons_only();
+        }
         self.flush_due_ms = self.has_pending().then(|| deadline_after(now_ms));
         Ok(())
     }
@@ -366,11 +371,17 @@ impl DirtySaveQueue {
             self.flush_due_ms = None;
             return Ok(());
         }
+        let flushed_scene = scene.is_some();
         if let Err(err) = self.flush_all_inner(fs, comps, scene, buff_timers, assets, now_ms) {
             self.schedule_retry(now_ms);
             return Err(err);
         }
-        self.clear_retaining_capacity();
+        if flushed_scene {
+            self.clear_retaining_capacity();
+        } else {
+            self.clear_non_scene_retaining_capacity();
+            self.flush_due_ms = self.has_pending().then(|| deadline_after(now_ms));
+        }
         Ok(())
     }
 
@@ -642,10 +653,14 @@ impl DirtySaveQueue {
             || !self.entity_net_ids.is_empty()
     }
 
-    fn clear_scene_roles_weapons_only(&mut self) {
+    fn clear_roles_weapons_only(&mut self) {
         self.role_ids.clear();
         self.weapon_ids.clear();
         self.weapon_all_dirty = false;
+    }
+
+    fn clear_scene_roles_weapons_only(&mut self) {
+        self.clear_roles_weapons_only();
         self.position_entity_ids.clear();
         self.buff_entity_ids.clear();
         self.entity_net_ids.clear();
@@ -656,8 +671,8 @@ impl DirtySaveQueue {
         self.explore_tools_dirty = false;
     }
 
-    pub fn clear_retaining_capacity(&mut self) {
-        self.clear_scene_roles_weapons_only();
+    fn clear_non_scene_retaining_capacity(&mut self) {
+        self.clear_roles_weapons_only();
         self.echo_ids.clear();
         self.echo_all_dirty = false;
         self.echo_presets_dirty = false;
@@ -675,6 +690,11 @@ impl DirtySaveQueue {
         self.quest_dirty = false;
         self.settings_dirty = false;
         self.last_scene_dirty = false;
+    }
+
+    pub fn clear_retaining_capacity(&mut self) {
+        self.clear_scene_roles_weapons_only();
+        self.clear_non_scene_retaining_capacity();
         self.flush_due_ms = None;
     }
 

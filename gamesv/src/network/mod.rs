@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -88,9 +88,26 @@ struct SessionRegistry {
     pending_replacements: HashMap<i32, HashMap<u32, Arc<ConnectionHandle>>>,
 }
 
+pub struct MaintenanceGuard<'a> {
+    manager: &'a SessionManager,
+    player_id: i32,
+}
+
+impl Drop for MaintenanceGuard<'_> {
+    fn drop(&mut self) {
+        let mut locks = self
+            .manager
+            .maintenance_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locks.remove(&self.player_id);
+    }
+}
+
 pub struct SessionManager {
     registry: Mutex<SessionRegistry>,
     fs: Mutex<Option<Arc<FileSystem>>>,
+    maintenance_locks: Mutex<HashSet<i32>>,
     pub coop: Arc<CoopService>,
 }
 
@@ -196,8 +213,32 @@ impl SessionManager {
         Self {
             registry: Mutex::new(SessionRegistry::default()),
             fs: Mutex::new(None),
+            maintenance_locks: Mutex::new(HashSet::new()),
             coop: Arc::new(CoopService::new()),
         }
+    }
+
+    pub fn try_begin_maintenance(&self, player_id: i32) -> Option<MaintenanceGuard<'_>> {
+        let mut locks = self
+            .maintenance_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if locks.insert(player_id) {
+            Some(MaintenanceGuard {
+                manager: self,
+                player_id,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn is_in_maintenance(&self, player_id: i32) -> bool {
+        let locks = self
+            .maintenance_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locks.contains(&player_id)
     }
 
     pub fn attach_fs(&self, fs: Arc<FileSystem>) {
@@ -266,6 +307,9 @@ impl SessionManager {
         loop {
             if handle.close_reason() != CloseReason::Active {
                 return Err("replacement session closed");
+            }
+            if self.is_in_maintenance(player_id) {
+                return Err("player account maintenance in progress");
             }
             let (done, expired) = {
                 let mut reg = self.registry.lock().unwrap_or_else(|e| e.into_inner());

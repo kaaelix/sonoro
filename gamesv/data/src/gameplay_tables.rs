@@ -2,7 +2,25 @@
 
 use std::sync::OnceLock;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
+
+fn de_i32_or_vec<'de, D>(deserializer: D) -> Result<Vec<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(i32),
+        Many(Vec<i32>),
+    }
+
+    match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(OneOrMany::One(v)) => Ok(if v > 0 { vec![v] } else { Vec::new() }),
+        Some(OneOrMany::Many(vs)) => Ok(vs),
+    }
+}
 
 #[allow(non_snake_case)]
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -199,7 +217,7 @@ pub struct MultiHalfInstLevelEntry {
     pub PassScore: i32,
     #[serde(default)]
     pub LevelPassReward: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i32_or_vec")]
     pub PreLevel: Vec<i32>,
     #[serde(default)]
     pub BuffGroup: Vec<i32>,

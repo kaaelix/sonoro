@@ -6337,7 +6337,7 @@ mod tests {
 
     #[test]
     fn normalize_sequence_child_order_keeps_145000005_n24_doors_before_climax() {
-        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = &crate::assets_db::test_assets_db_path();
         if !db_path.exists() {
             return;
         }
@@ -6462,7 +6462,7 @@ mod tests {
 
     #[test]
     fn normalize_sequence_child_order_real_assets_db_invariants() {
-        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = &crate::assets_db::test_assets_db_path();
         if !db_path.exists() {
             return;
         }
@@ -6836,7 +6836,7 @@ mod tests {
         assert_eq!(children_ids(&held_karp_below_gate, 20), vec![21, 22, 23]);
 
         // 2) Real non-main quests across Types 2, 3, 4, 7, 9, 10, 11, 16, 17 and LevelPlays:
-        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = &crate::assets_db::test_assets_db_path();
         if !db_path.exists() {
             return;
         }
@@ -7042,7 +7042,7 @@ mod tests {
         assert_eq!(children_ids(&projected, 20), vec![21, 23, 25, 24, 22]);
 
         // 7) Real assets.db multi-quest-type & LevelPlay regression assertions:
-        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = &crate::assets_db::test_assets_db_path();
         if !db_path.exists() {
             return;
         }
@@ -7336,7 +7336,7 @@ mod tests {
         //      strict pre-order DFS and raw Sequence child order.
         //    - Quest 693850000 (non-DFS raw rows with terminal QuestFailed before Action in Sequence 28)
         //      flattens via ConditionSelector.Slots to [29, 19] while keeping strict pre-order DFS.
-        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = &crate::assets_db::test_assets_db_path();
         if !db_path.exists() {
             return;
         }
@@ -7388,7 +7388,7 @@ mod tests {
 
     #[test]
     fn lp_169000002_keeps_do_interact_node_80_before_awake_sequence_node_81() {
-        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = &crate::assets_db::test_assets_db_path();
         if !db_path.exists() {
             return;
         }
@@ -7526,7 +7526,7 @@ mod tests {
 
     #[test]
     fn lp_109000062_recovers_full_three_part_order_from_subset_twin_251700010() {
-        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = &crate::assets_db::test_assets_db_path();
         if !db_path.exists() {
             return;
         }
@@ -7590,7 +7590,7 @@ mod tests {
 
     #[test]
     fn normalize_sequence_child_order_recall_config_and_lp_template_clones() {
-        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = &crate::assets_db::test_assets_db_path();
         if !db_path.exists() {
             return;
         }
@@ -7637,7 +7637,7 @@ mod tests {
 
     #[test]
     fn inverted_terminal_reset_and_kill_level_plays_order_prerequisites_first() {
-        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = &crate::assets_db::test_assets_db_path();
         if !db_path.exists() {
             return;
         }
@@ -7770,7 +7770,7 @@ mod tests {
 
         // 2) Real assets.db verification for Quest 125000125, LP 143850005, Quest 886000002, Quest 915000003,
         //    and PlotHandBook steps ordering across all 100 PlotHandBook quests.
-        let real_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        let real_path = &crate::assets_db::test_assets_db_path();
         if !real_path.exists() {
             return;
         }

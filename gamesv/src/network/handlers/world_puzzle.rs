@@ -5069,6 +5069,11 @@ pub fn handle_timeline_trace_control_request(
             );
     }
     let mut target_state_changes: Vec<(i32, String)> = Vec::new();
+    let mut point_events: Vec<(
+        i32,
+        sonoro_proto::enums::EntityTimelineEventType,
+        Vec<serde_json::Value>,
+    )> = Vec::new();
     if cfg_id > 0
         && let Some(resolved) = level_play::resolve_entity_config(&state.assets, map_id, cfg_id)
     {
@@ -5093,17 +5098,76 @@ pub fn handle_timeline_trace_control_request(
                         target_state_changes.push((tcid32, st.clone()));
                     }
                 }
+                let collect_actions = |cp_idx: i32, field: &str| -> Vec<serde_json::Value> {
+                    group
+                        .ControlPointEvents
+                        .iter()
+                        .filter_map(|v| v.as_object())
+                        .find(|o| {
+                            o.get("Index").and_then(|x| x.as_i64()) == Some(i64::from(cp_idx))
+                        })
+                        .and_then(|o| o.get(field).and_then(|x| x.as_array()))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                if req.Forward {
+                    let out_acts = collect_actions(cur as i32, "RightOutEventActions");
+                    if !out_acts.is_empty() {
+                        point_events.push((
+                            cur as i32,
+                            sonoro_proto::enums::EntityTimelineEventType::RightOut,
+                            out_acts,
+                        ));
+                    }
+                    let in_acts = collect_actions(next_cp as i32, "LeftInEventActions");
+                    if !in_acts.is_empty() {
+                        point_events.push((
+                            next_cp as i32,
+                            sonoro_proto::enums::EntityTimelineEventType::LeftIn,
+                            in_acts,
+                        ));
+                    }
+                } else {
+                    let out_acts = collect_actions(cur as i32, "LeftOutEventActions");
+                    if !out_acts.is_empty() {
+                        point_events.push((
+                            cur as i32,
+                            sonoro_proto::enums::EntityTimelineEventType::LeftOut,
+                            out_acts,
+                        ));
+                    }
+                    let in_acts = collect_actions(next_cp as i32, "RightInEventActions");
+                    if !in_acts.is_empty() {
+                        point_events.push((
+                            next_cp as i32,
+                            sonoro_proto::enums::EntityTimelineEventType::RightIn,
+                            in_acts,
+                        ));
+                    }
+                }
                 break;
             }
         }
     }
-    if !target_state_changes.is_empty() {
+    if !target_state_changes.is_empty() || !point_events.is_empty() {
         let mut events = EventQueue::new();
         {
             let mut qctx = state.quest_context(&mut events);
-            let cbs = quest_engine::action_callbacks();
+            let mut cbs = quest_engine::action_callbacks();
+            let cfg_i32 = i32::try_from(cfg_id).unwrap_or(0);
+            cbs.self_entity_config_id = cfg_i32;
             for (tcid32, st) in &target_state_changes {
                 let _ = quest_actions::apply_entity_state_change(&mut qctx, &cbs, *tcid32, st);
+            }
+            for (_, _, actions) in &point_events {
+                let _ = quest_actions::execute_state_actions_with_wait(
+                    &mut qctx,
+                    &mut cbs,
+                    0,
+                    0,
+                    cfg_i32,
+                    actions,
+                );
             }
             let _ = quest_engine::on_condition_state_changed(&mut qctx);
         }
@@ -5111,41 +5175,78 @@ pub fn handle_timeline_trace_control_request(
     } else {
         flush_quest_condition_changed(state);
     }
-    let inc_id = state
-        .scene
-        .as_mut()
-        .map(|s| s.alloc_action_inc_id())
-        .unwrap_or(0);
-    let ev_type = if req.Forward {
-        sonoro_proto::enums::EntityTimelineEventType::RightOut
+    if point_events.is_empty() {
+        let inc_id = state
+            .scene
+            .as_mut()
+            .map(|s| s.alloc_action_inc_id())
+            .unwrap_or(0);
+        let ev_type = if req.Forward {
+            sonoro_proto::enums::EntityTimelineEventType::RightOut
+        } else {
+            sonoro_proto::enums::EntityTimelineEventType::LeftOut
+        };
+        let _ = state.conn.push_msg(
+            ActionNotify::MSG_ID,
+            &ActionNotify {
+                GameCtx: Some(GameCtxPb {
+                    CtxType: Some(GameCtxType::EntityTimelineTrack),
+                    CtxInfo: Some(GameCtxPbCtxInfoOneof::EntityTimelineTrack(
+                        sonoro_proto::pb::EntityTimelineTrackCtxPb {
+                            EntityCtx: Some(EntityCtxPb {
+                                ConfigId: i32::try_from(cfg_id).unwrap_or(0),
+                                IncId: req.EntityId,
+                            }),
+                            GroupIndex: group_idx,
+                            ControlPoint: cur as i32,
+                            EventType: Some(ev_type),
+                        },
+                    )),
+                }),
+                TotalCount: 1,
+                PlayerId: player_id,
+                StartIndex: 0,
+                EndIndex: 0,
+                NeedFinishReq: false,
+                IncId: inc_id,
+            },
+        );
     } else {
-        sonoro_proto::enums::EntityTimelineEventType::LeftOut
-    };
-    let _ = state.conn.push_msg(
-        ActionNotify::MSG_ID,
-        &ActionNotify {
-            GameCtx: Some(GameCtxPb {
-                CtxType: Some(GameCtxType::EntityTimelineTrack),
-                CtxInfo: Some(GameCtxPbCtxInfoOneof::EntityTimelineTrack(
-                    sonoro_proto::pb::EntityTimelineTrackCtxPb {
-                        EntityCtx: Some(EntityCtxPb {
-                            ConfigId: i32::try_from(cfg_id).unwrap_or(0),
-                            IncId: req.EntityId,
+        for (cp_idx, ev_type, actions) in &point_events {
+            for (start_idx, end_idx) in quest_actions::collect_client_action_ranges(actions) {
+                let inc_id = state
+                    .scene
+                    .as_mut()
+                    .map(|s| s.alloc_action_inc_id())
+                    .unwrap_or(0);
+                let _ = state.conn.push_msg(
+                    ActionNotify::MSG_ID,
+                    &ActionNotify {
+                        GameCtx: Some(GameCtxPb {
+                            CtxType: Some(GameCtxType::EntityTimelineTrack),
+                            CtxInfo: Some(GameCtxPbCtxInfoOneof::EntityTimelineTrack(
+                                sonoro_proto::pb::EntityTimelineTrackCtxPb {
+                                    EntityCtx: Some(EntityCtxPb {
+                                        ConfigId: i32::try_from(cfg_id).unwrap_or(0),
+                                        IncId: req.EntityId,
+                                    }),
+                                    GroupIndex: group_idx,
+                                    ControlPoint: *cp_idx,
+                                    EventType: Some(*ev_type),
+                                },
+                            )),
                         }),
-                        GroupIndex: group_idx,
-                        ControlPoint: cur as i32,
-                        EventType: Some(ev_type),
+                        TotalCount: actions.len() as i32,
+                        PlayerId: player_id,
+                        StartIndex: start_idx as i32,
+                        EndIndex: end_idx as i32,
+                        NeedFinishReq: false,
+                        IncId: inc_id,
                     },
-                )),
-            }),
-            TotalCount: 1,
-            PlayerId: player_id,
-            StartIndex: 0,
-            EndIndex: 0,
-            NeedFinishReq: false,
-            IncId: inc_id,
-        },
-    );
+                );
+            }
+        }
+    }
     Ok(TimelineTraceControlResponse {
         ControlPoint: next_cp as i32,
         Code: Some(ErrorCode::Success),
@@ -8552,26 +8653,10 @@ fn projector_rotation_matched(
         let Some(obj) = entry.as_object() else {
             return false;
         };
-        let mut checked = false;
-        if let Some(x) = obj.get("X").and_then(Value::as_f64) {
-            checked = true;
-            if !angle_close(rot.Roll, x) {
-                return false;
-            }
-        }
-        if let Some(y) = obj.get("Y").and_then(Value::as_f64) {
-            checked = true;
-            if !angle_close(rot.Pitch, y) {
-                return false;
-            }
-        }
-        if let Some(z) = obj.get("Z").and_then(Value::as_f64) {
-            checked = true;
-            if !angle_close(rot.Yaw, z) {
-                return false;
-            }
-        }
-        checked
+        let x = obj.get("X").and_then(Value::as_f64).unwrap_or(0.0);
+        let y = obj.get("Y").and_then(Value::as_f64).unwrap_or(0.0);
+        let z = obj.get("Z").and_then(Value::as_f64).unwrap_or(0.0);
+        angle_close(rot.Roll, x) && angle_close(rot.Pitch, y) && angle_close(rot.Yaw, z)
     })
 }
 

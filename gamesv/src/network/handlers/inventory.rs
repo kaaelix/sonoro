@@ -177,9 +177,12 @@ fn expand_gift_package(
     if pkg.Type == 0 {
         for (&item_id, &cnt) in pkg.Content.iter() {
             if item_id > 0 && cnt > 0 {
+                let Some(total_cnt) = cnt.checked_mul(open_count) else {
+                    return Err("gift reward count overflow".to_string());
+                };
                 out.push(reward::RewardItem {
                     item_id,
-                    count: cnt * open_count,
+                    count: total_cnt,
                 });
             }
         }
@@ -465,10 +468,7 @@ pub fn handle_item_use_request(
             });
         }
 
-        if item_id == 10800
-            || cfg.Parameters.get(&10).copied() == Some(1)
-            || cfg.Parameters.get(&20).copied() == Some(1)
-        {
+        if item_id == 10800 {
             let costs = [consume::CostItem { id: item_id, count }];
             if !consume::has_costs(
                 &state.player_components.basic,
@@ -479,7 +479,11 @@ pub fn handle_item_use_request(
                     ErrCode: Some(ErrorCode::ErrItemNotEnough),
                 });
             }
-            let waveplate_gain = 60 * count;
+            let Some(waveplate_gain) = 60i32.checked_mul(count) else {
+                return Ok(ItemUseResponse {
+                    ErrCode: Some(ErrorCode::ErrItemCount),
+                });
+            };
             if !energy::can_add_waveplate(&mut state.player_components.basic, waveplate_gain) {
                 return Ok(ItemUseResponse {
                     ErrCode: Some(ErrorCode::ErrEnergyMaxCharge),
@@ -577,15 +581,21 @@ pub fn handle_item_use_request(
                     ErrCode: Some(ErrorCode::ErrItemNotEnough),
                 });
             }
-            let rewards: Vec<reward::RewardItem> = cfg
-                .ConvertItems
-                .iter()
-                .filter(|&(&k, &v)| k > 0 && v > 0)
-                .map(|(&k, &v)| reward::RewardItem {
+            let mut rewards = Vec::with_capacity(cfg.ConvertItems.len());
+            for (&k, &v) in cfg.ConvertItems.iter() {
+                if k <= 0 || v <= 0 {
+                    continue;
+                }
+                let Some(total_cnt) = v.checked_mul(count) else {
+                    return Ok(ItemUseResponse {
+                        ErrCode: Some(ErrorCode::ErrItemCount),
+                    });
+                };
+                rewards.push(reward::RewardItem {
                     item_id: k,
-                    count: v * count,
-                })
-                .collect();
+                    count: total_cnt,
+                });
+            }
             let consumed = {
                 let State {
                     conn,
@@ -651,6 +661,36 @@ pub fn handle_item_use_request(
                 formula_synth = Some(sf.Id);
             }
 
+            let month_card_days = cfg
+                .Parameters
+                .get(&13)
+                .or_else(|| cfg.Parameters.get(&14))
+                .and_then(|&mc_id| {
+                    let per_item_days = match mc_id {
+                        1 => 30i64,
+                        2 => 7i64,
+                        3 => 30i64,
+                        4 => 15i64,
+                        _ => 0i64,
+                    };
+                    (per_item_days > 0)
+                        .then(|| per_item_days.checked_mul(i64::from(count)))
+                        .flatten()
+                });
+            if let Some(add_days) = month_card_days {
+                let cur_days = state
+                    .player_components
+                    .progress
+                    .info
+                    .get_key_int("month_card:days")
+                    .max(0);
+                if cur_days.saturating_add(add_days) > 180 {
+                    return Ok(ItemUseResponse {
+                        ErrCode: Some(ErrorCode::ErrGiftPackUseLimit),
+                    });
+                }
+            }
+
             let consume_cnt = if formula_cook.is_some()
                 || formula_forge.is_some()
                 || formula_synth.is_some()
@@ -702,10 +742,7 @@ pub fn handle_item_use_request(
                     &mut state.player_components.progress.info.craft.unlocked_synth,
                     sid,
                 );
-            } else if let Some(&days_mul) = cfg.Parameters.get(&14)
-                && days_mul > 0
-            {
-                let add_days = i64::from(days_mul) * i64::from(count) * 30;
+            } else if let Some(add_days) = month_card_days {
                 state
                     .player_components
                     .progress
@@ -756,6 +793,31 @@ pub fn handle_item_gift_use_request(
         });
     }
 
+    let Some(cfg) = state
+        .assets
+        .tables
+        .item_info
+        .get_data_by_id(&item_id)
+        .map(|r| r.into_owned())
+    else {
+        return Ok(ItemGiftUseResponse {
+            ErrorCode: Some(ErrorCode::ErrItemCfgNotFound),
+            Infos: Vec::new(),
+        });
+    };
+    if cfg.UseLevel > 0 && state.player_components.basic.info.attributes.level < cfg.UseLevel {
+        return Ok(ItemGiftUseResponse {
+            ErrorCode: Some(ErrorCode::ErrItemUseLevelLimit),
+            Infos: Vec::new(),
+        });
+    }
+    if cfg.UseCountLimit > 0 && count > cfg.UseCountLimit {
+        return Ok(ItemGiftUseResponse {
+            ErrorCode: Some(ErrorCode::ErrGiftPackUseLimit),
+            Infos: Vec::new(),
+        });
+    }
+
     let costs = [consume::CostItem { id: item_id, count }];
     if !consume::has_costs(
         &state.player_components.basic,
@@ -768,14 +830,7 @@ pub fn handle_item_gift_use_request(
         });
     }
 
-    let Some(pkg) = state
-        .assets
-        .tables
-        .item_info
-        .get_data_by_id(&item_id)
-        .map(|r| r.into_owned())
-        .and_then(|cfg| find_gift_package(&state.assets, &cfg))
-    else {
+    let Some(pkg) = find_gift_package(&state.assets, &cfg) else {
         return Ok(ItemGiftUseResponse {
             ErrorCode: Some(ErrorCode::ErrItemCfgNotFound),
             Infos: Vec::new(),
@@ -783,28 +838,53 @@ pub fn handle_item_gift_use_request(
     };
 
     let mut rewards = Vec::new();
-    for &sel_id in &req.SelectedId {
-        if sel_id <= 0 {
-            continue;
+    let is_optional = matches!(pkg.Type, 1 | 5 | 6);
+    if is_optional {
+        let need_sel = pkg.AvailableNum.max(1) as usize;
+        let mut seen_sel = HashSet::with_capacity(req.SelectedId.len());
+        for &sel_id in &req.SelectedId {
+            if sel_id <= 0 || !seen_sel.insert(sel_id) {
+                return Ok(ItemGiftUseResponse {
+                    ErrorCode: Some(ErrorCode::RequestParamError),
+                    Infos: Vec::new(),
+                });
+            }
+            let Some(&raw_unit) = pkg.Content.get(&sel_id) else {
+                return Ok(ItemGiftUseResponse {
+                    ErrorCode: Some(ErrorCode::RequestParamError),
+                    Infos: Vec::new(),
+                });
+            };
+            if raw_unit <= 0 {
+                return Ok(ItemGiftUseResponse {
+                    ErrorCode: Some(ErrorCode::RequestParamError),
+                    Infos: Vec::new(),
+                });
+            }
+            let Some(mul_cnt) = raw_unit.checked_mul(count) else {
+                return Ok(ItemGiftUseResponse {
+                    ErrorCode: Some(ErrorCode::ErrItemCount),
+                    Infos: Vec::new(),
+                });
+            };
+            rewards.push(reward::RewardItem {
+                item_id: sel_id,
+                count: mul_cnt,
+            });
         }
-        let Some(&raw_unit) = pkg.Content.get(&sel_id) else {
+        if rewards.len() != need_sel {
             return Ok(ItemGiftUseResponse {
                 ErrorCode: Some(ErrorCode::RequestParamError),
                 Infos: Vec::new(),
             });
-        };
-        let Some(mul_cnt) = raw_unit.max(1).checked_mul(count) else {
+        }
+    } else {
+        if !req.SelectedId.is_empty() {
             return Ok(ItemGiftUseResponse {
-                ErrorCode: Some(ErrorCode::ErrItemCount),
+                ErrorCode: Some(ErrorCode::RequestParamError),
                 Infos: Vec::new(),
             });
-        };
-        rewards.push(reward::RewardItem {
-            item_id: sel_id,
-            count: mul_cnt,
-        });
-    }
-    if rewards.is_empty() {
+        }
         rewards = expand_gift_package(&pkg, count)?;
     }
     if rewards.is_empty() {
@@ -930,11 +1010,23 @@ fn calc_decompose_rewards(
                     count: coin_total,
                 });
             }
-        } else if entry.ItemId > 0 && entry.Count > 0 {
-            rewards.push(reward::RewardItem {
-                item_id: 2,
-                count: entry.Count * 100,
-            });
+        } else if entry.ItemId > 0
+            && entry.Count > 0
+            && let Some(cfg) = assets.tables.item_info.get_data_by_id(&entry.ItemId)
+            && cfg.Destructible
+            && !cfg.DecomposeInfo.is_empty()
+        {
+            for (&out_id, &out_cnt) in cfg.DecomposeInfo.iter() {
+                if out_id > 0 && out_cnt > 0 {
+                    let total_out = out_cnt.saturating_mul(entry.Count);
+                    if total_out > 0 {
+                        rewards.push(reward::RewardItem {
+                            item_id: out_id,
+                            count: total_out,
+                        });
+                    }
+                }
+            }
         }
     }
     rewards
@@ -950,9 +1042,10 @@ pub fn handle_item_decompose_preview_request(
         &state.player_components.echo,
         &req.ItemList,
     );
-    let mut item_map = std::collections::BTreeMap::new();
+    let mut item_map: std::collections::BTreeMap<i32, i32> = std::collections::BTreeMap::new();
     for r in rewards {
-        *item_map.entry(r.item_id).or_insert(0) += r.count;
+        let e = item_map.entry(r.item_id).or_insert(0);
+        *e = e.saturating_add(r.count);
     }
     Ok(ItemDecomposePreviewResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -1017,6 +1110,22 @@ pub fn handle_item_decompose_request(
                 });
             }
         } else if entry.ItemId > 0 && entry.Count > 0 {
+            let Some(cfg) = state.assets.tables.item_info.get_data_by_id(&entry.ItemId) else {
+                return Ok(ItemDecomposeResponse {
+                    ErrCode: Some(ErrorCode::ErrItemCfgNotFound),
+                });
+            };
+            if !cfg.Destructible
+                || cfg.DecomposeInfo.is_empty()
+                || cfg
+                    .DecomposeInfo
+                    .values()
+                    .any(|&out_cnt| out_cnt > 0 && out_cnt.checked_mul(entry.Count).is_none())
+            {
+                return Ok(ItemDecomposeResponse {
+                    ErrCode: Some(ErrorCode::ErrItemCount),
+                });
+            }
             costs.push(consume::CostItem {
                 id: entry.ItemId,
                 count: entry.Count,
@@ -1346,42 +1455,78 @@ pub fn handle_hand_in_item_request(
             if is_lp {
                 LevelPlayContext::from_quest_ctx(&mut qctx)
                     .and_then(|lp_ctx| {
-                        level_play::has_active_hand_in_items_level_play_node(
+                        level_play::active_hand_in_items_level_play_requirements(
                             &lp_ctx,
                             req.TreeOwnerId,
                             req.TreeIncId,
                             req.NodeId,
                         )
                     })
-                    .map(|needs| (HandInTarget::LevelPlay, needs))
-            } else if let Some(needs) = quest_engine::events::has_active_hand_in_items_node(
-                &qctx,
-                req.TreeOwnerId.max(0),
-                req.TreeIncId,
-                req.NodeId,
-            ) {
-                Some((HandInTarget::Quest, needs))
+                    .map(|(needs, reqs)| (HandInTarget::LevelPlay, needs, reqs))
+            } else if let Some((needs, reqs)) =
+                quest_engine::events::active_hand_in_items_node_requirements(
+                    &qctx,
+                    req.TreeOwnerId.max(0),
+                    req.TreeIncId,
+                    req.NodeId,
+                )
+            {
+                Some((HandInTarget::Quest, needs, reqs))
             } else if req.TreeIncId <= 0 {
                 LevelPlayContext::from_quest_ctx(&mut qctx)
                     .and_then(|lp_ctx| {
-                        level_play::has_active_hand_in_items_level_play_node(
+                        level_play::active_hand_in_items_level_play_requirements(
                             &lp_ctx,
                             req.TreeOwnerId,
                             req.TreeIncId,
                             req.NodeId,
                         )
                     })
-                    .map(|needs| (HandInTarget::LevelPlay, needs))
+                    .map(|(needs, reqs)| (HandInTarget::LevelPlay, needs, reqs))
             } else {
                 None
             }
         };
-        let Some((tgt, needs_items)) = resolved else {
+        let Some((tgt, needs_items, reqs)) = resolved else {
             return Ok(HandInItemResponse {
                 ErrorId: Some(ErrorCode::ErrTreeNodeNotActive),
             });
         };
-        if needs_items && costs.is_empty() {
+        if !reqs.is_empty() {
+            let mut pool_counts: HashMap<i32, i32> = HashMap::new();
+            for c in &costs {
+                let Some(next) = pool_counts.get(&c.id).copied().unwrap_or(0).checked_add(c.count)
+                else {
+                    return Ok(HandInItemResponse {
+                        ErrorId: Some(ErrorCode::RequestParamError),
+                    });
+                };
+                pool_counts.insert(c.id, next);
+            }
+            for (allowed_ids, need_cnt) in &reqs {
+                let mut left = *need_cnt;
+                for &aid in allowed_ids {
+                    if let Some(avail) = pool_counts.get_mut(&aid)
+                        && *avail > 0
+                        && left > 0
+                    {
+                        let take = (*avail).min(left);
+                        *avail -= take;
+                        left -= take;
+                    }
+                }
+                if left > 0 {
+                    return Ok(HandInItemResponse {
+                        ErrorId: Some(ErrorCode::ErrItemNotEnough),
+                    });
+                }
+            }
+            if pool_counts.values().any(|&rem| rem > 0) {
+                return Ok(HandInItemResponse {
+                    ErrorId: Some(ErrorCode::RequestParamError),
+                });
+            }
+        } else if needs_items && costs.is_empty() {
             return Ok(HandInItemResponse {
                 ErrorId: Some(ErrorCode::ErrItemNotEnough),
             });
@@ -1544,7 +1689,12 @@ pub fn handle_hand_in_ming_su_request(
                 .info
                 .get_key_int(&inj_k)
                 .max(0) as i32,
-            LevelGains: 0,
+            LevelGains: state
+                .player_components
+                .progress
+                .info
+                .get_key_int(&format!("mingsu:claimed_lvl:{}", req.DragonPoolId))
+                .max(0) as i32,
         });
     }
 
@@ -1594,24 +1744,33 @@ pub fn handle_hand_in_ming_su_request(
                 ..Default::default()
             });
         }
-        let total_inj = cur_inj + take;
+        let mut rem_inj = cur_inj.saturating_add(take);
+        let mut new_lvl = cur_lvl;
+        while new_lvl < pool.Goal.len() && rem_inj >= pool.Goal[new_lvl] {
+            rem_inj -= pool.Goal[new_lvl];
+            new_lvl += 1;
+        }
         state
             .player_components
             .progress
             .info
-            .set_key_int(&inj_k, i64::from(total_inj));
-        let mut new_lvl = cur_lvl;
-        while new_lvl < pool.Goal.len() && total_inj >= pool.Goal[new_lvl] {
-            new_lvl += 1;
-        }
-        let gains = (new_lvl - cur_lvl) as i32;
+            .set_key_int(&inj_k, i64::from(rem_inj));
         state
             .player_components
             .progress
             .info
             .set_key_int(&lvl_k, new_lvl as i64);
         state.dirty_saves.mark_progress_dirty();
-        if gains > 0 {
+        if pool.AutoTake && new_lvl > cur_lvl {
+            claim_ming_su_levels(state, Some(&pool), req.DragonPoolId, new_lvl as i32)?;
+        }
+        let claimed_lvl = state
+            .player_components
+            .progress
+            .info
+            .get_key_int(&format!("mingsu:claimed_lvl:{}", req.DragonPoolId))
+            .max(0) as i32;
+        if new_lvl > cur_lvl {
             let mut qctx = state.quest_context(events);
             if let Err(err) = quest_engine::on_condition_state_changed(&mut qctx) {
                 tracing::warn!("on_hand_in_ming_su hook error: {err}");
@@ -1621,8 +1780,8 @@ pub fn handle_hand_in_ming_su_request(
             ErrorCode: Some(ErrorCode::Success),
             DragonPoolId: req.DragonPoolId,
             Level: new_lvl as i32,
-            InjectedCoreItemCount: total_inj,
-            LevelGains: gains,
+            InjectedCoreItemCount: rem_inj,
+            LevelGains: claimed_lvl,
         });
     }
 
@@ -1632,6 +1791,15 @@ pub fn handle_hand_in_ming_su_request(
         .info
         .add_key_int(&lvl_k, 1) as i32;
     state.dirty_saves.mark_progress_dirty();
+    if pool.AutoTake {
+        claim_ming_su_levels(state, Some(&pool), req.DragonPoolId, next_lvl)?;
+    }
+    let claimed_lvl = state
+        .player_components
+        .progress
+        .info
+        .get_key_int(&format!("mingsu:claimed_lvl:{}", req.DragonPoolId))
+        .max(0) as i32;
     let mut qctx = state.quest_context(events);
     if let Err(err) = quest_engine::on_condition_state_changed(&mut qctx) {
         tracing::warn!("on_hand_in_ming_su hook error: {err}");
@@ -1641,8 +1809,67 @@ pub fn handle_hand_in_ming_su_request(
         DragonPoolId: req.DragonPoolId,
         Level: next_lvl,
         InjectedCoreItemCount: next_lvl,
-        LevelGains: 1,
+        LevelGains: claimed_lvl,
     })
+}
+
+fn claim_ming_su_levels(
+    state: &mut State,
+    pool: Option<&sonoro_gamesv_data::inline_tables::DragonPool>,
+    pool_id: i32,
+    up_to_lvl: i32,
+) -> Result<i32, String> {
+    let claimed_lvl_k = format!("mingsu:claimed_lvl:{pool_id}");
+    let mut highest_claimed = state
+        .player_components
+        .progress
+        .info
+        .get_key_int(&claimed_lvl_k)
+        .max(0) as i32;
+    for lv in 1..=up_to_lvl {
+        let clm_k = format!("mingsu:clm:{pool_id}:{lv}");
+        if state.player_components.progress.info.mark_claim(&clm_k) {
+            state.dirty_saves.mark_progress_dirty();
+            let drop_id = pool
+                .and_then(|p| p.DropIds.get((lv - 1) as usize).copied())
+                .unwrap_or(0);
+            let mut rctx = state.reward_context();
+            if drop_id > 0 {
+                reward::grant_drop_package_popup(&mut rctx, drop_id, 19500)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                reward::grant_items(
+                    &mut rctx,
+                    0,
+                    true,
+                    &[
+                        reward::RewardItem {
+                            item_id: 3,
+                            count: 50,
+                        },
+                        reward::RewardItem {
+                            item_id: 2,
+                            count: 15000,
+                        },
+                    ],
+                    19500,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        if lv > highest_claimed {
+            highest_claimed = lv;
+        }
+    }
+    if highest_claimed > 0 {
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int(&claimed_lvl_k, i64::from(highest_claimed));
+        state.dirty_saves.mark_progress_dirty();
+    }
+    Ok(highest_claimed)
 }
 
 pub fn handle_ming_su_hand_reward_request(
@@ -1668,39 +1895,9 @@ pub fn handle_ming_su_hand_reward_request(
             LevelGains: 0,
         });
     }
-    let clm_k = format!("mingsu:clm:{}:{cur_lvl}", req.DragonPoolId);
-    if state.player_components.progress.info.mark_claim(&clm_k) {
-        state.dirty_saves.mark_progress_dirty();
-        let drop_id = pool
-            .as_ref()
-            .and_then(|p| p.DropIds.get((cur_lvl - 1) as usize).copied())
-            .unwrap_or(0);
-        let mut rctx = state.reward_context();
-        if drop_id > 0 {
-            reward::grant_drop_package_popup(&mut rctx, drop_id, 19500)
-                .map_err(|e| e.to_string())?;
-        } else {
-            reward::grant_items(
-                &mut rctx,
-                0,
-                true,
-                &[
-                    reward::RewardItem {
-                        item_id: 3,
-                        count: 50,
-                    },
-                    reward::RewardItem {
-                        item_id: 2,
-                        count: 15000,
-                    },
-                ],
-                19500,
-            )
-            .map_err(|e| e.to_string())?;
-        }
-    }
+    let highest_claimed = claim_ming_su_levels(state, pool.as_ref(), req.DragonPoolId, cur_lvl)?;
     Ok(MingSuHandRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
-        LevelGains: cur_lvl,
+        LevelGains: highest_claimed,
     })
 }

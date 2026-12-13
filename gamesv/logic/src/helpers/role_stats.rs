@@ -55,10 +55,20 @@ pub fn refresh_attribute_component(
     let elem_energy_idx = EAttributeType::ElementEnergy.to_i32() as usize;
     let elem_energy_max_idx = EAttributeType::ElementEnergyMax.to_i32() as usize;
     let shield_idx = EAttributeType::Sheild.to_i32() as usize;
+    let strength_idx = EAttributeType::Strength.to_i32() as usize;
+    let se_indices = [
+        (EAttributeType::SpecialEnergy1.to_i32() as usize, EAttributeType::SpecialEnergy1Max.to_i32() as usize),
+        (EAttributeType::SpecialEnergy2.to_i32() as usize, EAttributeType::SpecialEnergy2Max.to_i32() as usize),
+        (EAttributeType::SpecialEnergy3.to_i32() as usize, EAttributeType::SpecialEnergy3Max.to_i32() as usize),
+        (EAttributeType::SpecialEnergy4.to_i32() as usize, EAttributeType::SpecialEnergy4Max.to_i32() as usize),
+        (EAttributeType::SpecialEnergy5.to_i32() as usize, EAttributeType::SpecialEnergy5Max.to_i32() as usize),
+    ];
     let prev_hp = attr_comp.attributes[life_idx].current;
     let prev_max = attr_comp.attributes[max_idx].current;
     let prev_energy = attr_comp.attributes[energy_idx].current;
     let prev_elem_energy = attr_comp.attributes[elem_energy_idx].current;
+    let prev_strength = attr_comp.attributes[strength_idx].current;
+    let prev_special_energies = se_indices.map(|(vi, _)| attr_comp.attributes[vi].current);
     let prev_shield = attr_comp.attributes[shield_idx].current;
 
     let snapshot = build_snapshot(assets, role_comp, weapon_comp, echo_comp, role_id)?;
@@ -96,6 +106,15 @@ pub fn refresh_attribute_component(
         elem_energy_max_idx,
         prev_elem_energy,
     );
+    restore_pool(
+        attr_comp,
+        strength_idx,
+        EAttributeType::StrengthMax.to_i32() as usize,
+        prev_strength,
+    );
+    for ((vi, mi), prev_se) in se_indices.iter().zip(prev_special_energies) {
+        restore_pool(attr_comp, *vi, *mi, prev_se);
+    }
     if prev_shield > 0 {
         attr_comp.attributes[shield_idx] = Attribute {
             base: 0,

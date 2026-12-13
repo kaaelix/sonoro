@@ -4,7 +4,7 @@ use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::helpers::level_play::LevelPlayEventKind;
 use sonoro_gamesv_fs::echo_info::ZigDefaultPrng;
 use sonoro_gamesv_logic::helpers::consume::CostItem;
-use sonoro_gamesv_logic::helpers::{consume, energy, level_play, pb_kv, reward};
+use sonoro_gamesv_logic::helpers::{condition, consume, energy, level_play, pb_kv, reward};
 use sonoro_proto::enums::{
     ErrorCode, FloroRanchPlayTaskType, JokerActionType, JokerGuessActor, JokerGuessSkillOp,
     RacingBetsRankStatus,
@@ -166,11 +166,117 @@ use sonoro_proto::pb::{
 use super::super::connection::drain_event_queue_best_effort;
 use super::State;
 
-fn claim_id_list(
+fn resolve_raw_row_by_id(
+    assets: &sonoro_gamesv_data::Assets,
+    table: &str,
+    id: i32,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let resolved = sonoro_gamesv_data::reward_index::resolve_table_name(table);
+    let pk_col = match resolved {
+        "HonamiStoryItemCollection" => "ItemId",
+        "DangoMonopolyBoard" => "BoardId",
+        "DangoMonopolyTask" | "TravelTask" | "BabelTowerTask" | "BabelTowerDailyTask"
+        | "BossRushTaskConfig" | "FishingActivityLimitTask" | "InfrActivityTask"
+        | "MotorDevelopTask" | "PhantomBattleTask" | "RealmBetweenTask" | "RoadBookTask"
+        | "TurntableTask" => "TaskId",
+        _ => "Id",
+    };
+    assets.raw_json_cached(resolved).iter().find_map(|v| {
+        let obj = v.as_object()?;
+        let row_id = obj.get(pk_col).and_then(|x| x.as_i64()).unwrap_or(0);
+        if row_id == i64::from(id) {
+            Some(obj.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn json_i32(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> i32 {
+    obj.get(key)
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+fn extract_row_embedded_cg(obj: &serde_json::Map<String, serde_json::Value>) -> i32 {
+    for key in ["Title", "Desc", "TaskDes", "TargetName", "RewardName"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str())
+            && let Some(rest) = s.strip_prefix("ConditionGroup_")
+        {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(cg) = digits.parse::<i32>()
+                && cg > 0
+            {
+                return cg;
+            }
+        }
+    }
+    0
+}
+
+fn check_row_eligible(
+    state: &State,
+    table: &str,
+    id: i32,
+    extra_check: Option<&dyn Fn(&serde_json::Map<String, serde_json::Value>, &State) -> bool>,
+) -> bool {
+    let cond_ctx = condition::EvalContext {
+        assets: Some(&state.assets),
+        basic_comp: &state.player_components.basic,
+        echo_comp: &state.player_components.echo,
+        inventory_comp: &state.player_components.inventory,
+        map_comp: &state.player_components.map,
+        progress_comp: Some(&state.player_components.progress),
+        quest_comp: &state.player_components.quest,
+        role_comp: Some(&state.player_components.role),
+        weapon_comp: Some(&state.player_components.weapon),
+        guide_comp: Some(&state.player_components.guide),
+        scene: state.scene.as_ref(),
+        owner_quest_id: 0,
+        owner_is_level_play: false,
+        target_role_id: 0,
+        self_entity_config_id: 0,
+    };
+    let Some(obj) = resolve_raw_row_by_id(&state.assets, table, id) else {
+        return true;
+    };
+    let act_id = json_i32(&obj, "ActivityId")
+        .max(json_i32(&obj, "Activity"))
+        .max(json_i32(&obj, "SeasonId"));
+    if act_id > 0
+        && state.assets.tables.activity.get_data_by_id(&act_id).is_some()
+        && (!super::activity::is_activity_unlocked(Some(&cond_ctx), &state.assets, act_id)
+            || !super::activity::resolve_activity_unlock_state(Some(&cond_ctx), &state.assets, act_id).0)
+    {
+        return false;
+    }
+    let cg = json_i32(&obj, "ConditionGroup").max(json_i32(&obj, "ConditionGroupId"));
+    if cg > 0 && !condition::eval_condition_group(&cond_ctx, cg) {
+        return false;
+    }
+    let emb_cg = extract_row_embedded_cg(&obj);
+    if emb_cg > 0 && !condition::eval_condition_group(&cond_ctx, emb_cg) {
+        return false;
+    }
+    let qid = json_i32(&obj, "QuestId");
+    if qid > 0 && !state.player_components.quest.info.has_finished_quest(qid) {
+        return false;
+    }
+    if let Some(pred) = extra_check
+        && !pred(&obj, state)
+    {
+        return false;
+    }
+    true
+}
+
+fn claim_id_list_with(
     state: &mut State,
     prefix: &str,
     table: &str,
     ids: &[i32],
+    extra_check: Option<&dyn Fn(&serde_json::Map<String, serde_json::Value>, &State) -> bool>,
 ) -> Result<(), String> {
     let mut dirty = false;
     for &id in ids {
@@ -181,6 +287,9 @@ fn claim_id_list(
                 .get_row(table, i64::from(id))
                 .is_none()
         {
+            continue;
+        }
+        if !check_row_eligible(state, table, id, extra_check) {
             continue;
         }
         let key = format!("{prefix}:{id}");
@@ -204,6 +313,15 @@ fn claim_id_list(
         state.dirty_saves.mark_progress_dirty();
     }
     Ok(())
+}
+
+fn claim_id_list(
+    state: &mut State,
+    prefix: &str,
+    table: &str,
+    ids: &[i32],
+) -> Result<(), String> {
+    claim_id_list_with(state, prefix, table, ids, None)
 }
 
 fn claim_one(state: &mut State, prefix: &str, table: &str, id: i32) -> Result<(), String> {
@@ -494,7 +612,20 @@ pub fn handle_dango_monopoly_board_reward_request(
     state: &mut State,
     req: DangoMonopolyBoardRewardRequest,
 ) -> Result<DangoMonopolyBoardRewardResponse, String> {
-    claim_id_list(state, "dmono:board", "DangoMonopolyBoard", &req.BoardIds)?;
+    let cur_board = state
+        .player_components
+        .progress
+        .info
+        .get_key_int(&format!("dmono_board:{}", req.ActivityId))
+        .max(state.player_components.progress.info.get_key_int("dm:board"))
+        .max(1);
+    claim_id_list_with(
+        state,
+        "dmono:board",
+        "DangoMonopolyBoard",
+        &req.BoardIds,
+        Some(&|obj, _| i64::from(json_i32(obj, "BoardId")) <= cur_board),
+    )?;
     Ok(DangoMonopolyBoardRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -968,6 +1099,11 @@ pub fn handle_floro_ranch_animation_request(
     state: &mut State,
     req: FloroRanchAnimationRequest,
 ) -> Result<FloroRanchAnimationResponse, String> {
+    state
+        .player_components
+        .progress
+        .info
+        .set_key_int("floro:anim", 1);
     pb_kv::persist_claim(&mut state.dirty_saves,
         &mut state.player_components.progress,
         &format!("fr:anim:{}", req.ActivityId),
@@ -983,6 +1119,7 @@ pub fn handle_floro_ranch_start_play_request(
     req: FloroRanchStartPlayRequest,
 ) -> Result<FloroRanchStartPlayResponse, String> {
     let info = &mut state.player_components.progress.info;
+    info.set_key_int("fr:cur_sub_ins", i64::from(req.SubInsId));
     info.set_key_int("fr:day", 1);
     info.set_key_int("fr:stage", 1);
     info.set_key_int("fr:coin", 100);
@@ -1248,21 +1385,27 @@ pub fn handle_floro_ranch_play_remove_unit_request(
     state: &mut State,
     req: FloroRanchPlayRemoveUnitRequest,
 ) -> Result<FloroRanchPlayRemoveUnitResponse, String> {
-    let coin = state
-        .player_components
-        .progress
-        .info
-        .add_key_int("fr:coin", 5);
-    let diamond = state
-        .player_components
-        .progress
-        .info
-        .get_key_int("fr:diamond");
-    pb_kv::persist_claim(&mut state.dirty_saves,
-        &mut state.player_components.progress,
-        &format!("fr:rm_unit:{}:{}", req.SubInsId, req.UnitIncId),
-    )
-    .map_err(|e| e.to_string())?;
+    if req.UnitIncId <= 0 {
+        return Ok(FloroRanchPlayRemoveUnitResponse {
+            Task: Vec::new(),
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            CurDiamond: state.player_components.progress.info.get_key_int("fr:diamond"),
+            CurCoin: state.player_components.progress.info.get_key_int("fr:coin"),
+        });
+    }
+    let rm_key = format!("fr:rm_unit:{}:{}", req.SubInsId, req.UnitIncId);
+    let info = &mut state.player_components.progress.info;
+    if !info.mark_claim(&rm_key) {
+        return Ok(FloroRanchPlayRemoveUnitResponse {
+            Task: Vec::new(),
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            CurDiamond: info.get_key_int("fr:diamond"),
+            CurCoin: info.get_key_int("fr:coin"),
+        });
+    }
+    let coin = info.add_key_int("fr:coin", 5);
+    let diamond = info.get_key_int("fr:diamond");
+    state.dirty_saves.mark_progress_dirty();
     Ok(FloroRanchPlayRemoveUnitResponse {
         Task: floro_settle_tasks(),
         ErrorCode: Some(ErrorCode::Success),
@@ -1417,60 +1560,65 @@ pub fn handle_honami_story_activity_info_request(
     state: &mut State,
     req: HonamiStoryActivityInfoRequest,
 ) -> Result<HonamiStoryActivityInfoResponse, String> {
-    let pc = &state.player_components.progress.info;
-    let ls_lv = pc.get_key_int("honami:ls_lv").max(1) as i32;
-    let mut activated_talents = Vec::new();
-    let mut talent_infos = Vec::new();
-    for c in &pc.dynamic.claims {
-        if let Some(rest) = c.strip_prefix("honami:talent:")
-            && let Ok(tid) = rest.parse::<i32>()
-        {
-            activated_talents.push(tid);
-            talent_infos.push(HonamiStoryTalentInfo {
-                TalentId: tid,
-                Status: 2,
-            });
-        }
-    }
-    let mut unlocked_weapons = Vec::new();
-    let mut role_equip_list = Vec::new();
-    for rack_idx in 0..3 {
-        let dressed_weapon = pc
-            .get_key_int(&format!(
-                "honami:weapon_dress:{}:{rack_idx}",
-                req.ActivityId
-            ))
-            .max(0) as i32;
-        if dressed_weapon > 0 {
-            unlocked_weapons.push(dressed_weapon);
-        }
-        role_equip_list.push(HonamiStoryRoleData {
-            RoleId: rack_idx + 1,
-            DressWeapon: dressed_weapon,
-            ..Default::default()
-        });
-    }
+    let cond_ctx = condition::EvalContext {
+        assets: Some(&state.assets),
+        basic_comp: &state.player_components.basic,
+        echo_comp: &state.player_components.echo,
+        inventory_comp: &state.player_components.inventory,
+        map_comp: &state.player_components.map,
+        progress_comp: Some(&state.player_components.progress),
+        quest_comp: &state.player_components.quest,
+        role_comp: Some(&state.player_components.role),
+        weapon_comp: Some(&state.player_components.weapon),
+        guide_comp: Some(&state.player_components.guide),
+        scene: state.scene.as_ref(),
+        owner_quest_id: 0,
+        owner_is_level_play: false,
+        target_role_id: 0,
+        self_entity_config_id: 0,
+    };
+    let parts = super::activity_data::build_honami_story_parts(
+        &state.assets,
+        &state.player_components.progress,
+        Some(&cond_ctx),
+        req.ActivityId,
+    );
     Ok(HonamiStoryActivityInfoResponse {
         HonamiStoryActivityInfo: Some(HonamiStoryActivityInfo {
-            ActivatedTalentId: activated_talents,
-            HonamiStoryTalentInfos: talent_infos,
-            LifeSupportLevel: ls_lv,
-            HonamiStoryPlayerBagInfo: Some(HonamiStoryPlayerBagInfo {
-                Warehouse: Some(HonamiStoryBackpack {
-                    BackpackId: 1,
-                    Width: 7,
-                    Capacity: 385,
-                    ..Default::default()
-                }),
-                EquipRack: Some(HonamiStoryBackpack {
-                    BackpackId: 2,
-                    Width: 7,
-                    Capacity: 63,
-                    ..Default::default()
-                }),
-                RoleEquipList: role_equip_list,
-                UnlockedWeaponIds: unlocked_weapons,
-            }),
+            ActivatedTalentId: parts.activated_talents,
+            HonamiStoryTalentInfos: parts.talent_wire_infos,
+            LifeSupportLevel: parts.life_support_level,
+            HonamiStoryPlayerBagInfo: Some(parts.bag),
+            HonamiStoryAreaInfos: parts
+                .areas
+                .into_iter()
+                .map(|a| sonoro_proto::pb::HonamiStoryAreaInfo {
+                    HonamiStoryAreaId: a.AreaId,
+                    Status: a.Status,
+                    SecreteStatus: a.SecreteStatus,
+                })
+                .collect(),
+            HonamiStoryMascotInfos: parts
+                .mascots
+                .into_iter()
+                .map(|m| sonoro_proto::pb::HonamiStoryMascotInfo {
+                    HonamiStoryMascotId: m.MascotId,
+                    Status: m.State,
+                })
+                .collect(),
+            HonamiStoryItemCollectionInfos: parts
+                .items
+                .into_iter()
+                .map(|i| sonoro_proto::pb::HonamiStoryItemCollectionInfo {
+                    HonamiStoryItemId: i.Id,
+                    Status: i.Status,
+                })
+                .collect(),
+            AreaTask: parts.area_tasks,
+            HonamiStoryLimitTask: parts.lim_tasks,
+            HonamiStoryResidentTask: parts.res_tasks,
+            HonamiStoryScoreRewardInfos: parts.scores,
+            TotalRevenue: parts.total_revenue,
             ..Default::default()
         }),
         ErrorCode: Some(ErrorCode::Success),
@@ -2051,8 +2199,19 @@ pub fn handle_kurotato_sell_weapon_request(
     state: &mut State,
     req: KurotatoSellWeaponRequest,
 ) -> Result<KurotatoSellWeaponResponse, String> {
+    if req.WeaponIncId <= 0 {
+        return Ok(KurotatoSellWeaponResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            PanelPbData: Some(Default::default()),
+        });
+    }
     let info = &mut state.player_components.progress.info;
-    info.mark_claim(&format!("kurotato:sell_wp:{}", req.WeaponIncId));
+    if !info.mark_claim(&format!("kurotato:sell_wp:{}", req.WeaponIncId)) {
+        return Ok(KurotatoSellWeaponResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            PanelPbData: Some(Default::default()),
+        });
+    }
     info.add_key_int("kurotato:gold", 10);
     state.dirty_saves.mark_progress_dirty();
     Ok(KurotatoSellWeaponResponse {
@@ -2314,11 +2473,40 @@ pub fn handle_pinball_role_level_up_request(
     state: &mut State,
     req: PinballRoleLevelUpRequest,
 ) -> Result<PinballRoleLevelUpResponse, String> {
+    if req.RoleId <= 0 || req.AddLv <= 0 {
+        return Ok(PinballRoleLevelUpResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    }
+    let pinball_roles_raw = state.assets.raw_json_cached("PinballRoleConfig");
+    let Some(role_row) = pinball_roles_raw
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| json_i32(o, "Id") == req.RoleId)
+    else {
+        return Ok(PinballRoleLevelUpResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    };
+    let group_id = json_i32(role_row, "GradeUpGroup");
+    let max_lv = state
+        .assets
+        .raw_json_cached("PinballRoleLevelConfig")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .filter(|r| group_id <= 0 || json_i32(r, "GroupId") == group_id)
+        .map(|r| json_i32(r, "Level"))
+        .max()
+        .unwrap_or(40)
+        .max(1);
+    let key = format!("pinball:role_lv:{}", req.RoleId);
+    let cur = (state.player_components.progress.info.get_key_int(&key) as i32).max(1);
+    let next = cur.saturating_add(req.AddLv).min(max_lv);
     state
         .player_components
         .progress
         .info
-        .add_key_int(&format!("pinball:role_lv:{}", req.RoleId), i64::from(req.AddLv));
+        .set_key_int(&key, i64::from(next));
     state.dirty_saves.mark_progress_dirty();
     Ok(PinballRoleLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -2448,7 +2636,8 @@ fn racing_bet_ensure_cash(info: &mut sonoro_gamesv_fs::progress_info::ProgressIn
             info.set_key_int("rb:cash", 1000);
         }
     }
-    info.get_key_int("rb:cash").max(0) as i32
+    info.get_key_int("rb:cash")
+        .clamp(0, i64::from(i32::MAX)) as i32
 }
 
 pub fn handle_racing_bet_match_action_request(
@@ -2482,7 +2671,7 @@ pub fn handle_racing_bet_match_round_action_request(
         &format!("rb:round:{}:{}", req.ActivityId, req.LegMatchId),
         i64::from(round),
     );
-    let settle_claim = format!("rb:settled:{}:{}", req.ActivityId, req.LegMatchId);
+    let settle_claim = format!("rb:settled:{}", req.LegMatchId);
     if is_final && info.mark_claim(&settle_claim) {
         let mut seed_bytes = [0u8; 8];
         getrandom::fill(&mut seed_bytes).map_err(|e| format!("rng failed: {e}"))?;
@@ -2492,8 +2681,11 @@ pub fn handle_racing_bet_match_round_action_request(
         let bet = info.get_key_int(&format!("rb:bet:{}:{}", req.LegMatchId, winner)).max(0);
         if bet > 0 {
             let odds = i64::from(200 + winner * 20);
-            let payout = (bet * odds) / 100;
-            info.set_key_int("rb:cash", i64::from(cash).saturating_add(payout));
+            let payout = bet.saturating_mul(odds) / 100;
+            let new_cash = i64::from(cash)
+                .saturating_add(payout)
+                .clamp(0, i64::from(i32::MAX));
+            info.set_key_int("rb:cash", new_cash);
             info.add_key_int("rb:hits", 1);
         }
         for d in 1..=6 {
@@ -2549,12 +2741,12 @@ pub fn handle_racing_bets_gear_request(
         .player_components
         .progress
         .info
-        .has_claim(&format!("rb:settled:{}:{}", req.ActivityId, req.LegMatchId));
+        .has_claim(&format!("rb:settled:{}", req.LegMatchId));
     let info = &mut state.player_components.progress.info;
     let mut cash = racing_bet_ensure_cash(info);
-    if settled || req.Cash <= 0 || req.Cash > cash {
+    if settled || !(1..=6).contains(&req.DangoId) || req.Cash <= 0 || req.Cash > cash {
         return Ok(RacingBetsGearResponse {
-            ErrorCode: Some(if settled || req.Cash <= 0 {
+            ErrorCode: Some(if settled || !(1..=6).contains(&req.DangoId) || req.Cash <= 0 {
                 ErrorCode::RequestParamError
             } else {
                 ErrorCode::ErrItemNotEnough
@@ -2587,7 +2779,9 @@ pub fn handle_racing_bets_gear_refund_request(
 ) -> Result<RacingBetsGearRefundResponse, String> {
     let info = &mut state.player_components.progress.info;
     let mut cash = racing_bet_ensure_cash(info);
-    if info.has_claim(&format!("rb:settled:{}:{}", req.ActivityId, req.LegMatchId)) {
+    if !(1..=6).contains(&req.DangoId)
+        || info.has_claim(&format!("rb:settled:{}", req.LegMatchId))
+    {
         return Ok(RacingBetsGearRefundResponse {
             ErrorCode: Some(ErrorCode::RequestParamError),
             PlayerInfo: Some(RacingBetPlayerInfo {
@@ -2619,8 +2813,12 @@ pub fn handle_racing_bets_match_info_request(
     state: &mut State,
     req: RacingBetsMatchInfoRequest,
 ) -> Result<RacingBetsMatchInfoResponse, String> {
-    let _cash = racing_bet_ensure_cash(&mut state.player_components.progress.info);
-    state.dirty_saves.mark_progress_dirty();
+    let info = &mut state.player_components.progress.info;
+    let need_init = !info.has_claim("rb:cash_init");
+    let _cash = racing_bet_ensure_cash(info);
+    if need_init {
+        state.dirty_saves.mark_progress_dirty();
+    }
     Ok(RacingBetsMatchInfoResponse {
         MatchInfos: vec![RacingBetsGroupMatchesInfo {
             GroupMatchId: 1,
@@ -2642,7 +2840,7 @@ pub fn handle_racing_bets_rank_request(
         .progress
         .info
         .get_key_int("rb:cash")
-        .max(1000) as i32;
+        .clamp(0, i64::from(i32::MAX)) as i32;
     let mut players: Vec<RacingBetRankPlayerInfo> = CoopService::collect_server_player_snapshots(
         &state.fs,
         state.coop_service.as_deref(),
@@ -2650,7 +2848,10 @@ pub fn handle_racing_bets_rank_request(
     )
     .into_iter()
     .map(|p| {
-        let p_cash = p.progress.get_key_int("rb:cash").max(1000) as i32;
+        let p_cash = p
+            .progress
+            .get_key_int("rb:cash")
+            .clamp(0, i64::from(i32::MAX)) as i32;
         RacingBetRankPlayerInfo {
             PlayerId: p.player_id,
             HeadIcon: p.head_id,
@@ -2765,14 +2966,27 @@ pub fn handle_regress_buy_bonus_lv_request(
             BonusNum: cur_lv,
         });
     }
-    let Some(cost_cnt) = req.BuyLv.checked_mul(150) else {
+    let (cost_item, cost_per_lv) = state
+        .assets
+        .raw_json_cached("RegressDisposableReward")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .next()
+        .map(|o| {
+            (
+                json_i32(o, "BuyLvConsumeItem").max(3),
+                json_i32(o, "BuyLvConsumeNum").max(1),
+            )
+        })
+        .unwrap_or((3, 100));
+    let Some(cost_cnt) = req.BuyLv.checked_mul(cost_per_lv) else {
         return Ok(RegressBuyBonusLvResponse {
             ErrorCode: Some(ErrorCode::RequestParamError),
             BonusNum: cur_lv,
         });
     };
     let costs = [CostItem {
-        id: 3,
+        id: cost_item,
         count: cost_cnt,
     }];
     let paid = consume::consume_costs(
@@ -2806,7 +3020,17 @@ pub fn handle_regress_disposable_reward_request(
     state: &mut State,
     _req: RegressDisposableRewardRequest,
 ) -> Result<RegressDisposableRewardResponse, String> {
-    claim_one(state, "reg_disp", "RegressDisposableReward", 1)?;
+    let disp_id = state
+        .assets
+        .raw_json_cached("RegressDisposableReward")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find_map(|o| {
+            let did = json_i32(o, "Id");
+            (did > 0).then_some(did)
+        })
+        .unwrap_or(105_000_001);
+    claim_one(state, "reg_disp", "RegressDisposableReward", disp_id)?;
     Ok(RegressDisposableRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -3215,15 +3439,22 @@ pub fn handle_spring_festival_atmosphere_reward_request(
     state: &mut State,
     req: SpringFestivalAtmosphereRewardRequest,
 ) -> Result<SpringFestivalAtmosphereRewardResponse, String> {
-    claim_id_list(state, "sf_atm", "SpringFestivalReward", &req.LevelIds)?;
-    if !req.LevelIds.is_empty() {
-        state
-            .player_components
-            .progress
-            .info
-            .add_key_int("spring:atmosphere", req.LevelIds.len() as i64);
-        state.dirty_saves.mark_progress_dirty();
-    }
+    claim_id_list_with(
+        state,
+        "sf_atm",
+        "AtmosphereLevel",
+        &req.LevelIds,
+        Some(&|obj, st| {
+            let act_id = json_i32(obj, "ActivityId");
+            let need = json_i32(obj, "AtmosphereNeed");
+            let (atm, _) = super::activity::spring_festival_atmosphere(
+                &st.assets,
+                &st.player_components.progress,
+                act_id,
+            );
+            atm >= need
+        }),
+    )?;
     Ok(SpringFestivalAtmosphereRewardResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -3233,7 +3464,7 @@ pub fn handle_spring_festival_score_reward_request(
     state: &mut State,
     req: SpringFestivalScoreRewardRequest,
 ) -> Result<SpringFestivalScoreRewardResponse, String> {
-    claim_id_list(state, "sf_score", "SpringFestivalReward", &req.ScoreIds)?;
+    claim_id_list(state, "sf_score", "SpringFestivalScoreReward", &req.ScoreIds)?;
     Ok(SpringFestivalScoreRewardResponse {
         ErrCode: Some(ErrorCode::Success),
     })
@@ -3289,7 +3520,42 @@ pub fn handle_spring_sign_skin_reward_request(
     state: &mut State,
     _req: SpringSignSkinRewardRequest,
 ) -> Result<SpringSignSkinRewardResponse, String> {
-    claim_one(state, "spring_sign:skin", "SpringReward", 1)?;
+    let act_id = state
+        .assets
+        .raw_json_cached("SpringReward")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find_map(|o| {
+            let aid = json_i32(o, "ActivityId");
+            (aid > 0).then_some(aid)
+        })
+        .unwrap_or(103_100_001);
+    let last_row_id = state
+        .assets
+        .raw_json_cached("SpringReward")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .filter(|o| json_i32(o, "ActivityId") == act_id || json_i32(o, "ActivityId") == 0)
+        .map(|o| json_i32(o, "Id"))
+        .max()
+        .unwrap_or(7)
+        .max(1);
+    let claim_key = format!("spring_sign:skin:{act_id}");
+    if state.player_components.progress.info.mark_claim(&claim_key) {
+        state.dirty_saves.mark_progress_dirty();
+        let mut rctx = state.reward_context();
+        reward::grant_table_reward(
+            &mut rctx,
+            "SpringReward",
+            i64::from(last_row_id),
+            false,
+            true,
+            19500,
+            &[],
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    }
     Ok(SpringSignSkinRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -3468,7 +3734,7 @@ pub fn handle_tower_defence_instance_reward_request(
     state: &mut State,
     req: TowerDefenceInstanceRewardRequest,
 ) -> Result<TowerDefenceInstanceRewardResponse, String> {
-    claim_id_list(state, "td:inst", "TowerDefenceReward", &req.Ids)?;
+    claim_id_list(state, "td:inst", "TowerDefenceInstance", &req.Ids)?;
     Ok(TowerDefenceInstanceRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
@@ -3559,11 +3825,26 @@ pub fn handle_trap_defense_auxiliary_level_up_request(
     state: &mut State,
     req: TrapDefenseAuxiliaryLevelUpRequest,
 ) -> Result<TrapDefenseAuxiliaryLevelUpResponse, String> {
+    let Some(max_lv) = state
+        .assets
+        .raw_json_cached("TrapDefenseAuxiliaryType")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| json_i32(o, "Id") == req.Id)
+        .map(|o| json_i32(o, "MaxLevel").max(1))
+    else {
+        return Ok(TrapDefenseAuxiliaryLevelUpResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    };
+    let key = format!("trap:aux_lv:{}", req.Id);
+    let cur = (state.player_components.progress.info.get_key_int(&key) as i32).max(1);
+    let next = (cur + 1).min(max_lv);
     state
         .player_components
         .progress
         .info
-        .add_key_int(&format!("trap:aux_lv:{}", req.Id), 1);
+        .set_key_int(&key, i64::from(next));
     state.dirty_saves.mark_progress_dirty();
     Ok(TrapDefenseAuxiliaryLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -3604,11 +3885,26 @@ pub fn handle_trap_defense_building_level_up_request(
     state: &mut State,
     req: TrapDefenseBuildingLevelUpRequest,
 ) -> Result<TrapDefenseBuildingLevelUpResponse, String> {
+    let Some(max_lv) = state
+        .assets
+        .raw_json_cached("TrapDefenseBuildingType")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| json_i32(o, "Id") == req.Id)
+        .map(|o| json_i32(o, "MaxLevel").max(1))
+    else {
+        return Ok(TrapDefenseBuildingLevelUpResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    };
+    let key = format!("trap:bld_lv:{}", req.Id);
+    let cur = (state.player_components.progress.info.get_key_int(&key) as i32).max(1);
+    let next = (cur + 1).min(max_lv);
     state
         .player_components
         .progress
         .info
-        .add_key_int(&format!("trap:bld_lv:{}", req.Id), 1);
+        .set_key_int(&key, i64::from(next));
     state.dirty_saves.mark_progress_dirty();
     Ok(TrapDefenseBuildingLevelUpResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -3714,7 +4010,21 @@ pub fn handle_trap_defense_get_special_reward_request(
     state: &mut State,
     req: TrapDefenseGetSpecialRewardRequest,
 ) -> Result<TrapDefenseGetSpecialRewardResponse, String> {
-    claim_id_list(state, "trap_sp_rw", "TrapDefenseSpecialReward", &req.Ids)?;
+    claim_id_list_with(
+        state,
+        "trap_sp_rw",
+        "TrapDefenseSpecialReward",
+        &req.Ids,
+        Some(&|obj, st| {
+            let need_item = json_i32(obj, "NeedItemId");
+            let target = json_i32(obj, "Target").max(1);
+            if need_item > 0 {
+                st.player_components.inventory.info.normal_item_count(need_item) >= target
+            } else {
+                true
+            }
+        }),
+    )?;
     Ok(TrapDefenseGetSpecialRewardResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

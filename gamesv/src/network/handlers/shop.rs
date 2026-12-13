@@ -398,6 +398,7 @@ fn build_fixed_shop_pb(
     shop_id: i32,
     assets: &sonoro_gamesv_data::Assets,
     progress: &ProgressInfo,
+    eval_ctx: &condition::EvalContext<'_>,
 ) -> ShopInfo {
     let items = assets
         .tables
@@ -423,10 +424,11 @@ fn build_fixed_shop_pb(
                 })
                 .collect();
             let bought = progress.get_shop_good_count(shop_id, row.Id);
+            let locked = row.CondId > 0 && !condition::eval_condition_or_group(eval_ctx, row.CondId);
             ShopItemInfoNew {
                 Id: row.Id,
                 BoughtCount: bought,
-                Lock: false,
+                Lock: locked,
                 ItemId: row.ItemId,
                 ItemNum: row.ItemNum,
                 MoneyList: money_list,
@@ -451,6 +453,7 @@ pub fn handle_shop_info_request(
     state: &mut State,
     _req: ShopInfoRequest,
 ) -> Result<ShopInfoResponse, String> {
+    let eval_ctx = state.eval_context();
     let progress = &state.player_components.progress.info;
     let list = state
         .assets
@@ -458,7 +461,7 @@ pub fn handle_shop_info_request(
         .shop_info
         .items
         .iter()
-        .map(|shop_cfg| build_fixed_shop_pb(shop_cfg.Id, &state.assets, progress))
+        .map(|shop_cfg| build_fixed_shop_pb(shop_cfg.Id, &state.assets, progress, &eval_ctx))
         .collect();
 
     Ok(ShopInfoResponse {
@@ -472,10 +475,12 @@ pub fn handle_shop_update_request(
     state: &mut State,
     req: ShopUpdateRequest,
 ) -> Result<ShopUpdateResponse, String> {
+    let eval_ctx = state.eval_context();
     let mut shop_info = build_fixed_shop_pb(
         req.ShopId,
         &state.assets,
         &state.player_components.progress.info,
+        &eval_ctx,
     );
     shop_info.UpdateTime = energy::now_seconds().clamp(0, i64::from(u32::MAX)) as u32;
     Ok(ShopUpdateResponse {
@@ -591,6 +596,17 @@ pub fn handle_shop_buy_request(
             &[]
         };
 
+    if row.ItemId == energy::TYPE_WAVEPLATE
+        && !energy::can_add_waveplate(&mut state.player_components.basic, total_items)
+    {
+        return Ok(ShopBuyResponse {
+            Id: req.Id,
+            ShopId: row.ShopId,
+            BoughtCount: bought,
+            ErrorCode: Some(ErrorCode::ErrEnergyMaxCharge),
+        });
+    }
+
     let outcome = {
         let mut ctx = state.craft_context();
         craft::consume_and_grant(&mut ctx, costs, row.ItemId, total_items, 2)
@@ -612,10 +628,12 @@ pub fn handle_shop_buy_request(
         .add_shop_good_count(row.ShopId, row.Id, count);
     state.dirty_saves.mark_progress_dirty();
 
+    let eval_ctx = state.eval_context();
     let shop_info = build_fixed_shop_pb(
         row.ShopId,
         &state.assets,
         &state.player_components.progress.info,
+        &eval_ctx,
     );
     state.conn.push(
         ShopInfoUpdateNotify::MSG_ID,
@@ -645,70 +663,100 @@ pub fn handle_item_exchange_request(
             ErrorCode: Some(ErrorCode::RequestParamError),
         });
     }
-    let Some(ex_cfg) = state
+    let mut tiers: Vec<sonoro_gamesv_data::inline_tables::ItemExchangeContent> = state
         .assets
         .tables
         .item_exchange_content
-        .get_data_by_id(&item_id)
-        .map(|r| r.into_owned())
-    else {
+        .items
+        .iter()
+        .filter(|r| r.ItemId == item_id)
+        .cloned()
+        .collect();
+    if tiers.is_empty() {
         return Ok(ItemExchangeResponse {
             ItemId: item_id,
             ItemCount: 0,
             ErrorCode: Some(ErrorCode::RequestParamError),
         });
-    };
-    if ex_cfg.Times > 0 {
-        let prev_times = ProgressInfo::get_id_count(
-            &state
-                .player_components
-                .progress
-                .info
-                .shop
-                .item_exchange_counts,
-            item_id,
-        );
-        if prev_times
-            .checked_add(times)
-            .is_none_or(|total| total > ex_cfg.Times)
-        {
+    }
+    tiers.sort_by_key(|t| t.Times);
+    let cur_day = (energy::now_seconds() - 4 * 3_600).div_euclid(86_400);
+    if state.player_components.progress.info.get_key_int("shop:ex_reset_day") != cur_day {
+        state
+            .player_components
+            .progress
+            .info
+            .set_key_int("shop:ex_reset_day", cur_day);
+        state
+            .player_components
+            .progress
+            .info
+            .shop
+            .item_exchange_counts
+            .clear();
+        state.dirty_saves.mark_progress_dirty();
+    }
+    let prev_times = ProgressInfo::get_id_count(
+        &state
+            .player_components
+            .progress
+            .info
+            .shop
+            .item_exchange_counts,
+        item_id,
+    );
+    let daily_limit = 100i32;
+    if prev_times
+        .checked_add(times)
+        .is_none_or(|total| total > daily_limit)
+    {
+        return Ok(ItemExchangeResponse {
+            ItemId: item_id,
+            ItemCount: 0,
+            ErrorCode: Some(ErrorCode::ErrItemCount),
+        });
+    }
+    let mut gain_count = 0i32;
+    let mut cost_map: std::collections::BTreeMap<i32, i32> = std::collections::BTreeMap::new();
+    for step in 1..=times {
+        let cur_time = prev_times + step;
+        let tier = tiers
+            .iter()
+            .rfind(|t| cur_time >= t.Times)
+            .unwrap_or(&tiers[0]);
+        if tier.Consume.is_empty() {
             return Ok(ItemExchangeResponse {
                 ItemId: item_id,
                 ItemCount: 0,
-                ErrorCode: Some(ErrorCode::ErrItemCount),
+                ErrorCode: Some(ErrorCode::RequestParamError),
             });
         }
-    }
-    if ex_cfg.Consume.is_empty() {
-        return Ok(ItemExchangeResponse {
-            ItemId: item_id,
-            ItemCount: 0,
-            ErrorCode: Some(ErrorCode::RequestParamError),
-        });
-    }
-    let Some(gain_count) = ex_cfg.GainCount.max(1).checked_mul(times) else {
-        return Ok(ItemExchangeResponse {
-            ItemId: item_id,
-            ItemCount: 0,
-            ErrorCode: Some(ErrorCode::RequestParamError),
-        });
-    };
-    let mut costs = Vec::with_capacity(ex_cfg.Consume.len());
-    for (&price_id, &unit_price) in ex_cfg.Consume.iter() {
-        let Some(total_cost) = unit_price.checked_mul(times) else {
+        let Some(next_gain) = gain_count.checked_add(tier.GainCount.max(1)) else {
             return Ok(ItemExchangeResponse {
                 ItemId: item_id,
                 ItemCount: 0,
                 ErrorCode: Some(ErrorCode::RequestParamError),
             });
         };
-        if total_cost > 0 {
-            costs.push(sonoro_gamesv_logic::helpers::consume::CostItem {
-                id: price_id,
-                count: total_cost,
-            });
+        gain_count = next_gain;
+        for (&price_id, &unit_price) in tier.Consume.iter() {
+            if unit_price > 0 {
+                let Some(next_c) = cost_map.get(&price_id).copied().unwrap_or(0).checked_add(unit_price)
+                else {
+                    return Ok(ItemExchangeResponse {
+                        ItemId: item_id,
+                        ItemCount: 0,
+                        ErrorCode: Some(ErrorCode::RequestParamError),
+                    });
+                };
+                cost_map.insert(price_id, next_c);
+            }
         }
     }
+    let costs: Vec<sonoro_gamesv_logic::helpers::consume::CostItem> = cost_map
+        .into_iter()
+        .map(|(id, count)| sonoro_gamesv_logic::helpers::consume::CostItem { id, count })
+        .collect();
     let outcome = {
         let mut ctx = state.craft_context();
         craft::consume_and_grant(&mut ctx, &costs, item_id, gain_count, 2)

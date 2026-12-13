@@ -1,5 +1,6 @@
 use std::io;
 
+use sonoro_proto::enums::BtType;
 use sonoro_proto::pb::{PushContextIdNotify, PushDataCompleteNotify};
 
 use crate::event_queue::EventQueue;
@@ -65,11 +66,17 @@ pub fn on_level_play_timers_due<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     now_ms: i64,
 ) -> io::Result<()> {
-    while let Some(due_node) = ctx
-        .scene
-        .as_deref_mut()
-        .and_then(|s| s.lp_timers.pop_due(now_ms))
-    {
+    while let Some(due_node) = ctx.scene.as_deref_mut().and_then(|s| {
+        let bt_timers = &s.bt_timers;
+        s.lp_timers.pop_due_unless(now_ms, |e| {
+            crate::scene::Scene::slice_has_paused_bt_timer(
+                bt_timers,
+                BtType::BtTypeLevelPlay,
+                e.quest_id,
+                e.node_id,
+            )
+        })
+    }) {
         if let Some(mut lp_ctx) = crate::helpers::level_play::LevelPlayContext::from_quest_ctx(ctx)
         {
             let _ = crate::helpers::level_play::on_timer_due(
@@ -79,11 +86,17 @@ pub fn on_level_play_timers_due<S: PushSink + ?Sized>(
             )?;
         }
     }
-    while let Some(due_node) = ctx
-        .scene
-        .as_deref_mut()
-        .and_then(|s| s.lp_fail_timers.pop_due(now_ms))
-    {
+    while let Some(due_node) = ctx.scene.as_deref_mut().and_then(|s| {
+        let bt_timers = &s.bt_timers;
+        s.lp_fail_timers.pop_due_unless(now_ms, |e| {
+            crate::scene::Scene::slice_has_paused_bt_timer(
+                bt_timers,
+                BtType::BtTypeLevelPlay,
+                e.quest_id,
+                e.node_id,
+            )
+        })
+    }) {
         if let Some(mut lp_ctx) = crate::helpers::level_play::LevelPlayContext::from_quest_ctx(ctx)
         {
             let _ = crate::helpers::level_play::on_fail_timer_due(

@@ -198,9 +198,9 @@ impl MapInfo {
         rot: &Rotator,
     ) -> TempTeleport {
         let id = self.next_temp_teleport_id;
-        self.next_temp_teleport_id += 1;
+        self.next_temp_teleport_id = self.next_temp_teleport_id.saturating_add(1);
         let mark_id = self.next_custom_mark_id;
-        self.next_custom_mark_id += 1;
+        self.next_custom_mark_id = self.next_custom_mark_id.saturating_add(1);
         let tp = TempTeleport {
             id,
             mark_id,
@@ -224,7 +224,17 @@ impl MapInfo {
 
     pub fn remove_temp_teleport(&mut self, id: i64) -> bool {
         let before = self.temp_teleports.len();
+        let removed_marks: Vec<i32> = self
+            .temp_teleports
+            .iter()
+            .filter(|t| t.id == id)
+            .map(|t| t.mark_id)
+            .collect();
         self.temp_teleports.retain(|t| t.id != id);
+        if !removed_marks.is_empty() {
+            self.tracked_mark_ids
+                .retain(|mid| !removed_marks.contains(mid));
+        }
         self.temp_teleports.len() != before
     }
 }

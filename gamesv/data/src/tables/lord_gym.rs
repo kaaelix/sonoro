@@ -14,4 +14,8 @@ pub struct LordGym {
     pub MonsterLevel: i32,
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub LockCon: i32,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub RewardId: i32,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub FilterType: i32,
 }

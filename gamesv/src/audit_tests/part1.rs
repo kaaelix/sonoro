@@ -105,6 +105,7 @@ fn audit_91_gsv25_to_45_parity_and_regression_suite() {
     fodder.level = 5;
     fodder.stack_count = 4;
     h.state.player_components.echo.echo_map.insert(1002, fodder);
+    h.state.player_components.basic.info.attributes.coin = 50_000;
 
     let mut events = EventQueue::new();
     let lvl_resp = echo::upgrade::handle_phantom_level_up_request(
@@ -1559,18 +1560,18 @@ fn audit_97_morale_exp_gravity_hook_and_dragon_pool() {
         },
     )
     .expect("mingsu 2");
-    assert_eq!(h.state.player_components.progress.info.get_key_int("mingsu:lvl:3"), 4);
+    assert_eq!(h.state.player_components.progress.info.get_key_int("mingsu:lvl:3"), 2);
 
-    let fc_ge4: Value = serde_json::from_str(
-        r#"{"Type":"CheckFormationRoleInfo","Option":{"Type":"FeatureCollection","Id":3,"Compare":"Ge","Level":4}}"#,
+    let fc_ge2: Value = serde_json::from_str(
+        r#"{"Type":"CheckFormationRoleInfo","Option":{"Type":"FeatureCollection","Id":3,"Compare":"Ge","Level":2}}"#,
     )
     .unwrap();
-    let fc_ge5: Value = serde_json::from_str(
-        r#"{"Type":"CheckFormationRoleInfo","Option":{"Type":"FeatureCollection","Id":3,"Compare":"Ge","Level":5}}"#,
+    let fc_ge3: Value = serde_json::from_str(
+        r#"{"Type":"CheckFormationRoleInfo","Option":{"Type":"FeatureCollection","Id":3,"Compare":"Ge","Level":3}}"#,
     )
     .unwrap();
-    assert!(eval_single_inline_condition(&h.state.eval_context(), &fc_ge4));
-    assert!(!eval_single_inline_condition(&h.state.eval_context(), &fc_ge5));
+    assert!(eval_single_inline_condition(&h.state.eval_context(), &fc_ge2));
+    assert!(!eval_single_inline_condition(&h.state.eval_context(), &fc_ge3));
 }
 
 #[test]

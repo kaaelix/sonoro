@@ -11,9 +11,9 @@ use sonoro_proto::pb::{
     CombatSendPackResponse, CreateBulletNotify, DamageShowNotify, DestroyBulletNotify,
     EndSkillNotify, EntityRemoveNotify, EntityStaticHookMoveNotify,
     EntityStaticHookMoveNotifyTargetOneof, EntityStaticHookMovePushTargetOneof,
-    EntityStaticHookMoveRequestTargetOneof, LogicStateInitNotify, MaterialNotify,
-    ModifyBulletParamsNotify, MontagePlayNotify, SwitchLogicStateNotify, UseSkillNotify,
-    VisionTriggerNotify,
+    EntityStaticHookMoveRequestTargetOneof, GameplayCueNotify, LogicStateInitNotify,
+    MaterialNotify, ModifyBulletParamsNotify, MontagePlayNotify, SkillNotify,
+    SwitchLogicStateNotify, UseSkillInformation, UseSkillNotify, VisionTriggerNotify,
 };
 
 use super::{State, attach, buff, combat_envelope_handlers, damage, fsm, skill};
@@ -66,7 +66,13 @@ pub(super) fn coop_notify_for_push(
     Some(match push {
         P::EndSkillPush(p) => N::EndSkillNotify(EndSkillNotify {
             CombatCommon: p.CombatCommon.clone(),
-            UseSkillInfo: p.UseSkillInfo.clone(),
+            UseSkillInfo: Some(p.UseSkillInfo.clone().unwrap_or_else(|| {
+                UseSkillInformation {
+                    Id: common.map_or(0, |c| c.EntityId),
+                    SkillId: i64::from(p.SkillSingleId),
+                    ..Default::default()
+                }
+            })),
             SkillSingleId: p.SkillSingleId,
         }),
         P::ModifyBulletParamsPush(p) => N::ModifyBulletParamsNotify(ModifyBulletParamsNotify {
@@ -100,7 +106,7 @@ pub(super) fn coop_notify_for_push(
             })
         }
         P::MontagePlayPush(p) => N::MontagePlayNotify(MontagePlayNotify {
-            SkillId: i64::from(p.Path),
+            SkillId: 0,
             MontageIndex: p.Path,
         }),
         P::BoneVisibleChangePush(p) => N::BoneVisibleChangeNotify(BoneVisibleChangeNotify {
@@ -162,11 +168,16 @@ pub(super) fn coop_notify_for_push(
 
 pub(super) fn coop_notify_for_request(
     req: &CombatRequestDataMessageOneof,
+    common: Option<&CombatCommon>,
     resp: Option<&CombatResponseDataMessageOneof>,
 ) -> Option<CombatNotifyDataMessageOneof> {
     use CombatNotifyDataMessageOneof as N;
     use CombatRequestDataMessageOneof as Req;
     Some(match req {
+        Req::SkillRequest(r) => N::SkillNotify(SkillNotify {
+            UseSkillInfo: r.UseSkillInfo.clone(),
+            SkillNodeInfos: r.SkillNodeInfos.clone(),
+        }),
         Req::UseSkillRequest(r) => N::UseSkillNotify(UseSkillNotify {
             CombatCommon: r.CombatCommon.clone(),
             UseSkillInfo: r.UseSkillInfo.clone(),
@@ -174,7 +185,13 @@ pub(super) fn coop_notify_for_request(
         }),
         Req::EndSkillRequest(r) => N::EndSkillNotify(EndSkillNotify {
             CombatCommon: r.CombatCommon.clone(),
-            UseSkillInfo: r.UseSkillInfo.clone(),
+            UseSkillInfo: Some(r.UseSkillInfo.clone().unwrap_or_else(|| {
+                UseSkillInformation {
+                    Id: r.CombatCommon.as_ref().or(common).map_or(0, |c| c.EntityId),
+                    SkillId: i64::from(r.SkillSingleId),
+                    ..Default::default()
+                }
+            })),
             SkillSingleId: r.SkillSingleId,
         }),
         Req::CreateBulletRequest(r) => N::CreateBulletNotify(CreateBulletNotify {
@@ -263,18 +280,7 @@ pub(super) fn coop_notify_for_request(
                 HookMoveType: r.HookMoveType,
             })
         }
-        Req::DamageExecuteRequest(_) => {
-            if let Some(CombatResponseDataMessageOneof::DamageExecuteResponse(d)) = resp
-                && d.Damage > 0
-            {
-                N::DamageShowNotify(DamageShowNotify {
-                    Id: d.TargetEntityId as i32,
-                    Damage: d.Damage,
-                })
-            } else {
-                return None;
-            }
-        }
+        Req::DamageExecuteRequest(_) => return None,
         _ => return None,
     })
 }
@@ -412,6 +418,18 @@ fn handle_combat_push(
         CombatPushDataMessageOneof::AnimationGameplayTagPush(p) => {
             fsm::handle_animation_gameplay_tag_push(state, events, common.as_ref(), pack, p);
         }
+        CombatPushDataMessageOneof::MaterialPush(_) => {}
+        CombatPushDataMessageOneof::GameplayCuePush(p) => {
+            if p.GameplayCueId != 0 {
+                push_combat_notify(
+                    pack,
+                    common,
+                    CombatNotifyDataMessageOneof::GameplayCueNotify(GameplayCueNotify {
+                        GameplayCueId: p.GameplayCueId,
+                    }),
+                );
+            }
+        }
         CombatPushDataMessageOneof::RoleTagChangePush(p) => {
             fsm::handle_role_tag_change_push(state, events, common.as_ref(), pack, p);
         }
@@ -519,7 +537,9 @@ fn handle_combat_push(
         CombatPushDataMessageOneof::RTimeStopInstPush(p) => {
             if let Some(scene) = state.scene.as_mut() {
                 let dilation = if p.Flag { 0.0 } else { 1.0 };
-                scene.scene_time.set_time_stop_dilation(now_millis(), dilation, 0);
+                scene
+                    .scene_time
+                    .set_time_stop_dilation(now_millis(), dilation, i64::from(p.Duration));
             }
         }
         CombatPushDataMessageOneof::TriggerExitSkillPush(p) => {
@@ -537,7 +557,7 @@ fn handle_combat_push(
             );
         }
         CombatPushDataMessageOneof::ApplyBuffS2cResponsePush(p) => {
-            buff::handle_apply_buff_s2c_response_push(state, common.as_ref(), pack, p);
+            buff::handle_apply_buff_s2c_response_push(state, events, common.as_ref(), pack, p);
         }
         CombatPushDataMessageOneof::RemoveBuffS2cResponsePush(p) => {
             buff::handle_remove_buff_s2c_response_push(common.as_ref(), p);
@@ -1109,7 +1129,11 @@ pub fn handle_combat_send_pack_request(
                         true,
                     );
                     if let Some(ref req_ref) = req_for_coop
-                        && let Some(n) = coop_notify_for_request(req_ref, resp.as_ref())
+                        && let Some(n) = coop_notify_for_request(
+                            req_ref,
+                            common_for_coop.as_ref(),
+                            resp.as_ref(),
+                        )
                     {
                         push_combat_notify(&mut coop_extra_pack, common_for_coop, n);
                     }
@@ -1119,16 +1143,25 @@ pub fn handle_combat_send_pack_request(
         }
     }
 
-    if (!receive_data_pack.is_empty() || !coop_extra_pack.is_empty())
-        && let Some(coop) = state.coop_service.as_ref()
-    {
-        let mut coop_data = receive_data_pack.clone();
+    if let Some(coop) = state.coop_service.as_ref() {
+        let mut coop_data: Vec<CombatReceiveData> = receive_data_pack
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.Message,
+                    Some(CombatReceiveDataMessageOneof::CombatNotifyData(_))
+                )
+            })
+            .cloned()
+            .collect();
         coop_data.extend(coop_extra_pack);
-        coop.broadcast_room_except(
-            state.player_id,
-            CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify { Data: coop_data },
-        );
+        if !coop_data.is_empty() {
+            coop.broadcast_room_except(
+                state.player_id,
+                CombatReceivePackNotify::MSG_ID,
+                &CombatReceivePackNotify { Data: coop_data },
+            );
+        }
     }
     let resp = Ok(CombatSendPackResponse {
         ErrorCode: Some(ErrorCode::Success),

@@ -32,7 +32,7 @@ use sonoro_proto::pb::{
     FightRoleInfo, FightRoleInfos, FlowStartNotify, FocusQuestSetNotify,
     GameCtxPb, GameCtxPbCtxInfoOneof, GetItemCount, GetItemProgress, GroupFormation,
     InteractProgress, KillProgress, LevelEventNotify, NodeInfo, NodeInfoExtraInfoOneof,
-    QuestBranchUpdateNotify, QuestFinishListNotify, QuestInfo as PbQuestInfo,
+    QuestBranchUpdateNotify, QuestFinishListNotify, QuestFocusInfoNotify, QuestInfo as PbQuestInfo,
     QuestListNotify, QuestReadyListNotify, QuestShowListNotify, SuccessNodeActionCtxPb,
     TimerInfoPb, TraceQuestNotify, TrampleActivateCtxPb, TrampleDeActiveCtxPb,
     TrampleGearTransitionNotify, TreeInfo, UpdateChildQuestNodeStatusNotify,
@@ -4639,6 +4639,10 @@ pub fn ensure_tracked_focus_valid<S: PushSink + ?Sized>(ctx: &mut QuestContext<'
     let focus = ctx.quest_comp.info.focus_quest_id;
     if focus > 0 && !ctx.quest_comp.info.has_active_quest(focus) {
         ctx.quest_comp.info.focus_quest_id = 0;
+        ctx.sink.push(
+            QuestFocusInfoNotify::MSG_ID,
+            &QuestFocusInfoNotify { FocusQuestId: 0 },
+        );
     }
 
     let cur = ctx.quest_comp.info.tracked_quest_id;

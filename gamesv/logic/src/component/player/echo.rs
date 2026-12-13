@@ -22,6 +22,7 @@ struct MainEchoRuntime {
     _monster_id: i32,
     base_monster_id: i32,
     level: i32,
+    quality: i32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -238,10 +239,15 @@ impl PlayerEchoComponent {
         let Some(skill_id) = self.main_echo_skill_id(assets, role_id) else {
             return Vec::new();
         };
+        if let Some(s) = assets.tables.phantom_skill.get_data_by_id(&skill_id) {
+            return s.BuffEffects.clone();
+        }
         assets
             .tables
-            .phantom_skill
-            .get_data_by_id(&skill_id)
+            .phantom_skill_by_skill_id
+            .get(&skill_id)
+            .and_then(|idxs| idxs.first())
+            .and_then(|&idx| assets.tables.phantom_skill.as_slice().get(idx))
             .map_or_else(Vec::new, |s| s.BuffEffects.clone())
     }
 
@@ -297,7 +303,7 @@ impl PlayerEchoComponent {
         Some(VisionSkillInformation {
             SkillId: runtime.skill_id,
             Level: runtime.level,
-            Quality: 5,
+            Quality: runtime.quality.max(1),
             VisionEntityId: vision_entity_id,
             Index: index,
         })
@@ -320,7 +326,7 @@ impl PlayerEchoComponent {
         {
             skin_item
         } else {
-            base_item
+            base_item.clone()
         };
         Some(MainEchoRuntime {
             skill_id: item.SkillId,
@@ -336,6 +342,7 @@ impl PlayerEchoComponent {
                 item.MonsterId
             },
             level: echo.level,
+            quality: base_item.QualityId,
         })
     }
 

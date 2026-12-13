@@ -539,10 +539,14 @@ pub fn create_role_entity_with_dirty(
     let mut player_entity_id = 2i64;
     let mut battle_scene_entity_id = 4i64;
     for e in &scene.entities {
-        if e.config.entity_type == EntityType::PlayerEntity {
+        if e.config.entity_type == EntityType::PlayerEntity
+            && e.player_id.is_none_or(|pid| pid == player_id)
+        {
             player_entity_id = e.net_id;
         }
-        if e.config.entity_type == EntityType::SceneEntity {
+        if e.config.entity_type == EntityType::SceneEntity
+            && e.config.config_id == 14_000_169
+        {
             battle_scene_entity_id = e.net_id;
         }
     }
@@ -778,11 +782,14 @@ pub fn create_role_entity_with_dirty(
 
     let storage = &mut scene.entities[entity.index];
     if let Some(concomitant) = storage.concomitant.as_mut() {
-        if role_vision_entity_id != 0 && combo_vision_entity_id != 0 {
-            concomitant.vision_entity_id = vec![role_vision_entity_id, combo_vision_entity_id];
-        } else if role_vision_entity_id != 0 {
-            concomitant.vision_entity_id = vec![role_vision_entity_id];
+        let mut vision_ids = Vec::new();
+        if role_vision_entity_id != 0 {
+            vision_ids.push(role_vision_entity_id);
         }
+        if combo_vision_entity_id != 0 && combo_vision_entity_id != role_vision_entity_id {
+            vision_ids.push(combo_vision_entity_id);
+        }
+        concomitant.vision_entity_id = vision_ids;
         concomitant.custom_entity_ids = concomitants.iter().map(|e| e.net_id).collect();
     }
     if let Some(vs) = storage.vision_skills.as_mut() {

@@ -26,7 +26,7 @@ use sonoro_proto::pb::{
     GetRewardTreasureBoxRequest, GetRewardTreasureBoxResponse, JoinSceneNotifyConfirmRequest,
     JoinSceneNotifyConfirmResponse, MovePackageNotify, MovePackagePush,
     PlayerMotionRequest, PlayerMotionResponse, Rotator,
-    SceneLoadingFinishRequest, SceneLoadingFinishResponse, TeleportUpdateNotify,
+    SceneLoadingFinishNotify, SceneLoadingFinishRequest, SceneLoadingFinishResponse, TeleportUpdateNotify,
     UpdateSceneDateRequest, UpdateSceneDateResponse, Vector, VehicleChangePassengerRequest, VehicleChangePassengerResponse, VehicleEnterSharingRequest,
     VehicleEnterSharingResponse, VehicleFinishRequest, VehicleFinishResponse,
     VehiclePassengerUpdateNotify, VehicleRemovePassengerRequest, VehicleRemovePassengerResponse,
@@ -78,16 +78,8 @@ pub fn handle_update_scene_date_request(
             CurrDate: day,
         });
     }
-    let mut hour = req.Hour;
-    let mut minute = req.Minute;
-    if req.AddDays != 0
-        && hour == 0
-        && minute == 0
-        && let Some(s) = state.scene.as_ref()
-    {
-        hour = s.instance.map_time.hour;
-        minute = s.instance.map_time.minute;
-    }
+    let hour = req.Hour;
+    let minute = req.Minute;
     let mut day = 1u32;
     if let Some(s) = state.scene.as_mut() {
         if req.AddDays != 0 {
@@ -156,6 +148,46 @@ pub fn handle_entity_active_request(
             Pos: entity_pb.Pos,
             ComponentPbs: entity_pb.ComponentPbs,
             AiControlPlayerId: ai_ctrl_id,
+            ..Default::default()
+        });
+    }
+
+    if let Some((peer_snap, peer_role_opt)) = state
+        .coop_service
+        .as_ref()
+        .and_then(|c| c.find_room_peer_entity(state.player_id, req.EntityId))
+    {
+        let (is_vis, comp_pbs) = match peer_role_opt {
+            Some(peer_role) => (
+                peer_role.role_id == peer_snap.cur_role_id,
+                peer_role
+                    .entity_pb
+                    .as_ref()
+                    .map_or_else(Vec::new, |e| e.ComponentPbs.clone()),
+            ),
+            None => (
+                true,
+                peer_snap
+                    .player_entity_pb
+                    .as_ref()
+                    .map_or_else(Vec::new, |e| e.ComponentPbs.clone()),
+            ),
+        };
+        return Ok(EntityActiveResponse {
+            ErrorCode: Some(ErrorCode::Success),
+            IsVisible: is_vis,
+            Pos: Some(Vector {
+                X: peer_snap.location[0],
+                Y: peer_snap.location[1],
+                Z: peer_snap.location[2],
+            }),
+            Rot: Some(Rotator {
+                Roll: peer_snap.rotation[0],
+                Pitch: peer_snap.rotation[1],
+                Yaw: peer_snap.rotation[2],
+            }),
+            ComponentPbs: comp_pbs,
+            AiControlPlayerId: peer_snap.player_id,
             ..Default::default()
         });
     }
@@ -431,9 +463,36 @@ pub fn handle_scene_loading_finish_request(
     } else {
         super::flow::clear_client_black_screen_if_idle(state);
     }
+    notify_coop_scene_loading_finished(state);
     Ok(SceneLoadingFinishResponse {
         ErrorCode: Some(ErrorCode::Success),
     })
+}
+
+pub fn notify_coop_scene_loading_finished(state: &mut State) {
+    if let Some(coop) = state.coop_service.as_ref() {
+        let (host_id, peers) = coop.mark_scene_loading_finished(state.player_id);
+        for peer_id in &peers {
+            coop.enqueue_scene_event(
+                *peer_id,
+                sonoro_gamesv_logic::coop_service::CoopSceneEvent::PeerLoadingFinished {
+                    peer_id: state.player_id,
+                },
+            );
+        }
+        if host_id > 0 {
+            for peer_snap in coop.get_room_member_snapshots(host_id, state.player_id) {
+                if peer_snap.scene_loading_finished {
+                    let _ = state.conn.push_msg(
+                        SceneLoadingFinishNotify::MSG_ID,
+                        &SceneLoadingFinishNotify {
+                            PlayerId: peer_snap.player_id,
+                        },
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn apply_vehicle_transition(
@@ -1285,6 +1344,11 @@ pub fn handle_move_package_push(
     }
 
     if let Some(coop) = state.coop_service.as_ref() {
+        if let Some(sc) = state.scene.as_ref()
+            && let Some(p0) = sc.instance.players.first()
+        {
+            coop.update_player_scene_location(sender_id, p0.location, p0.rotation, None);
+        }
         coop.broadcast_move_except(sender_id, moving_entities);
     }
     Ok(())

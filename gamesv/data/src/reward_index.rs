@@ -176,14 +176,14 @@ impl RewardIndex {
             Value::Array(arr) => {
                 for elem in arr {
                     if let Value::Object(obj) = elem {
-                        rows.push(parse_row_object(&obj));
+                        rows.push(parse_row_object_for_table(resolved, &obj));
                     }
                 }
             }
             Value::Object(obj) => {
                 for v in obj.values() {
                     if let Value::Object(inner) = v {
-                        rows.push(parse_row_object(inner));
+                        rows.push(parse_row_object_for_table(resolved, inner));
                     }
                 }
             }
@@ -298,10 +298,36 @@ fn parse_first_cost(obj: &Map<String, Value>) -> (i32, i32) {
 }
 
 pub fn parse_row_object(obj: &Map<String, Value>) -> RowEntry {
+    parse_row_object_for_table("", obj)
+}
+
+pub fn parse_row_object_for_table(table_name: &str, obj: &Map<String, Value>) -> RowEntry {
     let key = if let (Some(bp_v), Some(lvl_v)) = (obj.get("BattlePassId"), obj.get("Level"))
         && let (Some(bp_id), Some(lvl)) = (as_int(bp_v), as_int(lvl_v))
     {
         composite_key(bp_id, lvl)
+    } else if table_name == "HonamiStoryItemCollection" {
+        i64::from(first_int(
+            obj,
+            &[
+                "Id",
+                "TaskId",
+                "RewardId",
+                "InstId",
+                "LevelId",
+                "IdKey",
+                "BoardId",
+                "RecallId",
+                "Level",
+                "ItemId",
+                "ActivityId",
+                "GoodsId",
+                "BuffId",
+                "RoleId",
+                "MailId",
+                "Score",
+            ],
+        ))
     } else {
         i64::from(first_int(
             obj,
@@ -362,6 +388,7 @@ pub fn parse_row_object(obj: &Map<String, Value>) -> RowEntry {
             "FirstDropId",
             "ShowReward",
             "ExchangeRewardId",
+            "LimitAccDropId",
         ],
     );
     let alt_drop_id = first_int(
@@ -422,6 +449,22 @@ pub fn parse_row_object(obj: &Map<String, Value>) -> RowEntry {
         }
     }
 
+    if items.is_empty() {
+        let item_id = first_int(obj, &["ItemId"]);
+        let count = first_int(obj, &["ItemNum", "ItemCount"]);
+        if item_id > 0 && count > 0 {
+            items.push(ItemPair { item_id, count });
+        } else if let Some(arr) = obj.get("GridInfo").and_then(|v| v.as_array())
+            && arr.len() >= 3
+            && as_int(&arr[0]) == Some(1)
+            && let (Some(item_id), Some(count)) = (as_int(&arr[1]), as_int(&arr[2]))
+            && item_id > 0
+            && count > 0
+        {
+            items.push(ItemPair { item_id, count });
+        }
+    }
+
     let mut pay_items = Vec::new();
     for k in ["PayReward", "ExtraReward"] {
         if let Some(v) = obj.get(k) {
@@ -473,11 +516,11 @@ mod tests {
         assert_eq!(resolve_table_name("RogueResEnding"), "RogueResEndAward");
         assert_eq!(resolve_table_name("MixDrink"), "DrinksRoleInvite");
 
-        let db_path = std::path::Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = crate::assets_db::test_assets_db_path();
         if !db_path.exists() {
             return;
         }
-        let db = AssetsDb::open(db_path).unwrap();
+        let db = AssetsDb::open(&db_path).unwrap();
         let idx = RewardIndex::new(Some(db));
         for tbl in [
             "Avignon",

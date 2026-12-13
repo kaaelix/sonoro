@@ -775,32 +775,47 @@ fn build_level_entity_indexes_from_db(
     out.entity_by_id = SpanTable::from_pairs(id_pairs);
     out.spawnables_by_map_cell = SpanTable::from_pairs(cell_pairs);
     out.spawnables_by_map = SpanTable::from_pairs(map_pairs);
+    let mut tpl_cache: HashMap<String, Option<std::sync::Arc<TemplateConfig>>> = HashMap::new();
+    let mut find_tpl = |bp: &str| -> Option<std::sync::Arc<TemplateConfig>> {
+        if bp.is_empty() {
+            return None;
+        }
+        if let Some(hit) = tpl_cache.get(bp) {
+            return hit.clone();
+        }
+        let fetched = db.find_template_by_blueprint(bp).or_else(|| {
+            out.template_by_type
+                .get(bp)
+                .and_then(|&ti| tables.template_config.as_slice().get(ti as usize))
+                .cloned()
+                .map(std::sync::Arc::new)
+        });
+        tpl_cache.insert(bp.to_string(), fetched.clone());
+        fetched
+    };
     if let Ok(sp_rows) = db.query_passerby_spawner_rows() {
         out.passerby_spawners_by_map = SpanTable::from_pairs(sp_rows);
     }
     if let Ok(group_rows) = db.query_entity_group_rows() {
         for (map_id, group_entity_id, raw) in group_rows {
-            if let Ok(cfg) = serde_json::from_str::<LevelEntityConfig>(&raw)
-                && let Some(ExtraEntry::EntityGroupComponent(egc)) =
-                    cfg.ComponentsData.find_extra_entry(ExtraKind::EntityGroupComponent)
-            {
-                register_entity_group_spec(
-                    map_id,
-                    group_entity_id,
-                    (**egc).clone(),
-                    &mut out.entity_groups_by_member,
-                );
+            if let Ok(cfg) = serde_json::from_str::<LevelEntityConfig>(&raw) {
+                let tpl_opt = find_tpl(&cfg.BlueprintType);
+                if let Some(merged) = merge_entity_group(&cfg, tpl_opt.as_deref()) {
+                    register_entity_group_spec(
+                        map_id,
+                        group_entity_id,
+                        merged,
+                        &mut out.entity_groups_by_member,
+                    );
+                }
             }
         }
     }
     if let Ok(tgg_rows) = db.query_target_gear_group_rows() {
         for (map_id, group_entity_id, raw) in tgg_rows {
             if let Ok(cfg) = serde_json::from_str::<LevelEntityConfig>(&raw) {
-                let tpl_opt = out
-                    .template_by_type
-                    .get(&cfg.BlueprintType)
-                    .and_then(|&ti| tables.template_config.as_slice().get(ti as usize));
-                if let Some(merged) = merge_target_gear_group(&cfg, tpl_opt) {
+                let tpl_opt = find_tpl(&cfg.BlueprintType);
+                if let Some(merged) = merge_target_gear_group(&cfg, tpl_opt.as_deref()) {
                     register_target_gear_group_spec(
                         map_id,
                         group_entity_id,
@@ -814,15 +829,12 @@ fn build_level_entity_indexes_from_db(
     if let Ok(exit_rows) = db.query_exit_config_rows() {
         for (map_id, trig_entity_id, raw) in exit_rows {
             if let Ok(cfg) = serde_json::from_str::<LevelEntityConfig>(&raw) {
-                let tpl_opt = out
-                    .template_by_type
-                    .get(&cfg.BlueprintType)
-                    .and_then(|&ti| tables.template_config.as_slice().get(ti as usize));
+                let tpl_opt = find_tpl(&cfg.BlueprintType);
                 register_exit_reset_targets(
                     map_id,
                     trig_entity_id,
                     &cfg,
-                    tpl_opt,
+                    tpl_opt.as_deref(),
                     &mut out.exit_reset_targets,
                 );
             }
@@ -955,6 +967,41 @@ fn merge_target_gear_group(
             }
             if ent.GroupConfigs.is_empty() {
                 ent.GroupConfigs = t.GroupConfigs;
+            }
+            Some(ent)
+        }
+        (Some(ent), None) => Some(ent),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
+}
+
+fn merge_entity_group(
+    cfg: &LevelEntityConfig,
+    tpl: Option<&TemplateConfig>,
+) -> Option<EntityGroupComponent> {
+    let ent_eg = cfg
+        .ComponentsData
+        .find_extra_entry(ExtraKind::EntityGroupComponent)
+        .and_then(|e| match e {
+            ExtraEntry::EntityGroupComponent(c) => Some((**c).clone()),
+            _ => None,
+        });
+    let tpl_eg = tpl.and_then(|t| {
+        t.ComponentsData
+            .find_extra_entry(ExtraKind::EntityGroupComponent)
+            .and_then(|e| match e {
+                ExtraEntry::EntityGroupComponent(c) => Some((**c).clone()),
+                _ => None,
+            })
+    });
+    match (ent_eg, tpl_eg) {
+        (Some(mut ent), Some(t)) => {
+            if ent.Disabled.is_none() {
+                ent.Disabled = t.Disabled;
+            }
+            if ent.EntityIds.is_none() {
+                ent.EntityIds = t.EntityIds;
             }
             Some(ent)
         }
@@ -1100,26 +1147,28 @@ fn build_level_entity_indexes(
             })
             .or_insert(idx_u32);
         id_pairs.push((cfg.EntityId, idx_u32));
-        if cfg
-            .ComponentsData
-            .has_extra(ExtraKind::PasserbyNpcSpawnComponent)
-        {
-            passerby_pairs.push((cfg.MapId, idx_u32));
-        }
-        if let Some(ExtraEntry::EntityGroupComponent(egc)) =
-            cfg.ComponentsData.find_extra_entry(ExtraKind::EntityGroupComponent)
-        {
-            register_entity_group_spec(
-                cfg.MapId,
-                cfg.EntityId,
-                (**egc).clone(),
-                &mut out.entity_groups_by_member,
-            );
-        }
         let tpl_opt = out
             .template_by_type
             .get(&cfg.BlueprintType)
             .and_then(|&ti| templates.get(ti as usize));
+        if cfg
+            .ComponentsData
+            .has_extra(ExtraKind::PasserbyNpcSpawnComponent)
+            || tpl_opt.is_some_and(|t| {
+                t.ComponentsData
+                    .has_extra(ExtraKind::PasserbyNpcSpawnComponent)
+            })
+        {
+            passerby_pairs.push((cfg.MapId, idx_u32));
+        }
+        if let Some(merged) = merge_entity_group(cfg, tpl_opt) {
+            register_entity_group_spec(
+                cfg.MapId,
+                cfg.EntityId,
+                merged,
+                &mut out.entity_groups_by_member,
+            );
+        }
         if cfg.ComponentsData.ConditionListenerComponent.is_some()
             || tpl_opt.is_some_and(|t| t.ComponentsData.ConditionListenerComponent.is_some())
         {

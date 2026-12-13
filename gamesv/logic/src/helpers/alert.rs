@@ -198,6 +198,7 @@ pub fn apply_exec_alert_system_action<S: PushSink + ?Sized>(
                 notify_area = Some(snap.to_pb());
             } else {
                 snap.enabled = false;
+                snap.enable_ui = false;
                 snap.change_speed = 0.0;
                 snap.auto_disable_dungeon_id = 0;
                 snap.auto_disable_quest_id = 0;
@@ -220,8 +221,7 @@ pub fn apply_exec_alert_system_action<S: PushSink + ?Sized>(
                         .clamp(min_v, max_v);
             }
             if let Some(Value::Object(speed)) = opt.get("ChangeSpeed") {
-                snap.change_speed =
-                    resolve_alert_value_mod(snap.change_speed, min_v, max_v, speed);
+                snap.change_speed = resolve_alert_value_mod(snap.change_speed, 0.0, 0.0, speed);
             }
             snap.last_tick_ms = now_ms;
             notify_area = Some(snap.to_pb());
@@ -374,7 +374,7 @@ pub fn sync_alert_areas_on_join<S: PushSink + ?Sized>(
     let areas: Vec<AlertArea> = scene
         .alert_areas
         .values()
-        .filter(|a| a.enabled || a.enable_ui)
+        .filter(|a| a.enabled)
         .map(AlertAreaRuntime::to_pb)
         .collect();
     if !areas.is_empty() {

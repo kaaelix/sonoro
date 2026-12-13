@@ -35,8 +35,8 @@ pub fn handle_time_check_request(
         ErrorCode: Some(ErrorCode::Success),
         ClientTime: req.ClientTime,
         ServerTime: wall_ms,
-        ServerCombatTime: wall_ms,
-        ServerStopTime: wall_ms,
+        ServerCombatTime: flow_timestamp,
+        ServerStopTime: flow_timestamp,
         ServerFlowTimestamp: flow_timestamp,
     })
 }
@@ -60,16 +60,19 @@ pub fn handle_ai_control_switch_request(
         entity.player_id = Some(player_id);
         scene.mark_fsm_dirty(req.EntityId, wake_reason::INITIAL);
     }
-    let _ = state.conn.push_msg(
-        AiControlSwitchNotify::MSG_ID,
-        &AiControlSwitchNotify {
-            AiControlSwitchInfos: vec![AiControlSwitch {
-                EntityId: req.EntityId,
-                AiInfo: None,
-                PlayerId: player_id,
-            }],
-        },
-    );
+    let notify = AiControlSwitchNotify {
+        AiControlSwitchInfos: vec![AiControlSwitch {
+            EntityId: req.EntityId,
+            AiInfo: None,
+            PlayerId: player_id,
+        }],
+    };
+    let _ = state.conn.push_msg(AiControlSwitchNotify::MSG_ID, &notify);
+    if let Some(coop) = state.coop_service.as_ref()
+        && coop.has_room_peers(player_id)
+    {
+        coop.broadcast_room_except(player_id, AiControlSwitchNotify::MSG_ID, &notify);
+    }
     Ok(AiControlSwitchResponse {
         ErrorCode: Some(ErrorCode::Success),
     })

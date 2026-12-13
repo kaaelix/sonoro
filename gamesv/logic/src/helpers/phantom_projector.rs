@@ -52,7 +52,7 @@ pub fn equipped_monster_list_for_player(
                 .unwrap_or(0);
             if monster_id == 0
                 || ((!pre_4_0 || !client_compat::is_v4_only_calabash_monster(monster_id))
-                    && is_unlocked_monster(assets, monster_id))
+                    && is_unlocked_monster(assets, calabash_info, monster_id))
             {
                 monster_id
             } else {
@@ -80,7 +80,7 @@ pub fn set_equipped_skin(calabash_info: &mut CalabashInfo, monster_id: i32, skin
     }
 }
 
-pub fn is_unlocked_monster(assets: &Assets, monster_id: i32) -> bool {
+pub fn is_valid_projector_monster(assets: &Assets, monster_id: i32) -> bool {
     let Some(reward) = assets
         .tables
         .calabash_develop_reward
@@ -91,6 +91,15 @@ pub fn is_unlocked_monster(assets: &Assets, monster_id: i32) -> bool {
     reward.IsShow
         && reward.AllowVision
         && phantom_item_by_monster_id(assets, monster_id).is_some()
+}
+
+pub fn is_unlocked_monster(
+    assets: &Assets,
+    calabash_info: &CalabashInfo,
+    monster_id: i32,
+) -> bool {
+    is_valid_projector_monster(assets, monster_id)
+        && calabash_info.highest_quality_for_monster(monster_id) > 0
 }
 
 pub fn is_valid_skin(
@@ -138,9 +147,7 @@ fn unlock_list_for_player(
     let mut list = Vec::new();
     for reward in &assets.tables.calabash_develop_reward.items {
         if (pre_4_0 && client_compat::is_v4_only_calabash_monster(reward.MonsterId))
-            || !reward.IsShow
-            || !reward.AllowVision
-            || phantom_item_by_monster_id(assets, reward.MonsterId).is_none()
+            || !is_unlocked_monster(assets, calabash_info, reward.MonsterId)
         {
             continue;
         }

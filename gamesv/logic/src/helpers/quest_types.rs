@@ -314,6 +314,10 @@ impl<'a, S: PushSink + ?Sized> QuestContext<'a, S> {
             weapon_comp: self.weapon_comp,
             echo_comp: self.echo_comp,
             progress_comp: self.progress_comp.as_deref_mut(),
+            quest_comp: Some(self.quest_comp),
+            map_comp: Some(self.map_comp),
+            role_comp: self.role_comp.as_deref(),
+            guide_comp: self.guide_comp.as_deref(),
             dirty_saves: self.dirty_saves.as_deref_mut(),
         }
     }

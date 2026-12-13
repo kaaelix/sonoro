@@ -72,28 +72,18 @@ pub fn handle_self_portrait_state_request(
                     if let Some(&down_idx) = scene.net_id_map.get(&down_entity_id) {
                         scene.entities[down_idx].direct_control = false;
                     }
+                    let down_pos = scene
+                        .net_id_map
+                        .get(&down_entity_id)
+                        .and_then(|&down_idx| scene.entities[down_idx].position);
                     let mut transform = None;
                     if let Some(&up_idx) = scene.net_id_map.get(&up_entity_id) {
                         scene.entities[up_idx].direct_control = true;
-                        if let Some(pos) = scene.entities[up_idx].position {
-                            transform = Some(SwitchRoleNotifyTransformOneof::Transform(Transform {
-                                Pos: Some(Vector {
-                                    X: pos.location[0],
-                                    Y: pos.location[1],
-                                    Z: pos.location[2],
-                                }),
-                                Rot: Some(Rotator {
-                                    Roll: pos.rotation[0],
-                                    Pitch: pos.rotation[1],
-                                    Yaw: pos.rotation[2],
-                                }),
-                            }));
+                        if let Some(pos) = down_pos {
+                            scene.entities[up_idx].position = Some(pos);
                         }
                     }
-                    if transform.is_none()
-                        && let Some(&down_idx) = scene.net_id_map.get(&down_entity_id)
-                        && let Some(pos) = scene.entities[down_idx].position
-                    {
+                    if let Some(pos) = down_pos {
                         transform = Some(SwitchRoleNotifyTransformOneof::Transform(Transform {
                             Pos: Some(Vector {
                                 X: pos.location[0],

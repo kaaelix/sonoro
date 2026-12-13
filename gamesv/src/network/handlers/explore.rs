@@ -631,7 +631,11 @@ pub fn handle_summon3_request(
             ErrorCode: Some(ErrorCode::ErrSummonEntityIdAlreadyExist),
         });
     }
-    if !phantom_projector::is_unlocked_monster(assets, info.SummonConfigId) {
+    if !phantom_projector::is_unlocked_monster(
+        assets,
+        &player_components.echo.calabash_info,
+        info.SummonConfigId,
+    ) {
         return Ok(Summon3Response {
             ErrorCode: Some(ErrorCode::ErrPhantomInteractionNotUnlock),
         });
@@ -1008,12 +1012,13 @@ pub fn handle_explore_entity_trace_request(
     state.dirty_saves.mark_progress_dirty();
 
     let mut eids = Vec::new();
+    let is_collected = |cfg_id: i32| state.player_components.quest.info.has_opened_chest(cfg_id);
     if req.ExploratoryDegree > 0 {
         if let Some(db) = state.assets.tables.assets_db() {
             let found = db
                 .query_entity_ids_by_area_explore(req.AreaId, req.ExploratoryDegree)
                 .map_err(|e| e.to_string())?;
-            eids.extend(found.into_iter().take(32));
+            eids.extend(found.into_iter().filter(|&eid| !is_collected(eid)).take(32));
         } else {
             for lcfg in &state.assets.tables.level_entity_config.items {
                 if req.AreaId != 0 && lcfg.AreaId != req.AreaId {
@@ -1028,7 +1033,10 @@ pub fn handle_explore_entity_trace_request(
                 if cat.ExploratoryDegree.unwrap_or(0) != req.ExploratoryDegree {
                     continue;
                 }
-                if lcfg.EntityId > 0 && lcfg.EntityId <= i64::from(i32::MAX) {
+                if lcfg.EntityId > 0
+                    && lcfg.EntityId <= i64::from(i32::MAX)
+                    && !is_collected(lcfg.EntityId as i32)
+                {
                     eids.push(lcfg.EntityId as i32);
                 }
                 if eids.len() >= 32 {
@@ -1042,6 +1050,7 @@ pub fn handle_explore_entity_trace_request(
             if (req.AreaId == 0 || m.RelativeId == req.AreaId)
                 && m.EntityConfigId > 0
                 && m.EntityConfigId <= i64::from(i32::MAX)
+                && !is_collected(m.EntityConfigId as i32)
             {
                 eids.push(m.EntityConfigId as i32);
                 if eids.len() >= 32 {

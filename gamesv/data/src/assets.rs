@@ -508,9 +508,16 @@ impl Assets {
     }
 
     pub fn parse_raw_vec_cached<T: serde::de::DeserializeOwned>(&self, table_name: &str) -> Vec<T> {
-        self.read_raw_file(table_name)
-            .and_then(|raw| serde_json::from_str::<Vec<T>>(&raw).ok())
-            .unwrap_or_default()
+        let Some(raw) = self.read_raw_file(table_name) else {
+            return Vec::new();
+        };
+        match serde_json::from_str::<Vec<T>>(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[gamesv-data] failed to deserialize {table_name}: {e}");
+                Vec::new()
+            }
+        }
     }
 
     pub fn quest_tree_nodes(&self) -> &[crate::gameplay_tables::QuestTreeNodeEntry] {
@@ -713,45 +720,59 @@ impl Assets {
 
     pub fn world_controller_entities(&self, map_id: i32) -> Arc<Vec<Arc<LevelEntityConfig>>> {
         let resolved_map_id = self.resolve_map_config_id(map_id);
+        let lookup_map_id = if resolved_map_id != map_id && !self.map_has_entities_raw(map_id) {
+            resolved_map_id
+        } else {
+            map_id
+        };
         {
             let guard = self
                 .gameplay_cache
                 .world_controllers_by_map
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some(hit) = guard.get(&resolved_map_id) {
+            if let Some(hit) = guard.get(&lookup_map_id) {
                 return Arc::clone(hit);
             }
         }
 
-        let loaded: Vec<Arc<LevelEntityConfig>> = if let Some(db) = self.tables.assets_db() {
-            db.query_world_controller_entities(resolved_map_id)
-                .unwrap_or_default()
+        let load_for_map = |target_map: i32| -> Vec<Arc<LevelEntityConfig>> {
+            if let Some(db) = self.tables.assets_db() {
+                db.query_world_controller_entities(target_map)
+                    .unwrap_or_default()
+            } else {
+                self.tables
+                    .level_entity_config
+                    .as_slice()
+                    .iter()
+                    .filter(|cfg| cfg.MapId == target_map)
+                    .filter(|cfg| {
+                        let mut merged = cfg.ComponentsData.clone();
+                        if let Some(tpl) = self.find_template_config(&cfg.BlueprintType) {
+                            tpl.ComponentsData.merge_into(&mut merged);
+                        }
+                        merged.RefreshGroupComponent.is_some()
+                            || merged.extra.iter().chain(merged.template_extra.iter()).any(|e| {
+                                matches!(
+                                    e,
+                                    crate::tables::entity_components::extra::ExtraEntry::EntityBatchRefreshComponent(_)
+                                        | crate::tables::entity_components::extra::ExtraEntry::DynamicSpawnMonsterComponent(_)
+                                        | crate::tables::entity_components::extra::ExtraEntry::DynamicSpawnMonsterPointComponent(_)
+                                        | crate::tables::entity_components::extra::ExtraEntry::TimeScheduleComponent(_)
+                                )
+                            })
+                    })
+                    .cloned()
+                    .map(Arc::new)
+                    .collect()
+            }
+        };
+        let mut loaded = load_for_map(lookup_map_id);
+        let cache_key = if loaded.is_empty() && resolved_map_id != lookup_map_id {
+            loaded = load_for_map(resolved_map_id);
+            resolved_map_id
         } else {
-            self.tables
-                .level_entity_config
-                .as_slice()
-                .iter()
-                .filter(|cfg| cfg.MapId == resolved_map_id)
-                .filter(|cfg| {
-                    let mut merged = cfg.ComponentsData.clone();
-                    if let Some(tpl) = self.find_template_config(&cfg.BlueprintType) {
-                        tpl.ComponentsData.merge_into(&mut merged);
-                    }
-                    merged.RefreshGroupComponent.is_some()
-                        || merged.extra.iter().chain(merged.template_extra.iter()).any(|e| {
-                            matches!(
-                                e,
-                                crate::tables::entity_components::extra::ExtraEntry::EntityBatchRefreshComponent(_)
-                                    | crate::tables::entity_components::extra::ExtraEntry::DynamicSpawnMonsterComponent(_)
-                                    | crate::tables::entity_components::extra::ExtraEntry::DynamicSpawnMonsterPointComponent(_)
-                                    | crate::tables::entity_components::extra::ExtraEntry::TimeScheduleComponent(_)
-                            )
-                        })
-                })
-                .cloned()
-                .map(Arc::new)
-                .collect()
+            lookup_map_id
         };
         let arc = Arc::new(loaded);
         let mut guard = self
@@ -761,9 +782,19 @@ impl Assets {
             .unwrap_or_else(|p| p.into_inner());
         Arc::clone(
             guard
-                .entry(resolved_map_id)
+                .entry(cache_key)
                 .or_insert_with(|| Arc::clone(&arc)),
         )
+    }
+
+    fn map_has_entities_raw(&self, map_id: i32) -> bool {
+        !self.indexes.spawnable_indices_for_map(map_id).is_empty()
+            || self
+                .tables
+                .instance_dungeon
+                .as_slice()
+                .iter()
+                .any(|inst| inst.MapConfigId == map_id)
     }
 
     pub fn resolve_map_config_id(&self, instance_id: i32) -> i32 {
@@ -847,10 +878,10 @@ impl Assets {
     pub fn is_entity_in_sleep(&self, map_id: i32, entity_id: i64) -> Option<bool> {
         let resolved = self.resolve_map_config_id(map_id);
         self.indexes
-            .is_entity_in_sleep(resolved, entity_id)
+            .is_entity_in_sleep(map_id, entity_id)
             .or_else(|| {
                 (resolved != map_id)
-                    .then(|| self.indexes.is_entity_in_sleep(map_id, entity_id))
+                    .then(|| self.indexes.is_entity_in_sleep(resolved, entity_id))
                     .flatten()
             })
             .or_else(|| self.find_level_entity(map_id, entity_id).map(|c| c.InSleep))
@@ -858,8 +889,8 @@ impl Assets {
 
     pub fn is_entity_pc_only(&self, map_id: i32, entity_id: i64) -> bool {
         let resolved = self.resolve_map_config_id(map_id);
-        self.indexes.is_entity_pc_only(resolved, entity_id)
-            || (resolved != map_id && self.indexes.is_entity_pc_only(map_id, entity_id))
+        self.indexes.is_entity_pc_only(map_id, entity_id)
+            || (resolved != map_id && self.indexes.is_entity_pc_only(resolved, entity_id))
     }
 
     pub fn find_blueprint_config(&self, blueprint_type: &str) -> Option<&BlueprintConfig> {
@@ -1124,15 +1155,18 @@ impl Assets {
 #[cfg(test)]
 mod tests {
     use super::Assets;
-    use std::path::Path;
 
     #[test]
     fn load_resolves_assets_db_when_bindata_dir_missing() {
-        let db_path = Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = crate::assets_db::test_assets_db_path();
         if !db_path.is_file() {
             return;
         }
-        let assets = Assets::load("/root/wuwa-server/assets/NonExistentBinData")
+        let non_existent = db_path
+            .parent()
+            .expect("assets dir")
+            .join("NonExistentBinData");
+        let assets = Assets::load(&non_existent.to_string_lossy())
             .expect("Assets::load must open sibling assets.db without BinData dir");
         assert!(assets.tables.assets_db().is_some());
         assert!(!assets.tables.role_info.items.is_empty());
@@ -1153,11 +1187,12 @@ mod tests {
 
     #[test]
     fn core_world_and_quest_tables_and_lazy_entity_owners() {
-        let db_path = Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = crate::assets_db::test_assets_db_path();
         if !db_path.is_file() {
             return;
         }
-        let assets = Assets::load("/root/wuwa-server/assets/BinData").expect("load assets");
+        let bindata_dir = db_path.parent().expect("assets dir").join("BinData");
+        let assets = Assets::load(&bindata_dir.to_string_lossy()).expect("load assets");
         assert_eq!(assets.tables.entity_gravity_config.items.len(), 528);
         assert_eq!(assets.tables.weather_switch.items.len(), 7);
         assert_eq!(assets.tables.world_level.items.len(), 8);

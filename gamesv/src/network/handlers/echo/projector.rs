@@ -18,8 +18,21 @@ pub fn handle_phantom_interaction_equip_request(
         });
     }
 
+    let mut seen = std::collections::HashSet::with_capacity(req.EquipedMonsterIds.len());
     for &monster_id in &req.EquipedMonsterIds {
-        if monster_id != 0 && !phantom_projector::is_unlocked_monster(&state.assets, monster_id) {
+        if monster_id == 0 {
+            continue;
+        }
+        if !seen.insert(monster_id) {
+            return Ok(PhantomInteractionEquipResponse {
+                ErrorCode: Some(ErrorCode::ErrPhantomEquipDuplicate),
+            });
+        }
+        if !phantom_projector::is_unlocked_monster(
+            &state.assets,
+            &state.player_components.echo.calabash_info,
+            monster_id,
+        ) {
             return Ok(PhantomInteractionEquipResponse {
                 ErrorCode: Some(ErrorCode::ErrPhantomInteractionNotUnlock),
             });
@@ -42,7 +55,11 @@ pub fn handle_phantom_interaction_skin_change_request(
     req: PhantomInteractionSkinChangeRequest,
 ) -> Result<PhantomInteractionSkinChangeResponse, String> {
     for info in &req.SkinChangeInfos {
-        if !phantom_projector::is_unlocked_monster(&state.assets, info.MonsterId) {
+        if !phantom_projector::is_unlocked_monster(
+            &state.assets,
+            &state.player_components.echo.calabash_info,
+            info.MonsterId,
+        ) {
             return Ok(PhantomInteractionSkinChangeResponse {
                 ErrorCode: Some(ErrorCode::ErrPhantomInteractionNotUnlock),
             });

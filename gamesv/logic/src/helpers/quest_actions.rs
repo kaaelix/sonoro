@@ -915,7 +915,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
             if callbacks.self_entity_config_id > 0 {
                 destroy_config_ids(ctx, &[callbacks.self_entity_config_id])?;
             } else {
-                apply_destroy_self(ctx)?;
+                apply_destroy_self(ctx, callbacks.self_entity_config_id)?;
             }
         }
         "ChangeEntityState" => apply_change_entity_state(ctx, callbacks, params)?,
@@ -1081,6 +1081,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
                 && ctx.quest_comp.info.unlock_system(func_id)
             {
                 push_func_open(ctx);
+                ctx.save_quest_dirty()?;
             }
         }
         "EnableSystem" => apply_enable_system_action(ctx, params),
@@ -1095,6 +1096,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
         "SetWeatherLockState" => {
             let lock_str = json_str(params.get("LockState")).unwrap_or("");
             ctx.quest_comp.info.env.weather_locked = lock_str == "Lock";
+            ctx.save_quest_dirty()?;
         }
         "SetAreaState" => {
             let Some(area_id) = json_int(params.get("AreaId")) else {
@@ -1124,7 +1126,8 @@ pub fn execute_action<S: PushSink + ?Sized>(
         "ToggleMapMarkState" => {
             if let Some(mark_id) = json_int(params.get("MarkId")) {
                 let action_type = json_str(params.get("Type")).unwrap_or("Show");
-                toggle_map_mark(ctx, mark_id, action_type);
+                let focus_on_first = json_bool(params.get("IsFocusOnFirstShow")).unwrap_or(false);
+                toggle_map_mark_with_focus(ctx, mark_id, action_type, focus_on_first);
             }
         }
         "PhoneSystemInteract" => apply_phone_system_interact(ctx, callbacks, params)?,
@@ -1251,6 +1254,7 @@ pub fn execute_action<S: PushSink + ?Sized>(
         "BvbSkipChallenge" => {
             if let Some(cid) = json_int(params.get("ChallengeId")) {
                 append_unique_int(&mut ctx.quest_comp.info.progress.completed_bvb, cid);
+                ctx.save_quest_dirty()?;
             }
         }
         "InfrActivityUpgradeInfrastructure" => {
@@ -1335,8 +1339,26 @@ pub fn execute_action<S: PushSink + ?Sized>(
             apply_timer_action(ctx, callbacks, quest_id, name, params)?
         }
         "RecordDungeonEvent" => {
-            let eid = json_int(params.get("EventConfig")).unwrap_or(0);
-            record_progress_claim(ctx, &format!("inst:event:{eid}"))?;
+            if let Some(ev_cfg) = params.get("EventConfig").and_then(Value::as_object) {
+                let ev_type = json_str(ev_cfg.get("Type")).unwrap_or("Unknown");
+                let ts_type = json_str(ev_cfg.get("TimeStampType")).unwrap_or("");
+                let key = if !ts_type.is_empty() {
+                    format!("inst:event:{ts_type}")
+                } else {
+                    format!("inst:event:{ev_type}")
+                };
+                record_progress_claim(ctx, &key)?;
+                if !ts_type.is_empty() {
+                    record_progress_int(
+                        ctx,
+                        &format!("inst:event_ts:{ts_type}"),
+                        now_unix_secs(),
+                        false,
+                    )?;
+                }
+            } else if let Some(eid) = json_int(params.get("EventConfig")) {
+                record_progress_claim(ctx, &format!("inst:event:{eid}"))?;
+            }
         }
         "BossPilingRandomBuff" => {
             let pool_id = i64::from(json_int(params.get("BuffPoolId")).unwrap_or(0));
@@ -1479,13 +1501,19 @@ pub fn execute_action<S: PushSink + ?Sized>(
             let locked = json_bool(params.get("IsLock"))
                 .or_else(|| json_bool(params.get("IsLocked")))
                 .unwrap_or(true);
-            if let Some(eid) = resolve_action_entity_cfg_id(ctx.scene.as_deref(), params) {
+            if let Some(eid) =
+                resolve_action_entity_cfg_id(ctx.scene.as_deref(), callbacks.self_entity_config_id, params)
+            {
                 let _ = set_entity_locked(ctx, eid, locked);
                 record_progress_int(ctx, &format!("interact_lock:{eid}"), i64::from(locked), false)?;
             }
         }
         "ActivateResetPoint" | "TeleportToLatestResetPoint" => {
-            apply_reset_point_action(ctx, name == "ActivateResetPoint")?;
+            apply_reset_point_action(
+                ctx,
+                callbacks.self_entity_config_id,
+                name == "ActivateResetPoint",
+            )?;
         }
         "ResetLevelPlay" => apply_reset_level_play_action(ctx, params)?,
         "MowingTowerGotoNextFloor" => {
@@ -1517,7 +1545,9 @@ pub fn execute_action<S: PushSink + ?Sized>(
             super::quest_mode_actions::apply_rover_rogue_activate(ctx, params)?;
         }
         "RecoverDurability" => {
-            if let Some(eid) = resolve_action_entity_cfg_id(ctx.scene.as_deref(), params) {
+            if let Some(eid) =
+                resolve_action_entity_cfg_id(ctx.scene.as_deref(), callbacks.self_entity_config_id, params)
+            {
                 let inst_id = ctx.scene.as_deref().map_or(8, |s| s.instance_id);
                 let map_id = ctx.assets.resolve_map_config_id(inst_id);
                 let eid64 = i64::from(eid);
@@ -1578,7 +1608,13 @@ pub fn execute_action<S: PushSink + ?Sized>(
         }
         "ScanEnrichmentArea" => {
             let eid = json_int(params.get("EnrichmentAreaEntityId"))
-                .or_else(|| resolve_action_entity_cfg_id(ctx.scene.as_deref(), params))
+                .or_else(|| {
+                    resolve_action_entity_cfg_id(
+                        ctx.scene.as_deref(),
+                        callbacks.self_entity_config_id,
+                        params,
+                    )
+                })
                 .unwrap_or(0);
             if eid > 0 {
                 record_progress_int(ctx, &format!("enrichment:scan:{eid}"), 1, true)?;
@@ -1586,7 +1622,11 @@ pub fn execute_action<S: PushSink + ?Sized>(
         }
         "SendAiEvent" => {
             if let Some(ev_ty) = json_str(params.get("EventType"))
-                && let Some(eid) = resolve_action_entity_cfg_id(ctx.scene.as_deref(), params)
+                && let Some(eid) = resolve_action_entity_cfg_id(
+                    ctx.scene.as_deref(),
+                    callbacks.self_entity_config_id,
+                    params,
+                )
                 && let Some(pc) = ctx.progress_comp.as_deref_mut()
             {
                 pc.info.set_key_str(&format!("ai_state:{eid}"), ev_ty);
@@ -1974,7 +2014,30 @@ pub fn execute_action<S: PushSink + ?Sized>(
             }
         }
         "RestoreAiBehaviorTree" => {
-            let eids = parse_int_list(params.get("EntityIds"));
+            let mut eids = parse_int_list(params.get("EntityIds"));
+            if let Some(bkey) = json_str(params.get("Key"))
+                && !bkey.is_empty()
+                && let Some(pc) = ctx.progress_comp.as_deref_mut()
+            {
+                let suffix = format!(":{bkey}");
+                let mut matched_cfgs = Vec::new();
+                for entry in &pc.info.dynamic.ints {
+                    if entry.val != 0
+                        && let Some(rest) = entry.key.strip_prefix("ai_bt:")
+                        && let Some(cfg_str) = rest.strip_suffix(&suffix)
+                        && let Ok(cid) = cfg_str.parse::<i32>()
+                        && cid > 0
+                    {
+                        matched_cfgs.push(cid);
+                    }
+                }
+                for cid in matched_cfgs {
+                    pc.info.set_key_int(&format!("ai_bt:{cid}:{bkey}"), 0);
+                    if !eids.contains(&cid) {
+                        eids.push(cid);
+                    }
+                }
+            }
             for cfg_id in eids {
                 if cfg_id <= 0 {
                     continue;
@@ -2109,46 +2172,84 @@ fn apply_unlock_system_item<S: PushSink + ?Sized>(
     if id <= 0 {
         return;
     }
-    if sys_type == "AtlasSystem" {
-        let utype = uopt_obj
-            .and_then(|u| json_str(u.get("Type")))
-            .unwrap_or("");
-        let ill_type = match utype {
-            "PlotPhoto" => Some(IllustratedType::Photograph),
-            "Noun" => Some(IllustratedType::Noun),
-            _ => None,
-        };
-        if let Some(it) = ill_type {
-            let player_id = ctx.basic_comp.player_id;
-            let cos_path = format!("player/{player_id}/{}", CosmeticInfo::DATA_PATH);
-            let mut cosmetic_info = file_util::load_zon::<CosmeticInfo>(ctx.fs, &cos_path)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let ill_code = it.to_i32();
-            let is_new = cosmetic_info.find_illustrated(ill_code, id).is_none();
-            let now_sec = u32::try_from(now_unix_secs().max(1)).unwrap_or(1);
-            let rec = cosmetic_info.unlock_illustrated(ill_code, id, now_sec);
-            let _ = PlayerCosmeticComponent::save(ctx.fs, player_id, &cosmetic_info);
-            ctx.sink.push(
-                IllustratedUnlockNotify::MSG_ID,
-                &IllustratedUnlockNotify {
-                    IsNew: is_new,
-                    Type: Some(it),
-                    Entry: Some(IllustratedEntry {
-                        Id: rec.id,
-                        CreateTime: rec.create_time,
-                        Num: rec.num,
-                        IsRead: rec.is_read,
-                        ..Default::default()
-                    }),
-                },
-            );
+    match sys_type {
+        "AtlasSystem" => {
+            let utype = uopt_obj
+                .and_then(|u| json_str(u.get("Type")))
+                .unwrap_or("");
+            let ill_type = match utype {
+                "PlotPhoto" => Some(IllustratedType::Photograph),
+                "Noun" => Some(IllustratedType::Noun),
+                _ => None,
+            };
+            if let Some(it) = ill_type {
+                let player_id = ctx.basic_comp.player_id;
+                let cos_path = format!("player/{player_id}/{}", CosmeticInfo::DATA_PATH);
+                let mut cosmetic_info = file_util::load_zon::<CosmeticInfo>(ctx.fs, &cos_path)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let ill_code = it.to_i32();
+                let is_new = cosmetic_info.find_illustrated(ill_code, id).is_none();
+                let now_sec = u32::try_from(now_unix_secs().max(1)).unwrap_or(1);
+                let rec = cosmetic_info.unlock_illustrated(ill_code, id, now_sec);
+                let _ = PlayerCosmeticComponent::save(ctx.fs, player_id, &cosmetic_info);
+                ctx.sink.push(
+                    IllustratedUnlockNotify::MSG_ID,
+                    &IllustratedUnlockNotify {
+                        IsNew: is_new,
+                        Type: Some(it),
+                        Entry: Some(IllustratedEntry {
+                            Id: rec.id,
+                            CreateTime: rec.create_time,
+                            Num: rec.num,
+                            IsRead: rec.is_read,
+                            ..Default::default()
+                        }),
+                    },
+                );
+            }
         }
-        return;
+        "AchievementSystem" => {
+            let player_id = ctx.basic_comp.player_id;
+            if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                let ts = u32::try_from(now_unix_secs().max(1)).unwrap_or(1);
+                if crate::helpers::achievement::unlock_achievement_and_notify(
+                    ctx.assets,
+                    &mut pc.info,
+                    ctx.sink,
+                    player_id,
+                    id,
+                    ts,
+                ) {
+                    let _ = ctx.save_progress_dirty();
+                }
+            }
+        }
+        "MemoirsSystem" => {
+            if let Some(pc) = ctx.progress_comp.as_deref_mut()
+                && pc.info.mark_claim(&format!("photo_mem:{id}"))
+            {
+                let _ = ctx.save_progress_dirty();
+            }
+        }
+        "DangoCollect" => {
+            if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                pc.info.mark_claim(&format!("abyss:lrole_unlock:{id}"));
+                let lv_key = format!("abyss:lrole:{id}");
+                if pc.info.get_key_int(&lv_key) < 1 {
+                    pc.info.set_key_int(&lv_key, 1);
+                }
+                let _ = ctx.save_progress_dirty();
+            }
+        }
+        _ => {
+            if ctx.quest_comp.info.unlock_system(id) {
+                let _ = ctx.save_quest_dirty();
+            }
+            push_func_open(ctx);
+        }
     }
-    ctx.quest_comp.info.unlock_system(id);
-    push_func_open(ctx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2785,7 +2886,7 @@ pub fn apply_weather_change<S: PushSink + ?Sized>(
     if let Some(cb) = callbacks.on_weather_changed {
         cb(ctx, weather_id)?;
     }
-    Ok(())
+    ctx.save_quest_dirty()
 }
 
 pub fn apply_area_state_change<S: PushSink + ?Sized>(
@@ -2818,7 +2919,8 @@ pub fn apply_set_time<S: PushSink + ?Sized>(
 ) -> io::Result<()> {
     let norm_hour = hour.rem_euclid(24);
     let norm_min = minute.rem_euclid(60);
-    let already_same = ctx.quest_comp.info.env.time_lock_hour == norm_hour
+    let already_same = ctx.quest_comp.info.env.time_locked
+        && ctx.quest_comp.info.env.time_lock_hour == norm_hour
         && ctx.quest_comp.info.env.time_lock_minute == norm_min;
     if already_same && !show_ui {
         return Ok(());
@@ -2832,6 +2934,7 @@ pub fn apply_set_time<S: PushSink + ?Sized>(
         scene.instance.map_time.hour = norm_hour;
         scene.instance.map_time.minute = norm_min;
         scene.instance.map_time.owner_clock_time_span = now_ms;
+        let _ = ctx.save_scene_instance_dirty();
     }
     ctx.sink.push(
         SyncSceneTimeNotify::MSG_ID,
@@ -2847,7 +2950,7 @@ pub fn apply_set_time<S: PushSink + ?Sized>(
     if let Some(cb) = callbacks.on_time_changed {
         cb(ctx, norm_hour, norm_min)?;
     }
-    Ok(())
+    ctx.save_quest_dirty()
 }
 
 pub fn is_client_time_locked<S: PushSink + ?Sized>(ctx: &QuestContext<'_, S>) -> bool {
@@ -2883,7 +2986,7 @@ pub fn apply_time_lock_state<S: PushSink + ?Sized>(
             Minute: i64::from(ctx.quest_comp.info.env.time_lock_minute),
         },
     );
-    Ok(())
+    ctx.save_quest_dirty()
 }
 
 pub fn apply_trial_roles<S: PushSink + ?Sized>(
@@ -3273,24 +3376,55 @@ pub fn toggle_map_mark<S: PushSink + ?Sized>(
     mark_id: i32,
     action_type: &str,
 ) {
+    toggle_map_mark_with_focus(ctx, mark_id, action_type, false);
+}
+
+pub fn toggle_map_mark_with_focus<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    mark_id: i32,
+    action_type: &str,
+    focus_on_first_show: bool,
+) {
     if mark_id <= 0 {
         return;
     }
-    let show = action_type == "Show" || action_type == "Enable";
-    if show {
-        append_unique_int(&mut ctx.quest_comp.info.world.unlocked_map_marks, mark_id);
+    let show_flag: u32 = match action_type {
+        "Show" | "Enable" => 1,
+        "Disable" => 2,
+        _ => 0,
+    };
+    let show = show_flag != 0;
+    let newly_shown = if show_flag == 1 {
+        let added = append_unique_int(&mut ctx.quest_comp.info.world.unlocked_map_marks, mark_id);
         remove_int_value(&mut ctx.quest_comp.info.world.hidden_map_marks, mark_id);
+        if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            pc.info.set_key_int(&format!("map_mark:disabled:{mark_id}"), 0);
+        }
+        added
+    } else if show_flag == 2 {
+        remove_int_value(&mut ctx.quest_comp.info.world.unlocked_map_marks, mark_id);
+        remove_int_value(&mut ctx.quest_comp.info.world.hidden_map_marks, mark_id);
+        if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            pc.info.set_key_int(&format!("map_mark:disabled:{mark_id}"), 1);
+            let _ = ctx.save_progress_dirty();
+        }
+        false
     } else {
         append_unique_int(&mut ctx.quest_comp.info.world.hidden_map_marks, mark_id);
         remove_int_value(&mut ctx.quest_comp.info.world.unlocked_map_marks, mark_id);
-    }
+        if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+            pc.info.set_key_int(&format!("map_mark:disabled:{mark_id}"), 0);
+        }
+        false
+    };
+    let _ = ctx.save_quest_dirty();
     ctx.sink.push(
         MapMarkShowIdInfoUpdateNotify::MSG_ID,
         &MapMarkShowIdInfoUpdateNotify {
-            ShowFlag: u32::from(show),
+            ShowFlag: show_flag,
             IsShow: show,
             MarkId: mark_id,
-            NeedFocus: false,
+            NeedFocus: focus_on_first_show && newly_shown,
         },
     );
 }
@@ -5171,6 +5305,25 @@ pub fn sync_world_state_on_join<S: PushSink + ?Sized>(
             },
         );
     }
+    if let Some(pc) = ctx.progress_comp.as_deref() {
+        for entry in &pc.info.dynamic.ints {
+            if entry.val != 0
+                && let Some(id_str) = entry.key.strip_prefix("map_mark:disabled:")
+                && let Ok(mark_id) = id_str.parse::<i32>()
+                && mark_id > 0
+            {
+                ctx.sink.push(
+                    MapMarkShowIdInfoUpdateNotify::MSG_ID,
+                    &MapMarkShowIdInfoUpdateNotify {
+                        ShowFlag: 2,
+                        IsShow: true,
+                        MarkId: mark_id,
+                        NeedFocus: false,
+                    },
+                );
+            }
+        }
+    }
 
     let mut pruned_stale_hidden_roles = false;
     {
@@ -5581,12 +5734,47 @@ fn apply_change_entity_state<S: PushSink + ?Sized>(
     if action_type == "Loop" {
         let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
         let eid64 = i64::from(entity_id);
+        let multi_map = is_multi_map_entity(ctx.assets, eid64);
+        let mut cycle_states: Vec<String> = Vec::new();
+        let mut initial_state: Option<String> = None;
+        if let Some(lcfg) = ctx.assets.find_level_entity(map_id, eid64) {
+            let mut comps = lcfg.ComponentsData.clone();
+            if let Some(tpl) = ctx.assets.find_template_config(&lcfg.BlueprintType) {
+                tpl.ComponentsData.merge_into(&mut comps);
+            }
+            if let Some(tg_cs) = comps.extra.iter().find_map(|e| {
+                if let sonoro_gamesv_data::tables::entity_components::extra::ExtraEntry::TargetGearComponent(tg) = e {
+                    tg.CycleStates.clone()
+                } else {
+                    None
+                }
+            }) {
+                cycle_states = tg_cs;
+            }
+            if let Some(esc) = comps.EntityStateComponent {
+                initial_state = esc.State;
+            }
+        }
         let cur = ctx
             .quest_comp
             .info
-            .get_entity_state_in_map(map_id, eid64, is_multi_map_entity(ctx.assets, eid64))
+            .get_entity_state_in_map(map_id, eid64, multi_map)
+            .or(initial_state.as_deref())
             .unwrap_or("");
-        let next_state = if cur.contains("激活") {
+        let prev = json_str(params.get("Circulation")) == Some("Prev");
+        let next_state_owned: String;
+        let next_state: &str = if cycle_states.len() >= 2 {
+            let len = cycle_states.len();
+            let cur_idx = cycle_states.iter().position(|s| s == cur);
+            let next_idx = match cur_idx {
+                Some(i) if prev => (i + len - 1) % len,
+                Some(i) => (i + 1) % len,
+                None if prev => len - 1,
+                None => 0,
+            };
+            next_state_owned = cycle_states[next_idx].clone();
+            &next_state_owned
+        } else if cur.contains("激活") {
             "关卡.Common.状态.常态"
         } else {
             "关卡.Common.状态.激活"
@@ -6102,6 +6290,7 @@ fn set_entity_locked<S: PushSink + ?Sized>(
             apply_entity_state_change(ctx, &cbs, eid, "关卡.Common.状态.常态")?;
         }
     }
+    ctx.save_quest_dirty()?;
     Ok(())
 }
 
@@ -6316,7 +6505,6 @@ fn is_tracked_or_client_action(name: &str) -> bool {
             | "TriggerDeadeyeMode"
             | "TriggerSpecificScanEffect"
             | "UsePhantomSkill"
-            | "VehicleEnterNpc"
             | "VehiclePlayPassengerVoice"
             | "VehicleSetSpeedImmediately"
             | "VehicleSprint"
@@ -6419,6 +6607,7 @@ fn apply_add_trial_character<S: PushSink + ?Sized>(
             .trial_ranges
             .retain(|r| r.role_ids != rule.role_ids);
         ctx.quest_comp.info.env.trial_ranges.push(rule);
+        ctx.save_quest_dirty()?;
         if let Some((cur_map_id, pos)) = ctx.scene.as_deref().and_then(|s| {
             s.instance
                 .players
@@ -6753,7 +6942,9 @@ fn apply_phone_system_interact<S: PushSink + ?Sized>(
         if let Some(pmid) = json_int(itype.get("PhoneMessageId"))
             && pmid > 0
         {
-            remove_int_value(&mut ctx.quest_comp.info.progress.read_phone_messages, pmid);
+            if remove_int_value(&mut ctx.quest_comp.info.progress.read_phone_messages, pmid) {
+                ctx.save_quest_dirty()?;
+            }
             let removed = if let Some(pc) = ctx.progress_comp.as_deref_mut() {
                 let was_unlocked = pc.info.remove_claim(&format!("sm:unlock:{pmid}"));
                 pc.info.mark_claim(&format!("sm:del:{pmid}"));
@@ -6774,7 +6965,9 @@ fn apply_phone_system_interact<S: PushSink + ?Sized>(
             }
         }
     } else if let Some(tid) = json_int(itype.get("TelecomId")) {
-        append_unique_int(&mut ctx.quest_comp.info.progress.received_telecoms, tid);
+        if append_unique_int(&mut ctx.quest_comp.info.progress.received_telecoms, tid) {
+            ctx.save_quest_dirty()?;
+        }
         if let Some(cb) = callbacks.on_phone_message {
             cb(ctx, 0, tid)?;
         }
@@ -7022,6 +7215,7 @@ fn remove_buffs_from_targets<S: PushSink + ?Sized>(
             ctx.assets,
             ctx.sink,
             ctx.events,
+            None,
         );
         for &raw_id in &valid_ids {
             if !removed_now.contains(&raw_id) {
@@ -7153,6 +7347,11 @@ fn apply_enable_system_action<S: PushSink + ?Sized>(
         return;
     };
     let enabled = json_bool(params.get("IsEnable")).unwrap_or(true);
+    if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        pc.info
+            .set_key_int(&format!("enable_sys:{sys_id}"), i64::from(enabled));
+        let _ = ctx.save_progress_dirty();
+    }
     if enabled {
         let newly_unlocked = ctx.quest_comp.info.unlock_system(sys_id);
         push_func_open(ctx);
@@ -7167,34 +7366,15 @@ fn apply_enable_system_action<S: PushSink + ?Sized>(
                     }],
                 },
             );
+            let _ = ctx.save_quest_dirty();
         }
-        ctx.sink.push(
-            UpdateEnableSystemNotify::MSG_ID,
-            &UpdateEnableSystemNotify {
-                FuncInfo: vec![EnableSystemFuncInfo {
-                    FuncId: sys_id,
-                    IsOpen: true,
-                }],
-            },
-        );
-        return;
     }
-    remove_int_value(&mut ctx.quest_comp.info.unlocked_systems, sys_id);
     ctx.sink.push(
         UpdateEnableSystemNotify::MSG_ID,
         &UpdateEnableSystemNotify {
             FuncInfo: vec![EnableSystemFuncInfo {
                 FuncId: sys_id,
-                IsOpen: false,
-            }],
-        },
-    );
-    ctx.sink.push(
-        sonoro_proto::pb::FuncOpenNotify::MSG_ID,
-        &sonoro_proto::pb::FuncOpenNotify {
-            Func: vec![Function {
-                Id: sys_id,
-                Flag: 0,
+                IsOpen: enabled,
             }],
         },
     );
@@ -7205,10 +7385,21 @@ fn restore_persisted_enable_functions<S: PushSink + ?Sized>(ctx: &mut QuestConte
         return;
     };
     let mut infos: Vec<EnableFunctionInfo> = Vec::new();
+    let mut sys_infos: Vec<EnableSystemFuncInfo> = Vec::new();
     let mut enabled_tp_dungeons: Vec<i32> = Vec::new();
     let mut disabled_tp_dungeons: Vec<i32> = Vec::new();
 
     for entry in &pc.info.dynamic.ints {
+        if let Some(sys_str) = entry.key.strip_prefix("enable_sys:")
+            && let Ok(sys_id) = sys_str.parse::<i32>()
+            && sys_id > 0
+        {
+            sys_infos.push(EnableSystemFuncInfo {
+                FuncId: sys_id,
+                IsOpen: entry.val != 0,
+            });
+            continue;
+        }
         match entry.key.as_str() {
             "func:interactive_items" => infos.push(EnableFunctionInfo {
                 Type: Some(EnableFunctionType::IinteractiveItems),
@@ -7261,6 +7452,14 @@ fn restore_persisted_enable_functions<S: PushSink + ?Sized>(ctx: &mut QuestConte
         ctx.sink.push(
             UpdateEnableFunctionNotify::MSG_ID,
             &UpdateEnableFunctionNotify { FuncInfo: infos },
+        );
+    }
+    if !sys_infos.is_empty() {
+        ctx.sink.push(
+            UpdateEnableSystemNotify::MSG_ID,
+            &UpdateEnableSystemNotify {
+                FuncInfo: sys_infos,
+            },
         );
     }
 }
@@ -7878,7 +8077,7 @@ fn emit_var_changed<S: PushSink + ?Sized>(
     if let Some(cb) = callbacks.on_var_changed {
         cb(ctx, owner_id, var_name)?;
     }
-    Ok(())
+    ctx.save_quest_dirty()
 }
 
 fn persist_global_var_int<S: PushSink + ?Sized>(
@@ -9278,7 +9477,11 @@ fn apply_destroy_entity<S: PushSink + ?Sized>(
 
 pub(crate) fn apply_destroy_self<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
+    self_entity_cfg_id: i32,
 ) -> io::Result<()> {
+    if self_entity_cfg_id > 0 {
+        return destroy_config_ids(ctx, &[self_entity_cfg_id]);
+    }
     let Some(scene) = ctx.scene.as_deref() else {
         return Ok(());
     };
@@ -9310,11 +9513,21 @@ pub(crate) fn apply_destroy_self<S: PushSink + ?Sized>(
     Ok(())
 }
 
-fn resolve_action_entity_cfg_id(scene_opt: Option<&Scene>, params: &Map<String, Value>) -> Option<i32> {
+fn resolve_action_entity_cfg_id(
+    scene_opt: Option<&Scene>,
+    self_entity_cfg_id: i32,
+    params: &Map<String, Value>,
+) -> Option<i32> {
     let is_self = json_bool(params.get("IsSelf")).unwrap_or(false);
     let param_eid = json_int(params.get("EntityId")).unwrap_or(0);
+    if is_self && self_entity_cfg_id > 0 {
+        return Some(self_entity_cfg_id);
+    }
     if !is_self && param_eid > 0 {
         return Some(param_eid);
+    }
+    if self_entity_cfg_id > 0 {
+        return Some(self_entity_cfg_id);
     }
     if let Some(scene) = scene_opt
         && scene.active_flow_owner_entity_id != 0
@@ -9386,7 +9599,7 @@ fn apply_toggle_elemental_ability<S: PushSink + ?Sized>(
         return Ok(());
     };
     let enable = json_bool(params.get("Enable")).unwrap_or(true);
-    let cfg_id = resolve_action_entity_cfg_id(Some(scene), params).unwrap_or(0);
+    let cfg_id = resolve_action_entity_cfg_id(Some(scene), 0, params).unwrap_or(0);
     let net_id = if cfg_id > 0 {
         scene.find_entity_net_id_by_config_id(cfg_id)
     } else if scene.active_flow_owner_entity_id != 0 {
@@ -9414,7 +9627,12 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
     let Some(inst_id) = ctx.scene.as_deref().map(|s| s.instance_id) else {
         return Ok(());
     };
-    let cfg_id = resolve_action_entity_cfg_id(ctx.scene.as_deref(), params).unwrap_or(0);
+    let cfg_id = resolve_action_entity_cfg_id(
+        ctx.scene.as_deref(),
+        callbacks.self_entity_config_id,
+        params,
+    )
+    .unwrap_or(0);
     let is_collect = name == "Collect";
     let is_sun_spirit = name == "CollectSunSpirit";
     let is_lp_reward = name == "ClaimLevelPlayReward";
@@ -9534,11 +9752,16 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
         if cfg_id > 0 {
             if is_sun_spirit {
                 record_progress_claim(ctx, &format!("sun_spirit:{cfg_id}"))?;
-                ctx.quest_comp.info.mark_chest_opened(cfg_id);
+                if ctx.quest_comp.info.mark_chest_opened(cfg_id) {
+                    ctx.save_quest_dirty()?;
+                }
             } else if is_lp_reward || tb_type > 0 || !has_refresh {
-                if ctx.quest_comp.info.mark_chest_opened(cfg_id) && (is_lp_reward || tb_type > 0) {
-                    record_progress_add(ctx, "explore:chest_cnt", 1)?;
-                    record_progress_add(ctx, "explore:treasure_opened", 1)?;
+                if ctx.quest_comp.info.mark_chest_opened(cfg_id) {
+                    ctx.save_quest_dirty()?;
+                    if is_lp_reward || tb_type > 0 {
+                        record_progress_add(ctx, "explore:chest_cnt", 1)?;
+                        record_progress_add(ctx, "explore:treasure_opened", 1)?;
+                    }
                 }
             } else {
                 let due_ms = crate::helpers::world_controllers::resolve_entity_refresh_due_ms(
@@ -9643,22 +9866,24 @@ fn apply_interact_collect_or_reward<S: PushSink + ?Sized>(
             }
         }
     } else if is_collect || is_sun_spirit {
-        apply_destroy_self(ctx)?;
+        apply_destroy_self(ctx, callbacks.self_entity_config_id)?;
     }
     Ok(())
 }
 
 fn apply_reset_point_action<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
+    self_entity_cfg_id: i32,
     is_activate: bool,
 ) -> io::Result<()> {
     let Some(scene) = ctx.scene.as_deref() else {
         return Ok(());
     };
     let inst_id = scene.instance_id;
+    let map_id = ctx.assets.resolve_map_config_id(inst_id);
     if is_activate {
         let empty = Map::new();
-        let cfg_id = resolve_action_entity_cfg_id(Some(scene), &empty).unwrap_or(0);
+        let cfg_id = resolve_action_entity_cfg_id(Some(scene), self_entity_cfg_id, &empty).unwrap_or(0);
         let mut pos_opt = None;
         if cfg_id > 0
             && let Some(lcfg) = ctx.assets.find_level_entity(inst_id, i64::from(cfg_id))
@@ -9725,7 +9950,7 @@ fn apply_reset_point_action<S: PushSink + ?Sized>(
             push_teleport_notify(
                 ctx,
                 &TeleportNotify {
-                    MapId: inst_id,
+                    MapId: map_id,
                     Pos: Some(Vector {
                         X: pos[0],
                         Y: pos[1],
@@ -10429,6 +10654,7 @@ fn apply_set_audio_state<S: PushSink + ?Sized>(
         return;
     };
     ctx.quest_comp.info.set_audio_state(group, state);
+    let _ = ctx.save_quest_dirty();
     ctx.sink.push(
         AudioStateUpdateNotify::MSG_ID,
         &AudioStateUpdateNotify {
@@ -10453,7 +10679,14 @@ fn apply_add_play_bubble<S: PushSink + ?Sized>(
     let Some(scene) = ctx.scene.as_deref_mut() else {
         return;
     };
-    for cfg_id in parse_int_list(params.get("EntityIds")) {
+    let mut cfg_ids = parse_int_list(params.get("EntityIds"));
+    if let Some(eid) = json_int(params.get("EntityId"))
+        && eid > 0
+        && !cfg_ids.contains(&eid)
+    {
+        cfg_ids.push(eid);
+    }
+    for cfg_id in cfg_ids {
         if cfg_id <= 0 {
             continue;
         }
@@ -10482,7 +10715,14 @@ fn apply_clear_play_bubble<S: PushSink + ?Sized>(
     let Some(scene) = ctx.scene.as_deref_mut() else {
         return;
     };
-    for cfg_id in parse_int_list(params.get("EntityIds")) {
+    let mut cfg_ids = parse_int_list(params.get("EntityIds"));
+    if let Some(eid) = json_int(params.get("EntityId"))
+        && eid > 0
+        && !cfg_ids.contains(&eid)
+    {
+        cfg_ids.push(eid);
+    }
+    for cfg_id in cfg_ids {
         if cfg_id <= 0 {
             continue;
         }
@@ -10789,9 +11029,15 @@ fn apply_set_entity_pos<S: PushSink + ?Sized>(
         return Ok(());
     };
     let yaw_opt = params
-        .get("Pos")
+        .get("Rot")
         .and_then(|v| v.as_object())
-        .and_then(|o| json_float(o.get("A")));
+        .and_then(|o| json_float(o.get("Z")))
+        .or_else(|| {
+            params
+                .get("Pos")
+                .and_then(|v| v.as_object())
+                .and_then(|o| json_float(o.get("A")))
+        });
     let Some(scene) = ctx.scene.as_deref_mut() else {
         return Ok(());
     };
@@ -10916,6 +11162,7 @@ fn apply_guest_character<S: PushSink + ?Sized>(
             &RemoveGuestNotify { GuestId: gid },
         );
     }
+    let _ = ctx.save_quest_dirty();
 }
 
 fn apply_update_trial_character<S: PushSink + ?Sized>(
@@ -10980,6 +11227,7 @@ fn apply_guide_trigger<S: PushSink + ?Sized>(
         }
         if let Some(gc) = ctx.guide_comp.as_deref_mut() {
             gc.info.add_finished(gid);
+            ctx.save_guide_dirty()?;
         }
         return Ok(());
     }
@@ -11426,10 +11674,13 @@ fn apply_reset_entity_action<S: PushSink + ?Sized>(
                 .find_level_entity(scene.instance_id, i64::from(cfg_id))
                 && let Some(pos) = asset_indexes::entity_world_pos(&ecfg)
             {
-                let _ = scene.set_entity_position(net_id, pos, None);
+                let rot = asset_indexes::entity_world_rot(&ecfg);
+                let _ = scene.set_entity_position(net_id, pos, Some(rot[2]));
+                push_entity_moved(ctx.sink, Some(scene), net_id, pos, Some(rot[2]));
             }
         }
     }
+    let _ = ctx.save_scene_persistent_dirty();
 }
 
 fn apply_change_other_state<S: PushSink + ?Sized>(
@@ -12353,6 +12604,7 @@ fn apply_elemental_box_action<S: PushSink + ?Sized>(
             ctx.quest_comp
                 .info
                 .set_var_str("elemental_box_state", state_str);
+            ctx.save_quest_dirty()?;
         }
     }
     Ok(())
@@ -12879,11 +13131,12 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
             if let Some(pos) =
                 parse_vector_pos(params.get("Pos")).or_else(|| parse_vector_pos(params.get("TargetPos")))
             {
+                let map_id = ctx.assets.resolve_map_config_id(inst_id);
                 update_player_scene_state(ctx, pos, None)?;
                 push_teleport_notify(
                     ctx,
                     &TeleportNotify {
-                        MapId: inst_id,
+                        MapId: map_id,
                         Pos: Some(Vector {
                             X: pos[0],
                             Y: pos[1],
@@ -12896,7 +13149,11 @@ fn apply_server_move_action<S: PushSink + ?Sized>(
             }
         }
         "ChangeLiftTarget" => {
-            if let Some(cfg_id) = resolve_action_entity_cfg_id(ctx.scene.as_deref(), params) {
+            if let Some(cfg_id) = resolve_action_entity_cfg_id(
+                ctx.scene.as_deref(),
+                callbacks.self_entity_config_id,
+                params,
+            ) {
                 let prev_persisted = ctx.progress_comp.as_deref().and_then(|pc| {
                     let v = crate::helpers::entity_motion::get_scoped_progress_int(
                         &pc.info,
@@ -13354,11 +13611,12 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                             && let Some(vp) = pos_opt
                             && let Some(inst_id) = ctx.scene.as_deref().map(|s| s.instance_id)
                         {
+                            let map_id = ctx.assets.resolve_map_config_id(inst_id);
                             update_player_scene_state(ctx, vp.location, Some(vp.rotation))?;
                             push_teleport_notify(
                                 ctx,
                                 &TeleportNotify {
-                                    MapId: inst_id,
+                                    MapId: map_id,
                                     Pos: Some(Vector {
                                         X: vp.location[0],
                                         Y: vp.location[1],
@@ -13464,6 +13722,63 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
                 }
             }
         }
+        "VehicleEnterNpc" => {
+            if let Some(npc_cfg) = json_int(params.get("Target"))
+                .or_else(|| json_int(params.get("NpcEntityId")))
+                .or_else(|| json_int(params.get("TargetNpc")))
+                && npc_cfg > 0
+            {
+                let seat = json_int(params.get("Seat")).unwrap_or(0);
+                let veh_cfg = json_int(params.get("VehicleEntityId"))
+                    .or_else(|| json_int(params.get("VehicleId")))
+                    .or_else(|| {
+                        resolve_action_entity_cfg_id(
+                            ctx.scene.as_deref(),
+                            self_entity_cfg_id,
+                            params,
+                        )
+                    })
+                    .or_else(|| {
+                        ctx.scene.as_deref().and_then(|s| {
+                            s.entities
+                                .iter()
+                                .find(|e| e.vehicle.is_some_and(|v| v.occupied))
+                                .map(|e| e.config.config_id)
+                        })
+                    })
+                    .unwrap_or(0);
+                if veh_cfg > 0 {
+                    ensure_quest_entity_spawned(ctx, npc_cfg);
+                    ensure_quest_entity_spawned(ctx, veh_cfg);
+                    record_vehicle_npc_link(ctx, i64::from(npc_cfg), i64::from(veh_cfg), seat)?;
+                    if let Some(scene) = ctx.scene.as_deref_mut()
+                        && let (Some(npc_nid), Some(veh_nid)) = (
+                            scene.find_entity_net_id_by_config_id(npc_cfg),
+                            scene.find_entity_net_id_by_config_id(veh_cfg),
+                        )
+                    {
+                        if let Some(ns) = scene.entity_mut(npc_nid) {
+                            ns.npc_drive_vehicle = Some(
+                                crate::component::entity::small::NpcDriveVehicleComponent {
+                                    vehicle_entity_id: veh_nid,
+                                    seat,
+                                },
+                            );
+                        }
+                        ctx.sink.push(
+                            VehicleUpdateEntityNotify::MSG_ID,
+                            &VehicleUpdateEntityNotify {
+                                EntityId: npc_nid,
+                                VehicleCreatureId: veh_nid,
+                                Seat: seat,
+                                IsEntering: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+        }
         "VehicleExitNpc" => {
             if let Some(npc_cfg) = json_int(params.get("NpcEntityId"))
                 .or_else(|| json_int(params.get("TargetNpc")))
@@ -13491,49 +13806,124 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
             }
         }
         "VehicleTeleport" => {
-            if let Some(pos) = parse_vector_pos(params.get("Pos"))
+            let mut pos_opt = parse_vector_pos(params.get("Pos"));
+            let mut rot_opt = params
+                .get("Rot")
+                .and_then(|v| v.as_object())
+                .map(|r| {
+                    [
+                        json_float(r.get("X")).unwrap_or(0.0),
+                        json_float(r.get("Y")).unwrap_or(0.0),
+                        json_float(r.get("Z")).or_else(|| json_float(r.get("A"))).unwrap_or(0.0),
+                    ]
+                });
+            let target_veh = params.get("TargetVehicle").and_then(|v| v.as_object());
+            let tv_type = target_veh
+                .and_then(|tv| json_str(tv.get("Type")))
+                .unwrap_or("Current");
+            let appointed_vid = target_veh
+                .and_then(|tv| json_int(tv.get("VehicleId")))
+                .unwrap_or(0);
+            if pos_opt.is_none()
+                && tv_type == "FishingBoat"
+                && let Some(dock_id) = json_int(params.get("AppointedDock"))
+                && dock_id > 0
+            {
+                let sailing_pt = ctx
+                    .assets
+                    .read_raw_json_array("FishingPort")
+                    .into_iter()
+                    .find(|p| json_int(p.get("Id")) == Some(dock_id))
+                    .and_then(|p| json_int(p.get("SailingPoint")));
+                if let Some(sp_id) = sailing_pt
+                    && let Some(fp) = ctx
+                        .assets
+                        .read_raw_json_array("FishingPosition")
+                        .into_iter()
+                        .find(|p| json_int(p.get("Id")) == Some(sp_id))
+                {
+                    if let Some(arr) = fp.get("Position").and_then(Value::as_array)
+                        && arr.len() >= 3
+                    {
+                        pos_opt = Some([
+                            json_float(arr.first()).unwrap_or(0.0),
+                            json_float(arr.get(1)).unwrap_or(0.0),
+                            json_float(arr.get(2)).unwrap_or(0.0),
+                        ]);
+                    }
+                    if rot_opt.is_none()
+                        && let Some(arr) = fp.get("Rotation").and_then(Value::as_array)
+                        && arr.len() >= 3
+                    {
+                        rot_opt = Some([
+                            json_float(arr.first()).unwrap_or(0.0),
+                            json_float(arr.get(1)).unwrap_or(0.0),
+                            json_float(arr.get(2)).unwrap_or(0.0),
+                        ]);
+                    }
+                }
+            }
+            if let Some(pos) = pos_opt
                 && ctx.scene.is_some()
             {
-                update_player_scene_state(ctx, pos, None)?;
-                let occupied_vehicles: Vec<(i32, i64)> = ctx
+                update_player_scene_state(ctx, pos, rot_opt)?;
+                let target_vehicles: Vec<(i32, i64)> = ctx
                     .scene
                     .as_deref()
                     .expect("checked")
                     .entities
                     .iter()
-                    .filter(|s| s.vehicle.is_some_and(|v| v.occupied))
+                    .filter(|s| match tv_type {
+                        "Appointed" if appointed_vid > 0 => s.config.config_id == appointed_vid,
+                        _ => s.vehicle.is_some_and(|v| v.occupied),
+                    })
                     .map(|s| (s.config.config_id, s.net_id))
                     .collect();
-                let occupied_nids: Vec<i64> =
-                    occupied_vehicles.iter().map(|&(_, nid)| nid).collect();
-                for (cfg_id, net_id) in occupied_vehicles {
+                let target_nids: Vec<i64> =
+                    target_vehicles.iter().map(|&(_, nid)| nid).collect();
+                let yaw_opt = rot_opt.map(|r| r[2]);
+                for (cfg_id, net_id) in target_vehicles {
+                    if let Some(scene) = ctx.scene.as_deref_mut() {
+                        let _ = scene.set_entity_position(net_id, pos, yaw_opt);
+                    }
                     persist_quest_entity_position(ctx, cfg_id, net_id, pos)?;
-                    push_entity_moved(ctx.sink, ctx.scene.as_deref(), net_id, pos, None);
+                    push_entity_moved(ctx.sink, ctx.scene.as_deref(), net_id, pos, yaw_opt);
                 }
-                if !occupied_nids.is_empty()
+                if !target_nids.is_empty()
                     && let Some(scene) = ctx.scene.as_deref_mut()
                 {
                     for ent in &mut scene.entities {
                         if ent
                             .npc_drive_vehicle
-                            .is_some_and(|nd| occupied_nids.contains(&nd.vehicle_entity_id))
+                            .is_some_and(|nd| target_nids.contains(&nd.vehicle_entity_id))
                             && let Some(pos_comp) = ent.position.as_mut()
                         {
                             pos_comp.location = pos;
+                            if let Some(rot) = rot_opt {
+                                pos_comp.rotation = rot;
+                            }
                         }
                     }
                 }
                 let inst_id = ctx.scene.as_deref().expect("checked").instance_id;
+                let map_id = ctx.assets.resolve_map_config_id(inst_id);
+                let transition_option = parse_transition_option_pb(params.get("TransitionOption"));
                 push_teleport_notify(
                     ctx,
                     &TeleportNotify {
-                        MapId: inst_id,
+                        MapId: map_id,
                         Pos: Some(Vector {
                             X: pos[0],
                             Y: pos[1],
                             Z: pos[2],
                         }),
+                        Rot: rot_opt.map(|r| Vector {
+                            X: r[0],
+                            Y: r[1],
+                            Z: r[2],
+                        }),
                         Reason: Some(TeleportReason::Action),
+                        TransitionOption: transition_option,
                         ..Default::default()
                     },
                 );

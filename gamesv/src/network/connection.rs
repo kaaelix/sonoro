@@ -30,7 +30,7 @@ use super::handlers;
 use super::handlers::auth::{AuthSessionState, handle_auth_group_request};
 use super::kcp_transport::ConnectionHandle;
 use super::message::{
-    Header, Message, PushHeader, ResponseHeader, encode_alloc, encode_raw_alloc,
+    Header, Message, PushHeader, ResponseHeader, try_encode_alloc, try_encode_raw_alloc,
 };
 use super::mod_state::SessionManager;
 use super::now_unix_ms;
@@ -154,6 +154,7 @@ pub struct Connection {
     last_client_seq_no: Arc<AtomicU32>,
     last_scene_transition_seq: Arc<AtomicU32>,
     downlink_history: Arc<Mutex<DownlinkHistory>>,
+    coop_wake: Arc<Notify>,
 }
 
 impl Connection {
@@ -167,7 +168,12 @@ impl Connection {
             last_client_seq_no: Arc::new(AtomicU32::new(0)),
             last_scene_transition_seq: Arc::new(AtomicU32::new(0)),
             downlink_history: Arc::new(Mutex::new(DownlinkHistory::default())),
+            coop_wake: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn coop_wake_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.coop_wake.notified()
     }
 
     pub fn seq(&self) -> u32 {
@@ -259,11 +265,12 @@ impl Connection {
         let _guard = self.send_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
         for frame in frames {
-            let bytes = encode_raw_alloc(
+            let bytes = try_encode_raw_alloc(
                 frame.header.to_wire_header(),
                 &frame.payload,
                 key.as_ref(),
-            );
+            )
+            .map_err(|_| "outbound frame too large")?;
             self.send_frame(bytes)?;
         }
         Ok(())
@@ -283,11 +290,12 @@ impl Connection {
         let seq_no = self.seq.load(Ordering::Acquire).wrapping_add(1);
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
         let payload = message.encode_to_vec();
-        let bytes = encode_raw_alloc(
+        let bytes = try_encode_raw_alloc(
             Header::Push(PushHeader { seq_no, msg_id }),
             &payload,
             key.as_ref(),
-        );
+        )
+        .map_err(|_| "outbound frame too large")?;
         self.send_frame(bytes)?;
         self.seq.store(seq_no, Ordering::Release);
         if msg_id == LeaveSceneNotify::MSG_ID || msg_id == JoinSceneNotify::MSG_ID {
@@ -308,7 +316,7 @@ impl Connection {
         let seq_no = self.seq.load(Ordering::Acquire).wrapping_add(1);
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
         let payload = response.encode_to_vec();
-        let bytes = encode_raw_alloc(
+        let bytes = try_encode_raw_alloc(
             Header::Response(ResponseHeader {
                 seq_no,
                 rpc_id,
@@ -316,7 +324,8 @@ impl Connection {
             }),
             &payload,
             key.as_ref(),
-        );
+        )
+        .map_err(|_| "outbound frame too large")?;
         self.send_frame(bytes)?;
         self.seq.store(seq_no, Ordering::Release);
         self.record_downlink_frame(
@@ -338,7 +347,7 @@ impl Connection {
     ) -> Result<(), &'static str> {
         let _guard = self.send_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = encode_alloc(
+        let bytes = try_encode_alloc(
             Header::Response(ResponseHeader {
                 seq_no: 0,
                 rpc_id,
@@ -346,7 +355,8 @@ impl Connection {
             }),
             response,
             key.as_ref(),
-        );
+        )
+        .map_err(|_| "outbound frame too large")?;
         self.send_frame(bytes)
     }
 
@@ -358,14 +368,15 @@ impl Connection {
         let _guard = self.send_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let seq_no = self.seq.load(Ordering::Acquire).wrapping_add(1);
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = encode_raw_alloc(
+        let bytes = try_encode_raw_alloc(
             Header::Push(PushHeader {
                 seq_no,
                 msg_id: message_id,
             }),
             raw_payload,
             key.as_ref(),
-        );
+        )
+        .map_err(|_| "outbound frame too large")?;
         self.send_frame(bytes)?;
         self.seq.store(seq_no, Ordering::Release);
         if message_id == LeaveSceneNotify::MSG_ID || message_id == JoinSceneNotify::MSG_ID {
@@ -391,7 +402,7 @@ impl Connection {
         let _guard = self.send_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let seq_no = self.seq.load(Ordering::Acquire).wrapping_add(1);
         let key = *self.session_key.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = encode_raw_alloc(
+        let bytes = try_encode_raw_alloc(
             Header::Response(ResponseHeader {
                 seq_no,
                 rpc_id,
@@ -399,7 +410,8 @@ impl Connection {
             }),
             raw_payload,
             key.as_ref(),
-        );
+        )
+        .map_err(|_| "outbound frame too large")?;
         self.send_frame(bytes)?;
         self.seq.store(seq_no, Ordering::Release);
         self.record_downlink_frame(
@@ -462,6 +474,10 @@ impl PushSink for Connection {
 impl CoopSender for Connection {
     fn send_raw(&self, msg_id: u16, payload: Vec<u8>) -> bool {
         self.push_raw_with_message_id(msg_id, &payload).is_ok()
+    }
+
+    fn wake_gameplay(&self) {
+        self.coop_wake.notify_one();
     }
 }
 
@@ -531,6 +547,7 @@ pub fn drain_event_queue_best_effort(events: &mut EventQueue, state: &mut State)
 
 fn drain_gameplay_deadlines(state: &mut State, now_ms: i64) -> bool {
     super::handlers::chat::flush_pending_private_chats(state);
+    super::handlers::coop::flush_pending_coop_scene_events(state);
     let mut budget = GameplayBudget::start();
     let mut scheduled_changed = false;
 
@@ -721,6 +738,12 @@ fn black_screen_idle_wake_delay_ms(state: &State, now_ms: i64) -> Option<i64> {
 
 fn next_gameplay_wake_delay_ms(state: Option<&State>, now_ms: i64) -> Option<i64> {
     let s = state?;
+    if s.coop_service
+        .as_ref()
+        .is_some_and(|c| c.has_pending_scene_events(s.player_id))
+    {
+        return Some(0);
+    }
     let scene = s.scene.as_ref();
     let dirty = s.dirty_saves.next_wake_delay_ms(now_ms);
     let post_load = scene.and_then(|sc| sc.next_deferred_post_load_sync_delay_ms(now_ms));
@@ -946,7 +969,10 @@ fn register_online_coop(coop: &CoopService, s: &State, player_id: i32) {
         cur_role_id: 0,
         enter_permission: perm,
         is_can_lobby_online: perm != WorldEnterPermission::ForbidJoin,
+        match_flag: false,
         room_host_id: 0,
+        room_slot: 0,
+        scene_snap: None,
         match_inst_id: 0,
         match_host_id: 0,
         match_ready: false,
@@ -1039,9 +1065,11 @@ fn dispatch_state_batch(
                 return (st, false);
             }
         };
-        if let Some(key) = conn.session_key()
-            && let Err(err) = ready_message.decrypt(&key)
-        {
+        let Some(key) = conn.session_key() else {
+            tracing::error!("missing session encryption key during gameplay dispatch, disconnecting");
+            return (st, false);
+        };
+        if let Err(err) = ready_message.decrypt(&key) {
             tracing::error!("failed to decrypt application message: {}, disconnecting", err);
             return (st, false);
         }
@@ -1051,6 +1079,7 @@ fn dispatch_state_batch(
         conn.record_client_seq_no(&ready_message.header);
     }
     super::handlers::chat::flush_pending_private_chats(&mut st);
+    super::handlers::coop::flush_pending_coop_scene_events(&mut st);
     (st, true)
 }
 
@@ -1140,6 +1169,7 @@ async fn process_auth_inbound_message(
     let mut conn = gameplay.connection.clone();
     let key = conn.session_key();
     let fs_auth = Arc::clone(fs);
+    let sm_auth = Arc::clone(session_manager);
     let mut moved_auth = std::mem::replace(
         auth,
         AuthSessionState {
@@ -1171,12 +1201,17 @@ async fn process_auth_inbound_message(
                 );
                 return (conn, moved_auth, false);
             }
-            if let Err(err) =
-                handle_auth_group_request(&ready_message, &mut conn, &fs_auth, &mut moved_auth)
-            {
+            if let Err(err) = handle_auth_group_request(
+                &ready_message,
+                &mut conn,
+                &fs_auth,
+                &sm_auth,
+                &mut moved_auth,
+            ) {
                 tracing::error!("failed to handle auth request: {}, disconnecting", err);
                 return (conn, moved_auth, false);
             }
+            conn.record_client_seq_no(&ready_message.header);
             (conn, moved_auth, true)
         })
         .await
@@ -1271,7 +1306,7 @@ async fn process_auth_inbound_message(
                         }),
                         LastRecvSeqNo: Connection::resolve_reconnect_last_recv_seq_no(
                             restored_client_seq_no,
-                            reconnect.last_server_seq_no,
+                            0,
                         ),
                         Timestamp: now_unix_ms(),
                         IsPermittedSilentLogin: permit_silent_login,
@@ -1650,6 +1685,14 @@ pub async fn run_gameplay(
                     None => return,
                 }
             }
+            _ = gameplay.connection.coop_wake_notified() => {
+                if handle.close_reason() != CloseReason::Active {
+                    return;
+                }
+                if gameplay.state.is_some() {
+                    let _ = run_deadlines_offloaded(gameplay, now_millis()).await;
+                }
+            }
             _ = timer => {
                 if handle.close_reason() != CloseReason::Active {
                     return;
@@ -1850,7 +1893,7 @@ mod tests {
 
         // Send a non-heartbeat frame first so FIFO guarantees it is buffered in `deferred`
         // before the HeartbeatResponse is emitted.
-        let other_frame = encode_alloc(
+        let other_frame = crate::network::message::encode_alloc(
             Header::Request(crate::network::message::RequestHeader {
                 seq_no: 7,
                 rpc_id: 3,
@@ -1864,7 +1907,7 @@ mod tests {
             .await
             .unwrap();
 
-        let hb_frame = encode_alloc(
+        let hb_frame = crate::network::message::encode_alloc(
             Header::Request(crate::network::message::RequestHeader {
                 seq_no: 8,
                 rpc_id: 4,

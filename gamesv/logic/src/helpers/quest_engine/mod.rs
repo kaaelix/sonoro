@@ -13,6 +13,7 @@ use sonoro_proto::enums::{BtType, ErrorCode, QuestFocusReason, QuestLockType, Qu
 use sonoro_proto::pb::{
     BehaviorTreeCtxPb, ConditionGroupFinishInfo, DailyQuestReward, DestroyQuestsNotify,
     FlowEndNotify, FlowServerSkipNotify, FlowStartNotify, FocusQuestSetNotify, GameCtxPb,
+    QuestFocusInfoNotify,
     GameCtxPbCtxInfoOneof, OneQuestBranchPageInfo, QuestBranchInfo, QuestBranchUpdateNotify,
     QuestListNotify, QuestLockInfo, QuestLockInfoNotify, RemoveGuestNotify,
     SceneChangeDataLayerNotify, TraceQuestNotify, WaitQuestConfirmResourceNotify,
@@ -1666,6 +1667,50 @@ pub fn interrupt_active_flow_for_bt<S: PushSink + ?Sized>(
     Some(ended_inc)
 }
 
+pub fn interrupt_all_flows_for_bt<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    bt_type: BtType,
+    owner_id: i32,
+) -> Vec<i64> {
+    let mut flow_ids = Vec::new();
+    if let Some(ended_inc) = interrupt_active_flow_for_bt(ctx, bt_type, owner_id) {
+        flow_ids.push(ended_inc);
+    }
+    let async_incs: Vec<i64> = ctx
+        .scene
+        .as_deref_mut()
+        .map(|scene| {
+            let mut drained = Vec::new();
+            let mut keep = Vec::with_capacity(scene.async_flows.len());
+            for af in scene.async_flows.drain(..) {
+                if af.bt_type == bt_type && af.quest_id == owner_id {
+                    drained.push(af.inc_id);
+                } else {
+                    keep.push(af);
+                }
+            }
+            scene.async_flows = keep;
+            drained
+        })
+        .unwrap_or_default();
+    if !async_incs.is_empty() {
+        quest_actions::cleanup_unawakened_flow_deferred_entities(ctx);
+        triggers::restore_plot_main_role(ctx);
+        for inc_id in async_incs {
+            ctx.sink.push(
+                FlowEndNotify::MSG_ID,
+                &FlowEndNotify {
+                    FlowIncId: inc_id,
+                    Async: true,
+                    IsFinished: false,
+                },
+            );
+            flow_ids.push(inc_id);
+        }
+    }
+    flow_ids
+}
+
 pub fn collect_ready_kill_or_wave_targets<F>(
     assets: &sonoro_gamesv_data::Assets,
     map_id: i32,
@@ -2520,6 +2565,12 @@ pub fn accept_focus_wait_quest<S: PushSink + ?Sized>(
             &FocusQuestSetNotify {
                 FocusQuestId: quest_id,
                 Reason: Some(QuestFocusReason::Request),
+            },
+        );
+        ctx.sink.push(
+            QuestFocusInfoNotify::MSG_ID,
+            &QuestFocusInfoNotify {
+                FocusQuestId: quest_id,
             },
         );
         tree::finalize_progression(ctx)?;

@@ -11,6 +11,7 @@ use sonoro_proto::pb::{
 
 use crate::component::comp_util;
 use crate::component::player::{PlayerBasicComponent, PlayerInventoryComponent};
+use crate::helpers::energy;
 use crate::sink::PushSink;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,16 @@ pub fn has_costs(
             2 => i64::from(basic_comp.info.attributes.coin),
             3 => i64::from(basic_comp.info.attributes.rare_coin),
             4 => i64::from(basic_comp.info.attributes.cash_coin),
+            5 => {
+                let mut tmp = basic_comp.info.clone();
+                energy::sync_energy_info(&mut tmp, energy::now_seconds());
+                i64::from(tmp.energy_count)
+            }
+            6 => {
+                let mut tmp = basic_comp.info.clone();
+                energy::sync_energy_info(&mut tmp, energy::now_seconds());
+                i64::from(tmp.store_energy_count)
+            }
             _ => i64::from(inventory_comp.info.normal_item_count(id)),
         };
         if owned < needed {
@@ -87,6 +98,7 @@ pub fn consume_costs<S: PushSink + ?Sized>(
     }
 
     let mut basic_dirty = false;
+    let mut energy_dirty = false;
     let mut inv_dirty = false;
     let mut updated_items = Vec::new();
     let mut removed_item_ids = Vec::new();
@@ -141,6 +153,22 @@ pub fn consume_costs<S: PushSink + ?Sized>(
                     basic_comp.info.attributes.cash_coin,
                 )),
             });
+        } else if id == 5 {
+            let now_sec = energy::now_seconds();
+            energy::sync_energy(basic_comp, now_sec);
+            let was_full = basic_comp.info.energy_count >= energy::WAVEPLATE_NATURAL_CAP;
+            basic_comp.info.energy_count -= count;
+            if was_full && basic_comp.info.energy_count < energy::WAVEPLATE_NATURAL_CAP {
+                basic_comp.info.last_renew_energy_time = now_sec;
+            }
+            basic_dirty = true;
+            energy_dirty = true;
+        } else if id == 6 {
+            let now_sec = energy::now_seconds();
+            energy::sync_energy(basic_comp, now_sec);
+            basic_comp.info.store_energy_count -= count;
+            basic_dirty = true;
+            energy_dirty = true;
         } else {
             let _ = inventory_comp.info.consume_normal_item(id, count);
             inv_dirty = true;
@@ -202,6 +230,9 @@ pub fn consume_costs<S: PushSink + ?Sized>(
                 Attributes: attr_updates,
             },
         );
+    }
+    if energy_dirty {
+        energy::push_energy_notify(sink, basic_comp);
     }
 
     Ok(true)

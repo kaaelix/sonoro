@@ -15,7 +15,7 @@ use crate::component::player::{
 };
 use crate::event_queue::EventQueue;
 use crate::events::Event;
-use crate::helpers::{cosmetics, pb_kv, role as role_helper, role_stats, trial_roles};
+use crate::helpers::{condition, cosmetics, pb_kv, role as role_helper, role_stats, trial_roles};
 use crate::sink::PushSink;
 
 fn build_empty_storage_record(red_dot_type: EClientStorageSystemIdType) -> ClientStorageInfo {
@@ -113,6 +113,7 @@ pub fn push_data<S: PushSink + ?Sized>(
     echo_comp: &mut PlayerEchoComponent,
     cosmetic_comp: &PlayerCosmeticComponent,
     inventory_comp: &PlayerInventoryComponent,
+    map_comp: &crate::component::player::PlayerMapComponent,
     quest_comp: &PlayerQuestComponent,
     progress_comp: &PlayerProgressComponent,
 ) {
@@ -193,7 +194,7 @@ pub fn push_data<S: PushSink + ?Sized>(
                 assets,
                 basic_comp.info.attributes.sex,
             ),
-            NextAllowChangeTime: 0,
+            NextAllowChangeTime: basic_comp.info.next_sex_change_time,
         },
     );
 
@@ -234,20 +235,63 @@ pub fn push_data<S: PushSink + ?Sized>(
     }
     sink.push(PbGetRoleListNotify::MSG_ID, &notify);
 
-    push_favor_list(sink, assets, role_comp);
+    push_favor_list(
+        sink,
+        assets,
+        basic_comp,
+        role_comp,
+        weapon_comp,
+        echo_comp,
+        inventory_comp,
+        map_comp,
+        quest_comp,
+        progress_comp,
+    );
     push_motion_list(sink, assets, role_comp);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_favor_list<S: PushSink + ?Sized>(
     sink: &mut S,
     assets: &Assets,
+    basic_comp: &PlayerBasicComponent,
     role_comp: &PlayerRoleComponent,
+    weapon_comp: &PlayerWeaponComponent,
+    echo_comp: &PlayerEchoComponent,
+    inventory_comp: &PlayerInventoryComponent,
+    map_comp: &crate::component::player::PlayerMapComponent,
+    quest_comp: &PlayerQuestComponent,
+    progress_comp: &PlayerProgressComponent,
 ) {
     let mut favor_list = Vec::with_capacity(role_comp.role_map.len());
-    for &role_id in role_comp.role_map.keys() {
+    for (&role_id, role_info) in &role_comp.role_map {
         if role_comp.is_trial_role(role_id) || !(1000..=1999).contains(&role_id) {
             continue;
         }
+        let eval_ctx = condition::EvalContext {
+            assets: Some(assets),
+            basic_comp,
+            echo_comp,
+            inventory_comp,
+            map_comp,
+            quest_comp,
+            role_comp: Some(role_comp),
+            weapon_comp: Some(weapon_comp),
+            guide_comp: None,
+            progress_comp: Some(progress_comp),
+            scene: None,
+            owner_quest_id: 0,
+            owner_is_level_play: false,
+            target_role_id: role_id,
+            self_entity_config_id: 0,
+        };
+        let status_for = |cond_id: i32| {
+            if cond_id <= 0 || condition::eval_condition_or_group(&eval_ctx, cond_id) {
+                Some(FavorItemStatus::ItemUnLocked)
+            } else {
+                Some(FavorItemStatus::ItemLocked)
+            }
+        };
         let word_ids = assets
             .tables
             .favor_word
@@ -256,7 +300,7 @@ fn push_favor_list<S: PushSink + ?Sized>(
             .filter(|w| w.RoleId == role_id)
             .map(|w| FavorItem {
                 Id: w.Id,
-                Status: Some(FavorItemStatus::ItemUnLocked),
+                Status: status_for(w.CondGroupId),
             })
             .collect();
         let story_ids = assets
@@ -267,7 +311,7 @@ fn push_favor_list<S: PushSink + ?Sized>(
             .filter(|s| s.RoleId == role_id)
             .map(|s| FavorItem {
                 Id: s.Id,
-                Status: Some(FavorItemStatus::ItemUnLocked),
+                Status: status_for(s.CondGroupId),
             })
             .collect();
         let goods_ids = assets
@@ -278,14 +322,14 @@ fn push_favor_list<S: PushSink + ?Sized>(
             .filter(|g| g.RoleId == role_id)
             .map(|g| FavorItem {
                 Id: g.Id,
-                Status: Some(FavorItemStatus::ItemUnLocked),
+                Status: status_for(g.CondGroupId),
             })
             .collect();
 
         favor_list.push(RoleFavor {
             RoleId: role_id,
-            Level: 5,
-            Exp: 16800,
+            Level: role_info.favor.max(0),
+            Exp: 0,
             WordIds: word_ids,
             StoryIds: story_ids,
             GoodsIds: goods_ids,

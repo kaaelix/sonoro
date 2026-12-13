@@ -231,8 +231,9 @@ pub fn sync_player_achievements(
     // - 400111 ("Hero of Justice"): Resonator Ascension reaches Rank 6
     // - 400115 ("The Fragile Me is Already Dead"): Upgrade all skills of any Resonator to max level
     // - 300505 ("Ghost of Dark Forest: Observer"): Obtain all Crests in Tower of Adversity: Hazard Zone
-    let has_ace_trainer = echo_comp.echo_map.values().any(|echo| {
-        echo.level >= 25
+    let has_ace_trainer = echo_comp.echo_map.iter().any(|(&incr_id, echo)| {
+        incr_id < sonoro_gamesv_fs::special_item_incr::TRIAL_INCR_MIN
+            && echo.level >= 25
             && assets
                 .tables
                 .phantom_item
@@ -241,12 +242,14 @@ pub fn sync_player_achievements(
     });
     let has_hero_of_justice = role_comp
         .role_map
-        .values()
-        .any(|role| role.breakthrough >= 6);
+        .iter()
+        .any(|(&role_id, role)| !role_comp.is_trial_role(role_id) && role.breakthrough >= 6);
     let has_max_skills_role = role_comp
         .role_map
         .iter()
-        .any(|(&role_id, role)| role_all_skills_maxed(assets, role_id, role));
+        .any(|(&role_id, role)| {
+            !role_comp.is_trial_role(role_id) && role_all_skills_maxed(assets, role_id, role)
+        });
     let has_hazard_crests = hazard_zone_all_crests(assets, progress);
 
     let checks = [

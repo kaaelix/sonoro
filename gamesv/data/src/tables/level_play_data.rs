@@ -13,6 +13,10 @@ pub struct RewardConfig {
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub RewardEntityId: i32,
     #[serde(default, deserialize_with = "super::de_null_default")]
+    pub CompleteRewardIds: Vec<i32>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
+    pub RewardConfig: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "super::de_null_default")]
     pub RewardCompleteActions: Vec<serde_json::Value>,
     #[serde(default, deserialize_with = "super::de_null_default")]
     pub FirstCompleteActions: Vec<serde_json::Value>,
@@ -77,6 +81,8 @@ pub struct DataEntry {
     pub LevelPlayActive: Option<LevelPlayActiveConfig>,
     #[serde(default)]
     pub LevelPlayRewardConfig: Option<RewardConfig>,
+    #[serde(default)]
+    pub RewardConfig: Option<RewardConfig>,
     #[serde(default)]
     pub LevelPlayOpenCondition: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "super::de_null_default")]

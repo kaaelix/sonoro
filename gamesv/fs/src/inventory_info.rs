@@ -43,7 +43,7 @@ impl InventoryInfo {
     }
 
     pub fn add_normal_item(&mut self, id: i32, count: i32) {
-        if count <= 0 {
+        if id <= 0 || count <= 0 {
             return;
         }
         if let Some(existing) = self.normal_items.iter_mut().find(|i| i.id == id) {
@@ -54,16 +54,16 @@ impl InventoryInfo {
     }
 
     pub fn remove_normal_item(&mut self, id: i32) -> bool {
-        if let Some(pos) = self.normal_items.iter().position(|i| i.id == id) {
-            self.normal_items.remove(pos);
-            true
-        } else {
-            false
-        }
+        let before = self.normal_items.len();
+        self.normal_items.retain(|i| i.id != id);
+        self.normal_items.len() != before
     }
 
     pub fn consume_normal_item(&mut self, id: i32, count: i32) -> bool {
-        if count <= 0 {
+        if count < 0 {
+            return false;
+        }
+        if count == 0 {
             return true;
         }
         let Some(pos) = self.normal_items.iter().position(|i| i.id == id) else {

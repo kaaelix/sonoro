@@ -49,6 +49,7 @@ fn build_fly_equip_data(role_comp: &PlayerRoleComponent, skin_id: i32) -> Vec<Eq
     role_comp
         .role_map
         .keys()
+        .filter(|&&role_id| !role_comp.is_trial_role(role_id))
         .map(|&role_id| EquipFlySkinData {
             RoleId: role_id,
             SkinId: skin_id,

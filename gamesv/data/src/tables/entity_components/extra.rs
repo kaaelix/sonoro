@@ -1626,6 +1626,8 @@ pub struct TimelineControlGroup {
     pub SegmentTime: Option<f64>,
     #[serde(default, deserialize_with = "super::super::de_null_default")]
     pub ControlConfigs: Vec<TimelineControlConfig>,
+    #[serde(default, deserialize_with = "super::super::de_null_default")]
+    pub ControlPointEvents: Vec<serde_json::Value>,
 }
 
 #[allow(non_snake_case)]

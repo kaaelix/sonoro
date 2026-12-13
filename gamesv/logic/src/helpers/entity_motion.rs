@@ -425,7 +425,16 @@ pub fn parse_spline_waypoints(
     }
     let base = entity_world_pos(lcfg.as_ref()).unwrap_or([0.0; 3]);
     let rot = entity_world_rot(lcfg.as_ref());
-    let is_loop = opt.get("IsCircle").and_then(Value::as_bool).unwrap_or(false);
+    let is_loop = opt
+        .get("CycleOption")
+        .and_then(Value::as_object)
+        .and_then(|co| {
+            co.get("IsCircle")
+                .and_then(Value::as_bool)
+                .or_else(|| co.get("Type").and_then(Value::as_str).map(|t| t == "Loop"))
+        })
+        .or_else(|| opt.get("IsCircle").and_then(Value::as_bool))
+        .unwrap_or(false);
     let explicit_global_speed = json_float(opt.get("MoveSpeed")).filter(|&s| s > 1.0);
     let global_speed = explicit_global_speed.unwrap_or(DEFAULT_SPEED_CM_S);
     let total_time = opt

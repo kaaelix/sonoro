@@ -526,7 +526,7 @@ impl ProgressInfo {
         self.challenge.tower_claimed_rewards.iter().any(|r| {
             r.difficulty == difficulty
                 && r.reward_index == reward_index
-                && (r.season == 0 || season == 0 || r.season == season)
+                && r.season == season
         })
     }
 
@@ -577,15 +577,12 @@ impl ProgressInfo {
             .challenge
             .tower_floors
             .iter_mut()
-            .find(|r| r.config_id == config_id && (r.season == 0 || season == 0 || r.season == season))
+            .find(|r| r.config_id == config_id && r.season == season)
         {
             if star > rec.star {
                 rec.star = star;
             }
             rec.star_mask |= star_mask;
-            if rec.season == 0 {
-                rec.season = season;
-            }
             return;
         }
         self.challenge.tower_floors.push(TowerFloor {
@@ -708,7 +705,7 @@ impl ProgressInfo {
     }
 
     pub fn add_key_int(&mut self, key: &str, delta: i64) -> i64 {
-        let next = self.get_key_int(key) + delta;
+        let next = self.get_key_int(key).saturating_add(delta);
         self.set_key_int(key, next);
         next
     }

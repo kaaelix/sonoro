@@ -356,11 +356,28 @@ pub fn handle_phantom_battle_round_over_request(
         },
     );
     if is_final {
-        state
-            .player_components
-            .progress
-            .info
-            .set_key_int("pb:challenge", 0);
+        let info = &mut state.player_components.progress.info;
+        info.set_key_int("pb:challenge", 0);
+        let repeatable_ids: Vec<i32> = state
+            .assets
+            .raw_json_cached("PhantomBattleTask")
+            .iter()
+            .filter_map(|v| v.as_object())
+            .filter(|o| o.get("TaskType").and_then(|v| v.as_i64()) == Some(2))
+            .filter_map(|o| {
+                o.get("TaskId")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| i32::try_from(v).ok())
+            })
+            .collect();
+        for tid in repeatable_ids {
+            state
+                .player_components
+                .progress
+                .info
+                .add_key_int(&format!("pb:rtask_done:{tid}"), 1);
+        }
+        state.dirty_saves.mark_progress_dirty();
         let mut qctx = state.quest_context(events);
         let _ = quest_engine::events::on_bvb_finish(&mut qctx, active_ch);
     }

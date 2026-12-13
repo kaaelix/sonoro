@@ -242,14 +242,21 @@ pub fn handle_roguelike_give_up_gain_request(
             ItemMap: BTreeMap::new(),
         });
     }
-    pb_kv::persist_int(
-        &mut state.dirty_saves,
-        &mut state.player_components.progress,
-        "rogue:inst",
-        0,
-    )
-    .map_err(|e| e.to_string())?;
-    let item_map = reward_to_map(state, "RogueSeasonReward", i64::from(req.BindId), &[])?;
+    let giveup_key = format!("rogue:giveup_gain:{}:{}", req.Layer, req.BindId);
+    state
+        .player_components
+        .progress
+        .info
+        .mark_claim(&giveup_key);
+    let comp_tokens = 10;
+    state
+        .player_components
+        .progress
+        .info
+        .add_key_int("rogue:currency", i64::from(comp_tokens));
+    state.dirty_saves.mark_progress_dirty();
+    let mut item_map = BTreeMap::new();
+    item_map.insert(50000110, comp_tokens);
     Ok(RoguelikeGiveUpGainResponse {
         ErrorCode: Some(ErrorCode::Success),
         BindId: req.BindId,
@@ -777,26 +784,24 @@ pub fn handle_rogue_res_ending_reward_request(
     state: &mut State,
     req: RogueResEndingRewardRequest,
 ) -> Result<RogueResEndingRewardResponse, String> {
-    if state
+    let award_id = state
         .assets
-        .reward_index
-        .get_row("RogueResEnding", i64::from(req.Index))
-        .is_some()
-    {
+        .raw_json_cached("RogueResEndAward")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .find(|o| {
+            o.get("SeasonId").and_then(|v| v.as_i64()) == Some(i64::from(req.SeasonId))
+                && o.get("Index").and_then(|v| v.as_i64()) == Some(i64::from(req.Index))
+        })
+        .and_then(|o| o.get("Award").and_then(|v| v.as_i64()))
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    if award_id > 0 {
         let key = format!("rogue_res:end:{}:{}", req.SeasonId, req.Index);
         if state.player_components.progress.info.mark_claim(&key) {
             let mut rctx = state.reward_context();
-            reward::grant_table_reward(
-                &mut rctx,
-                "RogueResEnding",
-                i64::from(req.Index),
-                false,
-                true,
-                1,
-                &[],
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+            reward::grant_drop_package_popup(&mut rctx, award_id, 19500)
+                .map_err(|e| e.to_string())?;
             state.dirty_saves.mark_progress_dirty();
         }
     }
@@ -1038,26 +1043,39 @@ pub fn handle_rogue_weekly_black_flower_request(
     state: &mut State,
     req: RogueWeeklyBlackFlowerRequest,
 ) -> Result<RogueWeeklyBlackFlowerResponse, String> {
-    let cur = state
+    const WEEK_EPOCH_S: i64 = 1_704_067_200;
+    const WEEK_SECS: i64 = 7 * 86_400;
+    let cur_cycle = (energy::now_seconds() - WEEK_EPOCH_S).max(0) / WEEK_SECS + 1;
+    let saved_cycle = state
         .player_components
         .progress
         .info
-        .get_key_int("rogue_weekly:bf_used")
-        .max(0);
-    if cur >= 3 {
-        return Ok(RogueWeeklyBlackFlowerResponse {
-            ErrorCode: Some(ErrorCode::RequestParamError),
-            MaxFreeCount: 3,
-            UseFreeCount: 3,
-        });
+        .get_key_int("rogue_weekly:bf_cycle");
+    if saved_cycle != cur_cycle {
+        let info = &mut state.player_components.progress.info;
+        info.set_key_int("rogue_weekly:bf_cycle", cur_cycle);
+        info.set_key_int("rogue_weekly:bf_used", 0);
+        state.dirty_saves.mark_progress_dirty();
     }
     let prev_used = state
         .player_components
         .progress
         .info
         .get_key_int("rogue_weekly:bf_used")
-        .max(0);
-    if prev_used >= 3 {
+        .clamp(0, 3);
+    if !req.Ret {
+        return Ok(RogueWeeklyBlackFlowerResponse {
+            ErrorCode: Some(ErrorCode::Success),
+            MaxFreeCount: 3,
+            UseFreeCount: prev_used as i32,
+        });
+    }
+    let mult = if req.IsDouble { 2i32 } else { 1i32 };
+    let free_rem = (3 - prev_used) as i32;
+    let free_spend = free_rem.min(mult).max(0);
+    let wp_claims = mult - free_spend;
+    if wp_claims > 0 {
+        let wp_cost = 60i32.saturating_mul(wp_claims);
         let wp_ok = {
             let State {
                 conn,
@@ -1065,23 +1083,27 @@ pub fn handle_rogue_weekly_black_flower_request(
                 player_components,
                 ..
             } = state;
-            energy::consume_waveplate(conn, dirty_saves, &mut player_components.basic, 60)
+            energy::consume_waveplate(conn, dirty_saves, &mut player_components.basic, wp_cost)
                 .map_err(|e| e.to_string())?
         };
         if !wp_ok {
             return Ok(RogueWeeklyBlackFlowerResponse {
                 ErrorCode: Some(ErrorCode::ErrItemNotEnough),
                 MaxFreeCount: 3,
-                UseFreeCount: 3,
+                UseFreeCount: prev_used as i32,
             });
         }
     }
-    let used = state
-        .player_components
-        .progress
-        .info
-        .add_key_int("rogue_weekly:bf_used", 1)
-        .clamp(0, 3) as i32;
+    let used = if free_spend > 0 {
+        state
+            .player_components
+            .progress
+            .info
+            .add_key_int("rogue_weekly:bf_used", i64::from(free_spend))
+            .clamp(0, 3) as i32
+    } else {
+        prev_used as i32
+    };
     let matched_bf = state
         .assets
         .raw_json_cached("RogueWeeklyBF")
@@ -1106,32 +1128,34 @@ pub fn handle_rogue_weekly_black_flower_request(
             (rid, ex_id)
         });
     let mut rctx = state.reward_context();
-    if let Some((row_id, exchange_drop_id)) = matched_bf
-        && exchange_drop_id > 0
-    {
-        reward::grant_table_reward(
-            &mut rctx,
-            "RogueWeeklyBF",
-            i64::from(row_id),
-            false,
-            true,
-            1,
-            &[],
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-    } else {
-        reward::grant_table_reward(
-            &mut rctx,
-            "RogueWeeklyReward",
-            i64::from(req.SilentAreaId),
-            false,
-            true,
-            1,
-            &[],
-            None,
-        )
-        .map_err(|e| e.to_string())?;
+    for _ in 0..mult {
+        if let Some((row_id, exchange_drop_id)) = matched_bf
+            && exchange_drop_id > 0
+        {
+            reward::grant_table_reward(
+                &mut rctx,
+                "RogueWeeklyBF",
+                i64::from(row_id),
+                false,
+                true,
+                1,
+                &[],
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            reward::grant_table_reward(
+                &mut rctx,
+                "RogueWeeklyReward",
+                i64::from(req.SilentAreaId),
+                false,
+                true,
+                1,
+                &[],
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     state.dirty_saves.mark_progress_dirty();
     Ok(RogueWeeklyBlackFlowerResponse {
@@ -1402,17 +1426,33 @@ pub fn handle_rover_rogue_ins_list_request(
     state: &mut State,
     _req: RoverRogueInsListRequest,
 ) -> Result<RoverRogueInsListResponse, String> {
-    let list = state
-        .assets
-        .reward_index
-        .get_rows("RoverRogueIns")
+    let info = &state.player_components.progress.info;
+    let rows = state.assets.reward_index.get_rows("RoverRogueIns");
+    let mut prev_cleared = true;
+    let list = rows
         .iter()
-        .map(|row| RoverRogueInsEntry {
-            instId: row.key as i32,
-            Level: 1,
-            Unlocked: true,
-            BestGrade: Some(RoverRogueGrade::RoverRogueGradeS),
-            ..Default::default()
+        .enumerate()
+        .map(|(idx, row)| {
+            let inst_id = row.key as i32;
+            let cleared = info.has_claim(&format!("rover_rogue:clear:{inst_id}"))
+                || info.challenge.finished_rogue_insts.contains(&inst_id);
+            let unlocked = idx == 0 || prev_cleared || cleared;
+            prev_cleared = cleared;
+            let best_grade = match info.get_key_int(&format!("rover_rogue:grade:{inst_id}")) {
+                1 => Some(RoverRogueGrade::RoverRogueGradeB),
+                2 => Some(RoverRogueGrade::RoverRogueGradeA),
+                3 => Some(RoverRogueGrade::RoverRogueGradeS),
+                4 => Some(RoverRogueGrade::RoverRogueGradeSSS),
+                _ if cleared => Some(RoverRogueGrade::RoverRogueGradeS),
+                _ => None,
+            };
+            RoverRogueInsEntry {
+                instId: inst_id,
+                Level: info.get_key_int(&format!("rover_rogue:lv:{inst_id}")).max(1) as i32,
+                Unlocked: unlocked,
+                BestGrade: best_grade,
+                ..Default::default()
+            }
         })
         .collect();
     Ok(RoverRogueInsListResponse {
@@ -1746,6 +1786,19 @@ pub fn handle_rover_rogue_result_request(
     };
     let gain_count = gain_loots.len() as i32;
     let gain_loot_ids: Vec<i32> = gain_loots.iter().map(|g| g.ConfigId).collect();
+    let grade_val = match grade {
+        RoverRogueGrade::RoverRogueGradeB => 1,
+        RoverRogueGrade::RoverRogueGradeA => 2,
+        RoverRogueGrade::RoverRogueGradeS => 3,
+        RoverRogueGrade::RoverRogueGradeSSS => 4,
+    };
+    let grade_key = format!("rover_rogue:grade:{inst_id}");
+    if grade_val > info.get_key_int(&grade_key) {
+        info.set_key_int(&grade_key, grade_val);
+    }
+    if inst_id > 0 && raw_layer > 0 {
+        let _ = info.mark_claim(&format!("rover_rogue:clear:{inst_id}"));
+    }
     info.set_key_int("rover_rogue:layer", 0);
     info.set_key_int("rover_rogue:inst", 0);
     state.dirty_saves.mark_progress_dirty();

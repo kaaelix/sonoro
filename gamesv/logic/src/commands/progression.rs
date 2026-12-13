@@ -64,6 +64,10 @@ pub mod give {
             weapon_comp,
             echo_comp,
             progress_comp: None,
+            quest_comp: None,
+            map_comp: None,
+            role_comp: None,
+            guide_comp: None,
             dirty_saves: Some(dirty_saves),
         };
         let res = reward::grant_items(&mut rctx, 0, true, &[RewardItem { item_id, count }], 1)?;

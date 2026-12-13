@@ -40,6 +40,7 @@ pub fn handle_phantom_item_request(
         &state.player_components.echo,
     );
 
+    refine::sync_direct_refine_week_reset(state);
     Ok(PhantomItemResponse {
         PhantomItemList: phantom_list,
         EquipInfoList: equip_list,

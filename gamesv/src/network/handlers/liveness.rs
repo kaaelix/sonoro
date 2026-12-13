@@ -175,6 +175,7 @@ pub fn handle_liveness_task_take_request(
     state: &mut State,
     req: LivenessTaskTakeRequest,
 ) -> Result<LivenessTaskTakeResponse, String> {
+    sync_daily_liveness_reset(state, energy::now_seconds());
     let mut claimed = Vec::new();
     let mut extra_items = Vec::new();
     let mut changed = false;

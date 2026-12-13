@@ -7,7 +7,6 @@ use sonoro_gamesv_data::tables::role_breach::RoleBreach;
 use sonoro_gamesv_data::tables::role_info::RoleInfo as RoleConfig;
 use sonoro_gamesv_data::tables::skill_level::SkillLevel;
 use sonoro_gamesv_fs::account::Account;
-use sonoro_gamesv_fs::inventory_info::InventoryInfo;
 use sonoro_gamesv_fs::role_info::{RoleInfo, SkillNode};
 use sonoro_gamesv_logic::component::comp_util;
 use sonoro_gamesv_logic::component::entity::small::{ConfigType, EntityType};
@@ -25,12 +24,11 @@ use sonoro_proto::pb::{
     ArrayIntDouble, ArrayIntInt, ArraySkillNode, CharacterDeathRequest, CharacterDeathResponse,
     ClientCurrentRoleReportPush, CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof,
     CombatReceiveData, CombatReceiveDataMessageOneof, CombatReceivePackNotify,
-    EntityLivingStatusNotify, EquipTakeOnNotify, FavorItem, LogoutNotify, NormalItem,
-    NormalItemUpdateNotify, PbGetRoleListRequest, PbGetRoleListResponse, PbOverRoleRequest,
-    PbOverRoleResponse, PbRoleExpNotify, PbRoleSkillLevelNotify, PbUpLevelRoleRequest,
-    PbUpLevelRoleResponse, PbUpLevelSkillRequest, PbUpLevelSkillResponse, PhantomPutOnNotify,
-    PlayerAttr, PlayerAttrNotify,
-    PlayerAttrValueOneof, ResonantChainUnlockRequest, ResonantChainUnlockResponse,
+    EntityLivingStatusNotify, EquipTakeOnNotify, FavorItem, LogoutNotify,
+    PbGetRoleListRequest, PbGetRoleListResponse, PbOverRoleRequest, PbOverRoleResponse,
+    PbRoleExpNotify, PbRoleSkillLevelNotify, PbUpLevelRoleRequest, PbUpLevelRoleResponse,
+    PbUpLevelSkillRequest, PbUpLevelSkillResponse, PhantomPutOnNotify, ResonantChainUnlockRequest,
+    ResonantChainUnlockResponse,
     RoleActivateSkillRequest, RoleActivateSkillResponse, RoleBreakThroughViewRequest,
     RoleBreakThroughViewResponse, RoleChangeNotify, RoleChangeUnlockNotify,
     RoleElementChangeRequest, RoleElementChangeResponse, RoleFavor, RoleFavorListRequest,
@@ -39,10 +37,10 @@ use sonoro_proto::pb::{
     RoleSkillBranchModifyRequest, RoleSkillBranchModifyResponse, RoleSkillLevelUpViewRequest,
     RoleSkillLevelUpViewResponse, RoleSkillNodeNotify, RoleSkillQuickLevelUpRequest,
     RoleSkillQuickLevelUpResponse, RoleSkillViewRequest, RoleSkillViewResponse, RoleVoice,
-    SwitchRoleRequest, SwitchRoleResponse, PlayerRoleVoiceSetRequest,
-    PlayerRoleVoiceSetResponse, PlayerVoiceLanguageRequest, PlayerVoiceLanguageResponse, roleInfo,
+    Rotator, SwitchRoleNotify, SwitchRoleNotifyTransformOneof, SwitchRoleRequest,
+    SwitchRoleResponse, Transform, Vector, PlayerRoleVoiceSetRequest,
+    PlayerRoleVoiceSetResponse, PlayerVoiceLanguageRequest, PlayerVoiceLanguageResponse,
 };
-use sonoro_proto::enums::{PlayerAttrKey, PlayerAttrType};
 
 use super::{State, echo};
 use sonoro_gamesv_logic::sink::PushSink;
@@ -175,60 +173,76 @@ pub fn handle_role_favor_list_request(
     state: &mut State,
     _req: RoleFavorListRequest,
 ) -> Result<RoleFavorListResponse, String> {
-    let favor_list = state
+    let mut dummy_events = EventQueue::new();
+    let roles: Vec<(i32, i32)> = state
         .player_components
         .role
         .role_map
-        .keys()
-        .map(|&role_id| {
-            let word_ids = state
-                .assets
-                .tables
-                .favor_word
-                .items
-                .iter()
-                .filter(|w| w.RoleId == role_id)
-                .map(|w| FavorItem {
-                    Id: w.Id,
-                    Status: Some(FavorItemStatus::ItemUnLocked),
-                })
-                .collect();
-            let story_ids = state
-                .assets
-                .tables
-                .favor_story
-                .items
-                .iter()
-                .filter(|s| s.RoleId == role_id)
-                .map(|s| FavorItem {
-                    Id: s.Id,
-                    Status: Some(FavorItemStatus::ItemUnLocked),
-                })
-                .collect();
-            let goods_ids = state
-                .assets
-                .tables
-                .favor_goods
-                .items
-                .iter()
-                .filter(|g| g.RoleId == role_id)
-                .map(|g| FavorItem {
-                    Id: g.Id,
-                    Status: Some(FavorItemStatus::ItemUnLocked),
-                })
-                .collect();
-
-            RoleFavor {
-                RoleId: role_id,
-                Level: 5,
-                Exp: 16800,
-                WordIds: word_ids,
-                StoryIds: story_ids,
-                GoodsIds: goods_ids,
-                FavorQuest: None,
-            }
-        })
+        .iter()
+        .map(|(&rid, info)| (rid, info.favor.max(0)))
         .collect();
+    let favor_list = {
+        let qctx = state.quest_context(&mut dummy_events);
+        roles
+            .into_iter()
+            .map(|(role_id, favor_level)| {
+                let eval_ctx = qctx.make_eval_context_for_role(role_id);
+                let status_for = |cond_id: i32| {
+                    if cond_id <= 0 || condition::eval_condition_or_group(&eval_ctx, cond_id) {
+                        Some(FavorItemStatus::ItemUnLocked)
+                    } else {
+                        Some(FavorItemStatus::ItemLocked)
+                    }
+                };
+                let word_ids = qctx
+                    .assets
+                    .tables
+                    .favor_word
+                    .items
+                    .iter()
+                    .filter(|w| w.RoleId == role_id)
+                    .map(|w| FavorItem {
+                        Id: w.Id,
+                        Status: status_for(w.CondGroupId),
+                    })
+                    .collect();
+                let story_ids = qctx
+                    .assets
+                    .tables
+                    .favor_story
+                    .items
+                    .iter()
+                    .filter(|s| s.RoleId == role_id)
+                    .map(|s| FavorItem {
+                        Id: s.Id,
+                        Status: status_for(s.CondGroupId),
+                    })
+                    .collect();
+                let goods_ids = qctx
+                    .assets
+                    .tables
+                    .favor_goods
+                    .items
+                    .iter()
+                    .filter(|g| g.RoleId == role_id)
+                    .map(|g| FavorItem {
+                        Id: g.Id,
+                        Status: status_for(g.CondGroupId),
+                    })
+                    .collect();
+
+                RoleFavor {
+                    RoleId: role_id,
+                    Level: favor_level,
+                    Exp: 0,
+                    WordIds: word_ids,
+                    StoryIds: story_ids,
+                    GoodsIds: goods_ids,
+                    FavorQuest: None,
+                }
+            })
+            .collect()
+    };
 
     Ok(RoleFavorListResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -242,12 +256,19 @@ pub fn handle_role_sex_change_request(
     req: RoleSexChangeRequest,
 ) -> Result<RoleSexChangeResponse, String> {
     let now_ms_val = now_ms();
+    let now_secs = (now_ms_val / 1000).max(0);
     let target_gender = req.Sex;
     let current_gender = state.player_components.basic.info.attributes.sex;
 
     if target_gender == current_gender {
         return Ok(RoleSexChangeResponse {
             ErrorCode: Some(ErrorCode::Success),
+            Sex: current_gender,
+        });
+    }
+    if state.player_components.basic.info.next_sex_change_time > now_secs {
+        return Ok(RoleSexChangeResponse {
+            ErrorCode: Some(ErrorCode::ErrSexChangeCd),
             Sex: current_gender,
         });
     }
@@ -320,7 +341,9 @@ pub fn handle_role_sex_change_request(
         role_id: target_role_id,
     });
 
+    let next_allow = now_secs.saturating_add(86_400);
     state.player_components.basic.info.attributes.sex = target_gender;
+    state.player_components.basic.info.next_sex_change_time = next_allow;
     state.dirty_saves.mark_basic_dirty();
     Account::sync_login_sex_for_player(&state.fs, state.player_components.basic.player_id, target_gender)
         .map_err(|e| e.to_string())?;
@@ -394,7 +417,7 @@ pub fn handle_role_sex_change_request(
         RoleChangeUnlockNotify::MSG_ID,
         &RoleChangeUnlockNotify {
             UnlockRoleIds: role_helper::main_role_unlock_list(&state.assets, target_gender),
-            NextAllowChangeTime: 0,
+            NextAllowChangeTime: next_allow,
         },
     );
     state.conn.push(
@@ -689,6 +712,11 @@ pub fn handle_switch_role_request(
         switched
     };
     if switched {
+        if let Some(coop) = state.coop_service.as_ref()
+            && coop.has_room_peers(state.player_id)
+        {
+            broadcast_coop_switch_role(state, coop, state.player_id, req.RoleId);
+        }
         flush_role_condition_changed(state);
     }
     SwitchRoleResponse {
@@ -716,10 +744,76 @@ pub fn handle_client_current_role_report_push(
     };
     if let Some(coop) = state.coop_service.as_ref() {
         coop.update_active_role(state.player_id, push.CurrentRoleId);
+        if switched && coop.has_room_peers(state.player_id) {
+            broadcast_coop_switch_role(state, coop, state.player_id, push.CurrentRoleId);
+        }
     }
     if switched {
         flush_role_condition_changed(state);
     }
+}
+
+pub(super) fn broadcast_coop_switch_role(
+    state: &State,
+    coop: &sonoro_gamesv_logic::coop_service::CoopService,
+    player_id: i32,
+    new_role_id: i32,
+) {
+    let Some(sc) = state.scene.as_ref() else {
+        return;
+    };
+    let form_idx = usize::try_from(sc.formation_info.cur_formation).unwrap_or(0);
+    let Some(form) = sc.formation_info.formations.get(form_idx) else {
+        return;
+    };
+    let up_eid = form
+        .roles
+        .iter()
+        .flatten()
+        .find(|r| r.role_id == new_role_id)
+        .map_or(0, |r| r.entity_id);
+    if up_eid <= 0 {
+        return;
+    }
+    let pos = sc
+        .instance
+        .players
+        .first()
+        .map_or([0.0; 3], |p| p.location);
+    let rot = sc
+        .instance
+        .players
+        .first()
+        .map_or([0.0; 3], |p| p.rotation);
+    let down_eid = coop
+        .get_player_snapshot(player_id)
+        .and_then(|snap| {
+            snap.roles
+                .iter()
+                .find(|r| r.role_id == snap.cur_role_id && r.entity_id != up_eid)
+                .map(|r| r.entity_id)
+        })
+        .unwrap_or(0);
+    coop.update_player_scene_location(player_id, pos, rot, Some(new_role_id));
+    let notify = SwitchRoleNotify {
+        transform: Some(SwitchRoleNotifyTransformOneof::Transform(Transform {
+            Pos: Some(Vector {
+                X: pos[0],
+                Y: pos[1],
+                Z: pos[2],
+            }),
+            Rot: Some(Rotator {
+                Roll: rot[0],
+                Pitch: rot[1],
+                Yaw: rot[2],
+            }),
+        })),
+        PlayerId: player_id,
+        UpEntityId: up_eid,
+        DownEntityId: down_eid,
+        OnStageWithoutControl: false,
+    };
+    coop.broadcast_room_except(player_id, SwitchRoleNotify::MSG_ID, &notify);
 }
 
 fn set_skill_level(role: &mut RoleInfo, skill_id: i32, level: i32) {
@@ -778,28 +872,6 @@ fn get_resonant_chain_by_index(
         .iter()
         .find(|c| c.GroupId == group_id && c.GroupIndex == index)
         .cloned()
-}
-
-fn has_activate_consume_items(info: &InventoryInfo, chain: &ResonantChain) -> bool {
-    chain
-        .ActivateConsume
-        .iter()
-        .all(|(&item_id, &count)| info.normal_item_count(item_id) >= count)
-}
-
-fn consume_activate_items(info: &mut InventoryInfo, chain: &ResonantChain) -> Vec<NormalItem> {
-    chain
-        .ActivateConsume
-        .iter()
-        .map(|(&item_id, &count)| {
-            let _ = info.consume_normal_item(item_id, count);
-            NormalItem {
-                Id: item_id,
-                Count: info.normal_item_count(item_id),
-                ExpireTime: 0,
-            }
-        })
-        .collect()
 }
 
 pub fn handle_role_prop_request(
@@ -938,45 +1010,49 @@ pub fn handle_pb_up_level_skill_request(
     }
     let next_level = current_level + 1;
 
-    if let Some(lvl_cfg) =
+    let Some(lvl_cfg) =
         find_skill_level_config(&state.assets, skill.SkillLevelGroupId, next_level)
+    else {
+        return Ok(PbUpLevelSkillResponse {
+            ErrorCode: Some(ErrorCode::ErrSkillInfoParamError),
+            ..Default::default()
+        });
+    };
     {
-        {
-            let qctx = state.quest_context(events);
-            let eval_ctx = qctx.make_eval_context_for_role(req.RoleId);
-            if !condition::eval_condition_or_group(&eval_ctx, lvl_cfg.Condition) {
-                return Ok(PbUpLevelSkillResponse {
-                    ErrorCode: Some(ErrorCode::ErrRoleConditionNoEnough),
-                    ..Default::default()
-                });
-            }
-        }
-        let mut costs = Vec::new();
-        consume::append_int_map(&mut costs, &lvl_cfg.Consume);
-        let ok = {
-            let State {
-                conn,
-                dirty_saves,
-                fs,
-                player_components,
-                ..
-            } = state;
-            consume::consume_costs(
-                    conn,
-                    Some(dirty_saves),
-                    fs,
-                &mut player_components.basic,
-                &mut player_components.inventory,
-                &costs,
-            )
-            .map_err(|e| e.to_string())?
-        };
-        if !ok {
+        let qctx = state.quest_context(events);
+        let eval_ctx = qctx.make_eval_context_for_role(req.RoleId);
+        if !condition::eval_condition_or_group(&eval_ctx, lvl_cfg.Condition) {
             return Ok(PbUpLevelSkillResponse {
-                ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+                ErrorCode: Some(ErrorCode::ErrRoleConditionNoEnough),
                 ..Default::default()
             });
         }
+    }
+    let mut costs = Vec::new();
+    consume::append_int_map(&mut costs, &lvl_cfg.Consume);
+    let ok = {
+        let State {
+            conn,
+            dirty_saves,
+            fs,
+            player_components,
+            ..
+        } = state;
+        consume::consume_costs(
+            conn,
+            Some(dirty_saves),
+            fs,
+            &mut player_components.basic,
+            &mut player_components.inventory,
+            &costs,
+        )
+        .map_err(|e| e.to_string())?
+    };
+    if !ok {
+        return Ok(PbUpLevelSkillResponse {
+            ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+            ..Default::default()
+        });
     }
 
     {
@@ -1083,15 +1159,26 @@ pub fn handle_role_activate_skill_request(
         });
     }
 
+    for &parent_idx in &node.ParentNodes {
+        let parent_active = state
+            .assets
+            .tables
+            .skill_tree
+            .items
+            .iter()
+            .find(|p| p.NodeGroup == node.NodeGroup && p.NodeIndex == parent_idx)
+            .is_some_and(|p| is_skill_node_active(&role_snap, p.Id));
+        if !parent_active {
+            return Ok(RoleActivateSkillResponse {
+                ErrorCode: Some(ErrorCode::ErrRolSkillNodeTypeUlock),
+                ..Default::default()
+            });
+        }
+    }
     {
         let qctx = state.quest_context(events);
         let eval_ctx = qctx.make_eval_context_for_role(req.RoleId);
-        if !condition::eval_condition_or_group(&eval_ctx, node.UnLockCondition)
-            || node
-                .Condition
-                .iter()
-                .any(|&cond_id| !condition::eval_condition_or_group(&eval_ctx, cond_id))
-        {
+        if !condition::eval_condition_or_group(&eval_ctx, node.UnLockCondition) {
             return Ok(RoleActivateSkillResponse {
                 ErrorCode: Some(ErrorCode::ErrRolSkillNodeTypeUlock),
                 ..Default::default()
@@ -1353,28 +1440,33 @@ pub fn handle_role_skill_quick_level_up_request(
             ..Default::default()
         });
     }
-    let requested_level = if req.TargetLevel > current_level {
-        req.TargetLevel
-    } else {
-        current_level + 1
-    };
-    let next_level = requested_level.min(skill.MaxSkillLevel);
+    if req.TargetLevel <= current_level {
+        return Ok(RoleSkillQuickLevelUpResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+            ..Default::default()
+        });
+    }
+    let next_level = req.TargetLevel.min(skill.MaxSkillLevel);
 
     let mut costs = Vec::new();
-        for lv in (current_level + 1)..=next_level {
-            let lvl_cfg = find_skill_level_config(&state.assets, skill.SkillLevelGroupId, lv);
-            if let Some(lvl_cfg) = lvl_cfg {
-                let qctx = state.quest_context(events);
-                let eval_ctx = qctx.make_eval_context_for_role(req.RoleId);
-                if !condition::eval_condition_or_group(&eval_ctx, lvl_cfg.Condition) {
-                    return Ok(RoleSkillQuickLevelUpResponse {
-                        ErrorCode: Some(ErrorCode::ErrRoleConditionNoEnough),
-                        ..Default::default()
-                    });
-                }
-                consume::append_int_map(&mut costs, &lvl_cfg.Consume);
-            }
+    for lv in (current_level + 1)..=next_level {
+        let Some(lvl_cfg) = find_skill_level_config(&state.assets, skill.SkillLevelGroupId, lv)
+        else {
+            return Ok(RoleSkillQuickLevelUpResponse {
+                ErrorCode: Some(ErrorCode::ErrSkillInfoParamError),
+                ..Default::default()
+            });
+        };
+        let qctx = state.quest_context(events);
+        let eval_ctx = qctx.make_eval_context_for_role(req.RoleId);
+        if !condition::eval_condition_or_group(&eval_ctx, lvl_cfg.Condition) {
+            return Ok(RoleSkillQuickLevelUpResponse {
+                ErrorCode: Some(ErrorCode::ErrRoleConditionNoEnough),
+                ..Default::default()
+            });
         }
+        consume::append_int_map(&mut costs, &lvl_cfg.Consume);
+    }
 
     let ok = {
         let State {
@@ -1571,15 +1663,33 @@ pub fn handle_resonant_chain_unlock_request(
             ..Default::default()
         });
     };
-    if !has_activate_consume_items(&state.player_components.inventory.info, &chain) {
+    let mut costs = Vec::new();
+    consume::append_int_map(&mut costs, &chain.ActivateConsume);
+    let ok = {
+        let State {
+            conn,
+            dirty_saves,
+            fs,
+            player_components,
+            ..
+        } = state;
+        consume::consume_costs(
+            conn,
+            Some(dirty_saves),
+            fs,
+            &mut player_components.basic,
+            &mut player_components.inventory,
+            &costs,
+        )
+        .map_err(|e| e.to_string())?
+    };
+    if !ok {
         return Ok(ResonantChainUnlockResponse {
             ErrorCode: Some(ErrorCode::ErrRoleItemListNoEnough),
             ..Default::default()
         });
     }
 
-    let updated_items =
-        consume_activate_items(&mut state.player_components.inventory.info, &chain);
     let new_chain_idx = (role_snap.resonant_chain_group_index + 1).min(max_index);
     {
         let role = state
@@ -1627,14 +1737,6 @@ pub fn handle_resonant_chain_unlock_request(
         });
     }
 
-    state.dirty_saves.mark_inventory_dirty();
-    state.conn.push(
-        NormalItemUpdateNotify::MSG_ID,
-        &NormalItemUpdateNotify {
-            NormalItemList: updated_items,
-            NoTips: true,
-        },
-    );
     refresh_role_in_state(state, req.RoleId)?;
 
     Ok(ResonantChainUnlockResponse {
@@ -1949,10 +2051,10 @@ pub fn handle_role_level_up_view_request(
         &state.player_components.echo,
     );
 
-    let cost_list = if add_exp > 0 {
+    let cost_list = if add_exp_i64 > 0 {
         vec![ArrayIntInt {
             Key: 2,
-            Value: ((add_exp * 35) / 100).max(1),
+            Value: ((add_exp_i64 * 35) / 100).clamp(1, i64::from(i32::MAX)) as i32,
         }]
     } else {
         Vec::new()
@@ -2070,9 +2172,7 @@ pub fn handle_pb_up_level_role_request(
     let gained_exp = gained_exp_i64 as i32;
 
     let coin_cost_i64 = ((gained_exp_i64 * 35) / 100).max(1);
-    if coin_cost_i64 > i64::from(i32::MAX)
-        || state.player_components.basic.info.attributes.coin < coin_cost_i64 as i32
-    {
+    if coin_cost_i64 > i64::from(i32::MAX) {
         return Ok(PbUpLevelRoleResponse {
             ErrorCode: Some(ErrorCode::ErrItemNotEnough),
             RoleId: req.RoleId,
@@ -2083,12 +2183,52 @@ pub fn handle_pb_up_level_role_request(
     }
     let coin_cost = coin_cost_i64 as i32;
 
+    let mut costs = Vec::with_capacity(req_counts.len() + 1);
+    costs.push(consume::CostItem {
+        id: 2,
+        count: coin_cost,
+    });
     for (&pid, &cnt) in &req_counts {
-        let _ = state
-            .player_components
-            .inventory
-            .info
-            .consume_normal_item(pid, cnt as i32);
+        if cnt > i64::from(i32::MAX) {
+            return Ok(PbUpLevelRoleResponse {
+                ErrorCode: Some(ErrorCode::ErrRoleItemListNoEnough),
+                RoleId: req.RoleId,
+                Level: role_snap.level,
+                Exp: role_snap.exp,
+                ..Default::default()
+            });
+        }
+        costs.push(consume::CostItem {
+            id: pid,
+            count: cnt as i32,
+        });
+    }
+    let ok = {
+        let State {
+            conn,
+            dirty_saves,
+            fs,
+            player_components,
+            ..
+        } = state;
+        consume::consume_costs(
+            conn,
+            Some(dirty_saves),
+            fs,
+            &mut player_components.basic,
+            &mut player_components.inventory,
+            &costs,
+        )
+        .map_err(|e| e.to_string())?
+    };
+    if !ok {
+        return Ok(PbUpLevelRoleResponse {
+            ErrorCode: Some(ErrorCode::ErrItemNotEnough),
+            RoleId: req.RoleId,
+            Level: role_snap.level,
+            Exp: role_snap.exp,
+            ..Default::default()
+        });
     }
 
     let mut new_level = role_snap.level;
@@ -2102,8 +2242,8 @@ pub fn handle_pb_up_level_role_request(
         new_level += 1;
     }
 
-    let mut touched_potions: Vec<i32> = req_counts.keys().copied().collect();
     let mut item_map = std::collections::BTreeMap::new();
+    let mut refund_items = Vec::new();
     let new_exp = if new_level >= max_level {
         let mut excess = total_exp;
         const REFUND_POTS: [(i32, i64); 4] = [
@@ -2117,15 +2257,11 @@ pub fn handle_pb_up_level_role_request(
                 let cnt = (excess / pot_exp).min(i64::from(i32::MAX)) as i32;
                 if cnt > 0 {
                     excess -= i64::from(cnt) * pot_exp;
-                    state
-                        .player_components
-                        .inventory
-                        .info
-                        .add_normal_item(id, cnt);
                     item_map.insert(id, cnt);
-                    if !touched_potions.contains(&id) {
-                        touched_potions.push(id);
-                    }
+                    refund_items.push(reward::RewardItem {
+                        item_id: id,
+                        count: cnt,
+                    });
                 }
             }
         }
@@ -2133,46 +2269,11 @@ pub fn handle_pb_up_level_role_request(
     } else {
         total_exp as i32
     };
-
-    let mut updated_items: Vec<NormalItem> = touched_potions
-        .into_iter()
-        .map(|pid| NormalItem {
-            Id: pid,
-            Count: state.player_components.inventory.info.normal_item_count(pid),
-            ExpireTime: 0,
-        })
-        .collect();
-
-    state.player_components.basic.info.attributes.coin -= coin_cost;
-    let new_coin = state.player_components.basic.info.attributes.coin;
-    updated_items.push(NormalItem {
-        Id: 2,
-        Count: new_coin,
-        ExpireTime: 0,
-    });
-
-    state.dirty_saves.mark_inventory_dirty();
-    state.dirty_saves.mark_basic_dirty();
-
-    if !updated_items.is_empty() {
-        state.conn.push(
-            NormalItemUpdateNotify::MSG_ID,
-            &NormalItemUpdateNotify {
-                NormalItemList: updated_items,
-                NoTips: true,
-            },
-        );
+    if !refund_items.is_empty() {
+        let mut rctx = state.reward_context();
+        reward::grant_items(&mut rctx, 0, false, &refund_items, 0)
+            .map_err(|e| e.to_string())?;
     }
-    state.conn.push(
-        PlayerAttrNotify::MSG_ID,
-        &PlayerAttrNotify {
-            Attributes: vec![PlayerAttr {
-                Key: Some(PlayerAttrKey::Coin),
-                ValueType: Some(PlayerAttrType::Int32),
-                Value: Some(PlayerAttrValueOneof::Int32Value(new_coin)),
-            }],
-        },
-    );
 
     let assets_ref = state.assets.clone();
     {
@@ -2442,9 +2543,9 @@ pub fn handle_pb_get_role_list_request(
         &state.assets,
         &state.player_components.role,
         state.player_components.basic.info.attributes.sex,
-        0,
+        state.player_components.basic.info.selected_main_role_id,
     );
-    let role_list = state
+    let role_entries: Vec<(i32, RoleInfo)> = state
         .player_components
         .role
         .role_map
@@ -2458,15 +2559,42 @@ pub fn handle_pb_get_role_list_request(
             {
                 return None;
             }
-            Some(roleInfo {
-                RoleId: rid,
-                Level: info.level,
-                Exp: info.exp,
-                Breakthrough: info.breakthrough,
-                ..Default::default()
-            })
+            Some((rid, info.clone()))
         })
         .collect();
+    let mut role_list = Vec::with_capacity(role_entries.len());
+    for (rid, info) in role_entries {
+        if let Ok(pb_role) = role_stats::to_client_role_info(
+            &state.assets,
+            &mut state.player_components.role,
+            rid,
+            &info,
+            &state.player_components.weapon,
+            &state.player_components.echo,
+        ) {
+            role_list.push(sonoro_proto::pb::roleInfo {
+                RoleId: pb_role.RoleId,
+                Name: pb_role.Name,
+                Level: pb_role.Level,
+                Exp: pb_role.Exp,
+                Breakthrough: pb_role.Breakthrough,
+                Skills: pb_role.Skills,
+                Phantom: pb_role.Phantom,
+                Star: pb_role.Star,
+                Favor: pb_role.Favor,
+                Reson: pb_role.Reson,
+                CurModel: pb_role.CurModel,
+                Models: pb_role.Models,
+                BaseProp: pb_role.BaseProp,
+                AddProp: pb_role.AddProp,
+                CreateTime: pb_role.CreateTime,
+                SkillNodeState: pb_role.SkillNodeState,
+                ResonantChainGroupIndex: pb_role.ResonantChainGroupIndex,
+                SkinId: pb_role.SkinId,
+                EnableSelfBgm: pb_role.EnableSelfBgm,
+            });
+        }
+    }
     Ok(PbGetRoleListResponse {
         Code: Some(ErrorCode::Success),
         RoleList: role_list,
@@ -2477,13 +2605,6 @@ pub fn handle_character_death_request(
     state: &mut State,
     req: CharacterDeathRequest,
 ) -> Result<CharacterDeathResponse, String> {
-    state
-        .player_components
-        .progress
-        .info
-        .add_key_int("combat:char_death_cnt", 1);
-    state.dirty_saves.mark_progress_dirty();
-
     let mut events = EventQueue::new();
     let State {
         dirty_saves,
@@ -2514,6 +2635,11 @@ pub fn handle_character_death_request(
             && !scene.entities[idx].dead_notified
         {
             scene.entities[idx].dead_notified = true;
+            player_components
+                .progress
+                .info
+                .add_key_int("combat:char_death_cnt", 1);
+            dirty_saves.mark_progress_dirty();
             let cfg_id = scene.entities[idx].config.config_id;
             let is_char = scene.entities[idx].config.config_type == ConfigType::Character;
             let mut cpack = Vec::new();
@@ -2579,6 +2705,7 @@ pub fn handle_character_death_request(
         let mut qctx = state.quest_context(&mut events);
         let _ = quest_engine::on_condition_state_changed(&mut qctx);
     }
+    crate::network::connection::drain_event_queue_best_effort(&mut events, state);
     if let Some(scene) = state.scene.as_ref()
         && role_helper::is_cur_formation_wiped(scene)
     {

@@ -33,13 +33,10 @@ pub fn gameplay_attribute_data(
     attr_type: EAttributeType,
     attr: Attribute,
 ) -> GameplayAttributeData {
-    let ratio_attr = matches!(
-        attr_type,
-        EAttributeType::Atk | EAttributeType::LifeMax | EAttributeType::Def
-    );
+    let is_state = get_related_attr(attr_type, RelatedAttrKind::Max).is_some();
     GameplayAttributeData {
         AttributeType: Some(attr_type),
-        BaseValue: if ratio_attr { attr.base } else { attr.current },
+        BaseValue: if is_state { attr.current } else { attr.base },
         CurrentValue: attr.current,
     }
 }
@@ -233,7 +230,7 @@ fn clamp_attr(attr_type: EAttributeType, value: i32, max_value: Option<i32>) -> 
         | EAttributeType::DamageReduceElement6 => value.min(10000),
         _ => {
             if let Some(max) = max_value {
-                return value.clamp(0, max);
+                return value.clamp(0, max.max(0));
             }
             if ATTR_ALLOW_NEGATIVES.contains(&attr_type) {
                 value
@@ -341,11 +338,12 @@ pub fn apply_attr_change(
     if idx < 0 || (idx as usize) >= attr_comp.attributes.len() {
         return Vec::new();
     }
+    let is_state_attr = get_related_attr(attr_type, RelatedAttrKind::Max).is_some();
     let attr = &mut attr_comp.attributes[idx as usize];
     match change_type {
         AttributeChangeType::Override => match value_type {
             AttributeValueType::Base => {
-                attr.base = clamp_attr(attr_type, value, max_value);
+                attr.base = value;
                 attr.current = clamp_attr(attr_type, attr.base + attr.increment, max_value);
             }
             AttributeValueType::Increment => {
@@ -354,11 +352,15 @@ pub fn apply_attr_change(
             }
             AttributeValueType::Current => {
                 attr.current = clamp_attr(attr_type, value, max_value);
+                if is_state_attr {
+                    attr.base = attr.current;
+                    attr.increment = 0;
+                }
             }
         },
         AttributeChangeType::Delta => match value_type {
             AttributeValueType::Base => {
-                attr.base = clamp_attr(attr_type, attr.base + value, max_value);
+                attr.base += value;
                 attr.current = clamp_attr(attr_type, attr.base + attr.increment, max_value);
             }
             AttributeValueType::Increment => {
@@ -367,6 +369,10 @@ pub fn apply_attr_change(
             }
             AttributeValueType::Current => {
                 attr.current = clamp_attr(attr_type, attr.current + value, max_value);
+                if is_state_attr {
+                    attr.base = attr.current;
+                    attr.increment = 0;
+                }
             }
         },
     }

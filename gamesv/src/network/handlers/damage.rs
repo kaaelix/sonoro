@@ -15,7 +15,8 @@ use sonoro_gamesv_logic::scene::Scene;
 use sonoro_proto::enums::{EAttributeType, ErrorCode, LivingStatus};
 use sonoro_proto::pb::{
     CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof, CombatReceiveData,
-    CombatReceiveDataMessageOneof, DamageExecuteRequest, DamageExecuteResponse, DrownNotify,
+    CombatReceiveDataMessageOneof, CombatReceivePackNotify, DamageExecuteRequest,
+    DamageExecuteResponse, DrownNotify,
     DrownPush, DrownRequest, DrownResponse, EntityLivingStatusNotify, FragileChangeRequest,
     FragileChangeResponse, HitEndPush, MonsterBoomPush, MonsterBoomRequest, MonsterBoomResponse,
     MonsterDrownPush, MonsterDrownRequest, MonsterDrownResponse, RoleGoDownNotify, RoleGoDownPush,
@@ -299,7 +300,7 @@ fn apply_tune_break_buffs(
 
     let buff_to_add = {
         let storage = &scene.entities[target_handle.index];
-        if execute_data.ChangeWeakness == 1 {
+        if execute_data.ChangeWeakness == 2 {
             Some(damage_helper::tune_break_cooldown_buff_id(
                 &state.assets,
                 scene.instance_id,
@@ -443,63 +444,18 @@ fn handle_drown_impl(
         let Some(&idx) = scene.net_id_map.get(&eid) else {
             return;
         };
-        let Some(after_hp) = scene.entities[idx].attribute.as_mut().and_then(|attr| {
-            let max_hp = attributes::get_attr_value(attr, EAttributeType::LifeMax).max(1);
-            let cur_hp = attributes::get_attr_value(attr, EAttributeType::Life);
-            if cur_hp <= 0 {
-                return None;
-            }
-            let drown_dmg = (max_hp / 10).max(1);
-            let change = attributes::change_attr(
-                attr,
-                EAttributeType::Life,
-                AttributeChangeType::Delta,
-                AttributeValueType::Current,
-                -drown_dmg,
-            );
-            attributes::generate_attr_messages(receive_data_pack, eid, attr, &change);
-            Some(attributes::get_attr_value(attr, EAttributeType::Life))
-        }) else {
+        let cur_hp = scene.entities[idx]
+            .attribute
+            .as_ref()
+            .map_or(0, |attr| attributes::get_attr_value(attr, EAttributeType::Life));
+        if cur_hp <= 0 {
             return;
-        };
-
-        scene.mark_fsm_dirty(eid, wake_reason::ATTRIBUTE);
-        let killed = after_hp <= 0;
-        if killed {
-            if scene.entities[idx].buffs.is_some() {
-                let removed = buff_helper::handle_entity_death(
-                    receive_data_pack,
-                    scene,
-                    &state.assets,
-                    eid,
-                );
-                for hid in removed {
-                    state.buff_timers.cancel_handle(eid, hid);
-                }
-            } else {
-                scene.entities[idx].dead_notified = true;
-                scene.set_battle_entity_active(eid, false);
-                receive_data_pack.push(CombatReceiveData {
-                    Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
-                        CombatNotifyData {
-                            CombatCommon: Some(CombatCommon {
-                                EntityId: eid,
-                                ..Default::default()
-                            }),
-                            Message: Some(CombatNotifyDataMessageOneof::EntityLivingStatusNotify(
-                                EntityLivingStatusNotify {
-                                    Id: eid,
-                                    LivingStatus: Some(LivingStatus::Dead),
-                                    ..Default::default()
-                                },
-                            )),
-                        },
-                    )),
-                });
-            }
-            let _ = scene.append_battle_state_notify(receive_data_pack);
         }
-        receive_data_pack.push(CombatReceiveData {
+        (eid, false)
+    };
+
+    if let Some(coop) = state.coop_service.as_ref() {
+        let drown_pack = vec![CombatReceiveData {
             Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
                 CombatNotifyData {
                     CombatCommon: Some(CombatCommon {
@@ -509,23 +465,16 @@ fn handle_drown_impl(
                     Message: Some(CombatNotifyDataMessageOneof::DrownNotify(DrownNotify {})),
                 },
             )),
-        });
-        (eid, killed)
-    };
-
-    persist_role_hp(state, events, eid, killed);
-    if killed {
-        let formation_id = state
-            .scene
-            .as_ref()
-            .map_or(0, |s| s.formation_info.cur_formation);
-        events.enqueue(Event::UpdateFormations {
-            player_id: state.player_id,
-            formation_id,
-            role_ids: Vec::new(),
-        });
-        events.enqueue(Event::PlayerCharacterKilled { entity_id: eid });
+        }];
+        coop.broadcast_room_except(
+            state.player_id,
+            CombatReceivePackNotify::MSG_ID,
+            &CombatReceivePackNotify { Data: drown_pack },
+        );
     }
+    let _ = killed;
+    let _ = receive_data_pack;
+    let _ = events;
 }
 
 fn kill_entity_direct(
@@ -764,7 +713,6 @@ pub fn handle_role_go_down_push_with_defer(
         return;
     };
     let notify = RoleGoDownNotify { EntityId: eid };
-    let _ = state.conn.push_msg(RoleGoDownNotify::MSG_ID, &notify);
     if let Some(coop) = state.coop_service.as_ref() {
         coop.broadcast_room_except(state.player_id, RoleGoDownNotify::MSG_ID, &notify);
     }

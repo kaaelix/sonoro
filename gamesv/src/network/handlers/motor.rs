@@ -121,7 +121,7 @@ fn build_task_trees(motor_comp: &PlayerMotorComponent) -> Vec<MotorTaskTreePb> {
             MotorTaskTreePb {
                 TreeId: tree_id,
                 Tasks: tasks,
-                TpRewarded: tp_rewarded.max(100),
+                TpRewarded: tp_rewarded,
             }
         })
         .collect()
@@ -1473,16 +1473,50 @@ pub fn handle_motor_decal_motor_ip_request(
     state: &mut State,
     req: MotorDecalMotorIpRequest,
 ) -> Result<MotorDecalMotorIpResponse, String> {
+    let matching_ids: Vec<i32> = state
+        .assets
+        .raw_json_cached("MotorDecalIp")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .filter(|o| {
+            o.get("ActivityId")
+                .and_then(|x| x.as_i64())
+                .is_some_and(|aid| aid == i64::from(req.ActivityId))
+        })
+        .filter_map(|o| o.get("Id").and_then(|x| x.as_i64()).map(|id| id as i32))
+        .collect();
+    let saved_key = format!("motor:decal_ip:{}", req.ActivityId);
+    let saved_id = state.player_components.progress.info.get_key_int(&saved_key) as i32;
+    let motor_ip = if matching_ids.contains(&saved_id) && saved_id > 0 {
+        saved_id
+    } else if let Some(&first) = matching_ids.first() {
+        first
+    } else {
+        state
+            .assets
+            .tables
+            .motor_decal_ip
+            .items
+            .first()
+            .map_or(1, |r| r.Id)
+    };
+    pb_kv::persist_int(
+        &mut state.dirty_saves,
+        &mut state.player_components.progress,
+        &saved_key,
+        i64::from(motor_ip),
+    )
+    .map_err(|e| e.to_string())?;
     pb_kv::persist_int(
         &mut state.dirty_saves,
         &mut state.player_components.progress,
         "motor:decal_ip",
-        i64::from(req.ActivityId),
+        i64::from(motor_ip),
     )
     .map_err(|e| e.to_string())?;
     Ok(MotorDecalMotorIpResponse {
         ErrorCode: Some(ErrorCode::Success),
-        MotorIp: req.ActivityId,
+        MotorIp: motor_ip,
     })
 }
 
@@ -1743,14 +1777,10 @@ pub fn handle_motor_fight_kill_request(
         let info = &mut state.player_components.progress.info;
         info.add_key_int("motor_fight:kills", 1);
         info.add_key_int("motor_fight:run_kills", 1);
-        let run_score = info.add_key_int(
+        let _ = info.add_key_int(
             "motor_fight:run_score",
             if req.IsBoss { 500 } else { 100 },
         );
-        let prev_best = info.get_key_int("motor_fight:best_score");
-        if run_score > prev_best {
-            info.set_key_int("motor_fight:best_score", run_score);
-        }
         state.dirty_saves.mark_progress_dirty();
     }
     Ok(MotorFightKillResponse {

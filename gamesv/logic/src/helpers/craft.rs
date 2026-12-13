@@ -87,6 +87,10 @@ pub fn consume_and_grant<S: PushSink + ?Sized>(
         weapon_comp: ctx.weapon_comp,
         echo_comp: ctx.echo_comp,
         progress_comp: None,
+        quest_comp: None,
+        map_comp: None,
+        role_comp: None,
+        guide_comp: None,
         dirty_saves: ctx.dirty_saves.as_deref_mut(),
     };
     let _ = reward::grant_items(
@@ -119,7 +123,7 @@ pub fn add_proficiency_and_update_level(
     if gain <= 0 {
         return false;
     }
-    *total_proficiency += gain;
+    *total_proficiency = total_proficiency.saturating_add(gain);
     let mut best_lvl = (*level).max(1);
     for (id, completeness) in rows {
         if *total_proficiency >= completeness && id > best_lvl {
@@ -151,6 +155,10 @@ pub fn grant_drop_and_collect_items<S: PushSink + ?Sized>(
         weapon_comp: ctx.weapon_comp,
         echo_comp: ctx.echo_comp,
         progress_comp: None,
+        quest_comp: None,
+        map_comp: None,
+        role_comp: None,
+        guide_comp: None,
         dirty_saves: ctx.dirty_saves.as_deref_mut(),
     };
     let preview = reward::preview_drop_items(ctx.assets, drop_id);

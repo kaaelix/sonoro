@@ -41,7 +41,7 @@ use sonoro_proto::pb::{
     EntityStaticHookMoveResponse, ExecuteQtePush, ExecuteQteRequest, ExecuteQteResponse,
     ExitViewDirectionPush, ExploreSkillActionRequest, ExploreSkillActionResponse,
     FragileChangeRequest, FragileChangeResponse, FsmConditionPassPush, FsmStateBehaviorRequest,
-    FsmStateBehaviorResponse, GameplayCueNotify, GameplayCuePush, GameplayTagPush,
+    FsmStateBehaviorResponse, GameplayCuePush, GameplayTagPush,
     GameplayTagRequest, GameplayTagResponse, GmEntityFsmGroupInfoRequest,
     GmEntityFsmGroupInfoResponse, GmEntityFsmMachineInfo, GmEntityFsmStateInfo, HitEndPush,
     HitInformation, HitRequest, HitResponse, InterruptSkillInDelayPush, LogicStateInitPush,
@@ -159,7 +159,7 @@ where
     );
     let coop_extra = req_for_coop
         .as_ref()
-        .and_then(|r| super::combat::coop_notify_for_request(r, resp_msg.as_ref()));
+        .and_then(|r| super::combat::coop_notify_for_request(r, common.as_ref(), resp_msg.as_ref()));
     if !receive_pack.is_empty() || coop_extra.is_some() {
         let mut coop_pack = receive_pack.clone();
         if let Some(n) = coop_extra {
@@ -746,21 +746,6 @@ pub fn handle_gameplay_cue_push(
     msg: GameplayCuePush,
 ) -> Result<(), String> {
     let common = resolve_active_role_common(state);
-    if msg.GameplayCueId != 0 {
-        let mut pack = Vec::new();
-        super::combat::push_combat_notify(
-            &mut pack,
-            common.clone(),
-            CombatNotifyDataMessageOneof::GameplayCueNotify(GameplayCueNotify {
-                GameplayCueId: msg.GameplayCueId,
-            }),
-        );
-        broadcast_combat_pack(state, &pack);
-        let _ = state.conn.push_msg(
-            CombatReceivePackNotify::MSG_ID,
-            &CombatReceivePackNotify { Data: pack },
-        );
-    }
     forward_combat_push(
         state,
         events,
@@ -1154,11 +1139,10 @@ pub fn handle_ai_blackboards_push(
     events: &mut EventQueue,
     msg: AiBlackboardsPush,
 ) -> Result<(), String> {
-    let common = resolve_active_role_common(state);
     forward_combat_push(
         state,
         events,
-        common,
+        None,
         CombatPushDataMessageOneof::AiBlackboardsPush(msg),
     );
     Ok(())
@@ -1219,7 +1203,11 @@ pub fn handle_slow_time_push(
         } else {
             0.0
         };
-        scene.scene_time.set_time_stop_dilation(now_millis(), dilation, 0);
+        scene.scene_time.set_time_stop_dilation(
+            now_millis(),
+            dilation,
+            i64::from(msg.Duration),
+        );
     }
     Ok(())
 }
@@ -1313,10 +1301,41 @@ pub fn handle_buff_item_request(
         .buff_item
         .get_data_by_id(&req.ItemId)
         .map(|b| b.into_owned());
-    let cd_sec = i64::from(buff_cfg.as_ref().map_or(10, |bi| bi.Cd.max(1)));
-    let now_ms = energy::now_seconds() * 1000;
-    let key = format!("buff_cd:{}", req.ItemId);
-    if state.player_components.progress.info.get_key_int(&key) > now_ms {
+    let (key, cd_sec) = if let Some(ref bi) = buff_cfg
+        && bi.PublicCdGroup != 0
+    {
+        static CD_GROUP_CACHE: std::sync::OnceLock<std::collections::HashMap<i32, i32>> =
+            std::sync::OnceLock::new();
+        let groups = CD_GROUP_CACHE.get_or_init(|| {
+            let mut out = std::collections::HashMap::new();
+            for row in state.assets.read_raw_json_array("BuffItemCdGroup") {
+                if let (Some(id), Some(cd)) = (
+                    row.get("Id").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok()),
+                    row.get("CoolDownTime")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|v| i32::try_from(v).ok()),
+                ) {
+                    out.insert(id, cd);
+                }
+            }
+            out
+        });
+        let grp_cd = groups.get(&bi.PublicCdGroup).copied().unwrap_or(bi.Cd).max(1);
+        (format!("buff_cd_group:{}", bi.PublicCdGroup), i64::from(grp_cd))
+    } else {
+        (
+            format!("buff_cd:{}", req.ItemId),
+            i64::from(buff_cfg.as_ref().map_or(10, |bi| bi.Cd.max(1))),
+        )
+    };
+    let now_sec = energy::now_seconds();
+    let prev_cd = state.player_components.progress.info.get_key_int(&key);
+    let prev_cd_sec = if prev_cd > 10_000_000_000 {
+        prev_cd / 1000
+    } else {
+        prev_cd
+    };
+    if prev_cd_sec > now_sec {
         return Ok(BuffItemResponse {
             ErrorCode: Some(ErrorCode::ErrBuffItemCdLimit),
             RoleId: req.RoleId,
@@ -1347,12 +1366,12 @@ pub fn handle_buff_item_request(
         }
     }
 
-    let cd_until = now_ms + cd_sec * 1000;
+    let cd_until_sec = now_sec + cd_sec;
     state
         .player_components
         .progress
         .info
-        .set_key_int(&key, cd_until);
+        .set_key_int(&key, cd_until_sec);
     state.dirty_saves.mark_progress_dirty();
 
     if let Some(bi) = buff_cfg
@@ -1360,11 +1379,16 @@ pub fn handle_buff_item_request(
     {
         let mut pack_data = Vec::new();
         let mut any_revived = false;
-        let mut modified_role = None;
-        let mut found_ent = None;
+        let mut modified_roles: Vec<(i32, i32)> = Vec::new();
+        let mut buff_targets = Vec::new();
 
         if let Some(scene) = state.scene.as_mut() {
-            let target_role = if req.RoleId > 0 {
+            let formation_roles: Vec<i32> = usize::try_from(scene.formation_info.cur_formation)
+                .ok()
+                .and_then(|f_idx| scene.formation_info.formations.get(f_idx))
+                .map(|f| f.roles.iter().flatten().map(|s| s.role_id).collect())
+                .unwrap_or_default();
+            let primary_role = if req.RoleId > 0 {
                 req.RoleId
             } else {
                 usize::try_from(scene.formation_info.cur_formation)
@@ -1372,36 +1396,58 @@ pub fn handle_buff_item_request(
                     .and_then(|f_idx| scene.formation_info.formations.get(f_idx))
                     .map_or(0, |f| f.cur_role)
             };
-            if target_role > 0
-                && let Some(idx) = scene.entities.iter().position(|e| {
+            let target_roles: Vec<i32> = if bi.Share && !formation_roles.is_empty() {
+                formation_roles
+            } else if primary_role > 0 {
+                vec![primary_role]
+            } else {
+                Vec::new()
+            };
+
+            for target_role in target_roles {
+                let Some(idx) = scene.entities.iter().position(|e| {
                     e.config.entity_type == EntityType::Player
                         && e.config.config_type == sonoro_gamesv_logic::component::entity::small::ConfigType::Character
                         && e.config.config_id == target_role
-                })
-            {
+                }) else {
+                    continue;
+                };
                 let net_id = scene.entities[idx].net_id;
-                let handle = scene.entity_handle(net_id);
-                found_ent = handle;
+                let Some(handle) = scene.entity_handle(net_id) else {
+                    continue;
+                };
+                let is_primary = target_role == primary_role || req.RoleId == 0;
+                let is_dead = scene.entities[idx]
+                    .attribute
+                    .as_ref()
+                    .is_some_and(|a| attributes::get_attr_value(a, EAttributeType::Life) <= 0);
+                if bi.Share && is_dead && bi.Buffs.iter().all(|bid| {
+                    state.assets.tables.buff.get_data_by_id(bid).is_none_or(|b| b.ExtraEffectID != 101)
+                }) {
+                    continue;
+                }
+                buff_targets.push(handle);
+
                 for &bid in &bi.Buffs {
                     let Some(b) = state.assets.tables.buff.get_data_by_id(&bid) else {
                         continue;
                     };
-                    if b.ExtraEffectID == 101 {
+                    if b.ExtraEffectID == 101 && is_primary {
                         let mut revived_ent = false;
                         if let Some(attr) = scene.entities[idx].attribute.as_mut() {
                             let life_max =
                                 attributes::get_attr_value(attr, EAttributeType::LifeMax).max(1);
                             let cur_life = attributes::get_attr_value(attr, EAttributeType::Life);
-                            let flat_hp = b
+                            let pct_permyriad = b
                                 .ExtraEffectParameters
                                 .first()
                                 .and_then(|s| s.trim().parse::<i32>().ok())
-                                .unwrap_or(0);
-                            let pct_permyriad = b
+                                .unwrap_or(500);
+                            let flat_hp = b
                                 .ExtraEffectParameters
                                 .get(1)
                                 .and_then(|s| s.trim().parse::<i32>().ok())
-                                .unwrap_or(500);
+                                .unwrap_or(0);
                             let pct_hp =
                                 ((i64::from(life_max) * i64::from(pct_permyriad)) / 10_000) as i32;
                             let heal_once = (flat_hp + pct_hp).max(1);
@@ -1461,43 +1507,95 @@ pub fn handle_buff_item_request(
                             }
                             let final_hp =
                                 attributes::get_attr_value(attr, EAttributeType::Life).max(0);
-                            modified_role = Some((target_role, final_hp));
+                            modified_roles.push((target_role, final_hp));
                         }
                         if revived_ent {
                             scene.entities[idx].dead_notified = false;
                         }
                         scene.mark_fsm_dirty(net_id, wake_reason::ATTRIBUTE);
-                    } else if (b.ExtraEffectID == 33 || b.ExtraEffectID == 34)
+                    } else if b.ExtraEffectID == 4
+                        && !is_dead
                         && let Some(attr) = scene.entities[idx].attribute.as_mut()
                     {
-                            let stamina_amt = b
-                                .ExtraEffectParameters
-                                .first()
-                                .and_then(|s| s.trim().parse::<f32>().ok())
-                                .map_or(4000, |v| (v.round() as i32 * 100).max(1))
-                                .saturating_mul(count);
-                            let ch = attributes::change_attr(
+                        let damage_id = b
+                            .ExtraEffectParameters
+                            .first()
+                            .and_then(|s| s.trim().parse::<i64>().ok())
+                            .unwrap_or(0);
+                        let heal_once = if let Some(dmg_cfg) =
+                            state.assets.tables.damage.get_data_by_id(&damage_id)
+                        {
+                            let life_max =
+                                attributes::get_attr_value(attr, EAttributeType::LifeMax).max(1);
+                            let rate_bp = dmg_cfg.RateLv.first().copied().unwrap_or(0);
+                            let p0 = dmg_cfg.FormulaParam1.first().copied().unwrap_or(0);
+                            let base_stat = attributes::get_attr_by_id(
                                 attr,
-                                EAttributeType::Strength,
-                                AttributeChangeType::Delta,
-                                AttributeValueType::Current,
-                                stamina_amt,
-                            );
-                            attributes::generate_attr_messages(&mut pack_data, net_id, attr, &ch);
+                                if dmg_cfg.RelatedProperty > 0 {
+                                    dmg_cfg.RelatedProperty
+                                } else {
+                                    EAttributeType::LifeMax.to_i32()
+                                },
+                            )
+                            .max(0);
+                            let cure_base = dmg_cfg.CureBaseValue.first().copied().unwrap_or(0);
+                            let scale_bp = if p0 > 0 { p0 } else { rate_bp };
+                            let pct_heal =
+                                (i64::from(base_stat) * i64::from(scale_bp) / 10_000) as i32;
+                            (pct_heal + cure_base.max(0)).clamp(1, life_max)
+                        } else {
+                            let life_max =
+                                attributes::get_attr_value(attr, EAttributeType::LifeMax).max(1);
+                            (life_max / 10).max(1)
+                        };
+                        let ch = attributes::change_attr(
+                            attr,
+                            EAttributeType::Life,
+                            AttributeChangeType::Delta,
+                            AttributeValueType::Current,
+                            heal_once.saturating_mul(count),
+                        );
+                        attributes::generate_attr_messages(&mut pack_data, net_id, attr, &ch);
+                        let final_hp =
+                            attributes::get_attr_value(attr, EAttributeType::Life).max(0);
+                        modified_roles.push((target_role, final_hp));
+                        scene.mark_fsm_dirty(net_id, wake_reason::ATTRIBUTE);
+                    } else if b.ExtraEffectID == 34
+                        && b.ExtraEffectParameters
+                            .first()
+                            .and_then(|s| s.trim().parse::<i32>().ok())
+                            == Some(EAttributeType::Strength.to_i32())
+                        && let Some(attr) = scene.entities[idx].attribute.as_mut()
+                    {
+                        let grow1 = b.ExtraEffectParametersGrow1.first().copied().unwrap_or(0);
+                        let grow2 = b.ExtraEffectParametersGrow2.first().copied().unwrap_or(0);
+                        let max_stamina =
+                            attributes::get_attr_value(attr, EAttributeType::StrengthMax).max(0);
+                        let once = ((i64::from(max_stamina) * i64::from(grow1) / 10_000
+                            + i64::from(grow2)) as i32)
+                            .max(1);
+                        let ch = attributes::change_attr(
+                            attr,
+                            EAttributeType::Strength,
+                            AttributeChangeType::Delta,
+                            AttributeValueType::Current,
+                            once.saturating_mul(count),
+                        );
+                        attributes::generate_attr_messages(&mut pack_data, net_id, attr, &ch);
                     }
                 }
             }
         }
 
-        if let Some((target_role, final_hp)) = modified_role
-            && let Some(role_info) = state.player_components.role.role_map.get_mut(&target_role)
-        {
-            role_info.current_hp = Some(final_hp);
-            events.enqueue(Event::RoleInfoModified {
-                player_id: state.player_id,
-                role_id: target_role,
-            });
-            state.dirty_saves.mark_role_dirty(target_role);
+        for (target_role, final_hp) in modified_roles {
+            if let Some(role_info) = state.player_components.role.role_map.get_mut(&target_role) {
+                role_info.current_hp = Some(final_hp);
+                events.enqueue(Event::RoleInfoModified {
+                    player_id: state.player_id,
+                    role_id: target_role,
+                });
+                state.dirty_saves.mark_role_dirty(target_role);
+            }
         }
         if !pack_data.is_empty() {
             let _ = state.conn.push_msg(
@@ -1516,7 +1614,7 @@ pub fn handle_buff_item_request(
                 role_ids: Vec::new(),
             });
         }
-        if let Some(ent) = found_ent {
+        for ent in buff_targets {
             let entries: Vec<BuffAdditionEntry> = bi
                 .Buffs
                 .iter()
@@ -1538,7 +1636,7 @@ pub fn handle_buff_item_request(
     Ok(BuffItemResponse {
         BuffItemInfo: Some(BuffItem {
             ItemId: req.ItemId,
-            CdTime: cd_until,
+            CdTime: cd_until_sec,
         }),
         RoleId: req.RoleId,
         ErrorCode: Some(ErrorCode::Success),

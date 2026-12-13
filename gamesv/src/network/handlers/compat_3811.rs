@@ -284,11 +284,12 @@ pub fn handle_third_party_share_request(
     })
 }
 
-fn is_level_play_hidden(info: &QuestInfo, lpid: i32) -> bool {
+fn hidden_level_play_group(info: &QuestInfo, lpid: i32) -> Option<String> {
     info.world
         .hidden_groups
         .iter()
-        .any(|grp| grp.level_plays.contains(&lpid))
+        .find(|grp| grp.level_plays.contains(&lpid))
+        .map(|grp| grp.group_key.clone())
 }
 
 pub fn handle_level_play_state_list_request(
@@ -306,11 +307,21 @@ pub fn handle_level_play_state_list_request(
             };
             for &lpid in &entry.LevelPlayIds {
                 let done = quest_info.completed_level_plays.contains(&lpid);
-                let hidden = is_level_play_hidden(quest_info, lpid);
-                let state_val = i32::from(done);
+                let hidden_group = hidden_level_play_group(quest_info, lpid);
+                let hidden = hidden_group.is_some();
+                let state_val = if hidden {
+                    5
+                } else if done {
+                    3
+                } else {
+                    0
+                };
                 rsp.LevelPlayStateDict.insert(lpid, state_val);
-                rsp.CompleteNumberDict.insert(lpid, state_val);
+                rsp.CompleteNumberDict.insert(lpid, i32::from(done));
                 rsp.HideDict.insert(lpid, hidden);
+                if let Some(group_key) = hidden_group {
+                    rsp.HideGroupInfoDict.insert(lpid, group_key.into_bytes());
+                }
                 rsp.IsUnlockDict.insert(lpid, !hidden);
             }
             rsp

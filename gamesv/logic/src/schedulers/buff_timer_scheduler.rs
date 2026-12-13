@@ -101,13 +101,14 @@ impl BuffTimerScheduler {
     }
 
     pub fn cancel_entity(&mut self, entity_id: i64) {
-        let mut index = 0;
-        while index < self.heap.len() {
-            if self.heap[index].entity_id == entity_id {
-                let _ = self.remove_at(index);
-            } else {
-                index += 1;
-            }
+        let targets: Vec<(i32, BuffTimerKind)> = self
+            .heap
+            .iter()
+            .filter(|e| e.entity_id == entity_id)
+            .map(|e| (e.handle_id, e.kind))
+            .collect();
+        for (handle_id, kind) in targets {
+            self.cancel(entity_id, handle_id, kind);
         }
     }
 

@@ -446,7 +446,7 @@ impl AssetsDb {
         let mut out = Vec::new();
         if area_id != 0 {
             let mut stmt = guard.conn.prepare_cached(
-                "SELECT entity_id FROM level_entities WHERE area_id = ?1 AND exploratory_degree = ?2 LIMIT 32",
+                "SELECT entity_id FROM level_entities WHERE area_id = ?1 AND exploratory_degree = ?2 ORDER BY entity_id",
             )?;
             let mut rows = stmt.query(params![area_id, exp_degree])?;
             while let Some(row) = rows.next()? {
@@ -457,7 +457,7 @@ impl AssetsDb {
             }
         } else {
             let mut stmt = guard.conn.prepare_cached(
-                "SELECT entity_id FROM level_entities WHERE exploratory_degree = ?1 LIMIT 32",
+                "SELECT entity_id FROM level_entities WHERE exploratory_degree = ?1 ORDER BY entity_id",
             )?;
             let mut rows = stmt.query(params![exp_degree])?;
             while let Some(row) = rows.next()? {
@@ -480,7 +480,7 @@ impl AssetsDb {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = guard.conn.prepare_cached(
-            "SELECT entity_id FROM level_entities WHERE map_id = ?1 AND blueprint_type = ?2 LIMIT 32",
+            "SELECT entity_id FROM level_entities WHERE map_id = ?1 AND blueprint_type = ?2 ORDER BY entity_id",
         )?;
         let mut rows = stmt.query(params![map_id, bp])?;
         let mut out = Vec::new();
@@ -1562,7 +1562,9 @@ impl AssetsDb {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = guard.conn.prepare_cached(
-            "SELECT map_id, entity_id, data FROM level_entities WHERE data LIKE '%EntityGroupComponent%'",
+            "SELECT map_id, entity_id, data FROM level_entities \
+             WHERE data LIKE '%EntityGroupComponent%' \
+             OR blueprint_type IN (SELECT DISTINCT blueprint_type FROM template_configs WHERE data LIKE '%EntityGroupComponent%')",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
@@ -1578,7 +1580,9 @@ impl AssetsDb {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = guard.conn.prepare_cached(
-            "SELECT map_id, entity_id, data FROM level_entities WHERE data LIKE '%TargetGearGroupComponent%'",
+            "SELECT map_id, entity_id, data FROM level_entities \
+             WHERE data LIKE '%TargetGearGroupComponent%' \
+             OR blueprint_type IN (SELECT DISTINCT blueprint_type FROM template_configs WHERE data LIKE '%TargetGearGroupComponent%')",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
@@ -1594,7 +1598,9 @@ impl AssetsDb {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = guard.conn.prepare_cached(
-            "SELECT map_id, entity_id, data FROM level_entities WHERE data LIKE '%ExitConfig%'",
+            "SELECT map_id, entity_id, data FROM level_entities \
+             WHERE data LIKE '%ExitConfig%' \
+             OR blueprint_type IN (SELECT DISTINCT blueprint_type FROM template_configs WHERE data LIKE '%ExitConfig%')",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
@@ -1610,7 +1616,9 @@ impl AssetsDb {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut stmt = guard.conn.prepare_cached(
-            "SELECT map_id, idx FROM level_entities WHERE data LIKE '%PasserbyNpcSpawnComponent%'",
+            "SELECT map_id, idx FROM level_entities \
+             WHERE data LIKE '%PasserbyNpcSpawnComponent%' \
+             OR blueprint_type IN (SELECT DISTINCT blueprint_type FROM template_configs WHERE data LIKE '%PasserbyNpcSpawnComponent%')",
         )?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
@@ -2111,11 +2119,11 @@ mod tests {
 
     #[test]
     fn assets_db_queries_real_db_when_built() {
-        let db_path = Path::new("/root/wuwa-server/assets/assets.db");
+        let db_path = test_assets_db_path();
         if !db_path.exists() {
             return;
         }
-        let db = AssetsDb::open(db_path).unwrap();
+        let db = AssetsDb::open(&db_path).unwrap();
         let first = db.get_level_entity_by_idx(0).expect("first entity");
         let second = db.get_level_entity_by_idx(0).expect("cached entity");
         assert!(Arc::ptr_eq(&first, &second));
@@ -2123,4 +2131,14 @@ mod tests {
         let suns = db.query_sun_spirit_entities().unwrap();
         assert!(!suns.is_empty());
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_assets_db_path() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("ASSETS_DB_PATH")
+        && !p.is_empty()
+    {
+        return std::path::PathBuf::from(p);
+    }
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/assets.db")
 }

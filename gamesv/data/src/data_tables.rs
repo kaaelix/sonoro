@@ -235,6 +235,7 @@ pub struct DataTables {
     pub ai_sense_group: Table<crate::tables::ai_sense_group::AiSenseGroup, i32>,
     pub phantom_item: Table<crate::tables::phantom_item::PhantomItem, i32>,
     pub phantom_skill: Table<crate::tables::phantom_skill::PhantomSkill, i32>,
+    pub phantom_skill_by_skill_id: HashMap<i32, Vec<usize>>,
     pub phantom_summon_group: Table<crate::tables::phantom_summon_group::PhantomSummonGroup, i32>,
     pub phantom_fetter: Table<crate::tables::phantom_fetter::PhantomFetter, i32>,
     pub phantom_fetter_group: Table<crate::tables::phantom_fetter_group::PhantomFetterGroup, i32>,
@@ -279,7 +280,7 @@ pub struct DataTables {
     pub trial_phantom_prop_item: Table<crate::tables::trial_phantom_prop_item::TrialPhantomPropItem, i32>,
     pub trail_phantom_prop: Table<crate::tables::trail_phantom_prop::TrailPhantomProp, i32>,
     pub pay_shop: Table<crate::tables::pay_shop::PayShop, i32>,
-    pub pay_shop_tab: Table<crate::tables::pay_shop_tab::PayShopTab, i32>,
+    pub pay_shop_tab: Table<crate::tables::pay_shop_tab::PayShopTab, (i32, i32)>,
     pub pay_shop_recommend: Table<crate::tables::pay_shop_recommend::PayShopRecommend, i32>,
     pub shop_info: Table<crate::tables::shop_info::ShopInfo, i32>,
     pub shop_fixed: Table<crate::tables::shop_fixed::ShopFixed, i32>,
@@ -518,7 +519,14 @@ impl DataTables {
         let hardness_mode = load_table(db.as_deref(), base_path, "HardnessMode.json", "HardnessMode", |item: &crate::tables::hardness_mode::HardnessMode| item.Id)?;
         let ai_sense_group = load_table(db.as_deref(), base_path, "AiSenseGroup.json", "AiSenseGroup", |item: &crate::tables::ai_sense_group::AiSenseGroup| item.Id)?;
         let phantom_item = load_table(db.as_deref(), base_path, "PhantomItem.json", "PhantomItem", |item: &crate::tables::phantom_item::PhantomItem| item.ItemId)?;
-        let phantom_skill = load_table(db.as_deref(), base_path, "PhantomSkill.json", "PhantomSkill", |item: &crate::tables::phantom_skill::PhantomSkill| item.PhantomSkillId)?;
+        let phantom_skill = load_table(db.as_deref(), base_path, "PhantomSkill.json", "PhantomSkill", |item: &crate::tables::phantom_skill::PhantomSkill| item.Id)?;
+        let mut phantom_skill_by_skill_id: HashMap<i32, Vec<usize>> = HashMap::new();
+        for (idx, item) in phantom_skill.items.iter().enumerate() {
+            phantom_skill_by_skill_id
+                .entry(item.PhantomSkillId)
+                .or_default()
+                .push(idx);
+        }
         let phantom_summon_group = load_table(db.as_deref(), base_path, "PhantomSummonGroup.json", "PhantomSummonGroup", |item: &crate::tables::phantom_summon_group::PhantomSummonGroup| item.Id)?;
         let phantom_fetter = load_table(db.as_deref(), base_path, "PhantomFetter.json", "PhantomFetter", |item: &crate::tables::phantom_fetter::PhantomFetter| item.Id)?;
         let phantom_fetter_group = load_table(db.as_deref(), base_path, "PhantomFetterGroup.json", "PhantomFetterGroup", |item: &crate::tables::phantom_fetter_group::PhantomFetterGroup| item.Id)?;
@@ -598,7 +606,7 @@ impl DataTables {
             load_table_from_disk(base_path, "TrailPhantomProp.json", |item: &crate::tables::trail_phantom_prop::TrailPhantomProp| item.Id)?
         };
         let pay_shop = load_table(db.as_deref(), base_path, "PayShop.json", "PayShop", |item: &crate::tables::pay_shop::PayShop| item.Id)?;
-        let pay_shop_tab = load_table(db.as_deref(), base_path, "PayShopTab.json", "PayShopTab", |item: &crate::tables::pay_shop_tab::PayShopTab| item.TabId)?;
+        let pay_shop_tab = load_table(db.as_deref(), base_path, "PayShopTab.json", "PayShopTab", |item: &crate::tables::pay_shop_tab::PayShopTab| (item.ShopId, item.TabId))?;
         let pay_shop_recommend = load_table(db.as_deref(), base_path, "PayShopRecommend.json", "PayShopRecommend", |item: &crate::tables::pay_shop_recommend::PayShopRecommend| item.Id)?;
         let shop_info = load_table(db.as_deref(), base_path, "ShopInfo.json", "ShopInfo", |item: &crate::tables::shop_info::ShopInfo| item.Id)?;
         let shop_fixed = load_table(db.as_deref(), base_path, "ShopFixed.json", "ShopFixed", |item: &crate::tables::shop_fixed::ShopFixed| item.Id)?;
@@ -768,6 +776,7 @@ impl DataTables {
             ai_sense_group,
             phantom_item,
             phantom_skill,
+            phantom_skill_by_skill_id,
             phantom_summon_group,
             phantom_fetter,
             phantom_fetter_group,
@@ -1229,7 +1238,7 @@ impl DataTables {
                 });
             }
         }
-        if let Some(main_role) = self.main_role_config.get_data_by_id(&role_id)
+        if let Some(main_role) = self.main_role_config.get_data_by_id(&resolved_role_id)
             && let Some(tag_buff_id) = main_role_tag_buff_id(main_role.Gender)
         {
             results.push(BuffAdditionEntry {
@@ -1244,7 +1253,7 @@ impl DataTables {
         } else {
             &self.concerto_exceptions
         };
-        if !concerto_exceptions.contains(&role_id) {
+        if !concerto_exceptions.contains(&resolved_role_id) {
             results.push(BuffAdditionEntry {
                 id: 1101002011,
                 stack_count: 0,

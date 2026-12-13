@@ -340,7 +340,7 @@ pub fn handle_fishing_cabin_put_request(
         pc.info.fishing.cabin_items.remove(pos);
     }
     upsert_cabin_items(ctype, req.Id, &req.LeftFishingItems, &mut pc.info);
-    upsert_cabin_items(ctype, req.Id, &req.RightFishingItems, &mut pc.info);
+    upsert_cabin_items(CabinType::ShipCabin.to_i32(), 1, &req.RightFishingItems, &mut pc.info);
     state.dirty_saves.mark_progress_dirty();
     Ok(FishingCabinPutResponse {
         ErrorCode: Some(ErrorCode::Success),
@@ -351,13 +351,13 @@ fn sell_fish_value(assets: &Assets, rec: &FishingCabinItem) -> i32 {
     if let Some(row) = assets.tables.fishing_item.get_data_by_id(&rec.item_id) {
         if let Some(&p) = row
             .Price
-            .get(rec.quality.max(0) as usize)
+            .get(rec.cup.max(0) as usize)
             .or_else(|| row.Price.first())
         {
             return p.max(0);
         }
     }
-    0
+    rec.price.max(0)
 }
 
 pub fn handle_fishing_sell_request(
@@ -408,6 +408,13 @@ pub fn handle_fishing_quick_sell_request(
     let cage_type = CabinType::Cage.to_i32();
     let mut total_coins = 0i32;
     let mut keep = Vec::new();
+    let orig_len = state
+        .player_components
+        .progress
+        .info
+        .fishing
+        .cabin_items
+        .len();
     for rec in state
         .player_components
         .progress
@@ -422,15 +429,7 @@ pub fn handle_fishing_quick_sell_request(
             keep.push(rec);
         }
     }
-    let sold_any = keep.len()
-        < state
-            .player_components
-            .progress
-            .info
-            .fishing
-            .cabin_items
-            .len()
-        || total_coins > 0;
+    let sold_any = keep.len() < orig_len || total_coins > 0;
     state.player_components.progress.info.fishing.cabin_items = keep;
     if sold_any {
         state.player_components.progress.info.fishing.total_sold = state
@@ -1336,15 +1335,16 @@ pub fn handle_fishing_quick_sell_preview_request(
     state: &mut State,
     _req: FishingQuickSellPreviewRequest,
 ) -> Result<FishingQuickSellPreviewResponse, String> {
-    let total: i32 = state
-        .player_components
-        .progress
-        .info
-        .fishing
-        .cabin_items
-        .iter()
-        .map(|rec| sell_fish_value(&state.assets, rec))
-        .sum();
+    let cage_type = CabinType::Cage.to_i32();
+    let mut total = 0i32;
+    let mut sell_items = Vec::new();
+    for rec in &state.player_components.progress.info.fishing.cabin_items {
+        if rec.cabin_type == cage_type {
+            continue;
+        }
+        total = total.saturating_add(sell_fish_value(&state.assets, rec));
+        sell_items.push(cabin_item_to_pb(rec));
+    }
     let mut reward_items = BTreeMap::new();
     if total > 0 {
         reward_items.insert(80100001, total);
@@ -1352,7 +1352,7 @@ pub fn handle_fishing_quick_sell_preview_request(
     Ok(FishingQuickSellPreviewResponse {
         ErrorCode: Some(ErrorCode::Success),
         RewardItems: reward_items,
-        SellItems: Vec::new(),
+        SellItems: sell_items,
     })
 }
 

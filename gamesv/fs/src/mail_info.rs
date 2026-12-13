@@ -70,6 +70,15 @@ impl MailEntry {
         self.is_favorite || (self.state & state::FAVORITE) != 0
     }
 
+    pub fn set_favorite(&mut self, fav: bool) {
+        self.is_favorite = fav;
+        if fav {
+            self.state |= state::FAVORITE;
+        } else {
+            self.state &= !state::FAVORITE;
+        }
+    }
+
     pub fn wire_state(&self) -> i32 {
         if self.is_favorite() {
             self.state | state::FAVORITE
@@ -185,7 +194,7 @@ impl MailInfo {
     pub fn prune_expired(&mut self, now_sec: i64) -> bool {
         let before = self.mails.len();
         self.mails
-            .retain(|m| !(m.expiry_time > 0 && m.expiry_time <= now_sec));
+            .retain(|m| m.is_favorite() || !(m.expiry_time > 0 && m.expiry_time <= now_sec));
         self.mails.len() != before
     }
 

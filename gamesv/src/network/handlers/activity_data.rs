@@ -169,6 +169,53 @@ fn cond_done(cond_ctx: Option<&EvalContext<'_>>, cond_group_id: i32) -> bool {
         || cond_ctx.is_some_and(|c| condition::eval_condition_group(c, cond_group_id))
 }
 
+fn extract_embedded_cond_group(obj: &serde_json::Map<String, Value>) -> i32 {
+    for key in ["Title", "Desc", "TaskDes", "TargetName", "RewardName"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str)
+            && let Some(rest) = s.strip_prefix("ConditionGroup_")
+        {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(cg) = digits.parse::<i32>()
+                && cg > 0
+            {
+                return cg;
+            }
+        }
+    }
+    0
+}
+
+fn eval_row_task_progress(
+    obj: &serde_json::Map<String, Value>,
+    progress: &PlayerProgressComponent,
+    cond_ctx: Option<&EvalContext<'_>>,
+) -> (bool, i32, i32) {
+    let cg = j_i32(obj, "ConditionGroup").max(j_i32(obj, "ConditionGroupId"));
+    if cg > 0 {
+        let done = cond_done(cond_ctx, cg);
+        return (done, i32::from(done), 1);
+    }
+    let emb_cg = extract_embedded_cond_group(obj);
+    if emb_cg > 0 {
+        let done = cond_done(cond_ctx, emb_cg);
+        return (done, i32::from(done), 1);
+    }
+    let qid = j_i32(obj, "QuestId");
+    if qid > 0 {
+        let done = cond_ctx.is_some_and(|c| c.quest_comp.info.has_finished_quest(qid));
+        return (done, i32::from(done), 1);
+    }
+    let thresh = j_i32(obj, "TaskThreshold");
+    if thresh > 0 {
+        let cur = progress
+            .info
+            .get_key_int("ssign:draw_idx")
+            .clamp(0, i64::from(thresh)) as i32;
+        return (cur >= thresh, cur, thresh);
+    }
+    (true, 1, 1)
+}
+
 fn cond_task_list_from_rows(
     rows: &[serde_json::Map<String, Value>],
     progress: &PlayerProgressComponent,
@@ -182,10 +229,10 @@ fn cond_task_list_from_rows(
             if id <= 0 {
                 return None;
             }
-            let cg = j_i32(obj, "ConditionGroup").max(j_i32(obj, "ConditionGroupId"));
             let taken = claim_matches_id(claims, claim_prefix, id);
-            let done = taken || (cg > 0 && cond_done(cond_ctx, cg));
-            Some(make_cond_task(id, taken, done, i32::from(done), 1))
+            let (eval_done, cur, tgt) = eval_row_task_progress(obj, progress, cond_ctx);
+            let done = taken || eval_done;
+            Some(make_cond_task(id, taken, done, if taken { tgt } else { cur }, tgt))
         })
         .collect()
 }
@@ -203,10 +250,10 @@ fn act_task_list_from_rows(
             if id <= 0 {
                 return None;
             }
-            let cg = j_i32(obj, "ConditionGroup").max(j_i32(obj, "ConditionGroupId"));
             let taken = claim_matches_id(claims, claim_prefix, id);
-            let done = taken || (cg > 0 && cond_done(cond_ctx, cg));
-            Some(make_act_task(id, taken, done, i32::from(done), 1))
+            let (eval_done, cur, tgt) = eval_row_task_progress(obj, progress, cond_ctx);
+            let done = taken || eval_done;
+            Some(make_act_task(id, taken, done, if taken { tgt } else { cur }, tgt))
         })
         .collect()
 }
@@ -919,9 +966,13 @@ pub fn build_activity_data(
                     if lid <= 0 {
                         return None;
                     }
-                    let s1 = info.get_key_int(&format!("mow:s1:{lid}")).max(0) as i32;
-                    let s2 = info.get_key_int(&format!("mow:s2:{lid}")).max(0) as i32;
-                    let total = s1 + s2;
+                    let s1 = info
+                        .get_key_int(&format!("mow:s1:{lid}"))
+                        .clamp(0, i64::from(i32::MAX)) as i32;
+                    let s2 = info
+                        .get_key_int(&format!("mow:s2:{lid}"))
+                        .clamp(0, i64::from(i32::MAX)) as i32;
+                    let total = s1.saturating_add(s2);
                     let mut rstatus = BTreeMap::new();
                     for rv in all_rewards.iter().filter_map(|v| v.as_object()) {
                         if j_i32(rv, "MowTowerLevelsId") != lid {
@@ -980,15 +1031,18 @@ pub fn build_activity_data(
                 cond_ctx,
                 "map_travel:task:",
             );
-            let soar = rows_for_activity(assets, "MapTravelConfig", id)
-                .iter()
-                .filter_map(|o| {
-                    let lid = j_i32(o, "Id");
-                    (lid > 0).then_some(SoarLevelPlayInfo {
-                        SoarLevelPlatId: lid,
-                        HistorySoarScore: info.get_key_int(&format!("soar:score:{lid}")).max(0) as i32,
-                        ReceiveIds: Vec::new(),
-                    })
+            let max_soar_lv = rows_for_activity(assets, "MapTravelConfig", id)
+                .first()
+                .map(|o| j_i32(o, "MaxLevel"))
+                .unwrap_or(10)
+                .max(1);
+            let soar = (1..=max_soar_lv)
+                .map(|lid| SoarLevelPlayInfo {
+                    SoarLevelPlatId: lid,
+                    HistorySoarScore: info
+                        .get_key_int(&format!("soar:score:{lid}"))
+                        .clamp(0, i64::from(i32::MAX)) as i32,
+                    ReceiveIds: Vec::new(),
                 })
                 .collect();
             ActivityDataDataOneof::MapTravelActivityData(MapTravelActivityData {
@@ -1626,7 +1680,8 @@ pub fn build_activity_data(
                     FloroRanchMilestoneData: milestones,
                     FloroRanchSubDungeonData: sub_dungeons,
                     ConditionTask: tasks,
-                    IsReadComic: info.get_key_int("floro:anim") > 0,
+                    IsReadComic: info.has_claim(&format!("fr:anim:{id}"))
+                        || info.get_key_int("floro:anim") > 0,
                     FloroRangeUnlockTime: begin_s,
                     FloroRangeEndTime: end_s,
                     ..Default::default()
@@ -1644,14 +1699,22 @@ pub fn build_activity_data(
                         if rid <= 0 {
                             return None;
                         }
+                        let target = j_i32(o, "Target").max(1);
+                        let need_item = j_i32(o, "NeedItemId");
+                        let owned = if need_item > 0 {
+                            cond_ctx.map_or(0, |c| c.inventory_comp.info.normal_item_count(need_item))
+                        } else {
+                            target
+                        };
                         let taken = claim_matches_id(claims, "trap_sp_rw:", rid);
+                        let done = taken || owned >= target;
                         Some(TrapDefenseRewardData {
                             ActivityServerRewardItemData: Some(make_cond_task(
                                 rid,
                                 taken,
-                                taken,
-                                i32::from(taken),
-                                1,
+                                done,
+                                if taken { target } else { owned.min(target) },
+                                target,
                             )),
                             StartTime: begin_s,
                             EndTime: end_s,
@@ -1672,6 +1735,8 @@ pub fn build_activity_data(
                     EndTime: end_s,
                 });
             }
+            let trap_played = info.has_claim("trap:preview_done")
+                || !claims.is_empty();
             let rws = rows_for_activity(assets, "TrapDefenseReward", id)
                 .iter()
                 .filter_map(|o| {
@@ -1680,9 +1745,14 @@ pub fn build_activity_data(
                         return None;
                     }
                     let taken = claim_matches_id(claims, "trapdef:rw:", rid);
+                    let done = taken || trap_played;
                     Some(TrapDefenseRewardData {
                         ActivityServerRewardItemData: Some(make_cond_task(
-                            rid, taken, taken, i32::from(taken), 1,
+                            rid,
+                            taken,
+                            done,
+                            i32::from(done),
+                            1,
                         )),
                         StartTime: begin_s,
                         EndTime: end_s,
@@ -1693,11 +1763,12 @@ pub fn build_activity_data(
                 .iter()
                 .filter_map(|o| {
                     let aid = j_i32(o, "Id");
+                    let max_lv = j_i32(o, "MaxLevel").max(1);
                     (aid > 0).then(|| TrapDefenseAuxiliaryData {
                         Id: aid,
-                        Level: (info.get_key_int(&format!("trap:aux_lv:{aid}")) as i32).max(1),
+                        Level: (info.get_key_int(&format!("trap:aux_lv:{aid}")) as i32).clamp(1, max_lv),
                         Branch: info.get_key_int(&format!("trap:aux_br:{aid}")) as i32,
-                        MaxLevel: j_i32(o, "MaxLevel").max(1),
+                        MaxLevel: max_lv,
                     })
                 })
                 .collect();
@@ -1705,11 +1776,12 @@ pub fn build_activity_data(
                 .iter()
                 .filter_map(|o| {
                     let bid = j_i32(o, "Id");
+                    let max_lv = j_i32(o, "MaxLevel").max(1);
                     (bid > 0).then(|| TrapDefenseBuildingData {
                         Id: bid,
-                        Level: (info.get_key_int(&format!("trap:bld_lv:{bid}")) as i32).max(1),
+                        Level: (info.get_key_int(&format!("trap:bld_lv:{bid}")) as i32).clamp(1, max_lv),
                         Branch: info.get_key_int(&format!("trap:bld_br:{bid}")) as i32,
-                        MaxLevel: j_i32(o, "MaxLevel").max(1),
+                        MaxLevel: max_lv,
                         ..Default::default()
                     })
                 })
@@ -1800,117 +1872,20 @@ pub fn build_activity_data(
             })
         }
         ActivityType::HonamiStory => {
-            let areas = rows_for_activity(assets, "HonamiStoryArea", id)
-                .iter()
-                .filter_map(|o| {
-                    let aid = j_i32(o, "Id");
-                    (aid > 0).then_some(HonamiStoryAreaConfig {
-                        AreaId: aid,
-                        Status: 1,
-                        SecreteStatus: 0,
-                    })
-                })
-                .collect();
-            let mascots = rows_for_activity(assets, "HonamiStoryMascot", id)
-                .iter()
-                .filter_map(|o| {
-                    let mid = j_i32(o, "Id");
-                    (mid > 0).then_some(HonamiStoryMascotConfig {
-                        MascotId: mid,
-                        State: if claim_matches_id(claims, "honami_mascot:", mid) {
-                            2
-                        } else {
-                            0
-                        },
-                    })
-                })
-                .collect();
-            let items = rows_for_activity(assets, "HonamiStoryItemCollection", id)
-                .iter()
-                .filter_map(|o| {
-                    let iid = j_i32(o, "ItemId");
-                    (iid > 0).then_some(HonamiStoryItemCollectionConfig {
-                        Id: iid,
-                        Status: i32::from(claim_matches_id(claims, "honami:col:", iid)),
-                    })
-                })
-                .collect();
-            // 3.8 HonamiStoryActivityInfo wire tags: 6=LimitTask, 7=AreaTask, 14=ResidentTask.
-            let lim_tasks = cond_task_list_from_rows(
-                &rows_for_activity(assets, "HonamiStoryLimitTask", id),
-                progress_comp,
-                cond_ctx,
-                "honami:lim:",
-            );
-            let area_tasks = cond_task_list_from_rows(
-                &rows_for_activity(assets, "HonamiStoryAreaTask", id),
-                progress_comp,
-                cond_ctx,
-                "honami:area_task:",
-            );
-            let res_tasks = cond_task_list_from_rows(
-                &rows_for_activity(assets, "HonamiStoryResidentTask", id),
-                progress_comp,
-                cond_ctx,
-                "honami:perm:",
-            );
-            let mut activated_talents = Vec::new();
-            let mut talent_infos = Vec::new();
-            for o in rows_for_activity(assets, "HonamiStoryTalent", id) {
-                let tid = j_i32(&o, "Id");
-                if tid <= 0 {
-                    continue;
-                }
-                let unlocked = claims.iter().any(|c| c == &format!("honami:talent:{tid}"));
-                if unlocked {
-                    activated_talents.push(tid);
-                }
-                talent_infos.push(TalentInfoData {
-                    TalentId: tid,
-                    State: i32::from(unlocked),
-                });
-            }
-            let scores = rows_for_activity(assets, "HonamiStoryScoreReward", id)
-                .iter()
-                .filter_map(|o| {
-                    let rid = j_i32(o, "Id");
-                    (rid > 0).then_some(HonamiStoryScoreRewardInfo {
-                        ScoreRewardId: rid,
-                        Status: if claim_matches_id(claims, "honami:score:", rid) { 2 } else { 0 },
-                    })
-                })
-                .collect();
+            let parts = build_honami_story_parts(assets, progress_comp, cond_ctx, id);
             ActivityDataDataOneof::HonamiStoryActivityData(HonamiStoryActivityData {
-                PlayerBagInfo: Some(HonamiStoryPlayerBagInfo {
-                    Warehouse: Some(HonamiStoryBackpack {
-                        BackpackId: 1,
-                        Width: 7,
-                        Capacity: 385,
-                        Items: Vec::new(),
-                    }),
-                    EquipRack: Some(HonamiStoryBackpack {
-                        BackpackId: 2,
-                        Width: 7,
-                        Capacity: 63,
-                        Items: Vec::new(),
-                    }),
-                    RoleEquipList: Vec::new(),
-                    UnlockedWeaponIds: Vec::new(),
-                }),
-                ActivatedTalentId: activated_talents,
-                ItemCollectionList: items,
-                MascotConfigList: mascots,
-                AreaConfigList: areas,
-                PermanentTaskData: lim_tasks,
-                LimitTaskData: area_tasks,
-                ScoreRewardInfo: scores,
-                LifeSupportLevel: info
-                    .get_key_int("honami:life")
-                    .max(info.get_key_int("honami:ls_lv"))
-                    .max(1) as i32,
-                TalentInfos: talent_infos,
-                ItemCollectionInfos: res_tasks,
-                TotalRevenue: info.get_key_int("honami:revenue").max(0) as i32,
+                PlayerBagInfo: Some(parts.bag),
+                ActivatedTalentId: parts.activated_talents,
+                ItemCollectionList: parts.items,
+                MascotConfigList: parts.mascots,
+                AreaConfigList: parts.areas,
+                PermanentTaskData: parts.lim_tasks,
+                LimitTaskData: parts.area_tasks,
+                ScoreRewardInfo: parts.scores,
+                LifeSupportLevel: parts.life_support_level,
+                TalentInfos: parts.talent_data_infos,
+                ItemCollectionInfos: parts.res_tasks,
+                TotalRevenue: parts.total_revenue,
                 ..Default::default()
             })
         }
@@ -2409,9 +2384,20 @@ pub fn build_activity_data(
                 .iter()
                 .filter_map(|o| {
                     let rid = j_i32(o, "Id");
+                    let group_id = j_i32(o, "GradeUpGroup");
+                    let max_lv = assets
+                        .raw_json_cached("PinballRoleLevelConfig")
+                        .iter()
+                        .filter_map(|v| v.as_object())
+                        .filter(|r| group_id <= 0 || j_i32(r, "GroupId") == group_id)
+                        .map(|r| j_i32(r, "Level"))
+                        .max()
+                        .unwrap_or(40)
+                        .max(1);
                     (rid > 0).then(|| PinballRoleData {
                         ConfigId: rid,
-                        RoleLevel: (info.get_key_int(&format!("pinball:role_lv:{rid}")) as i32).max(1),
+                        RoleLevel: (info.get_key_int(&format!("pinball:role_lv:{rid}")) as i32)
+                            .clamp(1, max_lv),
                     })
                 })
                 .collect();
@@ -2758,7 +2744,14 @@ pub fn build_activity_data(
                     (rid > 0 && claim_matches_id(claims, "db:score:", rid)).then_some(rid)
                 })
                 .collect();
+            let dango_tasks = cond_task_list_from_rows(
+                &rows_for_activity(assets, "DangoBrawlReward", id),
+                progress_comp,
+                cond_ctx,
+                "db:task:",
+            );
             ActivityDataDataOneof::DangoBrawlActivityInfo(DangoBrawlActivityInfo {
+                ConditionTasks: dango_tasks,
                 ChallengeInfos: chs,
                 RewardScoreIds: rws,
                 ..Default::default()
@@ -2866,8 +2859,30 @@ pub fn build_activity_data(
                 cond_ctx,
                 "regress:task:",
             );
+            let bonus_rws: Vec<i32> = assets
+                .raw_json_cached("RegressBonusReward")
+                .iter()
+                .filter_map(|v| v.as_object())
+                .filter_map(|o| {
+                    let bid = j_i32(o, "Id");
+                    (bid > 0 && claim_matches_id(claims, "reg_bonus:", bid)).then_some(bid)
+                })
+                .collect();
+            let disp_id = assets
+                .raw_json_cached("RegressDisposableReward")
+                .iter()
+                .filter_map(|v| v.as_object())
+                .find_map(|o| {
+                    let did = j_i32(o, "Id");
+                    (did > 0).then_some(did)
+                })
+                .unwrap_or(105_000_001);
             ActivityDataDataOneof::ActivityRegressData(ActivityRegressData {
                 TaskProgressReward: tasks,
+                TaskScoreRewardId: bonus_rws.clone(),
+                PayScoreRewards: bonus_rws,
+                DisposableReward: claim_matches_id(claims, "reg_disp:", disp_id)
+                    || claim_matches_id(claims, "reg_disp:", 1),
                 EndTime: end_s,
                 RefreshTime: end_s,
                 Grade: 1,
@@ -2876,4 +2891,185 @@ pub fn build_activity_data(
         }
         _ => return None,
     })
+}
+
+pub struct HonamiStorySharedParts {
+    pub bag: HonamiStoryPlayerBagInfo,
+    pub areas: Vec<HonamiStoryAreaConfig>,
+    pub mascots: Vec<HonamiStoryMascotConfig>,
+    pub items: Vec<HonamiStoryItemCollectionConfig>,
+    pub lim_tasks: Vec<ConditionTask>,
+    pub area_tasks: Vec<ConditionTask>,
+    pub res_tasks: Vec<ConditionTask>,
+    pub activated_talents: Vec<i32>,
+    pub talent_data_infos: Vec<TalentInfoData>,
+    pub talent_wire_infos: Vec<HonamiStoryTalentInfo>,
+    pub scores: Vec<HonamiStoryScoreRewardInfo>,
+    pub life_support_level: i32,
+    pub total_revenue: i32,
+}
+
+pub fn build_honami_story_parts(
+    assets: &Assets,
+    progress_comp: &PlayerProgressComponent,
+    cond_ctx: Option<&EvalContext<'_>>,
+    id: i32,
+) -> HonamiStorySharedParts {
+    let info = &progress_comp.info;
+    let claims = &info.dynamic.claims;
+    let areas = rows_for_activity(assets, "HonamiStoryArea", id)
+        .iter()
+        .filter_map(|o| {
+            let aid = j_i32(o, "Id");
+            (aid > 0).then_some(HonamiStoryAreaConfig {
+                AreaId: aid,
+                Status: 1,
+                SecreteStatus: if claim_matches_id(claims, "honami_sec:", aid) { 2 } else { 0 },
+            })
+        })
+        .collect();
+    let mascots = rows_for_activity(assets, "HonamiStoryMascot", id)
+        .iter()
+        .filter_map(|o| {
+            let mid = j_i32(o, "Id");
+            (mid > 0).then_some(HonamiStoryMascotConfig {
+                MascotId: mid,
+                State: if claim_matches_id(claims, "honami_mascot:", mid) {
+                    2
+                } else {
+                    0
+                },
+            })
+        })
+        .collect();
+    let items = rows_for_activity(assets, "HonamiStoryItemCollection", id)
+        .iter()
+        .filter_map(|o| {
+            let iid = j_i32(o, "ItemId");
+            (iid > 0).then_some(HonamiStoryItemCollectionConfig {
+                Id: iid,
+                Status: if claim_matches_id(claims, "honami:col:", iid) {
+                    2
+                } else {
+                    0
+                },
+            })
+        })
+        .collect();
+    let lim_tasks = cond_task_list_from_rows(
+        &rows_for_activity(assets, "HonamiStoryLimitTask", id),
+        progress_comp,
+        cond_ctx,
+        "honami:lim:",
+    );
+    let area_tasks = cond_task_list_from_rows(
+        &rows_for_activity(assets, "HonamiStoryAreaTask", id),
+        progress_comp,
+        cond_ctx,
+        "honami:area_task:",
+    );
+    let res_tasks = cond_task_list_from_rows(
+        &rows_for_activity(assets, "HonamiStoryResidentTask", id),
+        progress_comp,
+        cond_ctx,
+        "honami:perm:",
+    );
+    let mut activated_talents = Vec::new();
+    let mut talent_data_infos = Vec::new();
+    let mut talent_wire_infos = Vec::new();
+    let talent_rows = rows_for_activity(assets, "HonamiStoryTalent", id);
+    if talent_rows.is_empty() {
+        for c in claims {
+            if let Some(tid) = c.strip_prefix("honami:talent:").and_then(|s| s.parse::<i32>().ok())
+                && tid > 0
+            {
+                activated_talents.push(tid);
+                talent_data_infos.push(TalentInfoData {
+                    TalentId: tid,
+                    State: 2,
+                });
+                talent_wire_infos.push(HonamiStoryTalentInfo {
+                    TalentId: tid,
+                    Status: 2,
+                });
+            }
+        }
+    }
+    for o in talent_rows {
+        let tid = j_i32(&o, "Id");
+        if tid <= 0 {
+            continue;
+        }
+        let unlocked = claims.iter().any(|c| c == &format!("honami:talent:{tid}"));
+        if unlocked {
+            activated_talents.push(tid);
+        }
+        let state_val = if unlocked { 2 } else { 0 };
+        talent_data_infos.push(TalentInfoData {
+            TalentId: tid,
+            State: state_val,
+        });
+        talent_wire_infos.push(HonamiStoryTalentInfo {
+            TalentId: tid,
+            Status: state_val,
+        });
+    }
+    let scores = rows_for_activity(assets, "HonamiStoryScoreReward", id)
+        .iter()
+        .filter_map(|o| {
+            let rid = j_i32(o, "Id");
+            (rid > 0).then_some(HonamiStoryScoreRewardInfo {
+                ScoreRewardId: rid,
+                Status: if claim_matches_id(claims, "honami:score:", rid) { 2 } else { 0 },
+            })
+        })
+        .collect();
+    let mut unlocked_weapons = Vec::new();
+    let mut role_equip_list = Vec::new();
+    for rack_idx in 0..3 {
+        let dressed_weapon = info
+            .get_key_int(&format!("honami:weapon_dress:{id}:{rack_idx}"))
+            .max(0) as i32;
+        if dressed_weapon > 0 && !unlocked_weapons.contains(&dressed_weapon) {
+            unlocked_weapons.push(dressed_weapon);
+        }
+        role_equip_list.push(HonamiStoryRoleData {
+            RoleId: rack_idx + 1,
+            DressWeapon: dressed_weapon,
+            ..Default::default()
+        });
+    }
+    HonamiStorySharedParts {
+        bag: HonamiStoryPlayerBagInfo {
+            Warehouse: Some(HonamiStoryBackpack {
+                BackpackId: 1,
+                Width: 7,
+                Capacity: 385,
+                Items: Vec::new(),
+            }),
+            EquipRack: Some(HonamiStoryBackpack {
+                BackpackId: 2,
+                Width: 7,
+                Capacity: 63,
+                Items: Vec::new(),
+            }),
+            RoleEquipList: role_equip_list,
+            UnlockedWeaponIds: unlocked_weapons,
+        },
+        areas,
+        mascots,
+        items,
+        lim_tasks,
+        area_tasks,
+        res_tasks,
+        activated_talents,
+        talent_data_infos,
+        talent_wire_infos,
+        scores,
+        life_support_level: info
+            .get_key_int("honami:life")
+            .max(info.get_key_int("honami:ls_lv"))
+            .max(1) as i32,
+        total_revenue: info.get_key_int("honami:revenue").max(0) as i32,
+    }
 }

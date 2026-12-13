@@ -1,6 +1,11 @@
 use std::collections::HashSet;
 use std::io;
 
+use crate::coop_service::{
+    COOP_ENTITY_SLOT_STRIDE, CoopSceneEvent, CoopScenePlayerSnapshot, CoopSceneRoleSnapshot,
+    CoopService,
+};
+
 use sonoro_common::fs::FileSystem;
 use sonoro_gamesv_data::Assets;
 use sonoro_gamesv_data::asset_indexes::{
@@ -25,10 +30,10 @@ use sonoro_proto::pb::{
     FightFormationNotifyInfo, FightRoleInfo, FightRoleInfos, FlowStartNotify, FormationAttr,
     FormationAttrNotify, FormationRoleInfo, InfrOneRoad, InfrRoadPb,
     InfrRoadUpdateNotify, JoinSceneNotify, MovePackageNotify,
-    MoveSplineStatusNotify, PlayerFightFormations, PlayerSceneAoiData, SceneAreaState, SceneInformation,
-    SceneItemMoveTargetInfo, SceneItemMoveTargetNotify, SceneItemSplineRuntimeData,
-    ScenePlayerInformation, SceneRoadSyncNotify, SwitchBattleModeNotify, TimeCheckNotify,
-    TransitionOptionPb, UpdateFormationNotify, Vector, VisionExploreSkillNotify,
+    MoveSplineStatusNotify, PlayerFightFormations, PlayerSceneAoiData, Rotator, SceneAreaState,
+    SceneInformation, SceneItemMoveTargetInfo, SceneItemMoveTargetNotify,
+    SceneItemSplineRuntimeData, ScenePlayerInformation, SceneRoadSyncNotify, SwitchBattleModeNotify,
+    TimeCheckNotify, TransitionOptionPb, UpdateFormationNotify, Vector, VisionExploreSkillNotify,
 };
 use sonoro_proto::wire::PbEnum;
 
@@ -1189,7 +1194,9 @@ pub fn on_initial_scene_join_with_transition(
         .as_ref()
         .is_some_and(|scene| scene.ban_map_sound_on_join);
     let is_fresh_login = cur_scene.is_none();
-    if let Some(scene) = cur_scene.take() {
+    if let Some(scene) = cur_scene.take()
+        && !scene.coop_guest_mode
+    {
         scene.save_persistent(fs)?;
     }
     buff_timers.reset();
@@ -1466,8 +1473,74 @@ pub fn notify_join_scene_with_dirty<S: PushSink + ?Sized>(
     progress_comp: &PlayerProgressComponent,
     scene: &mut Scene,
     buff_timers: &mut BuffTimerScheduler,
-    mut dirty_saves: Option<&mut DirtySaveQueue>,
+    dirty_saves: Option<&mut DirtySaveQueue>,
 ) -> io::Result<()> {
+    notify_join_scene_with_coop(
+        pending_flow,
+        events,
+        fs,
+        assets,
+        sink,
+        player_id,
+        scene_comp,
+        basic_comp,
+        role_comp,
+        weapon_comp,
+        motor_comp,
+        echo_comp,
+        inventory_comp,
+        map_comp,
+        quest_comp,
+        progress_comp,
+        scene,
+        buff_timers,
+        dirty_saves,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn notify_join_scene_with_coop<S: PushSink + ?Sized>(
+    pending_flow: Option<PendingFlow>,
+    events: &mut EventQueue,
+    fs: &FileSystem,
+    assets: &Assets,
+    sink: &mut S,
+    player_id: i32,
+    scene_comp: &mut PlayerSceneComponent,
+    basic_comp: &PlayerBasicComponent,
+    role_comp: &mut PlayerRoleComponent,
+    weapon_comp: &mut PlayerWeaponComponent,
+    motor_comp: &PlayerMotorComponent,
+    echo_comp: &mut PlayerEchoComponent,
+    inventory_comp: &PlayerInventoryComponent,
+    map_comp: &PlayerMapComponent,
+    quest_comp: &PlayerQuestComponent,
+    progress_comp: &PlayerProgressComponent,
+    scene: &mut Scene,
+    buff_timers: &mut BuffTimerScheduler,
+    mut dirty_saves: Option<&mut DirtySaveQueue>,
+    coop: Option<&CoopService>,
+) -> io::Result<()> {
+    let (room_host_id, room_slot) = coop.map_or((0, 0), |c| c.get_room_host_and_slot(player_id));
+    let is_coop_guest = room_host_id > 0 && room_host_id != player_id;
+    let peer_snaps = if room_host_id > 0 {
+        coop.map(|c| c.get_room_member_snapshots(room_host_id, player_id))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let is_multi = is_coop_guest || !peer_snaps.is_empty();
+    scene.coop_guest_mode = is_coop_guest;
+    scene.coop_is_multi = is_multi;
+    if is_coop_guest && room_slot > 0 {
+        let role_base = COOP_ENTITY_SLOT_STRIDE * i64::from(room_slot) + 1;
+        scene.coop_role_entity_base = role_base;
+        scene.ensure_next_entity_id_at_least(role_base);
+    } else {
+        scene.coop_role_entity_base = 0;
+    }
+
     explore_skill_notify(scene, sink);
     let mut auth_items: Vec<i32> = assets
         .tables
@@ -1491,9 +1564,17 @@ pub fn notify_join_scene_with_dirty<S: PushSink + ?Sized>(
     let env_info = &quest_comp.info.env;
     let mut scene_info = SceneInformation {
         InstanceId: scene.instance_id,
-        OwnerId: scene.instance.owner_id,
+        OwnerId: if room_host_id > 0 {
+            room_host_id
+        } else {
+            scene.instance.owner_id
+        },
         CurContextId: i64::from(player_id),
-        Mode: Some(SceneMode::Single),
+        Mode: Some(if is_multi {
+            SceneMode::Multi
+        } else {
+            SceneMode::Single
+        }),
         SceneBulletOwnerId: 0,
         TimeInfo: Some(sonoro_proto::pb::SceneTimeInfo {
             Hour: if env_info.time_locked {
@@ -2016,7 +2097,7 @@ pub fn notify_join_scene_with_dirty<S: PushSink + ?Sized>(
         );
     }
 
-    let mut aoi_entities = Vec::with_capacity(scene.entities.len());
+    let mut aoi_entities = Vec::with_capacity(scene.entities.len() + 8);
     for storage in &scene.entities {
         if scene.client_is_mobile && storage.pc_only && storage.player_id.is_none() {
             continue;
@@ -2028,6 +2109,120 @@ pub fn notify_join_scene_with_dirty<S: PushSink + ?Sized>(
             pb_ent.IsActorVisible = false;
         }
         aoi_entities.push(pb_ent);
+    }
+
+    if let Some(coop_svc) = coop {
+        let player_entity_pb = aoi_entities
+            .iter()
+            .find(|e| e.Id == player_scene_entity.net_id)
+            .cloned();
+        let mut self_roles = Vec::new();
+        for role_slot in formation_snap.roles.iter().flatten() {
+            let role_pb = aoi_entities.iter().find(|e| e.Id == role_slot.entity_id).cloned();
+            let role_info = role_comp.role_map.get(&role_slot.role_id);
+            let role_level = role_info.map_or(1, |r| r.level.max(1));
+            let role_skin_id = role_info
+                .map(|r| r.role_skin_id)
+                .filter(|&s| s > 0)
+                .unwrap_or_else(|| {
+                    assets
+                        .tables
+                        .role_info
+                        .get_data_by_id(&role_slot.role_id)
+                        .map_or(0, |r| r.SkinId)
+                });
+            self_roles.push(CoopSceneRoleSnapshot {
+                role_id: role_slot.role_id,
+                role_level,
+                role_skin_id,
+                entity_id: role_slot.entity_id,
+                on_stage_without_control: role_slot.on_stage_without_control,
+                entity_pb: role_pb,
+            });
+        }
+        let my_snap = CoopScenePlayerSnapshot {
+            player_id,
+            player_name: basic_comp.info.attributes.name.clone(),
+            head_id: basic_comp.info.attributes.head_photo,
+            level: basic_comp.info.attributes.level,
+            instance_id: scene.instance_id,
+            map_id,
+            area_id: basic_comp.info.attributes.area_id,
+            location: player_entry.location,
+            rotation: player_entry.rotation,
+            gravity: [
+                scene_info.PlayerInfos[0].Gravity.as_ref().map_or(0.0, |g| g.X),
+                scene_info.PlayerInfos[0].Gravity.as_ref().map_or(0.0, |g| g.Y),
+                scene_info.PlayerInfos[0].Gravity.as_ref().map_or(-1.0, |g| g.Z),
+            ],
+            group_type: player_entry.group_type,
+            cur_role_id: formation_snap.cur_role,
+            player_entity_pb,
+            roles: self_roles,
+            scene_id_bytes: scene_info.SceneId.clone(),
+            scene_loading_finished: false,
+        };
+        coop_svc.update_scene_snapshot(my_snap);
+
+        let room_member_count = peer_snaps.len() + 1;
+        if let Some(self_snap) = coop_svc.get_player_snapshot(player_id)
+            && is_multi
+            && let Some(p0) = scene_info.PlayerInfos.first_mut()
+        {
+            *p0 = CoopService::to_scene_player_information_with_cap(
+                &self_snap,
+                room_host_id,
+                room_member_count,
+            );
+        }
+        for peer in &peer_snaps {
+            scene_info.PlayerInfos.push(
+                CoopService::to_scene_player_information_with_cap(
+                    peer,
+                    room_host_id,
+                    room_member_count,
+                ),
+            );
+            if let Some(mut pepb) = peer.player_entity_pb.clone() {
+                pepb.PlayerId = peer.player_id;
+                pepb.Pos = Some(Vector {
+                    X: peer.location[0],
+                    Y: peer.location[1],
+                    Z: peer.location[2],
+                });
+                pepb.Rot = Some(sonoro_proto::pb::Rotator {
+                    Roll: peer.rotation[0],
+                    Pitch: peer.rotation[1],
+                    Yaw: peer.rotation[2],
+                });
+                aoi_entities.push(pepb);
+            }
+            for pr in CoopService::effective_roles_for_room(peer, room_host_id, room_member_count) {
+                if let Some(mut epb) = pr.entity_pb.clone() {
+                    epb.PlayerId = peer.player_id;
+                    epb.Pos = Some(Vector {
+                        X: peer.location[0],
+                        Y: peer.location[1],
+                        Z: peer.location[2],
+                    });
+                    epb.Rot = Some(sonoro_proto::pb::Rotator {
+                        Roll: peer.rotation[0],
+                        Pitch: peer.rotation[1],
+                        Yaw: peer.rotation[2],
+                    });
+                    let is_cur = pr.role_id == peer.cur_role_id;
+                    epb.IsVisible = is_cur;
+                    epb.IsActorVisible = is_cur;
+                    aoi_entities.push(epb);
+                }
+            }
+            if is_coop_guest {
+                coop_svc.enqueue_scene_event(
+                    peer.player_id,
+                    CoopSceneEvent::PeerEnteredScene { peer_id: player_id },
+                );
+            }
+        }
     }
 
     scene.reset_client_aoi(aoi_entities.iter().map(|e| e.Id));

@@ -2,6 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sonoro_gamesv_fs::formation_info::{Formation, FormationRole};
 use sonoro_gamesv_logic::component::player::PlayerRoleComponent;
+use sonoro_gamesv_logic::coop_service::CoopSceneRoleSnapshot;
 use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::events::Event;
 use sonoro_gamesv_logic::helpers::{entity_proto, quest_engine, role as role_helper};
@@ -13,7 +14,7 @@ use sonoro_proto::pb::{
     EntityRemoveNotify, FightFormation, FightRoleInfo, FightRoleInfos, Formation as PbFormation,
     FormationRequest, FormationResponse, GetFormationDataRequest, GetFormationDataResponse,
     GroupFormation, RenameFormationRequest, RenameFormationResponse, UpdateFormationRequest,
-    UpdateFormationResponse, UpdateGroupFormationNotify,
+    UpdateFormationResponse, UpdateGroupFormationNotify, UpdateSceneGroupDataNotify,
 };
 
 use super::State;
@@ -138,7 +139,7 @@ pub(crate) fn apply_current_formation_roles(
     requested_cur_role: i32,
     now_ms: i64,
 ) -> Result<Option<ErrorCode>, String> {
-    let resolved_cur_role = {
+    let (resolved_cur_role, coop_roles) = {
         let State {
             conn,
             fs,
@@ -393,11 +394,79 @@ pub(crate) fn apply_current_formation_roles(
         buff_timers.ensure_all_registered(scene, assets, now_ms);
         buff_timers.sync_all_left_durations(scene, now_ms);
         dirty_saves.mark_scene_persistent_dirty();
-        resolved_cur_role
+        let coop_roles: Vec<CoopSceneRoleSnapshot> = scene.formation_info.formations[idx]
+            .roles
+            .iter()
+            .flatten()
+            .map(|slot| {
+                let role_info = role_comp.role_map.get(&slot.role_id);
+                let role_level = role_info.map_or(1, |r| r.level.max(1));
+                let role_skin_id = role_info
+                    .map(|r| r.role_skin_id)
+                    .filter(|&s| s > 0)
+                    .unwrap_or_else(|| {
+                        assets
+                            .tables
+                            .role_info
+                            .get_data_by_id(&slot.role_id)
+                            .map_or(0, |r| r.SkinId)
+                    });
+                let entity_pb = scene
+                    .entity(slot.entity_id)
+                    .map(|st| st.to_proto_for_player(assets, now_ms, scene.player_id));
+                CoopSceneRoleSnapshot {
+                    role_id: slot.role_id,
+                    role_level,
+                    role_skin_id,
+                    entity_id: slot.entity_id,
+                    on_stage_without_control: slot.on_stage_without_control,
+                    entity_pb,
+                }
+            })
+            .collect();
+        (resolved_cur_role, coop_roles)
     };
 
-    if let Some(coop) = state.coop_service.as_ref() {
-        coop.update_active_role(state.player_id, resolved_cur_role);
+    if let Some(coop) = state.coop_service.as_ref()
+        && let Some((removed_ids, added_pbs, group_list)) =
+            coop.update_player_formation_roles(state.player_id, resolved_cur_role, coop_roles)
+    {
+        if !removed_ids.is_empty() {
+            let remove_infos = removed_ids
+                .into_iter()
+                .map(|id| EntityRemoveInfo {
+                    EntityId: id,
+                    ..Default::default()
+                })
+                .collect();
+            coop.broadcast_room_except(
+                state.player_id,
+                EntityRemoveNotify::MSG_ID,
+                &EntityRemoveNotify {
+                    IsRemove: true,
+                    RemoveInfos: remove_infos,
+                },
+            );
+        }
+        if !added_pbs.is_empty() {
+            coop.broadcast_room_except(
+                state.player_id,
+                EntityAddNotify::MSG_ID,
+                &EntityAddNotify {
+                    RemoveTagIds: false,
+                    EntityPbs: added_pbs,
+                },
+            );
+        }
+        if !group_list.is_empty() {
+            coop.broadcast_room_except(
+                state.player_id,
+                UpdateSceneGroupDataNotify::MSG_ID,
+                &UpdateSceneGroupDataNotify {
+                    PlayerSceneGroupDataList: group_list,
+                },
+            );
+        }
     }
     events.enqueue(Event::UpdateFormations {
         player_id: state.player_id,
@@ -448,6 +517,25 @@ pub fn handle_update_formation_request(
     }
 
     let now_ms = now_ms();
+    let mut applied_current = false;
+    for fight_formation in req.Formations.iter().filter(|f| f.IsCurrent) {
+        let idx = (fight_formation.FormationId - 1) as usize;
+        if let Some(err_code) = apply_current_formation_roles(
+            state,
+            events,
+            idx,
+            &fight_formation.RoleIds,
+            fight_formation.CurRole,
+            now_ms,
+        )? {
+            return Ok(UpdateFormationResponse {
+                ErrorCode: Some(err_code),
+                ..Default::default()
+            });
+        }
+        applied_current = true;
+    }
+
     let mut non_current_updated = false;
     {
         let State {
@@ -486,25 +574,6 @@ pub fn handle_update_formation_request(
         if non_current_updated {
             dirty_saves.mark_scene_persistent_dirty();
         }
-    }
-
-    let mut applied_current = false;
-    for fight_formation in req.Formations.iter().filter(|f| f.IsCurrent) {
-        let idx = (fight_formation.FormationId - 1) as usize;
-        if let Some(err_code) = apply_current_formation_roles(
-            state,
-            events,
-            idx,
-            &fight_formation.RoleIds,
-            fight_formation.CurRole,
-            now_ms,
-        )? {
-            return Ok(UpdateFormationResponse {
-                ErrorCode: Some(err_code),
-                ..Default::default()
-            });
-        }
-        applied_current = true;
     }
 
     if non_current_updated && !applied_current {

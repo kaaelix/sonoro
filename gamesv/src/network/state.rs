@@ -107,6 +107,7 @@ pub struct State {
     pub buff_timers: BuffTimerScheduler,
     pub dirty_saves: DirtySaveQueue,
     pub coop_service: Option<Arc<CoopService>>,
+    pub coop_return_scene: Option<(i32, [f32; 3], [f32; 3])>,
     pub gm_output: GmCommandOutput,
 }
 
@@ -128,6 +129,7 @@ impl State {
             buff_timers: BuffTimerScheduler::default(),
             dirty_saves: DirtySaveQueue::default(),
             coop_service: None,
+            coop_return_scene: None,
             gm_output: GmCommandOutput::default(),
         }
     }
@@ -135,6 +137,19 @@ impl State {
     pub fn cleanup(&mut self) {
         super::handlers::chat::flush_pending_private_chats(self);
         let now_ms = now_millis();
+        if let Some((solo_inst, solo_loc, solo_rot)) = self.coop_return_scene.take() {
+            self.player_components.scene.last_scene_info.instance_id = solo_inst;
+            self.dirty_saves.mark_last_scene(now_ms);
+            if let Some(sc) = self.scene.as_mut()
+                && sc.coop_guest_mode
+            {
+                sc.instance_id = solo_inst;
+                if let Some(p0) = sc.instance.players.first_mut() {
+                    p0.location = solo_loc;
+                    p0.rotation = solo_rot;
+                }
+            }
+        }
         if self.scene.is_some() {
             self.dirty_saves.mark_scene_persistent(now_ms);
             self.dirty_saves.mark_last_scene(now_ms);
@@ -222,6 +237,7 @@ impl State {
             mail_comp: &mut self.player_components.mail,
             settings_comp: &mut self.player_components.settings,
             progress_comp: &mut self.player_components.progress,
+            coop_service: self.coop_service.as_deref(),
             activity_notify,
         }
     }
@@ -259,6 +275,10 @@ impl State {
             weapon_comp: &mut self.player_components.weapon,
             echo_comp: &mut self.player_components.echo,
             progress_comp: Some(&mut self.player_components.progress),
+            quest_comp: Some(&self.player_components.quest),
+            map_comp: Some(&self.player_components.map),
+            role_comp: Some(&self.player_components.role),
+            guide_comp: Some(&self.player_components.guide),
             dirty_saves: Some(&mut self.dirty_saves),
         }
     }
