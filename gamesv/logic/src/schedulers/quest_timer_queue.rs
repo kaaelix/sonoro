@@ -122,7 +122,7 @@ impl QuestTimerQueue {
             .iter()
             .enumerate()
             .filter(|(_, e)| e.due_ms <= now_ms && !skip(e))
-            .min_by_key(|(_, e)| e.due_ms)?;
+            .min_by_key(|(_, e)| (e.due_ms, e.quest_id, e.node_id))?;
         Some(self.remove_at(idx))
     }
 
@@ -132,6 +132,23 @@ impl QuestTimerQueue {
             return Some(0);
         }
         let delay = (first.due_ms as i128) - (now_ms as i128);
+        Some(delay.min(i64::MAX as i128) as i64)
+    }
+
+    pub fn next_wake_delay_ms_unless<F>(&self, now_ms: i64, mut skip: F) -> Option<i64>
+    where
+        F: FnMut(&QuestTimerEntry) -> bool,
+    {
+        let min_due_ms = self
+            .heap
+            .iter()
+            .filter(|e| !skip(e))
+            .map(|e| e.due_ms)
+            .min()?;
+        if min_due_ms <= now_ms {
+            return Some(0);
+        }
+        let delay = (min_due_ms as i128) - (now_ms as i128);
         Some(delay.min(i64::MAX as i128) as i64)
     }
 

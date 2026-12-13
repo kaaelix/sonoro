@@ -2509,24 +2509,26 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
         let due = ctx.scene.as_deref_mut().and_then(|s| {
             let bt_timers = &s.bt_timers;
             s.fail_timers.pop_due_unless(now_ms, |e| {
+                let (real_node_id, _) = decode_fail_timer_key(e.node_id);
                 crate::scene::Scene::slice_has_paused_bt_timer(
                     bt_timers,
                     BtType::BtTypeQuest,
                     e.quest_id,
-                    e.node_id,
+                    real_node_id,
                 )
             })
         });
         let Some(due) = due else {
             break;
         };
+        let (real_node_id, timer_kind) = decode_fail_timer_key(due.node_id);
         let Some(aq) = ctx.quest_comp.info.find_active_quest(due.quest_id).cloned() else {
             continue;
         };
         let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(due.quest_id) else {
             continue;
         };
-        let Some(fnode) = find_node_by_id(&nodes, due.node_id) else {
+        let Some(fnode) = find_node_by_id(&nodes, real_node_id) else {
             continue;
         };
         if aq.is_node_finished(fnode.id)
@@ -2544,17 +2546,31 @@ pub fn on_timers_due<S: PushSink + ?Sized>(
                     && s.active_flow_bt_type == BtType::BtTypeQuest
                     && s.active_flow_quest_id == due.quest_id)
         });
-        let has_spatial_fail = fnode
-            .data
-            .get("FailedCondition")
-            .and_then(Value::as_object)
-            .is_some_and(|fc| {
-                fc.contains_key("EntityDistanceLimiting") || fc.contains_key("RangeLimiting")
-            });
-        if blocking_quest_flow_active && has_spatial_fail {
+        let has_spatial_fail = timer_kind == FailTimerKind::Main
+            && fnode
+                .data
+                .get("FailedCondition")
+                .and_then(Value::as_object)
+                .is_some_and(|fc| {
+                    !fc.contains_key("Timer")
+                        && !fc.contains_key("SneakPlayCondition")
+                        && (fc.contains_key("EntityDistanceLimiting")
+                            || fc.contains_key("RangeLimiting"))
+                });
+        let is_spatial_timer = has_spatial_fail
+            || matches!(
+                timer_kind,
+                FailTimerKind::RangeLimiting | FailTimerKind::EntityDistance
+            );
+        if blocking_quest_flow_active && is_spatial_timer {
             continue;
         }
-        rollback_quest_to_node(ctx, due.quest_id, due.node_id, FailReason::TimeoutFail, false)?;
+        let fail_reason = if is_spatial_timer {
+            FailReason::OutRangeFail
+        } else {
+            FailReason::TimeoutFail
+        };
+        rollback_quest_to_node(ctx, due.quest_id, real_node_id, fail_reason, false)?;
         progressed = true;
     }
 
@@ -3083,10 +3099,11 @@ fn has_other_active_quest_timer_of_type(
             && find_node_by_id(nodes, e.node_id).and_then(child_quest_timer_type_opt)
                 == Some(timer_type)
     }) || scene.fail_timers.entries().iter().any(|e| {
+        let (real_node_id, kind) = decode_fail_timer_key(e.node_id);
         e.quest_id == quest_id
-            && e.node_id != exclude_node_id
-            && find_node_by_id(nodes, e.node_id)
-                .is_some_and(|n| quest_failed_timer_type(&n.data) == timer_type)
+            && real_node_id != exclude_node_id
+            && find_node_by_id(nodes, real_node_id)
+                .is_some_and(|n| fail_timer_type_for_kind(&n.data, kind) == timer_type)
     })
 }
 
@@ -3175,10 +3192,11 @@ pub(super) fn cancel_and_notify_all_quest_timers<S: PushSink + ?Sized>(
         }
     }
     for entry in cancelled_fail {
-        let tt = find_node_by_id(&nodes, entry.node_id)
-            .map_or("CountDownChallenge", |n| quest_failed_timer_type(&n.data));
+        let (real_node_id, kind) = decode_fail_timer_key(entry.node_id);
+        let tt = find_node_by_id(&nodes, real_node_id)
+            .map_or("CountDownChallenge", |n| fail_timer_type_for_kind(&n.data, kind));
         if seen_types.insert(tt.to_string()) {
-            push_bt_timer_cancel(ctx.sink, BtType::BtTypeQuest, quest_id, entry.node_id, tt);
+            push_bt_timer_cancel(ctx.sink, BtType::BtTypeQuest, quest_id, real_node_id, tt);
         }
     }
     for (tt, node_id) in cancelled_bt {
@@ -3586,6 +3604,124 @@ fn check_node_occupation_and_save<S: PushSink + ?Sized>(
     Ok(None)
 }
 
+const FAIL_TIMER_RANGE_OFFSET: i32 = 1_000_000_000;
+const FAIL_TIMER_DIST_OFFSET: i32 = 1_500_000_000;
+const FAIL_TIMER_SNEAK_OFFSET: i32 = 1_800_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailTimerKind {
+    Main,
+    RangeLimiting,
+    EntityDistance,
+    Sneak,
+}
+
+pub(crate) fn encode_fail_timer_key(node_id: i32, kind: FailTimerKind) -> i32 {
+    match kind {
+        FailTimerKind::Main => node_id,
+        FailTimerKind::RangeLimiting => node_id.saturating_add(FAIL_TIMER_RANGE_OFFSET),
+        FailTimerKind::EntityDistance => node_id.saturating_add(FAIL_TIMER_DIST_OFFSET),
+        FailTimerKind::Sneak => node_id.saturating_add(FAIL_TIMER_SNEAK_OFFSET),
+    }
+}
+
+pub(crate) fn decode_fail_timer_key(key_node_id: i32) -> (i32, FailTimerKind) {
+    if key_node_id >= FAIL_TIMER_SNEAK_OFFSET {
+        (key_node_id - FAIL_TIMER_SNEAK_OFFSET, FailTimerKind::Sneak)
+    } else if key_node_id >= FAIL_TIMER_DIST_OFFSET {
+        (
+            key_node_id - FAIL_TIMER_DIST_OFFSET,
+            FailTimerKind::EntityDistance,
+        )
+    } else if key_node_id >= FAIL_TIMER_RANGE_OFFSET {
+        (
+            key_node_id - FAIL_TIMER_RANGE_OFFSET,
+            FailTimerKind::RangeLimiting,
+        )
+    } else {
+        (key_node_id, FailTimerKind::Main)
+    }
+}
+
+pub(crate) fn fail_timer_type_for_kind<'a>(node_data: &'a Value, kind: FailTimerKind) -> &'a str {
+    match kind {
+        FailTimerKind::RangeLimiting => "FailedNodeOutRangeTimerType",
+        FailTimerKind::EntityDistance => "NpcFarAwayOutRangeTimerType",
+        FailTimerKind::Main | FailTimerKind::Sneak => quest_failed_timer_type(node_data),
+    }
+}
+
+pub(crate) fn find_fail_timer_due_ms(
+    queue: &QuestTimerQueue,
+    owner_id: i32,
+    node_id: i32,
+    timer_type: &str,
+) -> Option<i64> {
+    let kinds: &[FailTimerKind] = match timer_type {
+        "FailedNodeOutRangeTimerType" => &[FailTimerKind::RangeLimiting],
+        "NpcFarAwayOutRangeTimerType" => &[FailTimerKind::EntityDistance],
+        "" => &[
+            FailTimerKind::Main,
+            FailTimerKind::RangeLimiting,
+            FailTimerKind::EntityDistance,
+            FailTimerKind::Sneak,
+        ],
+        _ => &[FailTimerKind::Main, FailTimerKind::Sneak],
+    };
+    for &kind in kinds {
+        if let Some(due) = queue.get_due_ms(owner_id, encode_fail_timer_key(node_id, kind)) {
+            return Some(due);
+        }
+    }
+    None
+}
+
+pub(crate) fn shift_fail_timer_due_ms(
+    queue: &mut QuestTimerQueue,
+    owner_id: i32,
+    node_id: i32,
+    timer_type: &str,
+    delta_ms: i64,
+) -> bool {
+    let kinds: &[FailTimerKind] = match timer_type {
+        "FailedNodeOutRangeTimerType" => &[FailTimerKind::RangeLimiting],
+        "NpcFarAwayOutRangeTimerType" => &[FailTimerKind::EntityDistance],
+        "" => &[
+            FailTimerKind::Main,
+            FailTimerKind::RangeLimiting,
+            FailTimerKind::EntityDistance,
+            FailTimerKind::Sneak,
+        ],
+        _ => &[FailTimerKind::Main, FailTimerKind::Sneak],
+    };
+    let mut shifted = false;
+    for &kind in kinds {
+        let key_id = encode_fail_timer_key(node_id, kind);
+        if queue.shift_due_ms_for(owner_id, key_id, delta_ms).is_some() {
+            shifted = true;
+        }
+    }
+    shifted
+}
+
+pub(crate) fn cancel_fail_timers_for_node(
+    queue: &mut QuestTimerQueue,
+    owner_id: i32,
+    node_id: i32,
+) -> bool {
+    let c_main = queue.cancel(owner_id, encode_fail_timer_key(node_id, FailTimerKind::Main));
+    let c_range = queue.cancel(
+        owner_id,
+        encode_fail_timer_key(node_id, FailTimerKind::RangeLimiting),
+    );
+    let c_dist = queue.cancel(
+        owner_id,
+        encode_fail_timer_key(node_id, FailTimerKind::EntityDistance),
+    );
+    let c_sneak = queue.cancel(owner_id, encode_fail_timer_key(node_id, FailTimerKind::Sneak));
+    c_main || c_range || c_dist || c_sneak
+}
+
 fn eval_quest_failed_condition<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
     bt_type: BtType,
@@ -3605,13 +3741,22 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
                     && s.active_flow_quest_id == quest_id)
         });
 
+    let main_timer_key = encode_fail_timer_key(node.id, FailTimerKind::Main);
+    let range_timer_key = encode_fail_timer_key(node.id, FailTimerKind::RangeLimiting);
+    let dist_timer_key = encode_fail_timer_key(node.id, FailTimerKind::EntityDistance);
+    let sneak_timer_key = if fc.contains_key("Timer") {
+        encode_fail_timer_key(node.id, FailTimerKind::Sneak)
+    } else {
+        node.id
+    };
+
     if let Some(Value::Object(tval)) = fc.get("Timer") {
         let secs = json_float(tval.get("Time")).unwrap_or(0.0);
-        if secs.is_finite() && secs > 0.0 && !fail_queue.contains(quest_id, node.id) {
+        if secs.is_finite() && secs > 0.0 && !fail_queue.contains(quest_id, main_timer_key) {
             let delay_ms = (f64::from(secs) * 1000.0).round() as i64;
             fail_queue.upsert(QuestTimerEntry {
                 quest_id,
-                node_id: node.id,
+                node_id: main_timer_key,
                 due_ms: now_millis() + delay_ms,
             });
         }
@@ -3619,7 +3764,7 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
 
     if let Some(Value::Object(rl_val)) = fc.get("RangeLimiting") {
         if blocking_quest_flow_active {
-            fail_queue.cancel(quest_id, node.id);
+            fail_queue.cancel(quest_id, range_timer_key);
         } else {
             let pt_obj = rl_val.get("Point").and_then(|p| p.as_object());
         let range = json_float(rl_val.get("Range")).unwrap_or(0.0);
@@ -3701,16 +3846,16 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
                     if inside {
                         scene.mark_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id);
                         if rl_val.get("OverRangeCountdown").is_some() {
-                            fail_queue.cancel(quest_id, node.id);
+                            fail_queue.cancel(quest_id, range_timer_key);
                         }
                     } else if scene.has_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id) {
                         let countdown = json_float(rl_val.get("OverRangeCountdown")).unwrap_or(0.0);
                         if countdown > 0.0 {
-                            if !fail_queue.contains(quest_id, node.id) {
+                            if !fail_queue.contains(quest_id, range_timer_key) {
                                 let delay_ms = (f64::from(countdown) * 1000.0).round() as i64;
                                 fail_queue.upsert(QuestTimerEntry {
                                     quest_id,
-                                    node_id: node.id,
+                                    node_id: range_timer_key,
                                     due_ms: now_millis() + delay_ms,
                                 });
                             }
@@ -3732,7 +3877,7 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
 
     if let Some(Value::Object(edl_val)) = fc.get("EntityDistanceLimiting") {
         if blocking_quest_flow_active {
-            fail_queue.cancel(quest_id, node.id);
+            fail_queue.cancel(quest_id, dist_timer_key);
         } else {
             let target_eid = json_int(edl_val.get("EntityId")).unwrap_or(0);
             let max_dist = json_float(edl_val.get("MaxDistance")).unwrap_or(0.0);
@@ -3752,7 +3897,7 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
                     if let Some(scene) = ctx.scene.as_deref_mut() {
                         scene.mark_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id);
                         if edl_val.get("OverMaxCountdown").is_some() {
-                            fail_queue.cancel(quest_id, node.id);
+                            fail_queue.cancel(quest_id, dist_timer_key);
                         }
                     }
                 } else {
@@ -3768,7 +3913,7 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
                         hidden || sc.has_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id)
                     });
                     if missing_after_tracking {
-                        fail_queue.cancel(quest_id, node.id);
+                        fail_queue.cancel(quest_id, dist_timer_key);
                     } else {
                         let ppos_opt = player_pos_opt.or_else(|| {
                             condition::current_player_pos_3d(&ctx.make_eval_context_for_bt(bt_type, quest_id))
@@ -3784,16 +3929,16 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
                             if inside {
                                 scene.mark_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id);
                                 if edl_val.get("OverMaxCountdown").is_some() {
-                                    fail_queue.cancel(quest_id, node.id);
+                                    fail_queue.cancel(quest_id, dist_timer_key);
                                 }
                             } else if scene.has_save_node_entered_for_bt(bt_type, quest_id, entered_marker_id) {
                                 let countdown = json_float(edl_val.get("OverMaxCountdown")).unwrap_or(0.0);
                                 if countdown > 0.0 {
-                                    if !fail_queue.contains(quest_id, node.id) {
+                                    if !fail_queue.contains(quest_id, dist_timer_key) {
                                         let delay_ms = (f64::from(countdown) * 1000.0).round() as i64;
                                         fail_queue.upsert(QuestTimerEntry {
                                             quest_id,
-                                            node_id: node.id,
+                                            node_id: dist_timer_key,
                                             due_ms: now_millis() + delay_ms,
                                         });
                                     }
@@ -3996,18 +4141,19 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
         }
     }
 
-    if let Some(Value::Object(sp_val)) = fc.get("SneakPlayCondition")
-        && let Some(scene) = ctx.scene.as_deref()
-        && scene.active_sneak_id > 0
-    {
-        let secs = json_float(sp_val.get("Time")).unwrap_or(0.0);
-        if secs.is_finite() && secs > 0.0 && !fail_queue.contains(quest_id, node.id) {
-            let delay_ms = (f64::from(secs) * 1000.0).round() as i64;
-            fail_queue.upsert(QuestTimerEntry {
-                quest_id,
-                node_id: node.id,
-                due_ms: now_millis() + delay_ms,
-            });
+    if let Some(Value::Object(sp_val)) = fc.get("SneakPlayCondition") {
+        if ctx.scene.as_deref().is_some_and(|s| s.active_sneak_id > 0) {
+            let secs = json_float(sp_val.get("Time")).unwrap_or(0.0);
+            if secs.is_finite() && secs > 0.0 && !fail_queue.contains(quest_id, sneak_timer_key) {
+                let delay_ms = (f64::from(secs) * 1000.0).round() as i64;
+                fail_queue.upsert(QuestTimerEntry {
+                    quest_id,
+                    node_id: sneak_timer_key,
+                    due_ms: now_millis() + delay_ms,
+                });
+            }
+        } else {
+            fail_queue.cancel(quest_id, sneak_timer_key);
         }
     }
 
@@ -4034,28 +4180,48 @@ fn resolve_scene_or_asset_entity_pos_3d<S: PushSink + ?Sized>(
         .and_then(|lcfg| entity_world_pos(&lcfg))
 }
 
+pub(super) fn resolve_monster_add_time_secs(mc: &Map<String, Value>, killed_cfg_id: i32) -> f32 {
+    if killed_cfg_id > 0
+        && let Some(Value::Array(special)) = mc.get("SpecialTime")
+    {
+        for item in special {
+            if json_int(item.get("EntityId")) == Some(killed_cfg_id)
+                && let Some(add) = json_float(item.get("AddTime"))
+            {
+                return add;
+            }
+        }
+    }
+    json_float(mc.get("NormalAddTime")).unwrap_or(0.0)
+}
+
 fn extend_fail_timers_on_kill_in_queue(
     timers: &mut QuestTimerQueue,
     store: &sonoro_gamesv_data::lazy_node_store::LazyNodeStore,
+    killed_cfg_id: i32,
 ) -> Vec<(i32, i32, String, i64)> {
     let mut extended = Vec::new();
     let items: Vec<QuestTimerEntry> = timers.entries().to_vec();
     for entry in items {
+        let (real_node_id, kind) = decode_fail_timer_key(entry.node_id);
+        if kind != FailTimerKind::Main {
+            continue;
+        }
         let Ok(nodes) = store.get_owner_nodes(entry.quest_id) else {
             continue;
         };
-        let Some(node) = find_node_by_id(&nodes, entry.node_id) else {
+        let Some(node) = find_node_by_id(&nodes, real_node_id) else {
             continue;
         };
-        let Some(add_secs) = node
+        let Some(Value::Object(mc)) = node
             .data
             .get("FailedCondition")
             .and_then(|v| v.get("AddTimeConfig"))
             .and_then(|v| v.get("MonsterConfig"))
-            .and_then(|mc| json_float(mc.get("NormalAddTime")))
         else {
             continue;
         };
+        let add_secs = resolve_monster_add_time_secs(mc, killed_cfg_id);
         if add_secs <= 0.0 {
             continue;
         }
@@ -4078,6 +4244,7 @@ fn extend_fail_timers_on_kill_in_queue(
 
 pub fn extend_fail_timers_on_kill<S: PushSink + ?Sized>(
     ctx: &mut QuestContext<'_, S>,
+    killed_cfg_id: i32,
 ) -> bool {
     let (ext_q, ext_lp) = {
         let Some(scene) = ctx.scene.as_deref_mut() else {
@@ -4085,10 +4252,15 @@ pub fn extend_fail_timers_on_kill<S: PushSink + ?Sized>(
         };
         let now_ms = now_millis();
         let (mut ext_q, mut ext_lp) = (
-            extend_fail_timers_on_kill_in_queue(&mut scene.fail_timers, &ctx.assets.quest_nodes),
+            extend_fail_timers_on_kill_in_queue(
+                &mut scene.fail_timers,
+                &ctx.assets.quest_nodes,
+                killed_cfg_id,
+            ),
             extend_fail_timers_on_kill_in_queue(
                 &mut scene.lp_fail_timers,
                 &ctx.assets.level_play_nodes,
+                killed_cfg_id,
             ),
         );
         for (_, _, _, due_ms) in ext_q.iter_mut().chain(ext_lp.iter_mut()) {
@@ -4123,10 +4295,14 @@ fn extend_fail_timers_on_entity_state_in_queue(
     let mut extended = Vec::new();
     let items: Vec<QuestTimerEntry> = timers.entries().to_vec();
     for entry in items {
+        let (real_node_id, kind) = decode_fail_timer_key(entry.node_id);
+        if kind != FailTimerKind::Main {
+            continue;
+        }
         let Ok(nodes) = store.get_owner_nodes(entry.quest_id) else {
             continue;
         };
-        let Some(node) = find_node_by_id(&nodes, entry.node_id) else {
+        let Some(node) = find_node_by_id(&nodes, real_node_id) else {
             continue;
         };
         let Some(Value::Array(sc_list)) = node
@@ -4211,10 +4387,18 @@ fn evaluate_quest_failed_node<S: PushSink + ?Sized>(
     pos_opt: Option<[f32; 3]>,
     push_updates: bool,
 ) -> io::Result<Option<FailReason>> {
-    let had_fail_timer = ctx
-        .scene
-        .as_deref()
-        .is_some_and(|s| s.fail_timers.contains(quest_id, node.id));
+    let tracked_kinds = [
+        FailTimerKind::Main,
+        FailTimerKind::RangeLimiting,
+        FailTimerKind::EntityDistance,
+        FailTimerKind::Sneak,
+    ];
+    let had_timers: [bool; 4] = tracked_kinds.map(|kind| {
+        let key_id = encode_fail_timer_key(node.id, kind);
+        ctx.scene
+            .as_deref()
+            .is_some_and(|s| s.fail_timers.contains(quest_id, key_id))
+    });
     let fail_reason = {
         let mut fail_timers =
             std::mem::take(&mut ctx.scene.as_deref_mut().expect("scene").fail_timers);
@@ -4231,32 +4415,46 @@ fn evaluate_quest_failed_node<S: PushSink + ?Sized>(
         }
         res?
     };
-    if fail_reason.is_none()
-        && !had_fail_timer
-        && let Some(raw_due) = ctx
-            .scene
-            .as_deref()
-            .and_then(|s| s.fail_timers.get_due_ms(quest_id, node.id))
-    {
-        let ttype = quest_failed_timer_type(&node.data);
-        if let Some(scene) = ctx.scene.as_deref_mut() {
-            scene.upsert_bt_timer(quest_id, i64::from(quest_id), node.id, ttype, raw_due);
-        }
-        if push_updates
-            && let Some(flow_due_ms) = ctx
+    if fail_reason.is_none() {
+        let mut activated_node = false;
+        for (idx, kind) in tracked_kinds.into_iter().enumerate() {
+            let key_id = encode_fail_timer_key(node.id, kind);
+            let now_due = ctx
                 .scene
                 .as_deref()
-                .map(|s| s.wall_to_flow_timestamp(raw_due, now_millis()))
-        {
-            push_bt_node_activate(ctx.sink, BtType::BtTypeQuest, quest_id, node.id);
-            push_bt_timer_info(
-                ctx.sink,
-                BtType::BtTypeQuest,
-                quest_id,
-                node.id,
-                ttype,
-                flow_due_ms,
-            );
+                .and_then(|s| s.fail_timers.get_due_ms(quest_id, key_id));
+            let ttype = fail_timer_type_for_kind(&node.data, kind);
+            if !had_timers[idx] && let Some(raw_due) = now_due {
+                if let Some(scene) = ctx.scene.as_deref_mut() {
+                    scene.upsert_bt_timer(quest_id, i64::from(quest_id), node.id, ttype, raw_due);
+                }
+                if push_updates
+                    && let Some(flow_due_ms) = ctx
+                        .scene
+                        .as_deref()
+                        .map(|s| s.wall_to_flow_timestamp(raw_due, now_millis()))
+                {
+                    if !activated_node {
+                        push_bt_node_activate(ctx.sink, BtType::BtTypeQuest, quest_id, node.id);
+                        activated_node = true;
+                    }
+                    push_bt_timer_info(
+                        ctx.sink,
+                        BtType::BtTypeQuest,
+                        quest_id,
+                        node.id,
+                        ttype,
+                        flow_due_ms,
+                    );
+                }
+            } else if had_timers[idx] && now_due.is_none() {
+                if let Some(scene) = ctx.scene.as_deref_mut() {
+                    scene.remove_bt_timer(quest_id, i64::from(quest_id), ttype);
+                }
+                if push_updates {
+                    push_bt_timer_cancel(ctx.sink, BtType::BtTypeQuest, quest_id, node.id, ttype);
+                }
+            }
         }
     }
     Ok(fail_reason)
@@ -5263,7 +5461,7 @@ fn deactivate_other_selector_slots<S: PushSink + ?Sized>(
         deactivate_subtree(ctx, quest_id, nodes, cid, push_updates)?;
         let (cancelled_child, cancelled_fail) = if let Some(scene) = ctx.scene.as_deref_mut() {
             let cc = scene.quest_timers.cancel(quest_id, cid);
-            let cf = scene.fail_timers.cancel(quest_id, cid);
+            let cf = cancel_fail_timers_for_node(&mut scene.fail_timers, quest_id, cid);
             scene.release_occupations_for_node_bt(BtType::BtTypeQuest, quest_id, cid);
             scene.remove_action_node_next_idx(BtType::BtTypeQuest, quest_id, cid);
             (cc, cf)
@@ -5318,7 +5516,7 @@ fn reset_quest_subtree_finished_nodes<S: PushSink + ?Sized>(
     for nid in reset_nodes {
         if let Some(scene) = ctx.scene.as_deref_mut() {
             scene.quest_timers.cancel(quest_id, nid);
-            scene.fail_timers.cancel(quest_id, nid);
+            cancel_fail_timers_for_node(&mut scene.fail_timers, quest_id, nid);
             scene.release_occupations_for_node_bt(BtType::BtTypeQuest, quest_id, nid);
             scene.remove_action_node_next_idx(BtType::BtTypeQuest, quest_id, nid);
             scene.clear_fix_actions_for_node(BtType::BtTypeQuest, quest_id, nid);
@@ -5372,7 +5570,7 @@ pub fn deactivate_subtree<S: PushSink + ?Sized>(
         }
         let (cancelled_child, cancelled_fail) = if let Some(scene) = ctx.scene.as_deref_mut() {
             let cc = scene.quest_timers.cancel(quest_id, n.id);
-            let cf = scene.fail_timers.cancel(quest_id, n.id);
+            let cf = cancel_fail_timers_for_node(&mut scene.fail_timers, quest_id, n.id);
             scene.release_occupations_for_node_bt(BtType::BtTypeQuest, quest_id, n.id);
             scene.remove_action_node_next_idx(BtType::BtTypeQuest, quest_id, n.id);
             scene.clear_fix_actions_for_node(BtType::BtTypeQuest, quest_id, n.id);
@@ -5428,9 +5626,10 @@ pub fn finalize_progression<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>)
     if is_top_level {
         let _guard = FinalizingGuard::enter();
         let _ = step_pending_control_nodes(ctx);
-    }
-    if is_top_level {
         let _ = super::triggers::reevaluate_in_range_triggers(ctx);
+        if let Some(mut lp_ctx) = crate::helpers::level_play::LevelPlayContext::from_quest_ctx(ctx) {
+            let _ = crate::helpers::level_play::on_condition_state_changed(&mut lp_ctx);
+        }
     }
     ensure_tracked_focus_valid(ctx);
     let tracked = ctx.quest_comp.info.tracked_quest_id;

@@ -423,8 +423,13 @@ pub fn handle_landing_damage_request(
         });
     }
 
-    let speed = req.SpeedZ.abs();
-    if (speed > 1200.0 || req.TimeExceeding > 0)
+    let speed = if req.SpeedZ.is_finite() {
+        req.SpeedZ.abs()
+    } else {
+        0.0
+    };
+    let time_sec = (req.TimeExceeding.max(0) as f32) / 1000.0;
+    if (speed > 1200.0 || time_sec > 0.0)
         && let Some(scene) = state.scene.as_mut()
     {
         let target_nid = if req.EntityId > 0 {
@@ -432,38 +437,62 @@ pub fn handle_landing_damage_request(
         } else {
             scene.current_role_entity_id()
         };
+        let mut cpack = Vec::new();
+        let mut died = false;
         if let Some(storage) = scene.entity_mut(target_nid)
             && let Some(attr) = storage.attribute.as_mut()
         {
-            let life_idx = EAttributeType::Life.to_i32() as usize;
-            let max_idx = EAttributeType::LifeMax.to_i32() as usize;
-            let cur_hp = attr.attributes[life_idx].current;
-            let max_hp = attr.attributes[max_idx].current;
-            if cur_hp > 0 && max_hp > 0 {
-                let raw_ratio = if speed > 1200.0 {
-                    (speed - 1200.0) / 2500.0
-                } else {
-                    (req.TimeExceeding.min(10) as f32) * 0.08
-                };
-                let clamped_ratio = raw_ratio.clamp(0.05, 0.90);
-                let dmg = ((max_hp as f32) * clamped_ratio).trunc().max(1.0) as i32;
-                let next_hp = (cur_hp - dmg).max(1);
-                let _ = attributes::set_life_unconditional(attr, next_hp);
-                let mut cpack = Vec::new();
-                attributes::generate_attr_messages(
-                    &mut cpack,
-                    target_nid,
-                    attr,
-                    &[EAttributeType::Life],
-                );
-                if !cpack.is_empty() {
-                    state.conn.push(
-                        CombatReceivePackNotify::MSG_ID,
-                        &CombatReceivePackNotify { Data: cpack },
-                    );
+                let life_idx = EAttributeType::Life.to_i32() as usize;
+                let max_idx = EAttributeType::LifeMax.to_i32() as usize;
+                if let (Some(cur_hp), Some(max_hp)) = (
+                    attr.attributes.get(life_idx).map(|a| a.current),
+                    attr.attributes.get(max_idx).map(|a| a.current),
+                ) && cur_hp > 0
+                    && max_hp > 0
+                {
+                    let speed_ratio = if speed > 1200.0 {
+                        (speed - 1200.0) / 2500.0
+                    } else {
+                        0.0
+                    };
+                    let time_ratio = if time_sec > 0.0 {
+                        time_sec.powf(1.1) * 0.2
+                    } else {
+                        0.0
+                    };
+                    let clamped_ratio = (speed_ratio + time_ratio).clamp(0.0, 1.0);
+                    let dmg = ((max_hp as f32) * clamped_ratio).trunc() as i32;
+                    if dmg > 0 {
+                        let next_hp = (cur_hp - dmg).max(0);
+                        let _ = attributes::set_life_unconditional(attr, next_hp);
+                        attributes::generate_attr_messages(
+                            &mut cpack,
+                            target_nid,
+                            attr,
+                            &[EAttributeType::Life],
+                        );
+                        died = next_hp == 0;
+                    }
                 }
-                scene.mark_fsm_dirty(target_nid, wake_reason::ATTRIBUTE);
+        }
+        if died {
+            let removed = sonoro_gamesv_logic::helpers::buff::handle_entity_death(
+                &mut cpack,
+                scene,
+                &state.assets,
+                target_nid,
+            );
+            for hid in removed {
+                state.buff_timers.cancel_handle(target_nid, hid);
             }
+            let _ = scene.append_battle_state_notify(&mut cpack);
+        }
+        if !cpack.is_empty() {
+            state.conn.push(
+                CombatReceivePackNotify::MSG_ID,
+                &CombatReceivePackNotify { Data: cpack },
+            );
+            scene.mark_fsm_dirty(target_nid, wake_reason::ATTRIBUTE);
         }
     }
 

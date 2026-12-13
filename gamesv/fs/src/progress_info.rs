@@ -78,19 +78,29 @@ impl Default for TowerFloor {
             config_id: 0,
             difficulty: 1,
             area_num: 1,
-            star: 3,
-            star_mask: 7,
-            season: 0,
+            star: 0,
+            star_mask: 0,
+            season: 1,
         }
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DifficultyReward {
     pub difficulty: i32,
     pub reward_index: i32,
     pub season: i32,
+}
+
+impl Default for DifficultyReward {
+    fn default() -> Self {
+        Self {
+            difficulty: 0,
+            reward_index: 0,
+            season: 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -526,7 +536,7 @@ impl ProgressInfo {
         self.challenge.tower_claimed_rewards.iter().any(|r| {
             r.difficulty == difficulty
                 && r.reward_index == reward_index
-                && r.season == season
+                && (r.season == 0 || r.season == season)
         })
     }
 
@@ -577,19 +587,22 @@ impl ProgressInfo {
             .challenge
             .tower_floors
             .iter_mut()
-            .find(|r| r.config_id == config_id && r.season == season)
+            .find(|r| r.config_id == config_id && (r.season == season || (r.season == 0 && season == 1)))
         {
-            if star > rec.star {
-                rec.star = star;
+            if rec.season == 0 {
+                rec.season = season;
             }
             rec.star_mask |= star_mask;
+            let mask_stars = (rec.star_mask & 0b111).count_ones() as i32;
+            rec.star = rec.star.max(star).max(mask_stars);
             return;
         }
+        let synced_star = star.max((star_mask & 0b111).count_ones() as i32);
         self.challenge.tower_floors.push(TowerFloor {
             config_id,
             difficulty,
             area_num,
-            star,
+            star: synced_star,
             star_mask,
             season,
         });

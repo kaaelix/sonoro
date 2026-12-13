@@ -183,16 +183,17 @@ impl BuffTimerScheduler {
                 == StackDurationRefreshPolicy::Refresh,
             reset_period: buff_data.Period > 0.0
                 && buff_data.StackPeriodResetPolicy == StackPeriodResetPolicy::Refresh,
-            execute_periodic_now: is_active
-                && buff_data.Period > 0.0
-                && buff_data.bExecutePeriodicEffectOnApplication,
+            execute_periodic_now: false,
         };
         if was_active == is_active {
             return disposition;
         }
 
-        disposition.reset_period = false;
-        if !is_active || buff_data.Period <= 0.0 {
+        if !is_active {
+            disposition.reset_period = false;
+            return disposition;
+        }
+        if buff_data.Period <= 0.0 {
             return disposition;
         }
 
@@ -1133,7 +1134,7 @@ mod tests {
             BuffTimerScheduler::application_disposition(&buff_data, false, true, true);
         assert!(!unchanged.refresh_duration);
         assert!(!unchanged.reset_period);
-        assert!(unchanged.execute_periodic_now);
+        assert!(!unchanged.execute_periodic_now);
 
         buff_data.StackPeriodResetPolicy = StackPeriodResetPolicy::Refresh;
         let deactivated =
@@ -1143,6 +1144,12 @@ mod tests {
 
         buff_data.bExecutePeriodicEffectOnApplication = false;
         buff_data.PeriodicInhibitionPolicy = PeriodicInhibitionPolicy::None;
+        let activated_refresh_stack =
+            BuffTimerScheduler::application_disposition(&buff_data, false, false, true);
+        assert!(activated_refresh_stack.reset_period);
+        assert!(!activated_refresh_stack.execute_periodic_now);
+
+        buff_data.StackPeriodResetPolicy = StackPeriodResetPolicy::NoRefresh;
         let activated_preserving =
             BuffTimerScheduler::application_disposition(&buff_data, false, false, true);
         assert!(!activated_preserving.reset_period);

@@ -8,12 +8,14 @@ use sonoro_proto::enums::{ErrorCode, TeleportReason};
 use sonoro_proto::pb::{
     ANStartRequest, ANStartResponse, AiBlackboardCdPush, AiBlackboardCdRequest,
     AiBlackboardCdResponse, AiBlackboardsRequest, AiBlackboardsResponse,
-    AnimationStateChangedRequest, AnimationStateChangedResponse, AnimationStateInitRequest,
-    AnimationStateInitResponse, BlackboardParamValueOneof, BoneVisibleChangeRequest,
-    BoneVisibleChangeResponse, BuffEffectRequest, BuffEffectResponse, CaughtRequest, CaughtResponse,
-    ChangeSummonEntityStateRequest, ChangeSummonEntityStateResponse,
-    ClientCurrentRoleReportRequest, ClientCurrentRoleReportResponse, CombatCommon,
-    CombatNotifyDataMessageOneof, CombatReceiveData, CommonTagData, CreateBulletRequest,
+    AnimationGameplayTagNotify, AnimationStateChangedRequest, AnimationStateChangedResponse,
+    AnimationStateInitRequest, AnimationStateInitResponse, BlackboardParamValueOneof,
+    BoneVisibleChangeRequest, BoneVisibleChangeResponse, BuffEffectRequest, BuffEffectResponse,
+    CaughtRequest, CaughtResponse, ChangeSummonEntityStateRequest,
+    ChangeSummonEntityStateResponse, ClientCurrentRoleReportRequest,
+    ClientCurrentRoleReportResponse, CombatCommon, CombatNotifyData,
+    CombatNotifyDataMessageOneof, CombatReceiveData, CombatReceiveDataMessageOneof,
+    CombatReceivePackNotify, CommonTagData, CreateBulletRequest,
     CreateBulletResponse, DErrorResult, DestroyBulletRequest, DestroyBulletResponse,
     DrownEndTeleportPush, DrownEndTeleportPushYcuOneof, DrownEndTeleportRequest,
     DrownEndTeleportResponse, EnterViewDirectionRequest, EnterViewDirectionResponse,
@@ -83,13 +85,7 @@ pub fn handle_change_summon_entity_state_request(
     req: ChangeSummonEntityStateRequest,
 ) -> ChangeSummonEntityStateResponse {
     if req.SummonEntityId != 0 {
-        state.player_components.progress.info.set_key_int(
-            &format!("summon_state:{}", req.SummonEntityId),
-            i64::from(req.TagId),
-        );
-        state
-            .dirty_saves
-            .mark_progress(sonoro_gamesv_logic::scene::now_millis());
+        let state_key = format!("summon_state:{}", req.SummonEntityId);
         let State {
             conn,
             dirty_saves,
@@ -97,23 +93,45 @@ pub fn handle_change_summon_entity_state_request(
             scene: scene_opt,
             coop_service,
             player_id,
+            player_components,
             ..
         } = state;
+        let prev_tag_id = player_components.progress.info.get_key_int(&state_key) as i32;
+        player_components
+            .progress
+            .info
+            .set_key_int(&state_key, i64::from(req.TagId));
+        dirty_saves.mark_progress(sonoro_gamesv_logic::scene::now_millis());
+
         if let Some(scene) = scene_opt.as_mut()
             && let Some(&idx) = scene.net_id_map.get(&req.SummonEntityId)
         {
+            let mut remove_tags = Vec::new();
+            let mut add_tags = Vec::new();
+            if prev_tag_id != 0 && prev_tag_id != req.TagId {
+                remove_tags.push(prev_tag_id);
+            }
             if req.TagId != 0 {
+                add_tags.push(req.TagId);
+            }
+            if !remove_tags.is_empty() || !add_tags.is_empty() {
                 let tags = scene.entities[idx]
                     .tag
                     .get_or_insert_with(TagComponent::default);
-                tags.set_tag_count(req.TagId, 1);
-                if !tags.entity_common_tags.contains(&req.TagId) {
-                    tags.entity_common_tags.push(req.TagId);
+                for &rm_tag in &remove_tags {
+                    tags.set_tag_count(rm_tag, 0);
+                    tags.entity_common_tags.retain(|&t| t != rm_tag);
+                }
+                for &add_tag in &add_tags {
+                    tags.set_tag_count(add_tag, 1);
+                    if !tags.entity_common_tags.contains(&add_tag) {
+                        tags.entity_common_tags.push(add_tag);
+                    }
                 }
             }
             scene.mark_fsm_dirty(req.SummonEntityId, wake_reason::TAG);
             dirty_saves.mark_entity_dirty(req.SummonEntityId);
-            if req.TagId != 0 {
+            if !remove_tags.is_empty() || !add_tags.is_empty() {
                 let handle = EntityHandle {
                     index: idx,
                     net_id: req.SummonEntityId,
@@ -123,28 +141,83 @@ pub fn handle_change_summon_entity_state_request(
                     scene,
                     assets,
                     handle,
-                    &[req.TagId],
-                    &[],
-                    false,
+                    &add_tags,
+                    &remove_tags,
+                    true,
                 );
-                if let Some(coop) = coop_service.as_ref()
-                    && tag_handlers::has_client_level_tag_component(
+                if let Some(coop) = coop_service.as_ref() {
+                    if tag_handlers::has_client_level_tag_component(
                         scene,
                         Some(assets),
                         req.SummonEntityId,
-                    )
-                {
-                    coop.broadcast_room_except(
-                        *player_id,
-                        EntityCommonTagNotify::MSG_ID,
-                        &EntityCommonTagNotify {
-                            Id: req.SummonEntityId,
-                            Tags: vec![CommonTagData {
-                                TagId: req.TagId,
+                    ) {
+                        let mut common_tags = Vec::new();
+                        for &rm_tag in &remove_tags {
+                            common_tags.push(CommonTagData {
+                                TagId: rm_tag,
+                                RemoveTagIds: false,
+                            });
+                        }
+                        for &add_tag in &add_tags {
+                            common_tags.push(CommonTagData {
+                                TagId: add_tag,
                                 RemoveTagIds: true,
-                            }],
-                        },
-                    );
+                            });
+                        }
+                        coop.broadcast_room_except(
+                            *player_id,
+                            EntityCommonTagNotify::MSG_ID,
+                            &EntityCommonTagNotify {
+                                Id: req.SummonEntityId,
+                                Tags: common_tags,
+                            },
+                        );
+                    } else {
+                        let combat_common = CombatCommon {
+                            EntityId: req.SummonEntityId,
+                            ..Default::default()
+                        };
+                        let mut coop_pack = Vec::new();
+                        for &rm_tag in &remove_tags {
+                            coop_pack.push(CombatReceiveData {
+                                Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
+                                    CombatNotifyData {
+                                        CombatCommon: Some(combat_common.clone()),
+                                        Message: Some(
+                                            CombatNotifyDataMessageOneof::AnimationGameplayTagNotify(
+                                                AnimationGameplayTagNotify {
+                                                    AddTagIds: rm_tag,
+                                                    RemoveTagIds: false,
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                )),
+                            });
+                        }
+                        for &add_tag in &add_tags {
+                            coop_pack.push(CombatReceiveData {
+                                Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
+                                    CombatNotifyData {
+                                        CombatCommon: Some(combat_common.clone()),
+                                        Message: Some(
+                                            CombatNotifyDataMessageOneof::AnimationGameplayTagNotify(
+                                                AnimationGameplayTagNotify {
+                                                    AddTagIds: add_tag,
+                                                    RemoveTagIds: true,
+                                                },
+                                            ),
+                                        ),
+                                    },
+                                )),
+                            });
+                        }
+                        coop.broadcast_room_except(
+                            *player_id,
+                            CombatReceivePackNotify::MSG_ID,
+                            &CombatReceivePackNotify { Data: coop_pack },
+                        );
+                    }
                 }
             }
         }

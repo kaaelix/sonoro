@@ -767,13 +767,33 @@ impl Assets {
                     .collect()
             }
         };
-        let mut loaded = load_for_map(lookup_map_id);
-        let cache_key = if loaded.is_empty() && resolved_map_id != lookup_map_id {
-            loaded = load_for_map(resolved_map_id);
-            resolved_map_id
-        } else {
-            lookup_map_id
-        };
+        let loaded = load_for_map(lookup_map_id);
+        if loaded.is_empty() && resolved_map_id != lookup_map_id {
+            {
+                let mut guard = self
+                    .gameplay_cache
+                    .world_controllers_by_map
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(hit) = guard.get(&resolved_map_id).cloned() {
+                    guard.insert(lookup_map_id, Arc::clone(&hit));
+                    return hit;
+                }
+            }
+            let fallback = Arc::new(load_for_map(resolved_map_id));
+            let mut guard = self
+                .gameplay_cache
+                .world_controllers_by_map
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let cached = Arc::clone(
+                guard
+                    .entry(resolved_map_id)
+                    .or_insert_with(|| Arc::clone(&fallback)),
+            );
+            guard.insert(lookup_map_id, Arc::clone(&cached));
+            return cached;
+        }
         let arc = Arc::new(loaded);
         let mut guard = self
             .gameplay_cache
@@ -782,7 +802,7 @@ impl Assets {
             .unwrap_or_else(|p| p.into_inner());
         Arc::clone(
             guard
-                .entry(cache_key)
+                .entry(lookup_map_id)
                 .or_insert_with(|| Arc::clone(&arc)),
         )
     }

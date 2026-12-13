@@ -292,6 +292,7 @@ pub struct Scene {
     pub debug_spawn_route_owners: HashMap<i64, i64>,
     pub fsm_wakes: FsmWakeScheduler,
     pub player_in_battle: bool,
+    pub force_in_battle: bool,
     pub battle_state_notified: bool,
     pub battle_state_dirty: bool,
     pub last_spatial_check_loc: [f32; 3],
@@ -479,6 +480,7 @@ impl Scene {
             debug_spawn_route_owners: HashMap::new(),
             fsm_wakes: FsmWakeScheduler::new(),
             player_in_battle: false,
+            force_in_battle: false,
             battle_state_notified: false,
             battle_state_dirty: false,
             last_spatial_check_loc: [0.0; 3],
@@ -1784,10 +1786,20 @@ impl Scene {
         {
             ctx.context_id = id;
         }
+        let mut has_fsm = false;
         if let Some(fsm) = &mut storage.fsm {
-            fsm.init_runtime(now_millis())?;
+            match fsm.init_runtime(now_millis()) {
+                Ok(()) => has_fsm = true,
+                Err(err) => {
+                    tracing::warn!(
+                        entity_id = id,
+                        config_id = storage.config.config_id,
+                        error = err,
+                        "Scene::spawn failed to initialize FSM runtime; spawning entity without active FSM"
+                    );
+                }
+            }
         }
-        let has_fsm = storage.fsm.is_some();
         let index = self.entities.len();
         self.net_id_map.insert(id, index);
         self.entities.push(storage);
@@ -2076,6 +2088,21 @@ impl Scene {
         }
     }
 
+    fn combat_receive_data_requires_client_active(item: &CombatReceiveData) -> bool {
+        match item.Message.as_ref() {
+            Some(CombatReceiveDataMessageOneof::CombatResponseData(_)) => false,
+            Some(CombatReceiveDataMessageOneof::CombatNotifyData(notify)) => !matches!(
+                notify.Message.as_ref(),
+                Some(
+                    CombatNotifyDataMessageOneof::PlayerBattleStateChangeNotify(_)
+                        | CombatNotifyDataMessageOneof::EntityIsVisibleNotify(_)
+                        | CombatNotifyDataMessageOneof::ActorVisibleNotify(_)
+                )
+            ),
+            None => true,
+        }
+    }
+
     pub fn push_combat_receive_pack<S: PushSink + ?Sized>(
         &self,
         sink: &mut S,
@@ -2086,7 +2113,8 @@ impl Scene {
         }
         if self.client_tracks_entity_active {
             data.retain(|item| {
-                self.is_entity_client_ready(Self::combat_receive_data_entity_id(item))
+                !Self::combat_receive_data_requires_client_active(item)
+                    || self.is_entity_client_ready(Self::combat_receive_data_entity_id(item))
             });
         }
         if !data.is_empty() {
@@ -2154,6 +2182,7 @@ impl Scene {
 
     pub fn force_battle_state(&mut self, mode: bool) {
         self.active_battle_entities.clear();
+        self.force_in_battle = mode;
         self.player_in_battle = mode;
         self.battle_state_dirty = self.player_in_battle != self.battle_state_notified;
     }
@@ -2609,6 +2638,14 @@ impl Scene {
             "关卡.Common.状态.销毁",
             "关卡.Common.状态.已破坏",
             "关卡.Common.状态.未激活",
+            "关卡.Common.状态.交互中",
+            "关卡.Common.状态.低压",
+            "关卡.Common.状态.准备中",
+            "关卡.Common.状态.场景物件交互中",
+            "关卡.Common.状态.失败",
+            "关卡.Common.状态.死眼命中",
+            "关卡.Common.状态.解锁",
+            "关卡.Common.状态.高压",
         ];
         const MULTI_SEAL_STATE_TAGS: &[&str] = &[
             "关卡.Common.状态.常态",
@@ -2616,11 +2653,12 @@ impl Scene {
             "关卡.多层封锁.二层",
             "关卡.多层封锁.三层",
             "关卡.多层封锁.四层",
+            "关卡.多层封锁.五层",
         ];
         let new_tag_id = if state_name.is_empty() {
             0
         } else {
-            gameplay_tags::id_from_name(remaps, state_name).unwrap_or(0)
+            gameplay_tags::id_from_name(remaps, state_name)?
         };
         let sibling_list: Option<&[&str]> = if state_name.starts_with("关卡.Common.状态.") {
             Some(COMMON_STATE_TAGS)
@@ -2656,8 +2694,15 @@ impl Scene {
                         continue;
                     };
                     if sib_id != 0 && sib_id != new_tag_id {
-                        tags.entity_common_tags.retain(|&t| t != sib_id);
-                        tags.remove_tag(sib_id);
+                        let had = tags.entity_common_tags.contains(&sib_id)
+                            || tags.tag_count(sib_id) > 0;
+                        if had {
+                            if removed_sibling_id == 0 {
+                                removed_sibling_id = sib_id;
+                            }
+                            tags.entity_common_tags.retain(|&t| t != sib_id);
+                            tags.remove_tag(sib_id);
+                        }
                     }
                 }
             }
@@ -2889,10 +2934,34 @@ impl Scene {
     }
 
     pub fn next_quest_wake_delay_ms(&self, now_ms: i64) -> Option<i64> {
+        let bt_timers = &self.bt_timers;
         [
-            self.quest_timers.next_wake_delay_ms(now_ms),
-            self.lp_timers.next_wake_delay_ms(now_ms),
-            self.fail_timers.next_wake_delay_ms(now_ms),
+            self.quest_timers.next_wake_delay_ms_unless(now_ms, |e| {
+                Self::slice_has_paused_bt_timer(
+                    bt_timers,
+                    BtType::BtTypeQuest,
+                    e.quest_id,
+                    e.node_id,
+                )
+            }),
+            self.lp_timers.next_wake_delay_ms_unless(now_ms, |e| {
+                Self::slice_has_paused_bt_timer(
+                    bt_timers,
+                    BtType::BtTypeLevelPlay,
+                    e.quest_id,
+                    e.node_id,
+                )
+            }),
+            self.fail_timers.next_wake_delay_ms_unless(now_ms, |e| {
+                let (real_node_id, _) =
+                    crate::helpers::quest_engine::tree::decode_fail_timer_key(e.node_id);
+                Self::slice_has_paused_bt_timer(
+                    bt_timers,
+                    BtType::BtTypeQuest,
+                    e.quest_id,
+                    real_node_id,
+                )
+            }),
             crate::helpers::alert::next_alert_wake_delay_ms(&self.alert_areas, now_ms),
             self.pending_state_changes
                 .iter()
@@ -2902,7 +2971,16 @@ impl Scene {
                 .iter()
                 .map(|p| (p.due_ms - now_ms).max(0))
                 .min(),
-            self.lp_fail_timers.next_wake_delay_ms(now_ms),
+            self.lp_fail_timers.next_wake_delay_ms_unless(now_ms, |e| {
+                let (real_node_id, _) =
+                    crate::helpers::quest_engine::tree::decode_fail_timer_key(e.node_id);
+                Self::slice_has_paused_bt_timer(
+                    bt_timers,
+                    BtType::BtTypeLevelPlay,
+                    e.quest_id,
+                    real_node_id,
+                )
+            }),
             self.next_deferred_wait_delay_ms(now_ms),
             self.lp_repeater_cooldowns
                 .values()
@@ -3491,7 +3569,7 @@ impl Scene {
     }
 
     fn update_battle_state(&mut self) {
-        self.player_in_battle = !self.active_battle_entities.is_empty();
+        self.player_in_battle = self.force_in_battle || !self.active_battle_entities.is_empty();
         self.battle_state_dirty = self.player_in_battle != self.battle_state_notified;
     }
 

@@ -92,9 +92,11 @@ pub fn quat_angular_distance_deg(a: [f32; 4], b: [f32; 4]) -> f32 {
 }
 
 pub fn resolve_direction(direction: &GravityDirection, base_rot: [f32; 3]) -> GravityResult {
-    if let Some(v) = &direction.Direction {
+    if let Some(v) = &direction.Direction
+        && let Some(dir) = normalize_gravity_dir([v.X, v.Y, v.Z])
+    {
         return GravityResult {
-            dir: [v.X, v.Y, v.Z],
+            dir,
             configured: true,
         };
     }
@@ -191,7 +193,7 @@ pub fn gravity_flip_world_dir(base_rot: [f32; 3], flip_val: i32) -> [f32; 3] {
 #[inline]
 fn normalize_gravity_dir(raw: [f32; 3]) -> Option<[f32; 3]> {
     let len_sq = raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2];
-    if len_sq <= 1e-6 {
+    if !len_sq.is_finite() || len_sq <= 1e-6 {
         return None;
     }
     let inv = len_sq.sqrt().recip();
@@ -355,7 +357,7 @@ pub fn offset_along_up(
     }
     let up = if let Some(g) = gravity_dir {
         let len_sq = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
-        if len_sq > 1e-6 {
+        if len_sq.is_finite() && len_sq > 1e-6 {
             let inv = dist / len_sq.sqrt();
             [-g[0] * inv, -g[1] * inv, -g[2] * inv]
         } else {

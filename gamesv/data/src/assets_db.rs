@@ -517,7 +517,8 @@ impl AssetsDb {
              COALESCE(CAST(json_extract(data, '$.Transform[0].Y') AS REAL), 0.0), \
              COALESCE(CAST(json_extract(data, '$.Transform[0].Z') AS REAL), 0.0) \
              FROM level_entities WHERE map_id = ?1 \
-             AND (blueprint_type LIKE '%Treasure%' OR data LIKE '%TreasureBoxComponent%')"
+             AND (blueprint_type LIKE '%Treasure%' OR data LIKE '%TreasureBoxComponent%' \
+                  OR blueprint_type IN (SELECT DISTINCT blueprint_type FROM template_configs WHERE data LIKE '%TreasureBoxComponent%'))"
         };
         let mut stmt = guard.conn.prepare_cached(sql)?;
         let mut rows = stmt.query(params![map_id])?;
@@ -955,6 +956,37 @@ impl AssetsDb {
             .ok()?
     }
 
+    pub fn read_kv_table_rows(&self, tbl: &str) -> Option<Vec<String>> {
+        let guard = self.inner.lock().ok()?;
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = guard
+            .conn
+            .prepare_cached("SELECT data FROM kv_int WHERE tbl = ?1")
+            && let Ok(mut rows) = stmt.query(params![tbl])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(raw) = row.get::<_, String>(0) {
+                    out.push(raw);
+                }
+            }
+        }
+        if !out.is_empty() {
+            return Some(out);
+        }
+        if let Ok(mut stmt) = guard
+            .conn
+            .prepare_cached("SELECT data FROM kv_str WHERE tbl = ?1")
+            && let Ok(mut rows) = stmt.query(params![tbl])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(raw) = row.get::<_, String>(0) {
+                    out.push(raw);
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     pub fn query_node_tree_owners(&self, kind: i32) -> Result<Vec<i32>, SqliteError> {
         let guard = self
             .inner
@@ -1303,30 +1335,76 @@ impl AssetsDb {
         entity_id: i64,
         state: &str,
     ) -> Result<Vec<serde_json::Value>, SqliteError> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut stmt = guard
-            .conn
-            .prepare_cached("SELECT data FROM level_entities WHERE entity_id = ?1")?;
-        let mut rows = stmt.query(params![entity_id]).map_err(SqliteError::from)?;
+        self.query_level_entity_state_trigger_actions_in_map(None, entity_id, state)
+    }
+
+    /// Queries follow-up actions triggered when `entity_id` (optionally scoped to `map_id`) reaches `state` via
+    /// `LevelSequenceFrameEventComponent` (`ForwardSections`) or `ConditionListenerComponent`, including template inheritance.
+    pub fn query_level_entity_state_trigger_actions_in_map(
+        &self,
+        map_id: Option<i32>,
+        entity_id: i64,
+        state: &str,
+    ) -> Result<Vec<serde_json::Value>, SqliteError> {
+        let raw_rows: Vec<(String, Option<String>)> = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut collected = Vec::new();
+            if let Some(mid) = map_id {
+                let mut stmt = guard.conn.prepare_cached(
+                    "SELECT le.data, (SELECT tc.data FROM template_configs tc WHERE tc.blueprint_type = le.blueprint_type LIMIT 1) \
+                     FROM level_entities le WHERE le.map_id = ?1 AND le.entity_id = ?2",
+                )?;
+                let mut rows = stmt.query(params![mid, entity_id]).map_err(SqliteError::from)?;
+                while let Some(row) = rows.next().map_err(SqliteError::from)? {
+                    collected.push((
+                        row.get::<_, String>(0).map_err(SqliteError::from)?,
+                        row.get::<_, Option<String>>(1).map_err(SqliteError::from)?,
+                    ));
+                }
+            } else {
+                let mut stmt = guard.conn.prepare_cached(
+                    "SELECT le.data, (SELECT tc.data FROM template_configs tc WHERE tc.blueprint_type = le.blueprint_type LIMIT 1) \
+                     FROM level_entities le WHERE le.entity_id = ?1",
+                )?;
+                let mut rows = stmt.query(params![entity_id]).map_err(SqliteError::from)?;
+                while let Some(row) = rows.next().map_err(SqliteError::from)? {
+                    collected.push((
+                        row.get::<_, String>(0).map_err(SqliteError::from)?,
+                        row.get::<_, Option<String>>(1).map_err(SqliteError::from)?,
+                    ));
+                }
+            }
+            collected
+        };
+        let has_trigger = |s: &str| {
+            s.contains("LevelSequenceFrameEventComponent") || s.contains("ConditionListenerComponent")
+        };
         let mut out = Vec::new();
-        while let Some(row) = rows.next().map_err(SqliteError::from)? {
-            let raw: String = row.get(0).map_err(SqliteError::from)?;
-            if !raw.contains("LevelSequenceFrameEventComponent")
-                && !raw.contains("ConditionListenerComponent")
-            {
+        for (raw, tpl_raw) in raw_rows {
+            if !has_trigger(&raw) && !tpl_raw.as_deref().is_some_and(has_trigger) {
                 continue;
             }
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            let entity_val = serde_json::from_str::<serde_json::Value>(&raw).ok();
+            let tpl_val = tpl_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            let entity_comps = entity_val
+                .as_ref()
+                .and_then(|v| v.get("ComponentsData"))
+                .and_then(|v| v.as_object());
+            let tpl_comps = tpl_val
+                .as_ref()
+                .and_then(|v| v.get("ComponentsData"))
+                .and_then(|v| v.as_object());
+            if entity_comps.is_none() && tpl_comps.is_none() {
                 continue;
-            };
-            let Some(comps) = val.get("ComponentsData").and_then(|v| v.as_object()) else {
-                continue;
-            };
-            if let Some(ls) = comps
-                .get("LevelSequenceFrameEventComponent")
+            }
+            if let Some(ls) = entity_comps
+                .and_then(|c| c.get("LevelSequenceFrameEventComponent"))
+                .or_else(|| tpl_comps.and_then(|c| c.get("LevelSequenceFrameEventComponent")))
                 .and_then(|v| v.as_object())
                 && let Some(secs) = ls.get("ForwardSections").and_then(|v| v.as_array())
             {
@@ -1338,8 +1416,9 @@ impl AssetsDb {
                     .flatten()
                 });
                 if let Some(target_frame) = target_frame {
-                    let init_state = comps
-                        .get("EntityStateComponent")
+                    let init_state = entity_comps
+                        .and_then(|c| c.get("EntityStateComponent"))
+                        .or_else(|| tpl_comps.and_then(|c| c.get("EntityStateComponent")))
                         .and_then(|v| v.as_object())
                         .and_then(|o| o.get("State"))
                         .and_then(|v| v.as_str());
@@ -1380,8 +1459,9 @@ impl AssetsDb {
                     }
                 }
             }
-            if let Some(cl) = comps
-                .get("ConditionListenerComponent")
+            if let Some(cl) = entity_comps
+                .and_then(|c| c.get("ConditionListenerComponent"))
+                .or_else(|| tpl_comps.and_then(|c| c.get("ConditionListenerComponent")))
                 .and_then(|v| v.as_object())
                 && let Some(listeners) = cl.get("Listeners").and_then(|v| v.as_array())
             {

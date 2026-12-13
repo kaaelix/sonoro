@@ -83,6 +83,7 @@ pub fn resolve_table_name(table_name: &str) -> &str {
         "RogueResEnding" => "RogueResEndAward",
         "RogueResIllustration" => "RogueResCollection",
         "RoguelikeReward" => "RogueSeasonReward",
+        "RoleGift" => "RoleGiftConfig",
         "RoleSkinTrial" => "RoleSkinTrialInfo",
         "RoleTowerRankReward" => "RoleTowerReward",
         "RoleTowerTask" => "RoleTowerReward",
@@ -166,7 +167,16 @@ impl RewardIndex {
                 None
             });
         let Some(json_str) = json_str else {
-            return Vec::new();
+            let Some(kv_rows) = self.db.as_ref().and_then(|db| db.read_kv_table_rows(resolved)) else {
+                return Vec::new();
+            };
+            let mut rows = Vec::with_capacity(kv_rows.len());
+            for raw in kv_rows {
+                if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
+                    rows.push(parse_row_object_for_table(resolved, &obj));
+                }
+            }
+            return rows;
         };
         let Ok(parsed) = serde_json::from_str::<Value>(&json_str) else {
             return Vec::new();
@@ -439,6 +449,7 @@ pub fn parse_row_object_for_table(table_name: &str, obj: &Map<String, Value>) ->
         "ActivityReward",
         "RewardItem",
         "RewardInfo",
+        "EntrustReward",
     ] {
         if let Some(v) = obj.get(k) {
             let parsed = parse_item_pairs(v);

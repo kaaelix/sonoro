@@ -1526,7 +1526,7 @@ pub fn on_entity_killed<S: PushSink + ?Sized>(
     if check_active_quest_failed_monitors(ctx, None)? {
         progressed = true;
     }
-    if extend_fail_timers_on_kill(ctx) {
+    if extend_fail_timers_on_kill(ctx, resolved_cfg_id) {
         progressed = true;
     }
 
@@ -2198,6 +2198,8 @@ pub fn on_item_gained<S: PushSink + ?Sized>(
     }
     if progressed {
         finalize_progression(ctx)?;
+    } else if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
+        level_play::on_condition_state_changed(&mut lp_ctx)?;
     }
     reevaluate_in_range_triggers(ctx)?;
     let _ = reevaluate_condition_listeners(ctx)?;
@@ -2272,6 +2274,9 @@ pub fn on_use_item<S: PushSink + ?Sized>(
     }
     if progressed {
         finalize_progression(ctx)?;
+    }
+    if let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx) {
+        level_play::on_use_item(&mut lp_ctx, item_id, delta)?;
     }
     Ok(())
 }
@@ -2371,8 +2376,19 @@ pub fn on_dungeon_event<S: PushSink + ?Sized>(
     if recheck_pending_conditions(ctx)? {
         progressed = true;
     }
+    if !finished
+        && matches!(inst_id, 8 | 906)
+        && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx)
+        && level_play::on_leave_dungeon(&mut lp_ctx)?
+    {
+        progressed = true;
+    }
     if progressed {
         finalize_progression(ctx)?;
+    } else if finished
+        && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx)
+    {
+        level_play::on_condition_state_changed(&mut lp_ctx)?;
     }
     Ok(())
 }
@@ -3038,6 +3054,11 @@ pub fn on_level_play_completed<S: PushSink + ?Sized>(
         finalize_progression(ctx)?;
     } else if level_play_id > 0 {
         ctx.save_quest_dirty()?;
+    }
+    if level_play_id > 0
+        && let Some(mut lp_ctx) = LevelPlayContext::from_quest_ctx(ctx)
+    {
+        level_play::on_condition_state_changed(&mut lp_ctx)?;
     }
     Ok(())
 }
@@ -5486,15 +5507,23 @@ pub fn on_bt_set_timer_info<S: PushSink + ?Sized>(
     });
     if !has_bt && eff_owner > 0 && node_id > 0 {
         let existing_due = if is_lp {
-            scene
-                .lp_timers
-                .get_due_ms(eff_owner, node_id)
-                .or_else(|| scene.lp_fail_timers.get_due_ms(eff_owner, node_id))
+            scene.lp_timers.get_due_ms(eff_owner, node_id).or_else(|| {
+                super::tree::find_fail_timer_due_ms(
+                    &scene.lp_fail_timers,
+                    eff_owner,
+                    node_id,
+                    timer_type,
+                )
+            })
         } else {
-            scene
-                .quest_timers
-                .get_due_ms(eff_owner, node_id)
-                .or_else(|| scene.fail_timers.get_due_ms(eff_owner, node_id))
+            scene.quest_timers.get_due_ms(eff_owner, node_id).or_else(|| {
+                super::tree::find_fail_timer_due_ms(
+                    &scene.fail_timers,
+                    eff_owner,
+                    node_id,
+                    timer_type,
+                )
+            })
         };
         if let Some(due_ms) = existing_due {
             scene.upsert_bt_timer(eff_owner, eff_inc, node_id, timer_type, due_ms);
@@ -5524,10 +5553,19 @@ pub fn on_bt_set_timer_info<S: PushSink + ?Sized>(
                     .lp_timers
                     .shift_due_ms_for(eff_owner, bt.node_id, target_due_ms.saturating_sub(prev));
             }
-            if let Some(prev) = scene.lp_fail_timers.get_due_ms(eff_owner, bt.node_id) {
-                let _ = scene
-                    .lp_fail_timers
-                    .shift_due_ms_for(eff_owner, bt.node_id, target_due_ms.saturating_sub(prev));
+            if let Some(prev) = super::tree::find_fail_timer_due_ms(
+                &scene.lp_fail_timers,
+                eff_owner,
+                bt.node_id,
+                timer_type,
+            ) {
+                let _ = super::tree::shift_fail_timer_due_ms(
+                    &mut scene.lp_fail_timers,
+                    eff_owner,
+                    bt.node_id,
+                    timer_type,
+                    target_due_ms.saturating_sub(prev),
+                );
             }
         } else {
             if let Some(prev) = scene.quest_timers.get_due_ms(eff_owner, bt.node_id) {
@@ -5535,10 +5573,19 @@ pub fn on_bt_set_timer_info<S: PushSink + ?Sized>(
                     .quest_timers
                     .shift_due_ms_for(eff_owner, bt.node_id, target_due_ms.saturating_sub(prev));
             }
-            if let Some(prev) = scene.fail_timers.get_due_ms(eff_owner, bt.node_id) {
-                let _ = scene
-                    .fail_timers
-                    .shift_due_ms_for(eff_owner, bt.node_id, target_due_ms.saturating_sub(prev));
+            if let Some(prev) = super::tree::find_fail_timer_due_ms(
+                &scene.fail_timers,
+                eff_owner,
+                bt.node_id,
+                timer_type,
+            ) {
+                let _ = super::tree::shift_fail_timer_due_ms(
+                    &mut scene.fail_timers,
+                    eff_owner,
+                    bt.node_id,
+                    timer_type,
+                    target_due_ms.saturating_sub(prev),
+                );
             }
         }
     }
@@ -6725,5 +6772,29 @@ mod tests {
             Some(&progress_info),
             125_850_038,
         ));
+    }
+
+    #[test]
+    fn extend_fail_timers_on_kill_applies_special_time_for_matching_entity() {
+        let mc: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+            "NormalAddTime": 0,
+            "SpecialTime": [
+                { "EntityId": 221_800_294, "AddTime": 10 },
+                { "EntityId": 221_800_299, "AddTime": 15 }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            super::super::tree::resolve_monster_add_time_secs(&mc, 221_800_294),
+            10.0
+        );
+        assert_eq!(
+            super::super::tree::resolve_monster_add_time_secs(&mc, 221_800_299),
+            15.0
+        );
+        assert_eq!(
+            super::super::tree::resolve_monster_add_time_secs(&mc, 999_999),
+            0.0
+        );
     }
 }

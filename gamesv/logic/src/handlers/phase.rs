@@ -89,11 +89,12 @@ pub fn on_level_play_timers_due<S: PushSink + ?Sized>(
     while let Some(due_node) = ctx.scene.as_deref_mut().and_then(|s| {
         let bt_timers = &s.bt_timers;
         s.lp_fail_timers.pop_due_unless(now_ms, |e| {
+            let (real_node_id, _) = quest_engine::tree::decode_fail_timer_key(e.node_id);
             crate::scene::Scene::slice_has_paused_bt_timer(
                 bt_timers,
                 BtType::BtTypeLevelPlay,
                 e.quest_id,
-                e.node_id,
+                real_node_id,
             )
         })
     }) {

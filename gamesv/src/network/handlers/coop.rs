@@ -536,26 +536,29 @@ pub fn handle_team_parkour_reward_request(
     state: &mut State,
     req: TeamParkourRewardRequest,
 ) -> Result<TeamParkourRewardResponse, String> {
-    let reward_row = state
+    let Some(row) = state
         .assets
         .team_parkour_rewards()
         .iter()
-        .find(|r| r.Id == req.RewardId)
-        .cloned();
-    let key = format!("team_pk:{}:{}", req.ActivityId, req.RewardId);
+        .find(|r| r.Id == req.RewardId && (req.ActivityId <= 0 || r.ActivityId == req.ActivityId))
+        .cloned()
+    else {
+        return Ok(TeamParkourRewardResponse {
+            ErrorCode: Some(ErrorCode::RequestParamError),
+        });
+    };
+    let key = format!("team_pk:{}:{}", row.ActivityId, row.Id);
     if state.player_components.progress.info.mark_claim(&key) {
         state.dirty_saves.mark_progress_dirty();
         let mut rctx = state.reward_context();
-        if let Some(ref row) = reward_row
-            && row.Reward > 0
-        {
+        if row.Reward > 0 {
             reward::grant_drop_package_popup(&mut rctx, row.Reward, 19500)
                 .map_err(|e| e.to_string())?;
         } else {
             reward::grant_table_reward(
                 &mut rctx,
                 "TeamParKOurReward",
-                i64::from(req.RewardId),
+                i64::from(row.Id),
                 false,
                 true,
                 1,
@@ -564,12 +567,12 @@ pub fn handle_team_parkour_reward_request(
             )
             .map_err(|e| e.to_string())?;
         }
-        let target = reward_row.as_ref().map_or(1, |r| r.RewardThreshold.max(1));
+        let target = row.RewardThreshold.max(1);
         let _ = state.conn.push_msg(
             TeamParkourTaskNotify::MSG_ID,
             &TeamParkourTaskNotify {
                 ActivityTask: Some(ActivityTask {
-                    Id: req.RewardId,
+                    Id: row.Id,
                     Current: target,
                     Target: target,
                     Status: Some(ActivityTaskState::ActivityTaskTaken),

@@ -480,11 +480,13 @@ impl Serializer for ZonSer {
     }
 
     fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
-        Ok(ZonValue::Float(f64::from(v)))
+        let sanitized = if v.is_finite() { f64::from(v) } else { 0.0 };
+        Ok(ZonValue::Float(sanitized))
     }
 
     fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
-        Ok(ZonValue::Float(v))
+        let sanitized = if v.is_finite() { v } else { 0.0 };
+        Ok(ZonValue::Float(sanitized))
     }
 
     fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {

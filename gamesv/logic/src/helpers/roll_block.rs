@@ -330,7 +330,9 @@ fn laser_blocked_cells(session: &RollBlockSession, level: &RollBlockLevelConfig)
         let mut cy = l.pos.1 + dy;
         while let Some(c) = grid_cell_at(level, cx, cy) {
             if c.Type == "Empty" {
-                break;
+                cx += dx;
+                cy += dy;
+                continue;
             }
             if session
                 .obstacles
@@ -501,10 +503,7 @@ fn build_laser_points(
     let mut last = origin;
     let mut cx = origin.0 + dx;
     let mut cy = origin.1 + dy;
-    while let Some(c) = grid_cell_at(level, cx, cy) {
-        if c.Type == "Empty" {
-            break;
-        }
+    while let Some(_c) = grid_cell_at(level, cx, cy) {
         last = (cx, cy);
         if session
             .obstacles
@@ -1106,6 +1105,17 @@ pub fn try_launch_for_trigger<S: PushSink + ?Sized>(
         id
     };
 
+    let saved_diff_idx = ctx.progress_comp.as_deref().map_or(0, |pc| {
+        pc.info
+            .get_key_int(&format!("rb_blk:diff:{group_id}"))
+            .max(0) as usize
+    });
+    let initial_diff_idx = if saved_diff_idx < grp.Levels.len() {
+        saved_diff_idx
+    } else {
+        grp.Levels.len().saturating_sub(1)
+    };
+
     let mut session = RollBlockSession {
         inc_id,
         bt_type,
@@ -1114,7 +1124,7 @@ pub fn try_launch_for_trigger<S: PushSink + ?Sized>(
         center_entity_id,
         group_id,
         template_id,
-        cur_diff_idx: 0,
+        cur_diff_idx: initial_diff_idx,
         total_difficulties: grp.Levels.len(),
         center_pos,
         center_rot,
@@ -1163,7 +1173,7 @@ pub fn try_launch_for_trigger<S: PushSink + ?Sized>(
         owner_id,
         "CurrentDifficultyVarRef",
         &cond_json,
-        1,
+        info.Difficulty,
     );
     push_roll_block_actions(
         ctx,
@@ -1221,6 +1231,9 @@ pub fn handle_input<S: PushSink + ?Sized>(
         let Some(session) = scene.roll_block_sessions.get_mut(&inc_id) else {
             return ErrorCode::Success;
         };
+        if !session.ready || session.pending_move.is_some() {
+            return ErrorCode::RequestParamError;
+        }
         let Some((_, level_owned)) =
             resolve_level(ctx.assets, session.group_id, session.cur_diff_idx)
                 .map(|(g, l)| (g, l.clone()))
@@ -1364,6 +1377,9 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
         },
         Reset(RollBlockGamePlayPbInfo),
         NextLevel {
+            group_id: i32,
+            completed_diff: i32,
+            next_diff_idx: usize,
             reward_id: i32,
             new_diff: i32,
             bt_type: BtType,
@@ -1373,6 +1389,9 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
         },
         CompletedAll {
             reward_id: i32,
+            completed_diff: i32,
+            next_diff_idx: usize,
+            all_done: bool,
             bt_type: BtType,
             owner_id: i32,
             node_id: i32,
@@ -1403,6 +1422,11 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
             scene.roll_block_sessions.insert(inc_id, session);
             return Ok(ErrorCode::Success);
         };
+        if pending.block_net_id != entity_id {
+            session.pending_move = Some(pending);
+            scene.roll_block_sessions.insert(inc_id, session);
+            return Ok(ErrorCode::RequestParamError);
+        }
         let Some((_, level_owned)) =
             resolve_level(ctx.assets, session.group_id, session.cur_diff_idx)
                 .map(|(g, l)| (g, l.clone()))
@@ -1553,16 +1577,23 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
                 FinishOutcome::Reset(info)
             } else if is_goal_reached(&session, &level_owned) {
                 let reward_id = level_owned.RewardId;
-                if session.cur_diff_idx + 1 < session.total_difficulties {
+                let completed_diff = level_owned.Difficulty;
+                let next_diff_idx = (session.cur_diff_idx + 1).min(session.total_difficulties);
+                let all_done = session.cur_diff_idx + 1 >= session.total_difficulties;
+                if !is_multi_location_group(session.group_id) && !all_done {
                     session.cur_diff_idx += 1;
                     populate_board_entities(scene, ctx.assets, ctx.sink, &mut session, now_ms);
                     let info = build_rb_gameplay_info(&session, ctx.assets, true);
                     let new_diff = info.Difficulty;
+                    let group_id = session.group_id;
                     let bt_type = session.bt_type;
                     let owner_id = session.owner_id;
                     let cond_json = session.cond_json.clone();
                     scene.roll_block_sessions.insert(inc_id, session);
                     FinishOutcome::NextLevel {
+                        group_id,
+                        completed_diff,
+                        next_diff_idx,
                         reward_id,
                         new_diff,
                         bt_type,
@@ -1574,6 +1605,9 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
                     despawn_board_entities(scene, ctx.sink, &mut session);
                     FinishOutcome::CompletedAll {
                         reward_id,
+                        completed_diff,
+                        next_diff_idx,
+                        all_done,
                         bt_type: session.bt_type,
                         owner_id: session.owner_id,
                         node_id: session.node_id,
@@ -1691,6 +1725,9 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
             );
         }
         FinishOutcome::NextLevel {
+            group_id,
+            completed_diff,
+            next_diff_idx,
             reward_id,
             new_diff,
             bt_type,
@@ -1698,7 +1735,15 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
             cond_json,
             info,
         } => {
-            grant_level_reward(ctx, reward_id);
+            grant_level_reward_once(ctx, group_id, completed_diff, reward_id);
+            if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+                let key = format!("rb_blk:diff:{group_id}");
+                let prev = pc.info.get_key_int(&key).max(0) as usize;
+                if next_diff_idx > prev {
+                    pc.info.set_key_int(&key, next_diff_idx as i64);
+                }
+            }
+            ctx.save_progress_dirty()?;
             update_bt_int_var(
                 ctx,
                 bt_type,
@@ -1714,6 +1759,9 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
         }
         FinishOutcome::CompletedAll {
             reward_id,
+            completed_diff,
+            next_diff_idx,
+            all_done,
             bt_type,
             owner_id,
             node_id,
@@ -1721,10 +1769,17 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
             center_entity_id,
             cond_json,
         } => {
-            grant_level_reward(ctx, reward_id);
+            grant_level_reward_once(ctx, group_id, completed_diff, reward_id);
             if let Some(pc) = ctx.progress_comp.as_deref_mut() {
-                pc.info.set_key_int("rb_blk:fin", 1);
-                pc.info.mark_claim(&format!("rb_blk:fin:{group_id}"));
+                let key = format!("rb_blk:diff:{group_id}");
+                let prev = pc.info.get_key_int(&key).max(0) as usize;
+                if next_diff_idx > prev {
+                    pc.info.set_key_int(&key, next_diff_idx as i64);
+                }
+                if all_done {
+                    pc.info.set_key_int("rb_blk:fin", 1);
+                    pc.info.mark_claim(&format!("rb_blk:fin:{group_id}"));
+                }
             }
             ctx.save_progress_dirty()?;
             push_roll_block_actions(
@@ -1823,8 +1878,29 @@ pub fn handle_movement_finish<S: PushSink + ?Sized>(
             );
         }
     }
-    let _ = entity_id;
     Ok(ErrorCode::Success)
+}
+
+fn is_multi_location_group(group_id: i32) -> bool {
+    matches!(group_id, 700_001 | 750_001)
+}
+
+fn grant_level_reward_once<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    group_id: i32,
+    difficulty: i32,
+    reward_id: i32,
+) {
+    if reward_id <= 0 {
+        return;
+    }
+    if let Some(pc) = ctx.progress_comp.as_deref_mut() {
+        let claim_key = format!("rb_blk:reward:{group_id}:{difficulty}");
+        if !pc.info.mark_claim(&claim_key) {
+            return;
+        }
+    }
+    grant_level_reward(ctx, reward_id);
 }
 
 fn grant_level_reward<S: PushSink + ?Sized>(ctx: &mut QuestContext<'_, S>, reward_id: i32) {
@@ -1868,28 +1944,42 @@ pub fn handle_switch_control_block<S: PushSink + ?Sized>(
     let Some(scene) = ctx.scene.as_deref_mut() else {
         return (0, 0);
     };
-    let Some(session) = scene.roll_block_sessions.get_mut(&inc_id) else {
-        return (0, 0);
+    let (prev_net, next_net, inputs) = {
+        let Some(session) = scene.roll_block_sessions.get_mut(&inc_id) else {
+            return (0, 0);
+        };
+        let main_blocks: Vec<(i32, i64)> = session
+            .blocks
+            .iter()
+            .filter(|b| !b.is_vision)
+            .map(|b| (b.block_id, b.net_id))
+            .collect();
+        let cur_pos = main_blocks
+            .iter()
+            .position(|(bid, _)| *bid == session.controlled_block_id)
+            .unwrap_or(0);
+        let cur_net = main_blocks.get(cur_pos).map_or(0, |x| x.1);
+        if !session.ready || session.pending_move.is_some() || main_blocks.len() < 2 {
+            return (cur_net, cur_net);
+        }
+        let next_pos = (cur_pos + 1) % main_blocks.len();
+        let (next_bid, next_net) = main_blocks[next_pos];
+        session.controlled_block_id = next_bid;
+        let inputs = compute_available_inputs(session, ctx.assets);
+        (cur_net, next_net, inputs)
     };
-    let main_blocks: Vec<(i32, i64)> = session
-        .blocks
-        .iter()
-        .filter(|b| !b.is_vision)
-        .map(|b| (b.block_id, b.net_id))
-        .collect();
-    if main_blocks.len() < 2 {
-        let cur = main_blocks.first().map_or(0, |x| x.1);
-        return (cur, cur);
+    if let Some(ent) = scene.entity_mut(prev_net)
+        && let Some(rb) = ent.world_item.rb_block.as_mut()
+        && let Some(RbBlockComponentPbTypeOneof::DefaultBlockType(ref mut def)) = rb.Type
+    {
+        def.IsMainControl = false;
     }
-    let cur_pos = main_blocks
-        .iter()
-        .position(|(bid, _)| *bid == session.controlled_block_id)
-        .unwrap_or(0);
-    let next_pos = (cur_pos + 1) % main_blocks.len();
-    let prev_net = main_blocks[cur_pos].1;
-    let (next_bid, next_net) = main_blocks[next_pos];
-    session.controlled_block_id = next_bid;
-    let inputs = compute_available_inputs(session, ctx.assets);
+    if let Some(ent) = scene.entity_mut(next_net)
+        && let Some(rb) = ent.world_item.rb_block.as_mut()
+        && let Some(RbBlockComponentPbTypeOneof::DefaultBlockType(ref mut def)) = rb.Type
+    {
+        def.IsMainControl = true;
+    }
     ctx.sink.push(
         RollBlockUpdateAvailableInputsNotify::MSG_ID,
         &RollBlockUpdateAvailableInputsNotify {
@@ -1971,7 +2061,8 @@ pub fn try_grant_action_reward<S: PushSink + ?Sized>(
         && let Some(grp) = ctx.assets.roll_blocks.get(&gid)
         && let Some(lv) = grp.Levels.iter().find(|l| l.Difficulty == diff)
     {
-        grant_level_reward(ctx, lv.RewardId);
+        grant_level_reward_once(ctx, gid, diff, lv.RewardId);
+        let _ = ctx.save_progress_dirty();
     }
 }
 

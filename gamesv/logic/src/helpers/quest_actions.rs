@@ -3066,7 +3066,7 @@ fn cleanup_dungeon_trial_roles_on_exit<S: PushSink + ?Sized>(
     target_inst: &sonoro_gamesv_data::tables::instance_dungeon::InstanceDungeon,
 ) -> io::Result<()> {
     if cur_inst_id <= 0
-        || target_inst.InstType != 1
+        || cur_inst_id == target_inst.Id
         || ctx.quest_comp.info.env.trial_roles.is_empty()
     {
         return Ok(());
@@ -3199,11 +3199,12 @@ fn apply_trial_roles_with_options<S: PushSink + ?Sized>(
         scene.set_trial_roles(&ctx.quest_comp.info.env.trial_roles);
     }
 
+    let active_trial_roles = ctx.quest_comp.info.env.trial_roles.clone();
     let notify = RoleTrialOpenNotify {
         ShowTips: !newly_materialized.is_empty(),
         EnableMapAndTeleport: enable_map_and_tp,
-        RoleIds: resolved_ids.clone(),
-        TrialRoleItems: resolved_ids
+        RoleIds: active_trial_roles.clone(),
+        TrialRoleItems: active_trial_roles
             .iter()
             .map(|&tid| TrialRoleItem {
                 RoleId: tid,
@@ -3269,16 +3270,11 @@ fn remove_trial_roles_with_rule_cleanup<S: PushSink + ?Sized>(
         }
     }
     let mut removed_ids = Vec::new();
-    let mut notify = RoleTrialCloseNotify {
-        EnableMapAndTeleport: true,
-        ..Default::default()
-    };
 
     if role_ids.is_empty() {
         for &rid in &ctx.quest_comp.info.env.trial_roles {
             if !removed_ids.contains(&rid) {
                 removed_ids.push(rid);
-                notify.RoleIds.push(rid);
             }
         }
         ctx.quest_comp.info.env.trial_roles.clear();
@@ -3290,48 +3286,51 @@ fn remove_trial_roles_with_rule_cleanup<S: PushSink + ?Sized>(
             if raw_id <= 0 {
                 continue;
             }
-            let mut matched_any = false;
-            if remove_int_value(&mut ctx.quest_comp.info.env.trial_roles, raw_id) {
-                matched_any = true;
-                if !removed_ids.contains(&raw_id) {
-                    removed_ids.push(raw_id);
-                    notify.RoleIds.push(raw_id);
-                }
+            if remove_int_value(&mut ctx.quest_comp.info.env.trial_roles, raw_id)
+                && !removed_ids.contains(&raw_id)
+            {
+                removed_ids.push(raw_id);
             }
             if let Some(resolved_id) = ctx
                 .assets
                 .tables
                 .resolve_trial_role_id(raw_id, world_level, gender)
                 && remove_int_value(&mut ctx.quest_comp.info.env.trial_roles, resolved_id)
+                && !removed_ids.contains(&resolved_id)
             {
-                matched_any = true;
-                if !removed_ids.contains(&resolved_id) {
-                    removed_ids.push(resolved_id);
-                    notify.RoleIds.push(resolved_id);
-                }
+                removed_ids.push(resolved_id);
             }
             for entry in &ctx.assets.tables.trial_role_info.items {
                 if entry.GroupId != raw_id {
                     continue;
                 }
-                if remove_int_value(&mut ctx.quest_comp.info.env.trial_roles, entry.Id) {
-                    matched_any = true;
-                    if !removed_ids.contains(&entry.Id) {
-                        removed_ids.push(entry.Id);
-                        notify.RoleIds.push(entry.Id);
-                    }
+                if remove_int_value(&mut ctx.quest_comp.info.env.trial_roles, entry.Id)
+                    && !removed_ids.contains(&entry.Id)
+                {
+                    removed_ids.push(entry.Id);
                 }
             }
-            if !matched_any && !notify.RoleIds.contains(&raw_id) {
-                notify.RoleIds.push(raw_id);
-            }
+        }
+        if ctx.quest_comp.info.env.trial_roles.is_empty() {
+            ctx.quest_comp.info.env.trial_enable_map_and_tp = true;
         }
     }
+
+    let remaining_roles = ctx.quest_comp.info.env.trial_roles.clone();
+    let notify = RoleTrialCloseNotify {
+        EnableMapAndTeleport: if remaining_roles.is_empty() {
+            true
+        } else {
+            ctx.quest_comp.info.env.trial_enable_map_and_tp
+        },
+        RoleIds: remaining_roles,
+        ..Default::default()
+    };
 
     if let Some(scene) = ctx.scene.as_deref_mut() {
         scene.set_trial_roles(&ctx.quest_comp.info.env.trial_roles);
     }
-    if !notify.RoleIds.is_empty() {
+    if !removed_ids.is_empty() {
         ctx.sink.push(RoleTrialCloseNotify::MSG_ID, &notify);
     }
 
@@ -11128,12 +11127,28 @@ fn apply_change_entity_camp<S: PushSink + ?Sized>(
     if let Some(storage) = scene.entity_mut(net_id) {
         storage.config.camp = camp;
     }
-    ctx.sink.push(
-        ModifyEntityCampNotify::MSG_ID,
-        &ModifyEntityCampNotify {
-            TargetEntityId: net_id,
-            Camp: camp,
-        },
+    scene.push_combat_receive_pack(
+        ctx.sink,
+        vec![sonoro_proto::pb::CombatReceiveData {
+            Message: Some(
+                sonoro_proto::pb::CombatReceiveDataMessageOneof::CombatNotifyData(
+                    sonoro_proto::pb::CombatNotifyData {
+                        CombatCommon: Some(sonoro_proto::pb::CombatCommon {
+                            EntityId: net_id,
+                            ..Default::default()
+                        }),
+                        Message: Some(
+                            sonoro_proto::pb::CombatNotifyDataMessageOneof::ModifyEntityCampNotify(
+                                ModifyEntityCampNotify {
+                                    TargetEntityId: net_id,
+                                    Camp: camp,
+                                },
+                            ),
+                        ),
+                    },
+                ),
+            ),
+        }],
     );
     Ok(())
 }
@@ -13783,25 +13798,49 @@ fn apply_vehicle_action<S: PushSink + ?Sized>(
             if let Some(npc_cfg) = json_int(params.get("NpcEntityId"))
                 .or_else(|| json_int(params.get("TargetNpc")))
             {
+                let exit_obj = params.get("ExitType").and_then(Value::as_object);
+                let exit_type_str = exit_obj
+                    .and_then(|o| json_str(o.get("Type")))
+                    .unwrap_or("Normal");
+                let exit_pb = match exit_type_str {
+                    "Launch" => ExitVehicleType::ExitVehicleTypeLaunch,
+                    "DelayShow" => ExitVehicleType::ExitVehicleTypeDelayShow,
+                    "SeatStandUp" => ExitVehicleType::ExitVehicleTypeSeatStandUp,
+                    "AllRole" => ExitVehicleType::ExitVehicleTypeAllRole,
+                    _ => ExitVehicleType::ExitVehicleTypeNormal,
+                };
+                let teleport_pos = if exit_type_str == "Teleport" {
+                    exit_obj.and_then(|o| parse_vector_pos(o.get("Pos")))
+                } else {
+                    None
+                };
                 record_vehicle_npc_link(ctx, i64::from(npc_cfg), 0, -1)?;
-                if let Some(scene) = ctx.scene.as_deref_mut()
+                let exited_nid = if let Some(scene) = ctx.scene.as_deref_mut()
                     && npc_cfg > 0
                     && let Some(npc_nid) = scene.find_entity_net_id_by_config_id(npc_cfg)
                 {
-                    if let Some(ns) = scene.entity_mut(npc_nid) {
-                        ns.npc_drive_vehicle = None;
-                    }
+                    let prev_veh_nid = scene
+                        .entity_mut(npc_nid)
+                        .and_then(|ns| ns.npc_drive_vehicle.take())
+                        .map_or(0, |v| v.vehicle_entity_id);
                     ctx.sink.push(
                         VehicleUpdateEntityNotify::MSG_ID,
                         &VehicleUpdateEntityNotify {
                             EntityId: npc_nid,
-                            VehicleCreatureId: 0,
+                            VehicleCreatureId: prev_veh_nid,
                             Seat: -1,
                             IsEntering: false,
-                            ExitType: Some(ExitVehicleType::ExitVehicleTypeNormal),
+                            ExitType: Some(exit_pb),
                             ..Default::default()
                         },
                     );
+                    Some(npc_nid)
+                } else {
+                    None
+                };
+                if let (Some(npc_nid), Some(pos)) = (exited_nid, teleport_pos) {
+                    persist_quest_entity_position(ctx, npc_cfg, npc_nid, pos)?;
+                    push_entity_moved(ctx.sink, ctx.scene.as_deref(), npc_nid, pos, None);
                 }
             }
         }

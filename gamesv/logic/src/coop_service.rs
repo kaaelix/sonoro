@@ -38,6 +38,7 @@ use sonoro_proto::pb::{
 use sonoro_proto::wire::PbMessage;
 
 pub const COOP_ENTITY_SLOT_STRIDE: i64 = 10_000_000;
+const PENDING_JOIN_REQUEST_TTL_SECS: i64 = 120;
 
 pub trait CoopSender: Send + Sync {
     fn send_raw(&self, msg_id: u16, payload: Vec<u8>) -> bool;
@@ -321,6 +322,7 @@ pub struct CoopService {
     live_sessions: Mutex<std::collections::HashSet<i32>>,
     pending_private_chats: Mutex<HashMap<i32, Vec<(i32, ChatContentProto)>>>,
     pending_scene_events: Mutex<HashMap<i32, Vec<CoopSceneEvent>>>,
+    pending_join_requests: Mutex<HashMap<(i32, i32), i64>>,
 }
 
 impl CoopService {
@@ -755,6 +757,11 @@ impl CoopService {
             self.leave_or_kick_room(player_id, WorldTeamLeaveReason::Logout);
         }
 
+        self.pending_join_requests
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|&(req_id, host_id), _| req_id != player_id && host_id != player_id);
+
         let mut online = self.online.lock().unwrap_or_else(|p| p.into_inner());
         online.remove(&player_id);
     }
@@ -1140,7 +1147,16 @@ impl CoopService {
             return Ok(ErrorCode::ErrHostForbidJoin);
         }
         if h.enter_permission == WorldEnterPermission::DirectJoin {
-            return self.admit_to_room(fs, host_id, requester_id, true);
+            return self.admit_to_room_inner(fs, host_id, requester_id, true, false);
+        }
+        {
+            let now = now_secs();
+            let mut pending = self
+                .pending_join_requests
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            pending.retain(|_, &mut ts| now.saturating_sub(ts) <= PENDING_JOIN_REQUEST_TTL_SECS);
+            pending.insert((requester_id, host_id), now);
         }
         let _ = self.push_to_player(
             host_id,
@@ -1163,8 +1179,38 @@ impl CoopService {
         guest_id: i32,
         accept: bool,
     ) -> io::Result<ErrorCode> {
+        self.admit_to_room_inner(fs, host_id, guest_id, accept, true)
+    }
+
+    fn admit_to_room_inner(
+        &self,
+        fs: &FileSystem,
+        host_id: i32,
+        guest_id: i32,
+        accept: bool,
+        require_pending: bool,
+    ) -> io::Result<ErrorCode> {
         if host_id <= 0 || guest_id <= 0 || host_id == guest_id {
             return Ok(ErrorCode::ErrorTeamOperaFail);
+        }
+        if require_pending {
+            let now = now_secs();
+            let has_pending = {
+                let mut pending = self
+                    .pending_join_requests
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                pending.retain(|_, &mut ts| now.saturating_sub(ts) <= PENDING_JOIN_REQUEST_TTL_SECS);
+                pending.remove(&(guest_id, host_id)).is_some()
+            };
+            if !has_pending {
+                return Ok(ErrorCode::ErrorTeamOperaFail);
+            }
+        } else {
+            self.pending_join_requests
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&(guest_id, host_id));
         }
         let need_leave_old_room = {
             let online = self.online.lock().unwrap_or_else(|p| p.into_inner());
@@ -1688,22 +1734,47 @@ impl CoopService {
         requester_id: i32,
         approve: bool,
     ) -> io::Result<()> {
+        if player_id <= 0 || requester_id <= 0 || requester_id == player_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid friend apply target",
+            ));
+        }
         let mut approved = false;
         {
             let _guard = self.social_mutex.lock().unwrap_or_else(|p| p.into_inner());
             let mut mine = Self::load_social(fs, player_id)?;
-            remove_i32(&mut mine.pending_applies, requester_id);
-            remove_pending_apply_time(&mut mine.pending_apply_times, requester_id);
+            if !mine.pending_applies.contains(&requester_id) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "friend apply not found",
+                ));
+            }
             if approve {
                 let mut other = Self::load_social(fs, requester_id)?;
-                if mine.friends.len() < 50 && other.friends.len() < 50 {
-                    add_friend(&mut mine, requester_id, "");
-                    remove_i32(&mut other.pending_applies, player_id);
-                    remove_pending_apply_time(&mut other.pending_apply_times, player_id);
-                    add_friend(&mut other, player_id, "");
-                    Self::save_social(fs, requester_id, &other)?;
-                    approved = true;
+                if mine.blocked.contains(&requester_id) || other.blocked.contains(&player_id) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "friend apply blocked",
+                    ));
                 }
+                if mine.friends.len() >= 50 || other.friends.len() >= 50 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "friend list limit reached",
+                    ));
+                }
+                remove_i32(&mut mine.pending_applies, requester_id);
+                remove_pending_apply_time(&mut mine.pending_apply_times, requester_id);
+                add_friend(&mut mine, requester_id, "");
+                remove_i32(&mut other.pending_applies, player_id);
+                remove_pending_apply_time(&mut other.pending_apply_times, player_id);
+                add_friend(&mut other, player_id, "");
+                Self::save_social(fs, requester_id, &other)?;
+                approved = true;
+            } else {
+                remove_i32(&mut mine.pending_applies, requester_id);
+                remove_pending_apply_time(&mut mine.pending_apply_times, requester_id);
             }
             Self::save_social(fs, player_id, &mine)?;
         }
@@ -2746,4 +2817,11 @@ mod tests {
         assert_eq!(lobby.len(), 1);
         assert_eq!(lobby[0].PlayerId, 10);
     }
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }

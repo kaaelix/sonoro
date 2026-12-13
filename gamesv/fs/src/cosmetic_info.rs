@@ -65,30 +65,22 @@ impl CosmeticInfo {
 
         for info in &assets.tables.fly_skin_config.items {
             self.fly_skins.push(info.Id);
-            self.phantom_skins.push(info.Id);
         }
         for info in &assets.tables.role_skin.items {
             self.role_skins.push(info.Id);
-            self.phantom_skins.push(info.Id);
         }
         for info in &assets.tables.weapon_skin.items {
             if info.HideInSkinView {
                 continue;
             }
             self.weapon_skins.push(info.Id);
-            self.phantom_skins.push(info.Id);
         }
         for info in &assets.tables.ornament.items {
             if info.HideInUi {
                 continue;
             }
             self.ornaments.push(info.Id);
-            self.phantom_skins.push(info.Id);
             self.viewed_ornaments.push(info.Id);
-            for &id in &info.ItemAccess {
-                self.phantom_skins.push(id);
-                self.viewed_ornaments.push(id);
-            }
         }
         for info in &assets.tables.phantom_item.items {
             if info.ParentMonsterId != 0 {

@@ -64,9 +64,7 @@ pub fn handle_attribute_changed_request(
         let Some(attr_type) = attr_pb.AttributeType else {
             continue;
         };
-        if attr_pb.BaseValue != 0
-            || attributes::get_related_attr(attr_type, attributes::RelatedAttrKind::Max).is_some()
-        {
+        if attr_pb.BaseValue != 0 {
             let ch_base = attributes::change_attr(
                 attr,
                 attr_type,
@@ -220,20 +218,26 @@ fn apply_buff_request_impl(
     } else {
         target
     };
-    events.enqueue(Event::BuffAddition {
+    let entry = BuffAdditionEntry {
+        id: buff_id,
+        stack_count,
+        is_active,
+        duration_seconds,
+        client_handle,
+        level: effective_level,
+        notify_client: announce_client,
+        ..Default::default()
+    };
+    sonoro_gamesv_logic::handlers::buff::add_buff_to_entity(
+        &mut state.conn,
+        events,
+        scene,
+        &mut state.buff_timers,
+        &state.assets,
         target,
         instigator,
-        buffs: vec![BuffAdditionEntry {
-            id: buff_id,
-            stack_count,
-            is_active,
-            duration_seconds,
-            client_handle,
-            level: effective_level,
-            notify_client: announce_client,
-            ..Default::default()
-        }],
-    });
+        &[entry],
+    );
     true
 }
 
@@ -423,6 +427,7 @@ fn remove_buff_handle_in_pack(
     handle_id: i32,
     instigator_id: i64,
     is_premature: bool,
+    announce_client: bool,
     scene: &mut Scene,
     assets: &Assets,
     buff_timers: &mut BuffTimerScheduler,
@@ -455,23 +460,25 @@ fn remove_buff_handle_in_pack(
         (buff_id, orig_instigator)
     };
 
-    receive_data_pack.push(CombatReceiveData {
-        Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
-            CombatNotifyData {
-                CombatCommon: Some(CombatCommon {
-                    EntityId: entity.net_id,
-                    ..Default::default()
-                }),
-                Message: Some(CombatNotifyDataMessageOneof::RemoveGameplayEffectNotify(
-                    RemoveGameplayEffectNotify {
+    if announce_client {
+        receive_data_pack.push(CombatReceiveData {
+            Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
+                CombatNotifyData {
+                    CombatCommon: Some(CombatCommon {
                         EntityId: entity.net_id,
-                        Handle: handle_id,
-                        InstigatorId: instigator_id,
-                    },
-                )),
-            },
-        )),
-    });
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatNotifyDataMessageOneof::RemoveGameplayEffectNotify(
+                        RemoveGameplayEffectNotify {
+                            EntityId: entity.net_id,
+                            Handle: handle_id,
+                            InstigatorId: instigator_id,
+                        },
+                    )),
+                },
+            )),
+        });
+    }
 
     if is_premature && let Some(buff_data) = assets.tables.buff.get_data_by_id(&buff_id) {
         let follow_ups: Vec<BuffAdditionEntry> = buff_data
@@ -576,6 +583,7 @@ pub fn handle_order_remove_buff_request(
                 hid,
                 req.InstigatorId,
                 true,
+                true,
                 scene,
                 &state.assets,
                 &mut state.buff_timers,
@@ -594,6 +602,7 @@ pub fn handle_order_remove_buff_request(
                 entity_id,
                 handle_id,
                 req.InstigatorId,
+                true,
                 true,
                 scene,
                 &state.assets,
@@ -707,6 +716,7 @@ pub fn handle_order_remove_buff_by_tags_request(
                 handle_id,
                 req.InstigatorId,
                 true,
+                true,
                 scene,
                 &state.assets,
                 &mut state.buff_timers,
@@ -763,6 +773,7 @@ pub fn handle_remove_gameplay_effect_request(
         req.Handle,
         0,
         req.IsPrematureRemoval,
+        true,
         scene,
         &state.assets,
         &mut state.buff_timers,
@@ -798,6 +809,7 @@ pub fn handle_remove_gameplay_effect_push(
         push.Handle,
         push.InstigatorId,
         push.IsPrematureRemoval,
+        false,
         scene,
         &state.assets,
         &mut state.buff_timers,
@@ -922,6 +934,7 @@ fn set_buff_stack_count_impl(
     not_refresh_duration: bool,
     not_refresh_period: bool,
     duration: f32,
+    announce_client: bool,
     receive_data_pack: &mut Vec<CombatReceiveData>,
 ) {
     let Some(scene) = state.scene.as_mut() else {
@@ -940,6 +953,7 @@ fn set_buff_stack_count_impl(
             handle_id,
             instigator_id,
             is_premature,
+            announce_client,
             scene,
             &state.assets,
             &mut state.buff_timers,
@@ -1000,6 +1014,7 @@ fn set_buff_stack_count_impl(
                     handle_id,
                     instigator_id,
                     is_premature,
+                    announce_client,
                     scene,
                     &state.assets,
                     &mut state.buff_timers,
@@ -1052,19 +1067,21 @@ fn set_buff_stack_count_impl(
         }
     }
 
-    append_stack_count_notify_in_pack(
-        receive_data_pack,
-        entity.net_id,
-        handle_id,
-        final_count,
-        instigator_id,
-        if refresh_duration {
-            duration
-        } else {
-            -1.0
-        },
-        not_refresh_period,
-    );
+    if announce_client {
+        append_stack_count_notify_in_pack(
+            receive_data_pack,
+            entity.net_id,
+            handle_id,
+            final_count,
+            instigator_id,
+            if refresh_duration {
+                duration
+            } else {
+                -1.0
+            },
+            not_refresh_period,
+        );
+    }
 
     if let Some(ref buff_data) = maybe_cfg {
         buff_helper::sync_buff_shield(
@@ -1118,6 +1135,7 @@ pub fn handle_buff_stack_count_request(
             true,
             true,
             -1.0,
+            true,
             receive_data_pack,
         );
     }
@@ -1147,6 +1165,7 @@ pub fn handle_buff_stack_count_push(
         push.NotRefreshDuration,
         push.NotRefreshPeriod,
         push.Duration,
+        false,
         receive_data_pack,
     );
 }
@@ -1244,12 +1263,10 @@ fn handle_passive_skill_add(
     state: &mut State,
     target_entity_id: i64,
     passive_skill_id: i64,
+    announce_client: bool,
     receive_data_pack: &mut Vec<CombatReceiveData>,
 ) {
-    let Ok(skill_id) = i32::try_from(passive_skill_id) else {
-        return;
-    };
-    if skill_id == 0 || target_entity_id == 0 {
+    if passive_skill_id == 0 || target_entity_id == 0 {
         return;
     }
     let Some(scene) = state.scene.as_mut() else {
@@ -1261,48 +1278,50 @@ fn handle_passive_skill_add(
     let Some(passive) = scene.entities[idx].passive_ga_skill.as_mut() else {
         return;
     };
-    if !passive.add_skill(skill_id) {
+    if let Ok(skill_id) = i32::try_from(passive_skill_id)
+        && !passive.add_skill(skill_id)
+    {
         return;
     }
 
-    receive_data_pack.push(CombatReceiveData {
-        Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
-            CombatNotifyData {
-                CombatCommon: Some(CombatCommon {
-                    EntityId: target_entity_id,
-                    MessageId: -1,
-                    PreMessageId: -1,
-                    ..Default::default()
-                }),
-                Message: Some(CombatNotifyDataMessageOneof::PassiveSkillAddNotify(
-                    PassiveSkillAddNotify {
+    if announce_client {
+        receive_data_pack.push(CombatReceiveData {
+            Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
+                CombatNotifyData {
+                    CombatCommon: Some(CombatCommon {
                         EntityId: target_entity_id,
-                        PassiveSkillItemPbList: vec![PassiveSkillItemPb {
-                            CombatCommon: Some(CombatCommon {
-                                EntityId: target_entity_id,
-                                MessageId: -1,
-                                PreMessageId: -1,
-                                ..Default::default()
-                            }),
-                            SkillId: passive_skill_id,
-                        }],
-                    },
-                )),
-            },
-        )),
-    });
+                        MessageId: -1,
+                        PreMessageId: -1,
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatNotifyDataMessageOneof::PassiveSkillAddNotify(
+                        PassiveSkillAddNotify {
+                            EntityId: target_entity_id,
+                            PassiveSkillItemPbList: vec![PassiveSkillItemPb {
+                                CombatCommon: Some(CombatCommon {
+                                    EntityId: target_entity_id,
+                                    MessageId: -1,
+                                    PreMessageId: -1,
+                                    ..Default::default()
+                                }),
+                                SkillId: passive_skill_id,
+                            }],
+                        },
+                    )),
+                },
+            )),
+        });
+    }
 }
 
 fn handle_passive_skill_remove(
     state: &mut State,
     target_entity_id: i64,
     passive_skill_id: i64,
+    announce_client: bool,
     receive_data_pack: &mut Vec<CombatReceiveData>,
 ) {
-    let Ok(skill_id) = i32::try_from(passive_skill_id) else {
-        return;
-    };
-    if skill_id == 0 || target_entity_id == 0 {
+    if passive_skill_id == 0 || target_entity_id == 0 {
         return;
     }
     let Some(scene) = state.scene.as_mut() else {
@@ -1314,26 +1333,30 @@ fn handle_passive_skill_remove(
     let Some(passive) = scene.entities[idx].passive_ga_skill.as_mut() else {
         return;
     };
-    if !passive.remove_skill(skill_id) {
+    if let Ok(skill_id) = i32::try_from(passive_skill_id)
+        && !passive.remove_skill(skill_id)
+    {
         return;
     }
 
-    receive_data_pack.push(CombatReceiveData {
-        Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
-            CombatNotifyData {
-                CombatCommon: Some(CombatCommon {
-                    EntityId: target_entity_id,
-                    ..Default::default()
-                }),
-                Message: Some(CombatNotifyDataMessageOneof::PassiveSkillRemoveNotify(
-                    PassiveSkillRemoveNotify {
+    if announce_client {
+        receive_data_pack.push(CombatReceiveData {
+            Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
+                CombatNotifyData {
+                    CombatCommon: Some(CombatCommon {
                         EntityId: target_entity_id,
-                        SkillIdList: vec![passive_skill_id],
-                    },
-                )),
-            },
-        )),
-    });
+                        ..Default::default()
+                    }),
+                    Message: Some(CombatNotifyDataMessageOneof::PassiveSkillRemoveNotify(
+                        PassiveSkillRemoveNotify {
+                            EntityId: target_entity_id,
+                            SkillIdList: vec![passive_skill_id],
+                        },
+                    )),
+                },
+            )),
+        });
+    }
 }
 
 pub fn handle_passive_skill_add_request(
@@ -1347,7 +1370,7 @@ pub fn handle_passive_skill_add_request(
     } else {
         common_entity_id(common).unwrap_or(0)
     };
-    handle_passive_skill_add(state, tid, req.PassiveSkillId, receive_data_pack);
+    handle_passive_skill_add(state, tid, req.PassiveSkillId, true, receive_data_pack);
     PassiveSkillAddResponse {
         ErrorCode: Some(ErrorCode::Success),
     }
@@ -1364,7 +1387,7 @@ pub fn handle_passive_skill_add_push(
     } else {
         common_entity_id(common).unwrap_or(0)
     };
-    handle_passive_skill_add(state, tid, push.PassiveSkillId, receive_data_pack);
+    handle_passive_skill_add(state, tid, push.PassiveSkillId, false, receive_data_pack);
 }
 
 pub fn handle_passive_skill_remove_request(
@@ -1378,7 +1401,7 @@ pub fn handle_passive_skill_remove_request(
     } else {
         common_entity_id(common).unwrap_or(0)
     };
-    handle_passive_skill_remove(state, tid, req.PassiveSkillId, receive_data_pack);
+    handle_passive_skill_remove(state, tid, req.PassiveSkillId, true, receive_data_pack);
     PassiveSkillRemoveResponse {
         ErrorCode: Some(ErrorCode::Success),
     }
@@ -1395,7 +1418,7 @@ pub fn handle_passive_skill_remove_push(
     } else {
         common_entity_id(common).unwrap_or(0)
     };
-    handle_passive_skill_remove(state, tid, push.PassiveSkillId, receive_data_pack);
+    handle_passive_skill_remove(state, tid, push.PassiveSkillId, false, receive_data_pack);
 }
 
 pub fn handle_apply_buff_s2c_response_push(
@@ -1426,6 +1449,7 @@ pub fn handle_apply_buff_s2c_response_push(
                 push.Handle,
                 instigator_id,
                 false,
+                true,
                 scene,
                 &state.assets,
                 &mut state.buff_timers,

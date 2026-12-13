@@ -221,13 +221,13 @@ fn claim_single_achievement(
         ) else {
             return Ok(false);
         };
+        let mut cctx = state.craft_context();
+        craft::grant_drop_and_collect_items(&mut cctx, grp.DropId, 3, 20, 19101, out_items)
+            .map_err(|e| e.to_string())?;
         ProgressInfo::append_unique_id(
             &mut state.player_components.progress.info.achievement.claimed_groups,
             id,
         );
-        let mut cctx = state.craft_context();
-        craft::grant_drop_and_collect_items(&mut cctx, grp.DropId, 3, 20, 19101, out_items)
-            .map_err(|e| e.to_string())?;
         let _ = state.conn.push_msg(
             AchievementGroupProgressNotify::MSG_ID,
             &AchievementGroupProgressNotify {
@@ -253,7 +253,7 @@ fn claim_single_achievement(
     else {
         return Ok(false);
     };
-    let entry_pb = {
+    {
         let Some(rec) = state
             .player_components
             .progress
@@ -265,9 +265,7 @@ fn claim_single_achievement(
         if rec.finish_time == 0 || rec.received {
             return Ok(false);
         }
-        rec.received = true;
-        achievement::entry_to_pb(rec)
-    };
+    }
     let drop_id = achievement::resolve_achievement_drop_id(&state.assets, &cfg);
     let fallback_astrite = achievement::fallback_astrite_for_level(cfg.Level);
     let mut cctx = state.craft_context();
@@ -280,6 +278,18 @@ fn claim_single_achievement(
         out_items,
     )
     .map_err(|e| e.to_string())?;
+    let Some(entry_pb) = state
+        .player_components
+        .progress
+        .info
+        .find_achievement_mut(id)
+        .map(|rec| {
+            rec.received = true;
+            achievement::entry_to_pb(rec)
+        })
+    else {
+        return Ok(false);
+    };
     let _ = state.conn.push_msg(
         AchievementProgressNotify::MSG_ID,
         &AchievementProgressNotify {
@@ -315,22 +325,17 @@ pub fn handle_mul_achievement_receive_request(
     let mut out_items = BTreeMap::new();
     let mut claimed_ids = Vec::new();
     let mut claimed_groups = Vec::new();
-    let mut changed = false;
-
     for aid in req.AchievementIds {
         if claim_single_achievement(state, aid, false, &mut out_items)? {
             claimed_ids.push(aid);
-            changed = true;
+            state.dirty_saves.mark_progress_dirty();
         }
     }
     for gid in req.AchievementGroupIds {
         if claim_single_achievement(state, gid, true, &mut out_items)? {
             claimed_groups.push(gid);
-            changed = true;
+            state.dirty_saves.mark_progress_dirty();
         }
-    }
-    if changed {
-        state.dirty_saves.mark_progress_dirty();
     }
 
     Ok(MulAchievementReceiveResponse {

@@ -671,8 +671,10 @@ pub fn handle_client_trigger_actions<S: PushSink + ?Sized>(
         return Ok(());
     };
     let max_times = json_int(block.get("MaxTriggerTimes")).unwrap_or(0);
+    let map_id = ctx.scene.as_deref().map_or(0, |s| s.instance_id);
+    let dir = if is_enter { "enter" } else { "exit" };
     let cnt_key = if max_times > 0 && cfg_id > 0 {
-        let k = format!("trig:cnt:{cfg_id}");
+        let k = format!("ctrig:{dir}:{map_id}:{cfg_id}");
         if let Some(pc) = ctx.progress_comp.as_deref()
             && pc.info.get_key_int(&k) >= i64::from(max_times)
         {
@@ -3650,6 +3652,15 @@ pub fn push_dynamic_interact_client_actions<S: PushSink + ?Sized>(
     entity_id: i64,
     actions: &[Value],
 ) {
+    push_dynamic_interact_client_actions_with_guid(ctx, entity_id, "", actions);
+}
+
+pub fn push_dynamic_interact_client_actions_with_guid<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    entity_id: i64,
+    option_guid: &str,
+    actions: &[Value],
+) {
     let cfg_id = ctx
         .scene
         .as_deref()
@@ -3658,10 +3669,34 @@ pub fn push_dynamic_interact_client_actions<S: PushSink + ?Sized>(
     let Some(entity_ctx) = scene_entity_ctx(ctx, entity_id, cfg_id) else {
         return;
     };
+    let resolved_guid = if !option_guid.is_empty() {
+        option_guid.to_string()
+    } else {
+        ctx.scene
+            .as_deref()
+            .and_then(|s| {
+                s.dynamic_interact_options
+                    .iter()
+                    .rev()
+                    .find(|o| {
+                        (o.entity_net_id == entity_id
+                            || (cfg_id > 0 && o.entity_config_id == cfg_id))
+                            && matches!(o.kind, crate::scene::DynamicInteractKind::Actions)
+                    })
+                    .map(|o| o.option_guid.clone())
+            })
+            .unwrap_or_default()
+    };
     push_entity_level_events(
         ctx,
-        GameCtxType::Entity,
-        GameCtxPbCtxInfoOneof::Entity(entity_ctx),
+        GameCtxType::DynamicInteract,
+        GameCtxPbCtxInfoOneof::DynamicInteract(Box::new(
+            sonoro_proto::pb::DynamicInteractCtxPb {
+                EntityCtx: Some(entity_ctx),
+                OptionGuid: resolved_guid.into_bytes(),
+                finalOptionCtx: None,
+            },
+        )),
         actions,
     );
 }
@@ -4911,7 +4946,10 @@ pub fn handle_interact_option<S: PushSink + ?Sized>(
         } else if tstr == "Actions"
             && let Some(Value::Array(acts)) = tval.get("Actions")
         {
-            push_dynamic_interact_client_actions(ctx, entity_id, acts);
+            let opt_guid = json_str(inner.get("Guid"))
+                .or_else(|| json_str(opt_obj.get("Guid")))
+                .unwrap_or("");
+            push_dynamic_interact_client_actions_with_guid(ctx, entity_id, opt_guid, acts);
             let prev_owner = if let Some(scene) = ctx.scene.as_deref_mut() {
                 let prev = scene.active_flow_owner_entity_id;
                 scene.active_flow_owner_entity_id = entity_id;
@@ -4957,6 +4995,18 @@ pub fn consume_hand_in_items<S: PushSink + ?Sized>(
         return Ok(true);
     };
 
+    let owned_count = |ctx: &QuestContext<'_, S>, iid: i32| -> i32 {
+        match iid {
+            2 => ctx.basic_comp.info.attributes.coin,
+            3 => ctx.basic_comp.info.attributes.rare_coin,
+            4 => ctx.basic_comp.info.attributes.cash_coin,
+            _ => ctx.inventory_comp.info.normal_item_count(iid),
+        }
+    };
+
+    let mut allocated: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
+    let mut costs: Vec<crate::helpers::consume::CostItem> = Vec::new();
+
     for it in items {
         let Value::Object(obj) = it else {
             continue;
@@ -4968,84 +5018,43 @@ pub fn consume_hand_in_items<S: PushSink + ?Sized>(
         let Some(Value::Array(id_vals)) = obj.get("ItemIds") else {
             return Ok(false);
         };
-        let mut avail = 0i64;
+        let mut rem = count;
         for id_v in id_vals {
-            if let Some(iid) = json_int(Some(id_v)) {
-                avail += i64::from(ctx.inventory_comp.info.normal_item_count(iid));
+            if rem <= 0 {
+                break;
+            }
+            let Some(iid) = json_int(Some(id_v)) else {
+                continue;
+            };
+            if iid <= 0 {
+                continue;
+            }
+            let used = allocated.get(&iid).copied().unwrap_or(0);
+            let avail = owned_count(ctx, iid).saturating_sub(used);
+            if avail > 0 {
+                let take = avail.min(rem);
+                *allocated.entry(iid).or_insert(0) += take;
+                costs.push(crate::helpers::consume::CostItem { id: iid, count: take });
+                rem -= take;
             }
         }
-        if avail < i64::from(count) {
+        if rem > 0 {
             return Ok(false);
         }
     }
 
-    let mut removed_any = false;
-    let mut consumed_iids = std::collections::BTreeSet::new();
-    for it in items {
-        let Value::Object(obj) = it else {
-            continue;
-        };
-        let count = json_int(obj.get("Count")).unwrap_or(1);
-        if count <= 0 {
-            continue;
-        }
-        if let Some(Value::Array(id_vals)) = obj.get("ItemIds") {
-            let mut rem = count;
-            for id_v in id_vals {
-                if rem <= 0 {
-                    break;
-                }
-                let Some(iid) = json_int(Some(id_v)) else {
-                    continue;
-                };
-                let owned = ctx.inventory_comp.info.normal_item_count(iid);
-                if owned > 0 {
-                    let take = owned.min(rem);
-                    if ctx.inventory_comp.info.consume_normal_item(iid, take) {
-                        rem -= take;
-                        removed_any = true;
-                        consumed_iids.insert(iid);
-                    }
-                }
-            }
-        }
+    if costs.is_empty() {
+        return Ok(true);
     }
 
-    if removed_any {
-        let mut updated_items = Vec::new();
-        let mut removed_ids = Vec::new();
-        for iid in consumed_iids {
-            let remaining = ctx.inventory_comp.info.normal_item_count(iid);
-            if remaining > 0 {
-                updated_items.push(sonoro_proto::pb::NormalItem {
-                    Id: iid,
-                    Count: remaining,
-                    ExpireTime: 0,
-                });
-            } else {
-                removed_ids.push(iid);
-            }
-        }
-        if !updated_items.is_empty() {
-            ctx.sink.push(
-                sonoro_proto::pb::NormalItemUpdateNotify::MSG_ID,
-                &sonoro_proto::pb::NormalItemUpdateNotify {
-                    NormalItemList: updated_items,
-                    NoTips: true,
-                },
-            );
-        }
-        if !removed_ids.is_empty() {
-            ctx.sink.push(
-                sonoro_proto::pb::NormalItemRemoveNotify::MSG_ID,
-                &sonoro_proto::pb::NormalItemRemoveNotify {
-                    NormalItemIdList: removed_ids,
-                },
-            );
-        }
-        ctx.save_inventory_dirty()?;
-    }
-    Ok(true)
+    crate::helpers::consume::consume_costs(
+        ctx.sink,
+        ctx.dirty_saves.as_deref_mut(),
+        ctx.fs,
+        ctx.basic_comp,
+        ctx.inventory_comp,
+        &costs,
+    )
 }
 
 pub fn extract_ui_gameplay_key(cfg: &Map<String, Value>) -> Option<String> {

@@ -656,7 +656,10 @@ fn set_auxiliary_follower_slot(
     entity_id: i64,
 ) {
     let aux_kind = FollowerType::EPlayerFollowerAuxiliary.to_i32();
-    let Some(follower) = scene.entities[player_entity.index].follower.as_mut() else {
+    let Some(follower) = scene
+        .entity_mut(player_entity.net_id)
+        .and_then(|e| e.follower.as_mut())
+    else {
         return;
     };
     if let Some(entry) = follower.list.iter_mut().find(|e| e.kind == aux_kind) {
@@ -679,7 +682,7 @@ pub fn sync_explore_auxiliary_follower(
     explore_skill_id: i32,
 ) -> Result<ExploreAuxiliarySyncResult, String> {
     let mut result = ExploreAuxiliarySyncResult::default();
-    let Some(player_entity) = find_player_scene_entity(scene, player_id) else {
+    let Some(mut player_entity) = find_player_scene_entity(scene, player_id) else {
         return Ok(result);
     };
     let desired = desired_explore_auxiliary_summon(assets, explore_skill_id);
@@ -705,6 +708,9 @@ pub fn sync_explore_auxiliary_follower(
         if scene.entity(current_aux_id).is_some() {
             scene.remove(fs, current_aux_id).map_err(|e| e.to_string())?;
             result.removed_net_id = Some(current_aux_id);
+            if let Some(refreshed) = scene.entity_handle(player_entity.net_id) {
+                player_entity = refreshed;
+            }
         }
         result.player_entity = Some(player_entity);
     }
@@ -780,6 +786,9 @@ pub fn sync_explore_auxiliary_follower(
         if let Some(buffs) = scene.entities[entity.index].buffs.as_mut() {
             buffs.buffs = infos;
         }
+    }
+    if let Some(refreshed) = scene.entity_handle(player_entity.net_id) {
+        player_entity = refreshed;
     }
     set_auxiliary_follower_slot(scene, player_entity, entity.net_id);
     result.added_net_id = Some(entity.net_id);

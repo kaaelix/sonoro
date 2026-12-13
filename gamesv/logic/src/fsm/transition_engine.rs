@@ -507,8 +507,11 @@ pub fn confirm_state_request(
         return Ok(ConfirmResult::Confirmed);
     }
 
-    if can_apply_nested_transition(comp, runtime_idx, from, to) {
+    if let Some(consume_dissolve) = can_apply_nested_transition(comp, runtime_idx, from, to, ctx) {
         commit_pending(comp, runtime_idx)?;
+        if consume_dissolve {
+            comp.dissolve_combine_signal = false;
+        }
         change_current_state(comp, fsm_id, to, ctx.now_ms)?;
         return Ok(ConfirmResult::Confirmed);
     }
@@ -781,17 +784,31 @@ fn check_transitions_for_state(
         .map(Some);
     }
 
-    if let Some(&chosen) = if random_candidates.len() <= 1 {
-        random_candidates.first()
+    let chosen = if random_candidates.len() <= 1 {
+        random_candidates.first().copied()
     } else {
-        let idx = deterministic_transition_index(
+        let total_weight: usize = random_candidates
+            .iter()
+            .map(|t| usize::try_from(t.Weight.max(1)).unwrap_or(1))
+            .fold(0usize, usize::saturating_add);
+        let roll = deterministic_transition_index(
             ctx.now_ms,
             runtime_fsm_id,
             canonical_source,
-            random_candidates.len(),
+            total_weight.max(1),
         );
-        random_candidates.get(idx)
-    } {
+        let mut acc = 0usize;
+        let mut picked = random_candidates.last().copied();
+        for &cand in &random_candidates {
+            acc = acc.saturating_add(usize::try_from(cand.Weight.max(1)).unwrap_or(1));
+            if roll < acc {
+                picked = Some(cand);
+                break;
+            }
+        }
+        picked
+    };
+    if let Some(chosen) = chosen {
         let resolved_transition =
             state_hierarchy::resolve_override_states(comp, chosen.From, chosen.To, false);
         return apply_ready_transition(
@@ -946,25 +963,85 @@ fn can_apply_nested_transition(
     runtime_idx: usize,
     from: i32,
     to: i32,
-) -> bool {
+    ctx: &EvalContext<'_>,
+) -> Option<bool> {
     let runtime = &comp.runtime_nodes[runtime_idx];
     let pending = runtime.pending();
     if !state_hierarchy::path_contains(comp, pending, from) {
-        return false;
+        return None;
     }
     if !state_hierarchy::state_belongs_to_fsm(comp, runtime.fsm_id, to) {
-        return false;
+        return None;
     }
     if !allows_nested_transition(comp, runtime.fsm_id, from) {
-        let Some(any_state) = any_state_source_for_active_state(comp, pending, from) else {
-            return false;
-        };
+        let any_state = any_state_source_for_active_state(comp, pending, from)?;
         if !allows_nested_transition(comp, runtime.fsm_id, any_state) {
-            return false;
+            return None;
         }
     }
-    can_client_transition(comp, runtime.fsm_id, from, to)
-        || can_client_any_state_transition(comp, runtime.fsm_id, pending, from, to)
+    if !can_client_transition(comp, runtime.fsm_id, from, to)
+        && !can_client_any_state_transition(comp, runtime.fsm_id, pending, from, to)
+    {
+        return None;
+    }
+    if !server_evaluates_root(comp, runtime.fsm_id) {
+        return Some(false);
+    }
+    if pending.len() < 2 {
+        return None;
+    }
+    for index in 1..pending.len() {
+        let active_state = pending[index];
+        if !state_hierarchy::states_equivalent(comp, active_state, from) {
+            continue;
+        }
+        let parent_state = pending[index - 1];
+        let parent_node = state_hierarchy::find_node(comp, parent_state)?;
+        let children = parent_node.Children.as_deref()?;
+        let sources = [
+            any_state_child_of(comp, parent_state).map(|s| (s, parent_state)),
+            Some((active_state, active_state)),
+        ];
+        for (source, activation_state) in sources.into_iter().flatten() {
+            let canonical_source = state_hierarchy::canonical_state(comp, source);
+            for transition in &parent_node.Transitions {
+                let resolved = state_hierarchy::resolve_override_states(
+                    comp,
+                    transition.From,
+                    transition.To,
+                    false,
+                );
+                if resolved.from != canonical_source
+                    || resolved.to == canonical_source
+                    || !state_hierarchy::states_equivalent(comp, resolved.to, to)
+                    || !target_is_child(comp, children, resolved.to)
+                {
+                    continue;
+                }
+                if !client_may_take_transition(comp, runtime.fsm_id, canonical_source, transition) {
+                    continue;
+                }
+                let Some(top_condition) = condition_evaluator::find_condition(&transition.Conditions, 0) else {
+                    continue;
+                };
+                if condition_evaluator::evaluate(
+                    comp,
+                    runtime.fsm_id,
+                    transition,
+                    &transition.Conditions,
+                    top_condition,
+                    ctx,
+                    activation_state,
+                    0,
+                ) {
+                    let consume_dissolve = comp.dissolve_combine_signal
+                        && condition_evaluator::transition_uses_dissolve_combine(&transition.Conditions);
+                    return Some(consume_dissolve);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn any_state_context_for_active_state<'a>(
@@ -1229,6 +1306,7 @@ fn run_actions(
     for action in actions {
         if let Some(ev) = &action.ActionDispatchEvent {
             comp.event = Some(ev.Event.clone());
+            mark_dirty(comp, wake_reason::EVENT);
         }
         if state_entry && action.ActionEnterFight.is_some() {
             comp.lifecycle_effects.push(LifecycleEffect::EnterFight);

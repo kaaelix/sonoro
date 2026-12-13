@@ -135,6 +135,10 @@ impl<T: Clone, K: Eq + Hash> Table<T, K> {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
+
+    pub fn is_lazy(&self) -> bool {
+        self.lazy_get.is_some()
+    }
 }
 
 #[derive(Default)]

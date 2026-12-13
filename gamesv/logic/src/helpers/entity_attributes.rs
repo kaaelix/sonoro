@@ -21,7 +21,53 @@ fn attr_index(attr_type: EAttributeType) -> usize {
 }
 
 fn scale_property(value: &mut i32, ratio: i32) {
-    *value = ((i64::from(*value) * i64::from(ratio)) / SCALE) as i32;
+    let scaled = (i64::from(*value) * i64::from(ratio)) / SCALE;
+    *value = scaled.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+}
+
+const RESCALE_ALLOW_NEGATIVES: &[EAttributeType] = &[
+    EAttributeType::Crit,
+    EAttributeType::DamageReduce,
+    EAttributeType::DamageReducePhys,
+    EAttributeType::DamageReduceElement1,
+    EAttributeType::DamageReduceElement2,
+    EAttributeType::DamageReduceElement3,
+    EAttributeType::DamageReduceElement4,
+    EAttributeType::DamageReduceElement5,
+    EAttributeType::DamageReduceElement6,
+    EAttributeType::DamageResistancePhys,
+    EAttributeType::DamageResistanceElement1,
+    EAttributeType::DamageResistanceElement2,
+    EAttributeType::DamageResistanceElement3,
+    EAttributeType::DamageResistanceElement4,
+    EAttributeType::DamageResistanceElement5,
+    EAttributeType::DamageResistanceElement6,
+    EAttributeType::ParalysisTimeRecover,
+    EAttributeType::HealedChange,
+];
+
+fn clamp_rescaled_attr(attr_type: EAttributeType, value: i32, max_value: Option<i32>) -> i32 {
+    match attr_type {
+        EAttributeType::AutoAttackSpeed | EAttributeType::CastAttackSpeed => value.clamp(0, 20000),
+        EAttributeType::DamageReduce
+        | EAttributeType::DamageReducePhys
+        | EAttributeType::DamageReduceElement1
+        | EAttributeType::DamageReduceElement2
+        | EAttributeType::DamageReduceElement3
+        | EAttributeType::DamageReduceElement4
+        | EAttributeType::DamageReduceElement5
+        | EAttributeType::DamageReduceElement6 => value.min(10000),
+        _ => {
+            if let Some(max) = max_value {
+                return value.clamp(0, max.max(0));
+            }
+            if RESCALE_ALLOW_NEGATIVES.contains(&attr_type) {
+                value
+            } else {
+                value.max(0)
+            }
+        }
+    }
 }
 
 fn scale_if_present(props: &mut [i32], attr_type: EAttributeType, ratio: i32) {
@@ -344,7 +390,7 @@ pub fn rescale_scene_monsters_for_world_level(
         ) else {
             continue;
         };
-        let Some(mut new_attr) = create_combat_attributes_with_trial(
+        let Some(new_attr) = create_combat_attributes_with_trial(
             assets,
             &cfg.entity_config.ComponentsData,
             cfg.blueprint_config.EntityLogic,
@@ -356,95 +402,123 @@ pub fn rescale_scene_monsters_for_world_level(
             continue;
         };
 
-        let Some(old_attr) = entity.attribute.as_ref() else {
+        let Some(attr_slot) = entity.attribute.as_mut() else {
             continue;
         };
-        let old_life = old_attr.get_current(EAttributeType::Life);
-        let old_life_max = old_attr.get_current(EAttributeType::LifeMax);
-        let new_life_max = new_attr.get_current(EAttributeType::LifeMax);
+        let old_attrs = attr_slot.attributes.clone();
+        let old_life = attr_slot.get_current(EAttributeType::Life);
+        let old_life_max = attr_slot.get_current(EAttributeType::LifeMax);
+
+        let max_limit = attr_slot.attributes.len().min(new_attr.attributes.len());
+        let is_state_attr = |attr_t: EAttributeType| {
+            matches!(
+                attr_t,
+                EAttributeType::Hardness
+                    | EAttributeType::Rage
+                    | EAttributeType::Tough
+                    | EAttributeType::WeaknessBuildUp
+                    | EAttributeType::ParalysisTime
+                    | EAttributeType::StatusBuildUp1
+                    | EAttributeType::StatusBuildUp2
+                    | EAttributeType::StatusBuildUp3
+                    | EAttributeType::StatusBuildUp4
+                    | EAttributeType::StatusBuildUp5
+            )
+        };
+
+        // Pass 1: update non-state attributes (including LifeMax and other max caps) first.
+        for idx in 1..max_limit {
+            let attr_t = EAttributeType::from_i32_or_default(idx as i32);
+            if idx == life_idx || is_state_attr(attr_t) {
+                continue;
+            }
+            if crate::helpers::attributes::get_related_attr(
+                attr_t,
+                crate::helpers::attributes::RelatedAttrKind::Max,
+            )
+            .is_some()
+            {
+                continue;
+            }
+            let new_base = new_attr.attributes[idx].base;
+            let inc = attr_slot.attributes[idx].increment;
+            let cur = clamp_rescaled_attr(attr_t, new_base.saturating_add(inc), None);
+            attr_slot.attributes[idx].base = new_base;
+            attr_slot.attributes[idx].current = cur;
+        }
+
+        // Pass 2: rescale Life and clamp state/capped attributes against updated (buffed) max caps.
+        let updated_life_max = attr_slot.get_current(EAttributeType::LifeMax).max(0);
         let scaled_life = if old_life <= 0 {
             0
-        } else if old_life_max > 0 && new_life_max > 0 {
-            ((i64::from(old_life) * i64::from(new_life_max)) / i64::from(old_life_max))
-                .clamp(1, i64::from(new_life_max)) as i32
+        } else if old_life_max > 0 && updated_life_max > 0 {
+            ((i64::from(old_life) * i64::from(updated_life_max)) / i64::from(old_life_max))
+                .clamp(1, i64::from(updated_life_max)) as i32
         } else {
-            new_life_max
+            updated_life_max
         };
-        new_attr.set_prop(EAttributeType::Life, scaled_life);
 
-        let limit = (max_enum as usize).min(new_attr.attributes.len());
+        for idx in 1..max_limit {
+            let attr_t = EAttributeType::from_i32_or_default(idx as i32);
+            if is_state_attr(attr_t) {
+                if let Some(max_attr) = crate::helpers::attributes::get_related_attr(
+                    attr_t,
+                    crate::helpers::attributes::RelatedAttrKind::Max,
+                ) {
+                    let new_max = attr_slot.get_current(max_attr).max(0);
+                    let cur = attr_slot.attributes[idx].current.clamp(0, new_max);
+                    attr_slot.attributes[idx].base = cur;
+                    attr_slot.attributes[idx].increment = 0;
+                    attr_slot.attributes[idx].current = cur;
+                }
+                continue;
+            }
+            if idx == life_idx {
+                let inc = attr_slot.attributes[idx].increment;
+                let cur = clamp_rescaled_attr(
+                    EAttributeType::Life,
+                    scaled_life.saturating_add(inc),
+                    Some(updated_life_max),
+                );
+                attr_slot.attributes[idx].base = scaled_life;
+                attr_slot.attributes[idx].current = cur;
+                continue;
+            }
+            if let Some(max_attr) = crate::helpers::attributes::get_related_attr(
+                attr_t,
+                crate::helpers::attributes::RelatedAttrKind::Max,
+            ) {
+                let new_base = new_attr.attributes[idx].base;
+                let inc = attr_slot.attributes[idx].increment;
+                let max_cap = attr_slot.get_current(max_attr).max(0);
+                let cur = clamp_rescaled_attr(attr_t, new_base.saturating_add(inc), Some(max_cap));
+                attr_slot.attributes[idx].base = new_base;
+                attr_slot.attributes[idx].current = cur;
+            }
+        }
+
+        let limit = (max_enum as usize).min(max_limit);
         let mut changed = Vec::new();
         for idx in 1..limit {
             if idx == life_idx {
                 continue;
             }
-            if old_attr.attributes.get(idx) != new_attr.attributes.get(idx) {
+            if old_attrs.get(idx) != attr_slot.attributes.get(idx) {
                 changed.push(EAttributeType::from_i32_or_default(idx as i32));
             }
         }
-        if life_idx < limit && old_attr.attributes.get(life_idx) != new_attr.attributes.get(life_idx)
-        {
+        if life_idx < limit && old_attrs.get(life_idx) != attr_slot.attributes.get(life_idx) {
             changed.push(EAttributeType::Life);
         }
         if changed.is_empty() {
             continue;
         }
-
-        if let Some(attr_slot) = entity.attribute.as_mut() {
-            let max_limit = attr_slot.attributes.len().min(new_attr.attributes.len());
-            for idx in 1..max_limit {
-                let attr_t = EAttributeType::from_i32_or_default(idx as i32);
-                if matches!(
-                    attr_t,
-                    EAttributeType::Hardness
-                        | EAttributeType::Rage
-                        | EAttributeType::Tough
-                        | EAttributeType::WeaknessBuildUp
-                        | EAttributeType::ParalysisTime
-                        | EAttributeType::StatusBuildUp1
-                        | EAttributeType::StatusBuildUp2
-                        | EAttributeType::StatusBuildUp3
-                        | EAttributeType::StatusBuildUp4
-                        | EAttributeType::StatusBuildUp5
-                ) {
-                    if let Some(max_attr) = crate::helpers::attributes::get_related_attr(
-                        attr_t,
-                        crate::helpers::attributes::RelatedAttrKind::Max,
-                    ) {
-                        let new_max = new_attr.get_current(max_attr).max(0);
-                        let cur = attr_slot.attributes[idx].current.clamp(0, new_max);
-                        attr_slot.attributes[idx].base = cur;
-                        attr_slot.attributes[idx].increment = 0;
-                        attr_slot.attributes[idx].current = cur;
-                    }
-                    continue;
-                }
-                let new_base = if idx == life_idx {
-                    scaled_life
-                } else {
-                    new_attr.attributes[idx].base
-                };
-                let inc = attr_slot.attributes[idx].increment;
-                let max_cap = crate::helpers::attributes::get_related_attr(
-                    attr_t,
-                    crate::helpers::attributes::RelatedAttrKind::Max,
-                )
-                .map(|m| new_attr.get_current(m).max(0));
-                let cur = if let Some(cap) = max_cap {
-                    (new_base + inc).clamp(0, cap)
-                } else {
-                    (new_base + inc).max(0)
-                };
-                attr_slot.attributes[idx].base = new_base;
-                attr_slot.attributes[idx].current = cur;
-            }
-            crate::helpers::attributes::generate_attr_messages(
-                &mut combat_pack,
-                entity.net_id,
-                attr_slot,
-                &changed,
-            );
-        }
+        crate::helpers::attributes::generate_attr_messages(
+            &mut combat_pack,
+            entity.net_id,
+            attr_slot,
+            &changed,
+        );
     }
 
     combat_pack

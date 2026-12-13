@@ -1321,25 +1321,38 @@ impl SlotSemantics {
                 "SetVar" if !ctx.is_fail => {
                     if let Some(vl) = p.get("VarLeft").and_then(Value::as_object)
                         && let Some(vr) = p.get("VarRight").and_then(Value::as_object)
-                        && let Some(vk) = parse_var_key(vl, ctx.owner_id)
-                        && let Some((val_str, num_opt)) = parse_const_val(vr)
                     {
-                        let pair = (vk.clone(), val_str.clone());
-                        if !self.set_vars.contains(&pair) {
-                            self.set_vars.push(pair);
-                        }
-                        if !ctx.is_enter && vk.source == VarSource::SelfVar {
-                            let fpair = (vk.clone(), num_opt, val_str);
-                            if !self.set_var_finish_consts.contains(&fpair) {
-                                self.set_var_finish_consts.push(fpair);
+                        for vo in [vl, vr] {
+                            if vo.get("Source").and_then(Value::as_str) == Some("Other")
+                                && let Some(eid) = vo
+                                    .get("RefId")
+                                    .and_then(Value::as_i64)
+                                    .and_then(|v| i32::try_from(v).ok())
+                                && eid > 0
+                            {
+                                push_unique_i32(&mut self.live_entities, eid);
                             }
                         }
-                        if let Some(num) = num_opt
-                            && num > 0.0
-                        {
-                            let num_pair = (vk, num);
-                            if !self.cmp_num_vars.contains(&num_pair) {
-                                self.cmp_num_vars.push(num_pair);
+                        if let Some(vk) = parse_var_key(vl, ctx.owner_id) {
+                            if let Some((val_str, num_opt)) = parse_const_val(vr) {
+                                let pair = (vk.clone(), val_str.clone());
+                                if !self.set_vars.contains(&pair) {
+                                    self.set_vars.push(pair);
+                                }
+                                if !ctx.is_enter && vk.source == VarSource::SelfVar {
+                                    let fpair = (vk.clone(), num_opt, val_str);
+                                    if !self.set_var_finish_consts.contains(&fpair) {
+                                        self.set_var_finish_consts.push(fpair);
+                                    }
+                                }
+                                if let Some(num) = num_opt
+                                    && num > 0.0
+                                {
+                                    let num_pair = (vk, num);
+                                    if !self.cmp_num_vars.contains(&num_pair) {
+                                        self.cmp_num_vars.push(num_pair);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1786,6 +1799,16 @@ impl SlotSemantics {
                     }
                 }
             }
+            Some("CheckLevelPlayState") => {
+                if let Some(lp) = obj
+                    .get("LevelId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    && lp > 0
+                {
+                    push_unique_i32(&mut self.check_lps, lp);
+                }
+            }
             Some("ReachArea") => {
                 let has_entity_ref = obj
                     .get("EntityId")
@@ -1802,6 +1825,14 @@ impl SlotSemantics {
                     let before = self.positions.len();
                     push_pos_obj(pos_obj, &mut self.positions);
                     pushed_pos = self.positions.len() > before;
+                }
+                if let Some(eid) = obj
+                    .get("RangeEntityId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    && eid > 0
+                {
+                    push_unique_i32(&mut self.live_entities, eid);
                 }
                 if let Some(eid) = obj
                     .get("EntityId")
@@ -1830,7 +1861,18 @@ impl SlotSemantics {
                     }
                 }
             }
-            Some("CheckInRange") => {
+            Some("CheckTreasureBeenClaimed") => {
+                if let Some(eid) = obj
+                    .get("EntityId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    && eid > 0
+                {
+                    push_unique_i32(&mut self.live_entities, eid);
+                    push_unique_i32(&mut self.interact_entities, eid);
+                }
+            }
+            Some("CheckInRange" | "CheckInRangeProperly") => {
                 if let Some(rids) = obj.get("RangeEntities").and_then(Value::as_array) {
                     for rv in rids {
                         if let Some(eid) = rv.as_i64().and_then(|v| i32::try_from(v).ok())
@@ -2180,13 +2222,23 @@ impl SlotSemantics {
             Some("WaitBattleCondition" | "CheckTargetBattleAttribute") => {
                 if let Some(opts) = obj.get("Option").and_then(Value::as_array) {
                     for opt in opts {
-                        if let Some(eid) = opt
-                            .as_object()
-                            .and_then(|o| o.get("EntityId"))
-                            .and_then(Value::as_i64)
-                            .and_then(|v| i32::try_from(v).ok())
-                        {
-                            push_unique_i32(&mut self.live_entities, eid);
+                        if let Some(o) = opt.as_object() {
+                            if let Some(eid) = o
+                                .get("EntityId")
+                                .and_then(Value::as_i64)
+                                .and_then(|v| i32::try_from(v).ok())
+                            {
+                                push_unique_i32(&mut self.live_entities, eid);
+                            }
+                            if let Some(eids) = o.get("EntityIds").and_then(Value::as_array) {
+                                for ev in eids {
+                                    if let Some(eid) =
+                                        ev.as_i64().and_then(|v| i32::try_from(v).ok())
+                                    {
+                                        push_unique_i32(&mut self.live_entities, eid);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2216,17 +2268,19 @@ impl SlotSemantics {
                 if let Some(et) = obj.get("EventType").and_then(Value::as_object) {
                     match et.get("Type").and_then(Value::as_str) {
                         Some("EntityStateChange") => {
-                            if let (Some(eid), Some(st)) = (
-                                et.get("EntityId")
-                                    .and_then(Value::as_i64)
-                                    .and_then(|v| i32::try_from(v).ok()),
-                                et.get("State").and_then(Value::as_str),
-                            ) {
-                                let pair = (eid, st.to_string());
-                                if !self.check_entity_states.contains(&pair) {
-                                    self.check_entity_states.push(pair);
-                                }
+                            if let Some(eid) = et
+                                .get("EntityId")
+                                .and_then(Value::as_i64)
+                                .and_then(|v| i32::try_from(v).ok())
+                                && eid > 0
+                            {
                                 push_unique_i32(&mut self.live_entities, eid);
+                                if let Some(st) = et.get("State").and_then(Value::as_str) {
+                                    let pair = (eid, st.to_string());
+                                    if !self.check_entity_states.contains(&pair) {
+                                        self.check_entity_states.push(pair);
+                                    }
+                                }
                             }
                         }
                         Some("EnterArea") => {
@@ -2244,6 +2298,90 @@ impl SlotSemantics {
                         }
                         _ => {}
                     }
+                }
+            }
+            Some("DetectCombatState" | "CheckTeleControlState" | "CheckEntityHasSceneItemAttributeTag") => {
+                if let Some(eid) = obj
+                    .get("EntityId")
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    && eid > 0
+                {
+                    push_unique_i32(&mut self.live_entities, eid);
+                }
+            }
+            Some("DetectCombatState2") => {
+                if let Some(conds) = obj.get("Conditions").and_then(Value::as_array) {
+                    for c in conds {
+                        if let Some(eid) = c
+                            .as_object()
+                            .and_then(|o| o.get("EntityId"))
+                            .and_then(Value::as_i64)
+                            .and_then(|v| i32::try_from(v).ok())
+                            && eid > 0
+                        {
+                            push_unique_i32(&mut self.live_entities, eid);
+                        }
+                    }
+                }
+            }
+            Some("CheckHookLockPoint") => {
+                if let Some(eids) = obj.get("EntityIds").and_then(Value::as_array) {
+                    for ev in eids {
+                        if let Some(eid) = ev.as_i64().and_then(|v| i32::try_from(v).ok())
+                            && eid > 0
+                        {
+                            push_unique_i32(&mut self.live_entities, eid);
+                        }
+                    }
+                }
+            }
+            Some("CheckEntityLocked") => {
+                if let Some(eids) = obj.get("Entities").and_then(Value::as_array) {
+                    for ev in eids {
+                        if let Some(eid) = ev.as_i64().and_then(|v| i32::try_from(v).ok())
+                            && eid > 0
+                        {
+                            push_unique_i32(&mut self.live_entities, eid);
+                        }
+                    }
+                }
+            }
+            Some("CheckEntityHasBuff") => {
+                if let Some(eid) = obj
+                    .get("Target")
+                    .and_then(Value::as_object)
+                    .and_then(|t| t.get("MonsterEntityId"))
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    && eid > 0
+                {
+                    push_unique_i32(&mut self.live_entities, eid);
+                }
+            }
+            Some("TakePhoto" | "TakePhoto2") => {
+                if let Some(pts) = obj.get("PhotoTargets").and_then(Value::as_array) {
+                    for pt in pts {
+                        if let Some(eid) = pt
+                            .as_object()
+                            .and_then(|o| o.get("EntityId"))
+                            .and_then(Value::as_i64)
+                            .and_then(|v| i32::try_from(v).ok())
+                            && eid > 0
+                        {
+                            push_unique_i32(&mut self.live_entities, eid);
+                        }
+                    }
+                }
+                if let Some(eid) = obj
+                    .get("PosCondition")
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get("RangeEntity"))
+                    .and_then(Value::as_i64)
+                    .and_then(|v| i32::try_from(v).ok())
+                    && eid > 0
+                {
+                    push_unique_i32(&mut self.live_entities, eid);
                 }
             }
             Some("CheckCurrentRole") => {
@@ -2370,6 +2508,10 @@ fn collect_local_semantics(
             &mut visited,
         );
         sem.collect_actions(obj.get("Actions"), cache, base_ctx, None, &mut visited);
+        if let Some(single_act) = obj.get("Action") {
+            let wrapped = Value::Array(vec![single_act.clone()]);
+            sem.collect_actions(Some(&wrapped), cache, base_ctx, None, &mut visited);
+        }
         sem.collect_actions(
             obj.get("FinishActions"),
             cache,
@@ -2488,13 +2630,26 @@ fn collect_local_semantics(
             sem.collect_condition(exit_cond, cache, owner_id, &mut visited);
         }
         if n.node_type == "ConditionSelector"
-            && let Some(first_slot) = obj
-                .get("Slots")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-            && let Some(slot_cond) = first_slot.as_object().and_then(|s| s.get("Condition"))
+            && let Some(slots) = obj.get("Slots").and_then(Value::as_array)
         {
-            collect_grav_axes_from_cond(slot_cond, &mut sem.grav_cs_slot0_axes);
+            for (slot_idx, slot) in slots.iter().enumerate() {
+                if let Some(slot_cond) = slot.as_object().and_then(|s| s.get("Condition")) {
+                    if slot_idx == 0 {
+                        collect_grav_axes_from_cond(slot_cond, &mut sem.grav_cs_slot0_axes);
+                    }
+                    let mut tmp = SlotSemantics::default();
+                    let mut slot_vis = HashSet::new();
+                    tmp.collect_condition(slot_cond, cache, owner_id, &mut slot_vis);
+                    merge_unique_i32(&mut sem.live_entities, &tmp.live_entities);
+                    merge_unique_i32(&mut sem.interact_entities, &tmp.interact_entities);
+                    for pair in tmp.check_entity_states {
+                        if !sem.check_entity_states.contains(&pair) {
+                            sem.check_entity_states.push(pair);
+                        }
+                    }
+
+                }
+            }
         }
     }
     cache.preferred_map = prev_map;
@@ -4939,8 +5094,9 @@ fn build_subset_twin_ranks(
     owner_id: i32,
     nodes: &[NodeEntry],
     db: &AssetsDb,
-) -> HashMap<(i32, i32), usize> {
+) -> (HashMap<(i32, i32), usize>, bool) {
     let mut order_opt: Option<Vec<(i32, i32)>> = None;
+    let mut is_structural_lp_clone = false;
     let node_pairs: HashSet<(i32, i32)> = nodes.iter().map(|n| (n.id, n.parent_id)).collect();
 
     // 0a) Official RecallConfig mapping (`RecallQuests` / `RecallLevels`) — works for any tree size.
@@ -5154,12 +5310,15 @@ fn build_subset_twin_ranks(
             && !tree_has_terminal_causal_inversion(db, kind, pid)
             && let Ok(twin_order) = db.query_node_tree_twin_order(kind, pid)
         {
+            if kind == 1 && nodes.len() < 15 {
+                is_structural_lp_clone = true;
+            }
             order_opt = Some(twin_order);
         }
     }
 
     let Some(twin_order) = order_opt else {
-        return HashMap::new();
+        return (HashMap::new(), false);
     };
     let node_parents: HashMap<i32, i32> = nodes.iter().map(|n| (n.id, n.parent_id)).collect();
     let mut ranks = HashMap::with_capacity(twin_order.len());
@@ -5168,7 +5327,7 @@ fn build_subset_twin_ranks(
             ranks.insert((tpid, nid), rank);
         }
     }
-    ranks
+    (ranks, is_structural_lp_clone)
 }
 
 fn try_apply_pure_twin_order(
@@ -5662,7 +5821,11 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
             })
     });
 
-    if !overridden_parents.is_empty() && !needs_semantic_order {
+    let has_unoverridden_multi_parent = seq_parents.iter().any(|&(pid, _, _)| {
+        !overridden_parents.contains(&pid)
+            && children_by_pid.get(&pid).is_some_and(|cids| cids.len() > 1)
+    });
+    if !overridden_parents.is_empty() && !has_unoverridden_multi_parent {
         reflatten_preorder_dfs(nodes);
         return;
     }
@@ -5673,11 +5836,11 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
     } else {
         HashMap::new()
     };
-    let twin_ranks = if needs_semantic_order {
+    let (twin_ranks, is_structural_lp_clone) = if needs_semantic_order {
         db.map(|d| build_subset_twin_ranks(kind, owner_id, nodes, d))
             .unwrap_or_default()
     } else {
-        HashMap::new()
+        (HashMap::new(), false)
     };
     let mut cache = LookupCache::new(if needs_semantic_order { db } else { None });
     let node_preferred_map = if needs_semantic_order && db.is_some() {
@@ -5885,7 +6048,7 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
             let slot_node_types: Vec<&str> =
                 non_term.iter().map(|s| s.entry.node_type.as_str()).collect();
             let mut seed_edges = vec![Vec::new(); n_cnt];
-            if !twin_ranks.is_empty() {
+            if !twin_ranks.is_empty() && !is_structural_lp_clone {
                 apply_twin_edges(
                     parent_id,
                     non_term.iter().map(|s| s.entry.id),
@@ -5904,6 +6067,14 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                 is_id_sorted,
                 Some(seed_edges),
             );
+            if !twin_ranks.is_empty() && is_structural_lp_clone {
+                apply_twin_edges(
+                    parent_id,
+                    non_term.iter().map(|s| s.entry.id),
+                    &twin_ranks,
+                    &mut edges,
+                );
+            }
 
             // P9: Soft spatial handoff and directional multi-waypoint trajectory continuation
             let mut spatial_cands: Vec<(u64, usize, usize)> = Vec::new();
@@ -6124,7 +6295,7 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                 let slot_node_types: Vec<&str> =
                     non_term.iter().map(|c| c.node_type.as_str()).collect();
                 let mut seed_edges = vec![Vec::new(); non_term.len()];
-                if !twin_ranks.is_empty() {
+                if !twin_ranks.is_empty() && !is_structural_lp_clone {
                     apply_twin_edges(
                         parent_id,
                         non_term.iter().map(|c| c.id),
@@ -6132,7 +6303,7 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                         &mut seed_edges,
                     );
                 }
-                let causal_edges = build_sequence_causal_edges(
+                let mut causal_edges = build_sequence_causal_edges(
                     &sems,
                     &slot_ids,
                     &slot_node_types,
@@ -6143,6 +6314,14 @@ pub fn normalize_sequence_child_order_with_kind_and_db(
                     is_id_sorted,
                     Some(seed_edges),
                 );
+                if !twin_ranks.is_empty() && is_structural_lp_clone {
+                    apply_twin_edges(
+                        parent_id,
+                        non_term.iter().map(|c| c.id),
+                        &twin_ranks,
+                        &mut causal_edges,
+                    );
+                }
 
                 let has_phase_boundary = non_term.iter().any(|c| {
                     c.data
@@ -7892,7 +8071,7 @@ mod tests {
             }
             let nodes = quests.get_owner_nodes(qid).unwrap();
             let phb_ranks = build_plot_handbook_ranks(&nodes, qid, &db);
-            let twin_ranks = build_subset_twin_ranks(0, qid, &nodes, &db);
+            let (twin_ranks, _) = build_subset_twin_ranks(0, qid, &nodes, &db);
             let by_pid = {
                 let mut m: HashMap<i32, Vec<i32>> = HashMap::new();
                 for n in nodes.iter().filter(|n| !is_terminal_quest_node(&n.node_type)) {
@@ -8125,5 +8304,43 @@ mod tests {
         assert_eq!(ord502, vec![30, 10, 20, 99]);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn lp_146850007_146850008_and_quest_121000038_tidal_blight_order() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let assets_db = manifest_dir.join("../../assets/assets.db");
+        if !assets_db.exists() {
+            return;
+        }
+        let db = AssetsDb::open(&assets_db).unwrap();
+        let lps = LazyNodeStore::with_db(Arc::clone(&db), 1, "");
+        let quests = LazyNodeStore::with_db(Arc::clone(&db), 0, "");
+
+        let lp7 = lps.get_owner_nodes(146_850_007).unwrap();
+        let seq7_1 = children_ids(&lp7, 1);
+        assert_eq!(seq7_1, vec![191, 192, 193, 181, 172, 180]);
+        assert_eq!(children_ids(&lp7, 183), vec![184, 186, 170, 171]);
+        assert_eq!(children_ids(&lp7, 172), vec![173, 174, 175]);
+
+        let lp8 = lps.get_owner_nodes(146_850_008).unwrap();
+        assert_eq!(children_ids(&lp8, 1), vec![191, 192, 181, 172, 180]);
+        assert_eq!(children_ids(&lp8, 190), vec![183, 185, 170, 171]);
+        assert_eq!(children_ids(&lp8, 172), vec![173, 174, 175]);
+
+        let q = quests.get_owner_nodes(121_000_038).unwrap();
+        let s31 = children_ids(&q, 31);
+        let s69 = children_ids(&q, 69);
+        println!("s31 = {s31:?}");
+        println!("s69 = {s69:?}");
+        let p20 = s31.iter().position(|&x| x == 20).unwrap();
+        let p210 = s31.iter().position(|&x| x == 210).unwrap();
+        let p188 = s31.iter().position(|&x| x == 188).unwrap();
+        let p26 = s31.iter().position(|&x| x == 26).unwrap();
+        assert!(p20 < p210 && p210 < p188 && p188 < p26, "s31={s31:?}");
+        let p212 = s69.iter().position(|&x| x == 212).unwrap();
+        let p192 = s69.iter().position(|&x| x == 192).unwrap();
+        let p54 = s69.iter().position(|&x| x == 54).unwrap();
+        assert!(p212 < p192 && p192 < p54, "s69={s69:?}");
     }
 }

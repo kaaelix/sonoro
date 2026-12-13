@@ -40,6 +40,7 @@ use sonoro_proto::pb::{
     EntityRemoveInfo, EntityRemoveNotify, EntityStaticHookMovePush, EntityStaticHookMoveRequest,
     EntityStaticHookMoveResponse, ExecuteQtePush, ExecuteQteRequest, ExecuteQteResponse,
     ExitViewDirectionPush, ExploreSkillActionRequest, ExploreSkillActionResponse,
+    FormationAttr, FormationAttrNotify,
     FragileChangeRequest, FragileChangeResponse, FsmConditionPassPush, FsmStateBehaviorRequest,
     FsmStateBehaviorResponse, GameplayCuePush, GameplayTagPush,
     GameplayTagRequest, GameplayTagResponse, GmEntityFsmGroupInfoRequest,
@@ -1381,6 +1382,7 @@ pub fn handle_buff_item_request(
         let mut any_revived = false;
         let mut modified_roles: Vec<(i32, i32)> = Vec::new();
         let mut buff_targets = Vec::new();
+        let mut formation_stamina_sync: Option<(i32, i32, i32)> = None;
 
         if let Some(scene) = state.scene.as_mut() {
             let formation_roles: Vec<i32> = usize::try_from(scene.formation_info.cur_formation)
@@ -1561,10 +1563,12 @@ pub fn handle_buff_item_request(
                         modified_roles.push((target_role, final_hp));
                         scene.mark_fsm_dirty(net_id, wake_reason::ATTRIBUTE);
                     } else if b.ExtraEffectID == 34
-                        && b.ExtraEffectParameters
-                            .first()
-                            .and_then(|s| s.trim().parse::<i32>().ok())
-                            == Some(EAttributeType::Strength.to_i32())
+                        && matches!(
+                            b.ExtraEffectParameters
+                                .first()
+                                .and_then(|s| s.trim().parse::<i32>().ok()),
+                            Some(1) | Some(70)
+                        )
                         && let Some(attr) = scene.entities[idx].attribute.as_mut()
                     {
                         let grow1 = b.ExtraEffectParametersGrow1.first().copied().unwrap_or(0);
@@ -1582,6 +1586,12 @@ pub fn handle_buff_item_request(
                             once.saturating_mul(count),
                         );
                         attributes::generate_attr_messages(&mut pack_data, net_id, attr, &ch);
+                        let cur_stamina =
+                            attributes::get_attr_value(attr, EAttributeType::Strength).max(0);
+                        let rec_stamina =
+                            attributes::get_attr_value(attr, EAttributeType::StrengthRecover)
+                                .max(0);
+                        formation_stamina_sync = Some((max_stamina, cur_stamina, rec_stamina));
                     }
                 }
             }
@@ -1601,6 +1611,21 @@ pub fn handle_buff_item_request(
             let _ = state.conn.push_msg(
                 CombatReceivePackNotify::MSG_ID,
                 &CombatReceivePackNotify { Data: pack_data },
+            );
+        }
+        if let Some((max_val, cur_val, rec_val)) = formation_stamina_sync {
+            let _ = state.conn.push_msg(
+                FormationAttrNotify::MSG_ID,
+                &FormationAttrNotify {
+                    Duration: now_millis(),
+                    FormationAttrs: vec![FormationAttr {
+                        AttrId: 1,
+                        Ratio: if rec_val > 0 { rec_val } else { 10_000 },
+                        BaseMaxValue: max_val,
+                        MaxValue: max_val,
+                        CurrentValue: cur_val.min(max_val),
+                    }],
+                },
             );
         }
         if any_revived {
@@ -1819,10 +1844,15 @@ pub fn handle_deadeye_shoot_hit_request(
         state.scene.as_ref().map_or(8, |s| s.instance_id)
     };
     let map_id = state.assets.resolve_map_config_id(inst_id);
+    let mut seen_eids = std::collections::HashSet::new();
     for &eid in &req.EntityIds {
+        if !seen_eids.insert(eid) {
+            continue;
+        }
         let mut net_id_opt = None;
         let mut cfg_id = i32::try_from(eid).unwrap_or(0);
         let mut is_monster = false;
+        let mut skip_monster = false;
         let mut monster_pack = Vec::new();
         if let Some(scene) = state.scene.as_mut() {
             if let Some(cid) = scene.find_config_id_by_net_id(eid) {
@@ -1837,39 +1867,45 @@ pub fn handle_deadeye_shoot_hit_request(
                 && let Some(&idx) = scene.net_id_map.get(&nid)
                 && scene.entities[idx].config.entity_type == EntityType::Monster
             {
-                is_monster = true;
-                if let Some(attr) = scene.entities[idx].attribute.as_mut() {
-                    let ch = attributes::change_attr(
-                        attr,
-                        EAttributeType::Life,
-                        AttributeChangeType::Override,
-                        AttributeValueType::Current,
-                        0,
+                let already_dead = scene.entities[idx].dead_notified
+                    || scene.entities[idx]
+                        .attribute
+                        .as_ref()
+                        .is_some_and(|a| a.get_current(EAttributeType::Life) <= 0);
+                if already_dead {
+                    skip_monster = true;
+                } else {
+                    is_monster = true;
+                    if let Some(attr) = scene.entities[idx].attribute.as_mut() {
+                        let ch = attributes::change_attr(
+                            attr,
+                            EAttributeType::Life,
+                            AttributeChangeType::Override,
+                            AttributeValueType::Current,
+                            0,
+                        );
+                        attributes::generate_attr_messages(&mut monster_pack, nid, attr, &ch);
+                    }
+                    let removed = sonoro_gamesv_logic::helpers::buff::handle_entity_death(
+                        &mut monster_pack,
+                        scene,
+                        &state.assets,
+                        nid,
                     );
-                    attributes::generate_attr_messages(&mut monster_pack, nid, attr, &ch);
+                    for hid in removed {
+                        state.buff_timers.cancel_handle(nid, hid);
+                    }
+                    let _ = scene.append_battle_state_notify(&mut monster_pack);
+                    scene.queue_killed_monster_removal_at(nid, now_millis() + 1800);
                 }
-                scene.entities[idx].dead_notified = true;
-                monster_pack.push(CombatReceiveData {
-                    Message: Some(CombatReceiveDataMessageOneof::CombatNotifyData(
-                        CombatNotifyData {
-                            CombatCommon: Some(CombatCommon {
-                                EntityId: nid,
-                                ..Default::default()
-                            }),
-                            Message: Some(CombatNotifyDataMessageOneof::EntityLivingStatusNotify(
-                                EntityLivingStatusNotify {
-                                    Id: nid,
-                                    LivingStatus: Some(LivingStatus::Dead),
-                                    DropVisionItem: Vec::new(),
-                                },
-                            )),
-                        },
-                    )),
-                });
             }
+        }
+        if skip_monster {
+            continue;
         }
         if is_monster && let Some(nid) = net_id_opt {
             if !monster_pack.is_empty() {
+                broadcast_combat_pack(state, &monster_pack);
                 let _ = state.conn.push_msg(
                     CombatReceivePackNotify::MSG_ID,
                     &CombatReceivePackNotify { Data: monster_pack },
@@ -2789,6 +2825,16 @@ fn apply_throw_damage_inner(
                     );
                 }
             }
+        }
+    }
+
+    if next_dur <= 0 && !non_destructable && found_in_scene
+        && let Ok(cid32) = i32::try_from(cfg_id)
+        && cid32 > 0
+    {
+        let mut qctx = state.quest_context(events);
+        if let Err(err) = quest_engine::events::on_entity_killed(&mut qctx, net_id, Some(cid32)) {
+            tracing::warn!(target: "combat_sync", "on_entity_killed after throw damage failed: {err}");
         }
     }
 

@@ -2,7 +2,8 @@ use sonoro_gamesv_logic::event_queue::EventQueue;
 use sonoro_gamesv_logic::scene::now_millis;
 use sonoro_proto::enums::ErrorCode;
 use sonoro_proto::pb::{
-    ANStartNotify, AiHateNotify, AnimationStateChangedNotify, AnimationStateInitNotify,
+    ANStartNotify, ActivateBuffNotify, AiHateNotify, AnimationStateChangedNotify,
+    AnimationStateInitNotify,
     ApplyGameplayEffectNotify, BoneVisibleChangeNotify, BulletPatternNotify, CaughtNotify,
     ChangeStateConfirmNotify, CombatCommon, CombatNotifyData, CombatNotifyDataMessageOneof,
     CombatPushDataMessageOneof, CombatReceiveData, CombatReceiveDataMessageOneof,
@@ -162,6 +163,10 @@ pub(super) fn coop_notify_for_push(
                 ..Default::default()
             })
         }
+        P::ActiveBuffPush(p) => N::ActivateBuffNotify(ActivateBuffNotify {
+            Handle: p.Handle,
+            On: p.On,
+        }),
         _ => return None,
     })
 }

@@ -1049,6 +1049,14 @@ fn is_valid_chapter_result_tuple(assets: &Assets, activity_id: i32, chapter_id: 
     if activity_id <= 0 || chapter_id <= 0 || result_id <= 0 {
         return false;
     }
+    let valid_activity = assets
+        .raw_json_cached("CiacconaActivityConfig")
+        .iter()
+        .filter_map(|v| v.as_object())
+        .any(|o| o.get("Id").and_then(|v| v.as_i64()) == Some(i64::from(activity_id)));
+    if !valid_activity {
+        return false;
+    }
     let in_ciaccona = assets
         .raw_json_cached("CiacconaGalChapter")
         .iter()
@@ -1059,10 +1067,11 @@ fn is_valid_chapter_result_tuple(assets: &Assets, activity_id: i32, chapter_id: 
                     o.get(*k).and_then(|v| v.as_i64()) == Some(i64::from(result_id))
                 })
         });
-    if in_ciaccona {
-        return true;
-    }
-    assets.reward_index.get_row("ActivityReward", i64::from(result_id)).is_some()
+    in_ciaccona
+        && assets
+            .reward_index
+            .get_row("CiacconaGalSubEnding", i64::from(result_id))
+            .is_some()
 }
 
 pub fn handle_add_chapter_result_request(
@@ -1107,7 +1116,7 @@ pub fn handle_chapter_result_reward_request(
         let mut rctx = state.reward_context();
         reward::grant_table_reward(
             &mut rctx,
-            "ActivityReward",
+            "CiacconaGalSubEnding",
             i64::from(req.ResultId),
             false,
             true,

@@ -145,7 +145,7 @@ fn claim_matches_id(claims: &[String], prefix: &str, id: i32) -> bool {
         "pinball:task:" => &["pinball:task:", "pinball_task:"],
         "kurotato:score:" => &["kurotato:score:", "kurotato_st:"],
         "edge:rw:" => &["edge:rw:", "er_task:"],
-        "linkage:norm:" => &["linkage:norm:", "link_rw:", "link_ci:"],
+        "linkage:norm:" => &["linkage:norm:", "link_rw:", "link_ci:", "link_ci:norm:"],
         "role_gift:" => &["role_gift:", "role_gift_clm:"],
         "realm:task:" => &["realm:task:", "realmbetween:task:"],
         "db:score:" => &["db:score:", "db_score:"],
@@ -1352,27 +1352,35 @@ pub fn build_activity_data(
             })
         }
         ActivityType::RogueRes => {
-            let ends: Vec<ActivityTask> = assets
-                .raw_json_cached("RogueResEndAward")
-                .iter()
-                .filter_map(|v| v.as_object())
-                .filter_map(|o| {
-                    let eid = j_i32(o, "Id");
-                    (eid > 0).then(|| {
-                        let claimed = claims.iter().any(|c| c.starts_with(&format!("rogue_res:end:")) && c.ends_with(&format!(":{eid}")));
-                        make_act_task(eid, claimed, true, 1, 1)
-                    })
-                })
-                .collect();
+            let raw_end_awards = assets.raw_json_cached("RogueResEndAward");
             let seasons = rows_for_activity(assets, "RogueResTheme", id)
                 .iter()
                 .filter_map(|o| {
                     let sid = j_i32(o, "Id");
-                    (sid > 0).then_some(PermanentSeasonData {
-                        PermanentSeasonDataId: sid,
-                        RogueResEndAward: ends.clone(),
-                        EndTime: end_s,
-                        ..Default::default()
+                    (sid > 0).then(|| {
+                        let season_ends: Vec<ActivityTask> = raw_end_awards
+                            .iter()
+                            .filter_map(|v| v.as_object())
+                            .filter_map(|ea| {
+                                let row_sid = j_i32(ea, "SeasonId");
+                                if row_sid > 0 && row_sid != sid {
+                                    return None;
+                                }
+                                let eid = j_i32(ea, "Id");
+                                let idx = j_i32(ea, "Index");
+                                (eid > 0).then(|| {
+                                    let key = format!("rogue_res:end:{sid}:{idx}");
+                                    let claimed = claims.iter().any(|c| c == &key);
+                                    make_act_task(eid, claimed, true, 1, 1)
+                                })
+                            })
+                            .collect();
+                        PermanentSeasonData {
+                            PermanentSeasonDataId: sid,
+                            RogueResEndAward: season_ends,
+                            EndTime: end_s,
+                            ..Default::default()
+                        }
                     })
                 })
                 .collect();
@@ -1736,7 +1744,7 @@ pub fn build_activity_data(
                 });
             }
             let trap_played = info.has_claim("trap:preview_done")
-                || !claims.is_empty();
+                || claims.iter().any(|c| c.starts_with("trap:target:"));
             let rws = rows_for_activity(assets, "TrapDefenseReward", id)
                 .iter()
                 .filter_map(|o| {
@@ -1745,7 +1753,9 @@ pub fn build_activity_data(
                         return None;
                     }
                     let taken = claim_matches_id(claims, "trapdef:rw:", rid);
-                    let done = taken || trap_played;
+                    let row_done = info.has_claim(&format!("trap:target:{rid}"))
+                        || info.has_claim(&format!("trapdef:done:{rid}"));
+                    let done = taken || row_done || trap_played;
                     Some(TrapDefenseRewardData {
                         ActivityServerRewardItemData: Some(make_cond_task(
                             rid,
@@ -1879,12 +1889,12 @@ pub fn build_activity_data(
                 ItemCollectionList: parts.items,
                 MascotConfigList: parts.mascots,
                 AreaConfigList: parts.areas,
-                PermanentTaskData: parts.lim_tasks,
-                LimitTaskData: parts.area_tasks,
+                PermanentTaskData: parts.res_tasks,
+                LimitTaskData: parts.lim_tasks,
                 ScoreRewardInfo: parts.scores,
                 LifeSupportLevel: parts.life_support_level,
                 TalentInfos: parts.talent_data_infos,
-                ItemCollectionInfos: parts.res_tasks,
+                ItemCollectionInfos: parts.area_tasks,
                 TotalRevenue: parts.total_revenue,
                 ..Default::default()
             })
@@ -1946,20 +1956,79 @@ pub fn build_activity_data(
             })
         }
         ActivityType::WuWuKuji => {
-            let groups = rows_for_activity(assets, "WuWuTaskPackage", id)
+            let kuji_cfg = rows_for_activity(assets, "KujiActivity", id)
+                .into_iter()
+                .next();
+            let cost_item_id = kuji_cfg.as_ref().map_or(0, |o| j_i32(o, "CostItemId"));
+            let cost_item_count = kuji_cfg.as_ref().map_or(0, |o| j_i32(o, "CostItemCount"));
+            let mut kuji_id = 0i32;
+            let groups: Vec<AwardGroupData> = assets
+                .raw_json_cached("KujiAwardsGroup")
                 .iter()
+                .filter_map(|v| v.as_object())
                 .filter_map(|o| {
-                    let pid = j_i32(o, "Id");
-                    (pid > 0).then_some(AwardGroupData {
-                        GroupId: pid,
-                        ..Default::default()
+                    let gid = j_i32(o, "Id");
+                    if gid <= 0 {
+                        return None;
+                    }
+                    let row_kuji = j_i32(o, "KujiId");
+                    if kuji_id == 0 && row_kuji > 0 {
+                        kuji_id = row_kuji;
+                    }
+                    let all_amount = j_i32(o, "Amount").max(0);
+                    let drawn = info.get_key_int(&format!("wuwu:kuji_draw:{gid}")).max(0) as i32;
+                    let reward_id = j_i32(o, "RewardId");
+                    let mut reward_items = BTreeMap::new();
+                    if reward_id > 0 {
+                        for item in sonoro_gamesv_logic::helpers::reward::preview_drop_items(
+                            assets, reward_id,
+                        ) {
+                            *reward_items.entry(item.item_id).or_insert(0) += item.count;
+                        }
+                    }
+                    Some(AwardGroupData {
+                        GroupId: gid,
+                        GroupRank: j_i32(o, "Rank"),
+                        CurrentAmount: (all_amount - drawn).max(0),
+                        AllAmount: all_amount,
+                        RewardItems: reward_items,
                     })
                 })
                 .collect();
+            let mut quest_total = 0i32;
+            let mut quest_finished = 0i32;
+            let mut cur_quest_id = 0i32;
+            for o in assets
+                .raw_json_cached("KujiQuest")
+                .iter()
+                .filter_map(|v| v.as_object())
+            {
+                let row_kuji = j_i32(o, "KujiId");
+                if kuji_id > 0 && row_kuji > 0 && row_kuji != kuji_id {
+                    continue;
+                }
+                let qid = j_i32(o, "CoinQuestId");
+                if qid <= 0 {
+                    continue;
+                }
+                quest_total += 1;
+                let done = cond_ctx
+                    .is_some_and(|c| c.quest_comp.info.finished_quests.contains(&qid));
+                if done {
+                    quest_finished += 1;
+                } else if cur_quest_id == 0 {
+                    cur_quest_id = qid;
+                }
+            }
             ActivityDataDataOneof::ActivityPrizeDrawingData(ActivityPrizeDrawingData {
                 ActivityId: id,
+                KujiId: kuji_id,
                 AwardGroups: groups,
-                ..Default::default()
+                CostItemId: cost_item_id,
+                CostItemCount: cost_item_count,
+                QuestFinishedCount: quest_finished,
+                QuestTotalCount: quest_total,
+                QuestId: cur_quest_id,
             })
         }
         ActivityType::WuWuWeekSign => {
@@ -2510,17 +2579,28 @@ pub fn build_activity_data(
             })
         }
         ActivityType::LinkageCheckIn => {
-            let normal = rows_for_activity(assets, "LinkageReward", id)
+            let rows = rows_for_activity(assets, "LinkageReward", id);
+            let normal = rows
                 .iter()
                 .filter_map(|o| {
                     let rid = j_i32(o, "Id");
                     (rid > 0 && claim_matches_id(claims, "linkage:norm:", rid)).then_some(rid)
                 })
                 .collect();
+            let keep = rows
+                .iter()
+                .filter_map(|o| {
+                    let rid = j_i32(o, "Id");
+                    (rid > 0
+                        && j_i32(o, "KeepDropId") > 0
+                        && claim_matches_id(claims, "link_ci:keep:", rid))
+                        .then_some(rid)
+                })
+                .collect();
             ActivityDataDataOneof::LinkageCheckInActivityData(LinkageCheckInActivityData {
                 CheckInDay: info.get_key_int(&format!("linkage:day:{id}")).max(1) as i32,
                 NormalReward: normal,
-                KeepReward: Vec::new(),
+                KeepReward: keep,
             })
         }
         ActivityType::RoleGiftActivity => {

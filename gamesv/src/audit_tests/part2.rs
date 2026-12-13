@@ -49212,3 +49212,379 @@ fn coop_scene_sync_joins_host_world_spawns_peers_and_delivers_private_msg() {
         "PeerLeftScene must send ChangeSceneMode(Single)+End BEFORE UpdateSceneGroupDataNotify so SceneTeamModel finishes LoadTeamPromise: {host_leave_ids:?}"
     );
 }
+
+#[test]
+fn audit_351_tidal_blight_quest_121000038_and_lp_146850007_end_to_end() {
+    use sonoro_gamesv_fs::quest_info::ActiveQuest;
+    use sonoro_gamesv_logic::helpers::{
+        level_play::{self, LevelPlayContext},
+        quest_actions, quest_engine,
+    };
+    use sonoro_proto::enums::ESceneRolesGroup;
+    use sonoro_proto::pb::{
+        EntityInteractRequest, HookLockPointRequest, ThrowDamageRequest,
+        UpdateSceneGroupDataRequest,
+    };
+
+    let mut h = TestHarness::new("audit_351_tidal_blight", Some(8));
+    let mut events = EventQueue::default();
+
+    {
+        let sc = h.state.scene.as_mut().expect("scene");
+        sc.deferred_join_sync_pending = false;
+        sc.join_scene_pushed = true;
+        sc.scene_loading_finished = true;
+        let role_ent = sc
+            .spawn_with_net_id(
+                110_201,
+                EntityComponentStorage::new(
+                    110_201,
+                    ConfigComponent {
+                        camp: 1,
+                        config_id: 1102,
+                        entity_type: EntityType::Player,
+                        config_type: ConfigType::Character,
+                        state: EntityState::Default,
+                    },
+                ),
+            )
+            .expect("spawn active role 1102");
+        let nid = role_ent.net_id;
+        if let Some(st) = sc.entity_mut(nid) {
+            st.visible = true;
+            st.actor_visible = true;
+            st.buffs = Some(FightBuffComponent::default());
+            st.attribute = Some(AttributeComponent::default());
+        }
+        sc.formation_info.cur_formation = 0;
+        sc.formation_info.formations[0] = Formation {
+            cur_role: 1102,
+            name: None,
+            roles: [
+                Some(FormationRole {
+                    role_id: 1102,
+                    entity_id: nid,
+                    on_stage_without_control: false,
+                }),
+                None,
+                None,
+            ],
+        };
+    }
+
+    // Seed Quest 121000038 right at Sequence 31 -> Node 18 (Interact 121001264 -> EnableLevelPlay 146850007).
+    h.state.player_components.quest.info.active_quests.push(ActiveQuest {
+        quest_id: 121_000_038,
+        active_nodes: vec![1, 158, 31, 18],
+        finished_nodes: vec![159, 4, 5, 6, 7, 8, 10, 82, 12, 13],
+        killed_entities: Vec::new(),
+    });
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::ensure_quest_entity_awakened(&mut qctx, 121_001_264);
+        let mut lp_ctx = LevelPlayContext::from_quest_ctx(&mut qctx).expect("lp_ctx");
+        level_play::on_level_play_enabled(&mut lp_ctx, 146_850_007, true).expect("enable LP");
+    }
+
+    // LP 146850007 Node 191 must spawn 143850523 immediately and wait at Node 192 (CheckChildQuestFinished 121000038:18).
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(143_850_523)
+            .is_some(),
+        "LP 146850007 Node 191 must spawn 143850523 before 181"
+    );
+    assert!(
+        !h.state
+            .player_components
+            .progress
+            .info
+            .has_claim("lp_node:146850007:181"),
+        "Sequence 181 must wait for 192 & 193"
+    );
+
+    // Finish Quest 121000038 Node 18 -> 19 -> 20 cleanly.
+    let qnodes = h.state.assets.quest_nodes.get_owner_nodes(121_000_038).unwrap();
+    let n18 = qnodes.iter().find(|n| n.id == 18).unwrap().clone();
+    let n19 = qnodes.iter().find(|n| n.id == 19).unwrap().clone();
+    let n20 = qnodes.iter().find(|n| n.id == 20).unwrap().clone();
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::complete_child_quest(&mut qctx, 121_000_038, &qnodes, &n18).unwrap();
+        quest_engine::tree::finalize_progression(&mut qctx).unwrap();
+    }
+
+    // Completing Node 18 must immediately complete LP Node 192 via finalize_progression and spawn all Tidal Blight corals + props (146850xxx).
+    for cid in [146_850_486, 146_850_326, 146_850_483, 146_850_329, 146_850_488, 146_850_489, 146_850_491] {
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(cid)
+                .is_some(),
+            "LP 146850007 Node 192 must spawn entity {cid}"
+        );
+    }
+
+    {
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::tree::complete_child_quest(&mut qctx, 121_000_038, &qnodes, &n19).unwrap();
+        quest_engine::tree::complete_child_quest(&mut qctx, 121_000_038, &qnodes, &n20).unwrap();
+        quest_engine::tree::finalize_progression(&mut qctx).unwrap();
+    }
+
+    // Completing Node 20 -> LP Node 193 -> Node 181 -> Node 184 must spawn the 3 helmets (143850xxx) and hook 146850335.
+    for cid in [143_850_488, 143_850_489, 143_850_491, 146_850_335] {
+        assert!(
+            h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .find_entity_net_id_by_config_id(cid)
+                .is_some(),
+            "LP 146850007 Node 184 must spawn entity {cid}"
+        );
+    }
+
+    // Quest 121000038 must now activate Node 210 -> 21 (185, 186, 187 energy orbs), NOT jump to 188!
+    let aq_mid = h
+        .state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(121_000_038)
+        .unwrap()
+        .clone();
+    assert!(
+        aq_mid.active_nodes.contains(&185)
+            && aq_mid.active_nodes.contains(&186)
+            && aq_mid.active_nodes.contains(&187),
+        "Quest 121000038 must activate energy orb nodes 185/186/187 before 188: {:?}",
+        aq_mid.active_nodes
+    );
+    assert!(
+        !aq_mid.active_nodes.contains(&188),
+        "Quest 121000038 must NOT enter 188 before orb nodes 210 finish: {:?}",
+        aq_mid.active_nodes
+    );
+    assert_eq!(
+        h.state.player_components.progress.info.get_key_int("lp_act:146850007:186"),
+        1,
+        "LP 146850007 must now be active at helmet spline guide node 186"
+    );
+
+    // Interact with the 3 helmets (143850488, 143850489, 143850491).
+    for helmet_cfg in [143_850_488, 143_850_489, 143_850_491] {
+        let nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(helmet_cfg)
+            .expect("helmet nid");
+        let resp = crate::network::handlers::scene::handle_entity_interact_request(
+            &mut h.state,
+            &mut events,
+            EntityInteractRequest {
+                EntityId: nid,
+                OptionIndex: 0,
+                ..Default::default()
+            },
+        )
+        .expect("helmet interact");
+        assert_eq!(resp.ErrorCode, Some(ErrorCode::Success));
+    }
+
+    // Flush deferred Wait actions on LP 146850007 Node 171 -> steps into 172 -> 173 sets 146850335 to 常态!
+    {
+        let mut fake_now = sonoro_gamesv_logic::scene::now_millis();
+        for _ in 0..4 {
+            if h.state
+                .scene
+                .as_ref()
+                .unwrap()
+                .pending_deferred_actions
+                .is_empty()
+            {
+                break;
+            }
+            fake_now += 10_000;
+            let mut qctx = h.state.quest_context(&mut events);
+            let _ = quest_engine::tree::on_timers_due(&mut qctx, fake_now);
+        }
+    }
+
+    let aq_after_orbs = h
+        .state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(121_000_038)
+        .unwrap();
+    assert!(
+        aq_after_orbs.active_nodes.contains(&188),
+        "Quest 121000038 must advance from 210 to 188 after collecting 3 orbs: {:?}",
+        aq_after_orbs.active_nodes
+    );
+
+    let hook_state = h
+        .state
+        .player_components
+        .quest
+        .info
+        .get_entity_state_in_map(8, 146_850_335, false);
+    assert_eq!(
+        hook_state,
+        Some("关卡.Common.状态.常态"),
+        "LP 146850007 Node 173 must unlock hook 146850335 to 常态 after helmet orbs"
+    );
+
+    let hook_nid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .find_entity_net_id_by_config_id(146_850_335)
+        .expect("hook 146850335");
+    let phantom_eid = h
+        .state
+        .scene
+        .as_ref()
+        .unwrap()
+        .phantom_role_entity_id(5_021_001)
+        .expect("preloaded phantom 5021001 for ChargeSlashHook 146850335");
+
+    let hook_resp = crate::network::handlers::world_puzzle::handle_hook_lock_point_request(
+        &mut h.state,
+        HookLockPointRequest { EntityId: hook_nid },
+    )
+    .expect("hook 146850335");
+    assert_eq!(hook_resp.ErrorCode, Some(ErrorCode::Success));
+    assert_eq!(
+        h.state.player_components.progress.info.get_key_int("lp_act:146850007:176"),
+        1,
+        "LP 146850007 must activate Kill node 176 without false-failing on 177"
+    );
+
+    crate::network::handlers::world_puzzle::handle_update_scene_group_data_request(
+        &mut h.state,
+        UpdateSceneGroupDataRequest {
+            TargetGroup: Some(ESceneRolesGroup::Phantom),
+            CurEntId: phantom_eid,
+            ..Default::default()
+        },
+    )
+    .expect("switch to Phantom 5021001");
+
+    // Destroy the 4 Tidal Blight corals via ThrowDamageRequest -> completes LP 146850007 Node 176 & 180 and advances Quest 121000038 Node 188 -> 26!
+    for coral_cfg in [146_850_486, 146_850_326, 146_850_483, 146_850_329] {
+        let coral_nid = h
+            .state
+            .scene
+            .as_ref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(coral_cfg)
+            .expect("coral nid");
+        crate::network::handlers::combat_sync::handle_throw_damage_request(
+            &mut h.state,
+            &mut events,
+            ThrowDamageRequest {
+                EntityId: coral_nid,
+                ..Default::default()
+            },
+        )
+        .expect("destroy tidal blight coral");
+    }
+
+    assert!(
+        h.state
+            .player_components
+            .quest
+            .info
+            .completed_level_plays
+            .contains(&146_850_007),
+        "Destroying the 4 Tidal Blight corals must complete LP 146850007"
+    );
+    let aq_done = h
+        .state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(121_000_038)
+        .unwrap();
+    assert!(
+        aq_done.finished_nodes.contains(&188) && aq_done.active_nodes.contains(&26),
+        "Completing LP 146850007 must finish Node 188 and advance Quest 121000038 to Node 26: {:?}",
+        aq_done
+    );
+    // Disabled RewardComponent (RewardId 2204) on coral must NOT grant items.
+    assert_eq!(
+        h.state.player_components.inventory.info.normal_item_count(2204),
+        0
+    );
+}
+
+#[test]
+fn audit_352_lp_use_item_leave_dungeon_and_nested_check_level_play() {
+    use sonoro_gamesv_logic::helpers::{level_play::{self, LevelPlayContext}, quest_engine};
+
+    // 1. LP 17700003 (LevelId=100, UseItem: ItemId=1, Count=1 at node 12)
+    {
+        let mut h = TestHarness::new("audit_352_use_item", Some(100));
+        let mut events = EventQueue::default();
+        h.state.player_components.quest.info.progress.entered_level_plays.push(17_700_003);
+        let p = &mut h.state.player_components.progress.info;
+        p.set_key_int("lp_state:17700003", 2);
+        p.mark_claim("lp_bt:17700003");
+        p.set_key_int("lp_act:17700003:1", 1);
+        p.set_key_int("lp_act:17700003:12", 1);
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::events::on_use_item(&mut qctx, 1, 1).expect("on_use_item");
+        assert!(
+            h.state.player_components.progress.info.has_claim("lp_node:17700003:12"),
+            "UseItem must finish LP 17700003 node 12"
+        );
+    }
+
+    // 2. LP 102800004 (LeaveDungeon at node 22)
+    {
+        let mut h = TestHarness::new("audit_352_leave", Some(8));
+        let mut events = EventQueue::default();
+        h.state.player_components.quest.info.progress.entered_level_plays.push(102_800_004);
+        let p = &mut h.state.player_components.progress.info;
+        p.set_key_int("lp_state:102800004", 2);
+        p.mark_claim("lp_bt:102800004");
+        p.set_key_int("lp_act:102800004:1", 1);
+        p.set_key_int("lp_act:102800004:22", 1);
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_engine::events::on_dungeon_event(&mut qctx, 8, false).expect("on_leave_dungeon");
+        assert!(
+            h.state.player_components.progress.info.has_claim("lp_node:102800004:22"),
+            "LeaveDungeon returning to map 8 must finish LP 102800004 node 22"
+        );
+    }
+
+    // 3. LP 2000000 (InstanceId=46, CheckLevelPlay([2000004]) at node 19)
+    {
+        let mut h = TestHarness::new("audit_352_nested_lp", Some(46));
+        let mut events = EventQueue::default();
+        h.state.player_components.quest.info.progress.entered_level_plays.push(2_000_000);
+        let p = &mut h.state.player_components.progress.info;
+        p.set_key_int("lp_state:2000000", 2);
+        p.mark_claim("lp_bt:2000000");
+        p.mark_claim("lp_node:2000000:2");
+        for nid in [1, 21, 4, 18, 19] {
+            p.set_key_int(&format!("lp_act:2000000:{nid}"), 1);
+        }
+        let mut qctx = h.state.quest_context(&mut events);
+        let mut lp_ctx = LevelPlayContext::from_quest_ctx(&mut qctx).expect("lp_ctx");
+        level_play::complete_level_play(&mut lp_ctx, 2_000_004).expect("complete nested LP");
+        assert!(
+            h.state.player_components.progress.info.has_claim("lp_node:2000000:19"),
+            "Completing LP 2000004 must auto-advance nested CheckLevelPlay node 19 in LP 2000000"
+        );
+    }
+}

@@ -270,14 +270,35 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
             unlocked == want
         }
         "PassInst" => {
-            let Some(inst_id) = get_param_int(lp, "InstanceId") else {
-                return false;
+            let mut inst_ids: Vec<i32> = if let Some(raw) = get_param_str(lp, "InstanceId") {
+                raw.split('-')
+                    .filter_map(|tok| tok.trim().parse::<i32>().ok())
+                    .filter(|&id| id > 0)
+                    .collect()
+            } else if let Some(inst_id) = get_param_int(lp, "InstanceId").filter(|&id| id > 0) {
+                vec![inst_id]
+            } else {
+                Vec::new()
             };
-            let clears = ctx
-                .progress_comp
-                .map_or(0, |pc| pc.info.get_key_int(&format!("inst:clear_cnt:{inst_id}")))
-                .max(i64::from(ctx.quest_comp.info.completed_dungeons.contains(&inst_id)));
-            clears >= i64::from(cond.NeedNum.max(1))
+            if inst_ids.is_empty() {
+                return false;
+            }
+            inst_ids.sort_unstable();
+            inst_ids.dedup();
+            let total_clears: i64 = inst_ids.iter().fold(0i64, |acc, &inst_id| {
+                let clears = ctx
+                    .progress_comp
+                    .map_or(0, |pc| {
+                        pc.info
+                            .get_key_int(&format!("inst:clear_cnt:{inst_id}"))
+                            .max(0)
+                    })
+                    .max(i64::from(
+                        ctx.quest_comp.info.completed_dungeons.contains(&inst_id),
+                    ));
+                acc.saturating_add(clears)
+            });
+            total_clears >= i64::from(cond.NeedNum.max(1))
         }
         "LevelPlayComplete" => {
             let Some(raw) = get_param_str(lp, "LevelPlayId") else {
@@ -615,12 +636,59 @@ pub fn eval_condition_record(ctx: &EvalContext<'_>, cond: &Condition) -> bool {
                 return false;
             };
             let want = get_param_int(lp, "State").unwrap_or(3);
-            let done = ctx.quest_comp.info.completed_level_plays.contains(&lpid)
-                || get_param_int(lp, "NodeId").is_some_and(|nid| {
-                    ctx.progress_comp
-                        .is_some_and(|pc| pc.info.has_claim(&format!("lp:{lpid}:node:{nid}")))
-                });
-            if want == 3 || want == 4 { done } else { !done }
+            let nid = get_param_int(lp, "NodeId").unwrap_or(0);
+            let op = resolve_limit_op(cond, lp, "State", "Eq");
+            if nid > 0 {
+                let lp_finished = ctx.progress_comp.is_some_and(|pc| {
+                    let key = format!("lp_node:{lpid}:{nid}");
+                    pc.info.has_claim(&key) || pc.info.get_key_int(&key) != 0
+                }) || ctx.quest_comp.info.completed_level_plays.contains(&lpid);
+                let lp_active = ctx
+                    .progress_comp
+                    .is_some_and(|pc| pc.info.get_key_int(&format!("lp_act:{lpid}:{nid}")) != 0);
+                if op == "Eq" {
+                    match want {
+                        3 | 4 => lp_finished,
+                        1 | 2 => lp_active && !lp_finished,
+                        0 => !lp_active && !lp_finished,
+                        _ => false,
+                    }
+                } else {
+                    let cur_st = if lp_finished {
+                        if want == 4 { 4 } else { 3 }
+                    } else if lp_active {
+                        2
+                    } else {
+                        0
+                    };
+                    compare_ints(cur_st, want, op)
+                }
+            } else {
+                let done = ctx.quest_comp.info.completed_level_plays.contains(&lpid);
+                let active = ctx
+                    .quest_comp
+                    .info
+                    .progress
+                    .entered_level_plays
+                    .contains(&lpid);
+                if op == "Eq" {
+                    match want {
+                        3 | 4 => done,
+                        1 | 2 => active && !done,
+                        0 => !active && !done,
+                        _ => false,
+                    }
+                } else {
+                    let cur_st = if done {
+                        if want == 4 { 4 } else { 3 }
+                    } else if active {
+                        2
+                    } else {
+                        0
+                    };
+                    compare_ints(cur_st, want, op)
+                }
+            }
         }
         "Record" => {
             let Some(rid) = get_param_int(lp, "RecordId") else {
@@ -1211,12 +1279,11 @@ fn eval_server_spec_condition(
         return compare_ints(val, target, op);
     }
 
-    if !spec.claim_prefix.is_empty() {
-        let claimed = pc.info.count_claims_prefix(spec.claim_prefix);
-        if claimed > 0 {
-            return compare_ints(claimed, target, op);
-        }
-    }
+    let claimed = if !spec.claim_prefix.is_empty() {
+        pc.info.count_claims_prefix(spec.claim_prefix)
+    } else {
+        0
+    };
 
     let direct_val = pc
         .info
@@ -1226,7 +1293,7 @@ fn eval_server_spec_condition(
         .info
         .get_key_int(&format!("cond_cnt:{}", cond.Type))
         .clamp(0, i64::from(i32::MAX)) as i32;
-    compare_ints(direct_val.max(cond_val), target, op)
+    compare_ints(direct_val.max(cond_val).max(claimed), target, op)
 }
 
 fn lookup_server_cond_spec(cond_type: &str) -> Option<ServerCondSpec> {
@@ -5213,14 +5280,14 @@ fn eval_inline_node_status(ctx: &EvalContext<'_>, qid: i32, nid: i32, want_st: i
             .progress_comp
             .is_some_and(|pc| pc.info.get_key_int(&format!("lp_act:{qid}:{nid}")) != 0);
         return match want_st {
-            4 => lp_finished,
-            1 | 2 => lp_active && !lp_finished,
+            4 | 5 => lp_finished,
+            1 | 2 | 3 => lp_active && !lp_finished,
             0 => !lp_active && !lp_finished,
             _ => false,
         };
     }
     match want_st {
-        4 => {
+        4 | 5 => {
             if qid > 0 {
                 return ctx.quest_comp.info.has_finished_child_quest(qid, nid);
             }
@@ -5236,7 +5303,7 @@ fn eval_inline_node_status(ctx: &EvalContext<'_>, qid: i32, nid: i32, want_st: i
                     .iter()
                     .any(|aq| aq.is_node_finished(nid))
         }
-        1 | 2 => {
+        1 | 2 | 3 => {
             if qid > 0 {
                 return ctx
                     .quest_comp

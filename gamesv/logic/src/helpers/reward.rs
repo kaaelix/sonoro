@@ -566,8 +566,8 @@ pub fn grant_items<S: PushSink + ?Sized>(
 
     let effective_reason = if reason > 2 { reason } else { 19_500 };
     let mut show_plan_id = match effective_reason {
-        7000 | 19_500 | 6003 | 18_500 | 15_008 | 20_200 => 1,
-        CHEST_REWARD_REASON => 2,
+        7000 | 19_500 | 6003 | 18_500 | 15_008 | 20_200 => 3,
+        CHEST_REWARD_REASON => 1,
         _ => 3,
     };
     if ctx.assets.tables.drop_show_plan.get_data_by_id(&show_plan_id).is_none() {
