@@ -49914,3 +49914,239 @@ fn audit_355_universal_sequence_heal_and_scene_load_lp_lock() {
         "lp_post_load_sync_pending must clear after SceneLoadingFinish completes"
     );
 }
+
+#[test]
+fn audit_367_q121000038_portal_121850070_no_stale_rollback() {
+    use sonoro_gamesv_fs::quest_info::ActiveQuest;
+    use sonoro_gamesv_fs::scene_instance::ScenePlayer;
+    use sonoro_gamesv_logic::helpers::quest_actions;
+    use sonoro_gamesv_logic::scene::now_millis;
+    use sonoro_proto::enums::TeleportReason;
+    use sonoro_proto::pb::{
+        BtRollbackNotify, EntityInteractRequest, MovePackagePush, MoveReplaySample,
+        MovingEntityData, TeleportFinishRequest, TeleportNotify, UDPMovePackagePush, Vector,
+    };
+
+    let mut h = TestHarness::new("audit_367_q121000038_portal_121850070", Some(8));
+    let mut events = EventQueue::new();
+    let surface_pos = [1_283_012.0f32, 1_117_847.0, 38_811.0];
+    let portal_nid = {
+        let pid = h.state.player_id;
+        {
+            let sc = h.state.scene.as_mut().unwrap();
+            sc.instance.players.push(ScenePlayer {
+                id: pid,
+                group_type: 1,
+                location: surface_pos,
+                rotation: [0.0, 0.0, -43.0],
+            });
+            let mut role_st = EntityComponentStorage::new(
+                110_201,
+                ConfigComponent {
+                    camp: 1,
+                    config_id: 1102,
+                    entity_type: EntityType::Player,
+                    config_type: ConfigType::Character,
+                    state: EntityState::Default,
+                },
+            );
+            role_st.direct_control = true;
+            role_st.player_id = Some(pid);
+            role_st.position = Some(PositionComponent {
+                location: surface_pos,
+                rotation: [0.0, 0.0, -43.0],
+            });
+            sc.spawn_with_net_id(110_201, role_st).expect("spawn role");
+            sc.formation_info.cur_formation = 0;
+            sc.formation_info.formations[0] = Formation {
+                cur_role: 1102,
+                name: None,
+                roles: [
+                    Some(FormationRole {
+                        role_id: 1102,
+                        entity_id: 110_201,
+                        on_stage_without_control: false,
+                    }),
+                    None,
+                    None,
+                ],
+            };
+        }
+        let mut qctx = h.state.quest_context(&mut events);
+        quest_actions::update_player_scene_state(&mut qctx, surface_pos, Some([0.0, 0.0, -43.0]))
+            .expect("place player on surface near 121850070");
+        let sc = qctx.scene.as_deref_mut().unwrap();
+        sc.scene_loading_finished = true;
+        sc.join_scene_pushed = true;
+        sc.pending_teleport_origin = None;
+        sc.clear_client_teleport_in_flight();
+        quest_actions::ensure_quest_entity_spawned(&mut qctx, 121_850_070);
+        qctx.scene
+            .as_deref()
+            .unwrap()
+            .find_entity_net_id_by_config_id(121_850_070)
+            .expect("spawn portal 121850070")
+    };
+
+    h.state.player_components.quest.info.tracked_quest_id = 121_000_038;
+    h.state.player_components.quest.info.active_quests.push(ActiveQuest {
+        quest_id: 121_000_038,
+        active_nodes: vec![112],
+        finished_nodes: vec![
+            165, 162, 159, 4, 5, 6, 7, 8, 10, 82, 83, 12, 15, 14, 17, 16, 13, 18, 19, 20, 211, 187,
+            181, 186, 24, 185, 184, 21, 210, 188, 26, 27, 28,
+        ],
+        ..Default::default()
+    });
+    let _ = h.drain_count();
+
+    // 1. Interacting with 121850070 emits Action TeleportNotify to -46385.35 and must NOT
+    //    prematurely complete Node 112 (ReachArea) while client teleport is still in flight.
+    crate::network::handlers::scene::handle_entity_interact_request(
+        &mut h.state,
+        &mut events,
+        EntityInteractRequest {
+            EntityId: portal_nid,
+            OptionIndex: 0,
+            ..Default::default()
+        },
+    )
+    .expect("interact with 121850070");
+
+    let tps: Vec<TeleportNotify> = h.drain_decoded(TeleportNotify::MSG_ID);
+    assert_eq!(tps.len(), 1, "expected 1 Action TeleportNotify");
+    assert_eq!(tps[0].Reason, Some(TeleportReason::Action));
+    assert!(
+        h.state
+            .scene
+            .as_ref()
+            .unwrap()
+            .is_client_teleport_in_flight(now_millis()),
+        "client_teleport_in_flight must be armed after SetPlayerPos TeleportNotify"
+    );
+    let aq_mid = h
+        .state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(121_000_038)
+        .expect("quest active");
+    assert_eq!(
+        aq_mid.active_nodes,
+        vec![112],
+        "Node 112 must wait for TeleportFinishRequest instead of auto-completing before teleport: {:?}",
+        aq_mid.active_nodes
+    );
+
+    // 2. Stale surface MovePackagePush / UDPMovePackagePush while client is still streaming teleport
+    //    must be ignored and must not corrupt player pos or trigger rollback.
+    let role_nid = h.state.scene.as_ref().unwrap().current_role_entity_id();
+    let stale_sample = MovingEntityData {
+        EntityId: role_nid,
+        MoveInfos: vec![MoveReplaySample {
+            Location: Some(Vector {
+                X: surface_pos[0],
+                Y: surface_pos[1],
+                Z: surface_pos[2],
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    crate::network::handlers::scene::handle_move_package_push(
+        &mut h.state,
+        &mut events,
+        MovePackagePush {
+            MovingEntities: vec![stale_sample.clone()],
+            ..Default::default()
+        },
+    )
+    .expect("stale MovePackagePush during teleport");
+    crate::network::handlers::world_puzzle::handle_udp_move_package_push(
+        &mut h.state,
+        UDPMovePackagePush {
+            MovingEntities: vec![stale_sample.clone()],
+            ..Default::default()
+        },
+    )
+    .expect("stale UDPMovePackagePush during teleport");
+    assert!(
+        h.drain_decoded::<BtRollbackNotify>(BtRollbackNotify::MSG_ID).is_empty(),
+        "stale surface move during teleport must emit 0 rollbacks"
+    );
+    assert!(
+        h.state.scene.as_ref().unwrap().instance.players[0].location[2] < -40_000.0,
+        "stale surface move must not overwrite underground target position"
+    );
+
+    // 3. TeleportFinishRequest clears in-flight state, completes ReachArea 112, and advances to 114.
+    crate::network::handlers::teleport::handle_teleport_finish_request(
+        &mut h.state,
+        &mut events,
+        TeleportFinishRequest::default(),
+    )
+    .expect("TeleportFinishRequest");
+    let aq_post_tp = h
+        .state
+        .player_components
+        .quest
+        .info
+        .find_active_quest(121_000_038)
+        .expect("quest active after tp");
+    assert!(
+        aq_post_tp.finished_nodes.contains(&112) && aq_post_tp.active_nodes.contains(&114),
+        "TeleportFinishRequest must complete Node 112 and advance to Node 114: active={:?} fin_tail={:?}",
+        aq_post_tp.active_nodes,
+        &aq_post_tp.finished_nodes[aq_post_tp.finished_nodes.len().saturating_sub(5)..]
+    );
+    assert!(
+        h.drain_decoded::<BtRollbackNotify>(BtRollbackNotify::MSG_ID).is_empty(),
+        "completing 112 on TeleportFinishRequest must produce 0 rollbacks"
+    );
+
+    // 4. Out-of-order delayed surface UDP packet arriving shortly after TeleportFinishRequest
+    //    must not trigger Node 118 OutRangeFail rollback either.
+    crate::network::handlers::world_puzzle::handle_udp_move_package_push(
+        &mut h.state,
+        UDPMovePackagePush {
+            MovingEntities: vec![stale_sample],
+            ..Default::default()
+        },
+    )
+    .expect("out-of-order UDP surface move post TeleportFinish");
+    assert!(
+        h.drain_decoded::<BtRollbackNotify>(BtRollbackNotify::MSG_ID).is_empty(),
+        "out-of-order delayed surface UDP packet post-teleport must not trigger 118 OutRangeFail"
+    );
+
+    // 5. Client ground-fix movement near destination (-46310.71) succeeds without rollback.
+    let landed_pos = [1_281_496.375f32, 1_117_701.0, -46_310.71];
+    crate::network::handlers::scene::handle_move_package_push(
+        &mut h.state,
+        &mut events,
+        MovePackagePush {
+            MovingEntities: vec![MovingEntityData {
+                EntityId: role_nid,
+                MoveInfos: vec![MoveReplaySample {
+                    Location: Some(Vector {
+                        X: landed_pos[0],
+                        Y: landed_pos[1],
+                        Z: landed_pos[2],
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("client MovePackagePush at destination");
+    assert!(
+        h.drain_decoded::<BtRollbackNotify>(BtRollbackNotify::MSG_ID).is_empty(),
+        "landing at destination must not roll back"
+    );
+    assert_eq!(
+        h.state.scene.as_ref().unwrap().instance.players[0].location,
+        landed_pos
+    );
+}

@@ -9029,6 +9029,14 @@ pub fn handle_udp_move_package_push(
                 continue;
             }
             if controlled_by_player {
+                if scene.is_stale_pre_teleport_move(
+                    idx,
+                    sender_id,
+                    next_location,
+                    sonoro_gamesv_logic::scene::now_millis(),
+                ) {
+                    continue;
+                }
                 let mode_changed =
                     !scene.has_player_movement_mode || scene.player_movement_mode != last_move.MovementMode;
                 scene.player_movement_mode = last_move.MovementMode;

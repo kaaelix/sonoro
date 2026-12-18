@@ -707,46 +707,7 @@ pub fn on_player_move<S: PushSink + ?Sized>(
     }
     super::triggers::evaluate_preload_range_triggers(ctx, pos)?;
 
-    let mut progressed = false;
-
-    let active_snapshot = snapshot_active_quest_ids(ctx);
-    for qid in active_snapshot {
-        let active_nids: Vec<i32> = match ctx.quest_comp.info.find_active_quest(qid) {
-            Some(aq) if !aq.active_nodes.is_empty() => aq.active_nodes.clone(),
-            _ => continue,
-        };
-        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
-            continue;
-        };
-        for nid in active_nids {
-            let Some(node_ref) = find_node_by_id(&nodes, nid) else {
-                continue;
-            };
-            let Some(cond_ref) = get_child_condition(&node_ref.data) else {
-                continue;
-            };
-            let ctype = json_str(cond_ref.get("Type")).unwrap_or("");
-            if !matches!(
-                ctype,
-                "ReachArea" | "CheckConditionGroup" | "CheckClientConditionGroup"
-            ) {
-                continue;
-            }
-            let node = node_ref.clone();
-            let Some(cond) = get_child_condition(&node.data) else {
-                continue;
-            };
-            if ctype == "ReachArea" && matches_reach_area(ctx, qid, &node.data, cond, pos) {
-                complete_child_quest(ctx, qid, &nodes, &node)?;
-                progressed = true;
-            } else if matches!(ctype, "CheckConditionGroup" | "CheckClientConditionGroup")
-                && super::triggers::should_auto_complete_child_quest(ctx, qid, &node)
-            {
-                complete_child_quest(ctx, qid, &nodes, &node)?;
-                progressed = true;
-            }
-        }
-    }
+    let mut progressed = advance_active_quest_nodes_at_pos(ctx, pos, true)?;
 
     if check_active_quest_failed_monitors(ctx, Some(pos))? {
         progressed = true;
@@ -5170,14 +5131,12 @@ pub fn on_client_bt_rollback<S: PushSink + ?Sized>(
         // The client automatically echoes `BtRollbackRequest` right after receiving a
         // server-initiated rollback. Dedupe within 1500ms and return ErrSaveNewNotRollback
         // so the client closes the rollback loading screen instead of hanging or rolling back twice.
-        if let Some(scene) = ctx.scene.as_deref_mut()
+        if let Some(scene) = ctx.scene.as_deref()
             && (scene.last_server_rollback_quest_id == target_qid
                 || scene.last_server_rollback_dedupe_quest_id == target_qid)
             && scene.last_server_rollback_ms > 0
             && (now_millis() - scene.last_server_rollback_ms) < 1500
         {
-            scene.last_server_rollback_ms = 0;
-            scene.last_server_rollback_dedupe_quest_id = 0;
             return Ok(ErrorCode::ErrSaveNewNotRollback);
         }
         if select == 1 {
@@ -6021,6 +5980,72 @@ pub fn has_active_tag_change_listener(
         }
     }
     false
+}
+
+fn advance_active_quest_nodes_at_pos<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    pos: [f32; 3],
+    include_cond_groups: bool,
+) -> io::Result<bool> {
+    let mut progressed = false;
+    let active_snapshot = snapshot_active_quest_ids(ctx);
+    for qid in active_snapshot {
+        let active_nids: Vec<i32> = match ctx.quest_comp.info.find_active_quest(qid) {
+            Some(aq) if !aq.active_nodes.is_empty() => aq.active_nodes.clone(),
+            _ => continue,
+        };
+        let Ok(nodes) = ctx.assets.quest_nodes.get_owner_nodes(qid) else {
+            continue;
+        };
+        for nid in active_nids {
+            let Some(node_ref) = find_node_by_id(&nodes, nid) else {
+                continue;
+            };
+            let Some(cond_ref) = get_child_condition(&node_ref.data) else {
+                continue;
+            };
+            let ctype = json_str(cond_ref.get("Type")).unwrap_or("");
+            if ctype != "ReachArea"
+                && (!include_cond_groups
+                    || !matches!(ctype, "CheckConditionGroup" | "CheckClientConditionGroup"))
+            {
+                continue;
+            }
+            let node = node_ref.clone();
+            let Some(cond) = get_child_condition(&node.data) else {
+                continue;
+            };
+            if ctype == "ReachArea" && matches_reach_area(ctx, qid, &node.data, cond, pos) {
+                complete_child_quest(ctx, qid, &nodes, &node)?;
+                progressed = true;
+            } else if include_cond_groups
+                && matches!(ctype, "CheckConditionGroup" | "CheckClientConditionGroup")
+                && super::triggers::should_auto_complete_child_quest(ctx, qid, &node)
+            {
+                complete_child_quest(ctx, qid, &nodes, &node)?;
+                progressed = true;
+            }
+        }
+    }
+    Ok(progressed)
+}
+
+/// Evaluates active quest `ReachArea` nodes once the client finishes a same-map `TeleportNotify`.
+pub fn on_teleport_finish<S: PushSink + ?Sized>(
+    ctx: &mut QuestContext<'_, S>,
+    pos: [f32; 3],
+) -> io::Result<()> {
+    if ctx
+        .scene
+        .as_deref()
+        .is_some_and(|s| s.is_scene_loading_or_transitioning())
+    {
+        return Ok(());
+    }
+    if advance_active_quest_nodes_at_pos(ctx, pos, false)? {
+        finalize_progression(ctx)?;
+    }
+    Ok(())
 }
 
 /// Completes active quest `ReachArea` child nodes whose `RangeEntities`/`RangeEntityId`

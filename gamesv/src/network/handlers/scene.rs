@@ -1178,6 +1178,16 @@ pub fn handle_move_package_push(
                     .player_id
                     .is_none_or(|pid| pid == sender_id);
             let controlled = is_direct_control || is_occupied_player_vehicle;
+            if controlled
+                && scene.is_stale_pre_teleport_move(
+                    eidx,
+                    sender_id,
+                    next_location,
+                    sonoro_gamesv_logic::scene::now_millis(),
+                )
+            {
+                continue;
+            }
 
             let mut move_quest_pos = None;
             let mut mode_changed = false;

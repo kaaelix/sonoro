@@ -6043,6 +6043,7 @@ pub(super) fn should_auto_complete_child_quest_for_bt<S: PushSink + ?Sized>(
         "ReachArea" => ctx.scene.as_deref().is_some_and(|scene| {
             if scene.pending_transition_instance_id.is_some()
                 || scene.is_scene_loading_or_transitioning()
+                || scene.is_client_teleport_in_flight(now_millis())
             {
                 return false;
             }

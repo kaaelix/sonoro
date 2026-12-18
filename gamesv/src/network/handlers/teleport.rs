@@ -177,24 +177,24 @@ pub fn handle_teleport_finish_request(
     events: &mut EventQueue,
     _req: TeleportFinishRequest,
 ) -> Result<TeleportFinishResponse, String> {
-    let has_post_tp = if let Some(scene) = state.scene.as_mut() {
+    let (has_post_tp, teleported_loc) = if let Some(scene) = state.scene.as_mut() {
         scene.arm_teleport_fall_immunity(sonoro_gamesv_logic::scene::now_millis(), 6_000);
-        if let Some(loc) = scene
+        let loc_opt = scene
             .instance
             .players
             .iter()
             .find(|p| p.id == state.player_id)
             .or_else(|| scene.instance.players.first())
-            .map(|p| p.location)
-        {
+            .map(|p| p.location);
+        if let Some(loc) = loc_opt {
             scene.last_spatial_check_loc = loc;
             events.enqueue(Event::SpatialSpawnsCheck {
                 player_id: state.player_id,
             });
         }
-        scene.mark_due_teleport_actions()
+        (scene.mark_due_teleport_actions(), loc_opt)
     } else {
-        false
+        (false, None)
     };
     super::flow::clear_client_black_screen_if_idle(state);
     if let Some(coop) = state.coop_service.as_ref()
@@ -218,11 +218,16 @@ pub fn handle_teleport_finish_request(
             rot,
         );
     }
-    if has_post_tp {
+    if has_post_tp || teleported_loc.is_some() {
         let now_ms = sonoro_gamesv_logic::scene::now_millis();
         let mut qctx = state.quest_context(events);
-        let _ = quest_engine::tree::on_timers_due(&mut qctx, now_ms);
-        let _ = quest_engine::tree::finalize_progression(&mut qctx);
+        if has_post_tp {
+            let _ = quest_engine::tree::on_timers_due(&mut qctx, now_ms);
+            let _ = quest_engine::tree::finalize_progression(&mut qctx);
+        }
+        if let Some(loc) = teleported_loc {
+            let _ = quest_engine::events::on_teleport_finish(&mut qctx, loc);
+        }
     }
     Ok(TeleportFinishResponse {
         ErrorCode: Some(ErrorCode::Success),

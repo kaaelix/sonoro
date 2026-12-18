@@ -2652,6 +2652,7 @@ pub fn update_player_scene_state<S: PushSink + ?Sized>(
         return Ok(());
     }
     let mut rotation = [0.0f32; 3];
+    let mut prev_location = None;
     let mut found_player = false;
     let scene_player_id = scene.player_id;
     for player in &mut scene.instance.players {
@@ -2659,6 +2660,7 @@ pub fn update_player_scene_state<S: PushSink + ?Sized>(
             continue;
         }
         found_player = true;
+        prev_location = Some(player.location);
         rotation = player.rotation;
         player.location = location;
         if let Some(new_rot) = rotation_opt {
@@ -2669,6 +2671,9 @@ pub fn update_player_scene_state<S: PushSink + ?Sized>(
     }
     if !found_player {
         return Ok(());
+    }
+    if let Some(prev_loc) = prev_location {
+        scene.record_teleport_origin(prev_loc, location, crate::scene::now_millis());
     }
     scene.last_spatial_check_loc = location;
 

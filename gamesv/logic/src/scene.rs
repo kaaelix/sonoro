@@ -357,6 +357,7 @@ pub struct Scene {
     pub deferred_join_flow: Option<DeferredJoinFlow>,
     pub deferred_teleport_notify: Option<sonoro_proto::pb::TeleportNotify>,
     pub client_teleport_in_flight_until_ms: Option<i64>,
+    pub pending_teleport_origin: Option<([f32; 3], [f32; 3], i64)>,
     pub next_entity_id: i64,
     pub plot_added_rover_slot: Option<usize>,
     pub plot_saved_cur_role: i32,
@@ -544,6 +545,7 @@ impl Scene {
             deferred_join_flow: None,
             deferred_teleport_notify: None,
             client_teleport_in_flight_until_ms: None,
+            pending_teleport_origin: None,
             next_entity_id: 1,
             plot_added_rover_slot: None,
             plot_saved_cur_role: 0,
@@ -1553,6 +1555,70 @@ impl Scene {
         self.client_teleport_in_flight_until_ms = None;
     }
 
+    pub fn record_teleport_origin(
+        &mut self,
+        origin_pos: [f32; 3],
+        target_pos: [f32; 3],
+        now_ms: i64,
+    ) {
+        let dx = target_pos[0] - origin_pos[0];
+        let dy = target_pos[1] - origin_pos[1];
+        let dz = target_pos[2] - origin_pos[2];
+        if dx * dx + dy * dy + dz * dz > 500.0 * 500.0 {
+            self.pending_teleport_origin = Some((
+                origin_pos,
+                target_pos,
+                now_ms.saturating_add(30_000),
+            ));
+        }
+    }
+
+    /// Rejects delayed pre-teleport movement packets while a same-map TeleportNotify is in flight
+    /// (or shortly after TeleportFinishRequest for out-of-order UDP samples from the origin).
+    pub fn is_stale_pre_teleport_move(
+        &self,
+        entity_idx: usize,
+        player_id: i32,
+        next_location: [f32; 3],
+        now_ms: i64,
+    ) -> bool {
+        let auth_pos = self
+            .entities
+            .get(entity_idx)
+            .and_then(|e| e.position.map(|p| p.location))
+            .or_else(|| {
+                self.instance
+                    .players
+                    .iter()
+                    .find(|p| p.id == player_id)
+                    .map(|p| p.location)
+            });
+        let Some(ap) = auth_pos else {
+            return false;
+        };
+        let dx = next_location[0] - ap[0];
+        let dy = next_location[1] - ap[1];
+        let dz = next_location[2] - ap[2];
+        let dist_auth_sq = dx * dx + dy * dy + dz * dz;
+        if self.is_client_teleport_in_flight(now_ms) {
+            return dist_auth_sq > 500.0 * 500.0;
+        }
+        if let Some((origin, target, until)) = self.pending_teleport_origin
+            && now_ms < until
+        {
+            let odx = next_location[0] - origin[0];
+            let ody = next_location[1] - origin[1];
+            let odz = next_location[2] - origin[2];
+            let tdx = ap[0] - target[0];
+            let tdy = ap[1] - target[1];
+            let tdz = ap[2] - target[2];
+            return dist_auth_sq > 2000.0 * 2000.0
+                && (odx * odx + ody * ody + odz * odz) <= 2000.0 * 2000.0
+                && (tdx * tdx + tdy * tdy + tdz * tdz) <= 2000.0 * 2000.0;
+        }
+        false
+    }
+
     pub fn is_client_teleport_in_flight(&self, now_ms: i64) -> bool {
         self.client_teleport_in_flight_until_ms
             .is_some_and(|until| now_ms < until)
@@ -1608,6 +1674,12 @@ impl Scene {
 
     pub fn mark_due_teleport_actions(&mut self) -> bool {
         self.clear_client_teleport_in_flight();
+        if let Some((_, _, ref mut until)) = self.pending_teleport_origin {
+            let grace_until = now_millis().saturating_add(3_000);
+            if *until > grace_until {
+                *until = grace_until;
+            }
+        }
         let mut any = false;
         for entry in &mut self.pending_deferred_actions {
             if entry.wait_for_teleport_finish {

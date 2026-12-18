@@ -2278,7 +2278,9 @@ fn step_child_quest<S: PushSink + ?Sized>(
             == Some("ReachArea");
         let scene_loading = ctx.scene.as_deref().is_some_and(|s| {
             s.pending_transition_instance_id.is_some()
-                || (is_reach_area && s.is_scene_loading_or_transitioning())
+                || (is_reach_area
+                    && (s.is_scene_loading_or_transitioning()
+                        || s.is_client_teleport_in_flight(now_millis())))
         });
         if defer_same_tick_reach || (is_reach_area && prev_deferred_reach) || scene_loading {
             return Ok(StepResult::Running);
@@ -3735,7 +3737,10 @@ fn eval_quest_failed_condition<S: PushSink + ?Sized>(
     };
     let blocking_quest_flow_active = bt_type == BtType::BtTypeQuest
         && ctx.scene.as_deref().is_some_and(|s| {
+            let now_ms = now_millis();
             s.has_any_active_blocking_flow()
+                || s.is_scene_loading_or_transitioning()
+                || s.is_client_teleport_in_flight(now_ms)
                 || (s.active_flow_inc_id != 0
                     && s.active_flow_bt_type == BtType::BtTypeQuest
                     && s.active_flow_quest_id == quest_id)
