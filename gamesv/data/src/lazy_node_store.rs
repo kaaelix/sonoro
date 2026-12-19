@@ -1900,12 +1900,11 @@ impl SlotSemantics {
                             self.positions.push(p);
                         }
                     }
-                    if let Some(ty) = opt
-                        .get("Option")
-                        .and_then(Value::as_object)
-                        .and_then(|o| o.get("Type"))
-                        .and_then(Value::as_object)
-                    {
+                    if let Some(opt_obj) = opt.get("Option").and_then(Value::as_object) {
+                        if let Some(opt_cond) = opt_obj.get("Condition") {
+                            self.collect_condition(opt_cond, cache, owner_id, visited);
+                        }
+                        if let Some(ty) = opt_obj.get("Type").and_then(Value::as_object) {
                         let opt_ctx = CollectCtx {
                             in_interact_opt: true,
                             ..cond_ctx
@@ -1932,6 +1931,7 @@ impl SlotSemantics {
                                 }
                             }
                             _ => {}
+                        }
                         }
                     }
                 };
@@ -8426,5 +8426,66 @@ mod tests {
         );
         assert_eq!(p40, vec![12, 52]);
         assert_eq!(p43, vec![38, 39, 42, 41, 15]);
+    }
+
+    #[test]
+    fn audited_level_plays_order_and_do_interact_option_cond() {
+        // 1) DoInteract AddOptions[].Option.Condition must record positive CompareEntityState deps.
+        let do_interact = serde_json::json!({
+            "Type": "DoInteract",
+            "AddOptions": [{
+                "EntityId": 151_000_089,
+                "Option": {
+                    "Condition": {
+                        "Type": 0,
+                        "Conditions": [{
+                            "Type": "CompareEntityState",
+                            "EntityId": 151_000_089,
+                            "Compare": "Eq",
+                            "State": "关卡.Common.状态.解锁"
+                        }]
+                    },
+                    "Type": { "Type": "Actions", "Actions": [] }
+                }
+            }]
+        });
+        let mut sem = SlotSemantics::default();
+        let mut cache = LookupCache::new(None);
+        let mut vis = HashSet::new();
+        sem.collect_condition(&do_interact, &mut cache, 151_850_015, &mut vis);
+        assert_eq!(
+            sem.check_entity_states,
+            vec![(151_000_089, "关卡.Common.状态.解锁".to_string())]
+        );
+
+        // 2) Verify all 5 audited LevelPlay sequence orders against real assets.db.
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let assets_db = manifest_dir.join("../../assets/assets.db");
+        if !assets_db.exists() {
+            return;
+        }
+        let db = AssetsDb::open(&assets_db).unwrap();
+        let lps = LazyNodeStore::with_db(Arc::clone(&db), 1, "");
+
+        assert_eq!(
+            children_ids(&lps.get_owner_nodes(122_000_359).unwrap(), 73),
+            vec![122, 74, 129]
+        );
+        assert_eq!(
+            children_ids(&lps.get_owner_nodes(142_900_082).unwrap(), 2),
+            vec![3, 4, 8]
+        );
+        assert_eq!(
+            children_ids(&lps.get_owner_nodes(151_850_015).unwrap(), 1),
+            vec![4, 46, 54, 3]
+        );
+        assert_eq!(
+            children_ids(&lps.get_owner_nodes(200_000_020).unwrap(), 42),
+            vec![43, 26, 39, 27, 41, 33, 25, 45, 57, 29]
+        );
+        assert_eq!(
+            children_ids(&lps.get_owner_nodes(242_750_000).unwrap(), 27),
+            vec![44, 47, 30]
+        );
     }
 }
