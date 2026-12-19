@@ -7,7 +7,7 @@
   "sha256": "5847d72c8a035211c6fe0ddf8e5d6e2e9caefb637241cb39dc087ebeeb4f8116",
   "url": "https://github.com/kaaelix/sonoroserver/releases/download/assets-db/assets.db",
   "server": {
-    "version": "4.0.0-20261218-2",
+    "version": "4.0.0-20261219-1",
     "exclude": [
       "assets/BinData/",
       "assets/assets.db"
@@ -22,7 +22,7 @@
       "Cargo.lock": "cf71f46af50e8ae53621c55299b728576dc0e0d74504453f70b916ff16c08f76",
       "Cargo.toml": "646bd4bb0165c7bfa01ef33147ddb4bfdc48fe62131c4aaf25da6e2626a3141b",
       "README.md": "de1609e458797a5684e91facc2fb0d541a36eeea86f59821fceaeb3ae3f59c9a",
-      "assets/quest_sequence_overrides.json": "1979d62ce5fd17c4e0c3d53336c8bf492c3718328d7a9117bc65895f617fc3ea",
+      "assets/quest_sequence_overrides.json": "0900bcb1b53fbd17ec5c494586cd09eea873dcc8303787244d06aa8573fab368",
       "assets/scripts/join_scene_patches/disable_watermask.js": "50b55878480f24aed24e4f6080ce4dea4ab55d9bb99252eda57c4a84cee3d5c0",
       "assets/scripts/join_scene_patches/dismount_vehicle_on_teleport.js": "4d9f1a49c4fdd4ec10252b54690b8b8796a5c3da6c155d090844528a84abb954",
       "assets/scripts/join_scene_patches/entity_source_map_sync.js": "30caf8473af96b2f61e8adae667fd57689098999fe4fc4a08e31992203df47cd",
@@ -66,7 +66,7 @@
       "gamesv/data/src/gameplay_tables.rs": "e042468f76bba3081b494869d63b56fa47d6f85ca8b6f7eacad86f4872b7ce93",
       "gamesv/data/src/inline_tables.rs": "32fc7c3283cd1c9d7c5eb4acee57ef48c7231b86a84b1b80589bafc49df68e67",
       "gamesv/data/src/lazy_flow_store.rs": "a396c0acfd76aa22500e3cabf160c54d3c3d15b705ca8070e7a8806fcef3874b",
-      "gamesv/data/src/lazy_node_store.rs": "9dcd140e25281b3bc41231d077e89a385e5bc4df89d375f9980f8be5d986a0ee",
+      "gamesv/data/src/lazy_node_store.rs": "cb1aebabe6196c541474cd90e42d496ecb0069aab2b9733531f8a3fef7ebfbf5",
       "gamesv/data/src/lib.rs": "2479bb84e3e86b369b340699a5388d08a55666c2fe3b866cd38fff547bd0c317",
       "gamesv/data/src/reward_index.rs": "bf277661934ff5e9aa2b8ec3c9b0a5f292adfdcdeb756dd82c6a30d26350f16e",
       "gamesv/data/src/sqlite_store.rs": "97f29c7e54dc61c34f3e47b42d0a9d7332d81782cef17e794add497b306ce806",

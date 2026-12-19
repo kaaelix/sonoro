@@ -2091,6 +2091,13 @@ impl SlotSemantics {
                 }
             }
             Some("CheckEntityState" | "CompareEntityState") => {
+                let is_negated = |m: &serde_json::Map<String, Value>| {
+                    m.get("Compare")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| {
+                            c.eq_ignore_ascii_case("Ne") || c.eq_ignore_ascii_case("NotEq")
+                        })
+                };
                 if let Some(subs) = obj.get("Conditions").and_then(Value::as_array) {
                     for sub in subs {
                         if let Some(sobj) = sub.as_object()
@@ -2100,9 +2107,11 @@ impl SlotSemantics {
                                 .and_then(|v| i32::try_from(v).ok())
                             && let Some(st) = sobj.get("State").and_then(Value::as_str)
                         {
-                            let pair = (eid, st.to_string());
-                            if !self.check_entity_states.contains(&pair) {
-                                self.check_entity_states.push(pair);
+                            if !is_negated(sobj) {
+                                let pair = (eid, st.to_string());
+                                if !self.check_entity_states.contains(&pair) {
+                                    self.check_entity_states.push(pair);
+                                }
                             }
                             push_unique_i32(&mut self.live_entities, eid);
                         }
@@ -2113,9 +2122,11 @@ impl SlotSemantics {
                         .and_then(|v| i32::try_from(v).ok()),
                     obj.get("State").and_then(Value::as_str),
                 ) {
-                    let pair = (eid, st.to_string());
-                    if !self.check_entity_states.contains(&pair) {
-                        self.check_entity_states.push(pair);
+                    if !is_negated(obj) {
+                        let pair = (eid, st.to_string());
+                        if !self.check_entity_states.contains(&pair) {
+                            self.check_entity_states.push(pair);
+                        }
                     }
                     push_unique_i32(&mut self.live_entities, eid);
                 }
@@ -4470,12 +4481,17 @@ fn scan_term_causal_cond(val: &Value, info: &mut SubtreeTermCausalInfo) {
     };
     match obj.get("Type").and_then(Value::as_str) {
         Some("CheckEntityState" | "CompareEntityState") => {
+            let is_negated = |m: &serde_json::Map<String, Value>| {
+                m.get("Compare")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.eq_ignore_ascii_case("Ne") || c.eq_ignore_ascii_case("NotEq"))
+            };
             let st = obj
                 .get("State")
                 .or_else(|| obj.get("TargetState"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if st.contains("激活") {
+            if !is_negated(obj) && st.contains("激活") {
                 extract_obj_eids(obj, &[], &mut info.wait_active_eids);
             }
             if let Some(subs) = obj.get("Conditions").and_then(Value::as_array) {
@@ -4486,7 +4502,7 @@ fn scan_term_causal_cond(val: &Value, info: &mut SubtreeTermCausalInfo) {
                             .or_else(|| sobj.get("TargetState"))
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if sst.contains("激活") {
+                        if !is_negated(sobj) && sst.contains("激活") {
                             extract_obj_eids(sobj, &[], &mut info.wait_active_eids);
                         }
                     }
@@ -8342,5 +8358,73 @@ mod tests {
         let p192 = s69.iter().position(|&x| x == 192).unwrap();
         let p54 = s69.iter().position(|&x| x == 54).unwrap();
         assert!(p212 < p192 && p192 < p54, "s69={s69:?}");
+    }
+
+    #[test]
+    fn lp_131850000_parent43_order_and_ne_compare_entity_state() {
+        // 1) Negated CompareEntityState (Compare: "Ne") must not record a positive
+        //    check_entity_states dependency on the excluded state.
+        let cond = serde_json::json!({
+            "Type": 0,
+            "Conditions": [{
+                "Type": "CompareEntityState",
+                "EntityId": 131_850_021,
+                "Compare": "Ne",
+                "State": "关卡.Common.状态.激活"
+            }]
+        });
+        let mut sem = SlotSemantics::default();
+        let mut cache = LookupCache::new(None);
+        let mut vis = HashSet::new();
+        sem.collect_condition(&cond["Conditions"][0], &mut cache, 131_850_000, &mut vis);
+        assert!(
+            sem.check_entity_states.is_empty(),
+            "CompareEntityState(Ne, 激活) must not create positive check dep: {:?}",
+            sem.check_entity_states
+        );
+        let mut sem2 = SlotSemantics::default();
+        let wrapped = serde_json::json!({
+            "Type": "CompareEntityState",
+            "Conditions": [{
+                "EntityId": 131_850_021,
+                "Compare": "Ne",
+                "State": "关卡.Common.状态.激活"
+            }]
+        });
+        sem2.collect_condition(&wrapped, &mut cache, 131_850_000, &mut vis);
+        assert!(
+            sem2.check_entity_states.is_empty(),
+            "wrapped CompareEntityState(Ne, 激活) must not create positive check dep: {:?}",
+            sem2.check_entity_states
+        );
+        let mut term = SubtreeTermCausalInfo::default();
+        scan_term_causal_cond(&cond, &mut term);
+        assert!(
+            term.wait_active_eids.is_empty(),
+            "CompareEntityState(Ne, 激活) must not add wait_active_eids: {:?}",
+            term.wait_active_eids
+        );
+
+        // 2) Verify LP 131850000 Sequence 43 order matches the drone spline & reboot chain.
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let assets_db = manifest_dir.join("../../assets/assets.db");
+        if !assets_db.exists() {
+            return;
+        }
+        let db = AssetsDb::open(&assets_db).unwrap();
+        let lps = LazyNodeStore::with_db(Arc::clone(&db), 1, "");
+        let lp = lps.get_owner_nodes(131_850_000).unwrap();
+        let p43 = children_ids(&lp, 43);
+        let p1 = children_ids(&lp, 1);
+        let p40 = children_ids(&lp, 40);
+        println!("LP 131850000 p1 = {p1:?}");
+        println!("LP 131850000 p40 = {p40:?}");
+        println!("LP 131850000 p43 = {p43:?}");
+        assert_eq!(
+            p1,
+            vec![53, 5, 45, 6, 20, 26, 10, 11, 47, 40, 13, 14, 49, 51, 3]
+        );
+        assert_eq!(p40, vec![12, 52]);
+        assert_eq!(p43, vec![38, 39, 42, 41, 15]);
     }
 }
